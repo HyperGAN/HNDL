@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Require PyTorch 2.13 or newer in the 2.x series for the runtime, CPU CI and release smoke tests.
+
 ## 0.13.0 (2026-11-21)
 
 - Enforce registered-state and mid-forward mutation checks on `PreparedNetwork` generated execution with thread-safe signature updates, while reducing wrapper and generated-forward overhead so batch-1 CPU MLP execution beats `nn.Sequential`.
