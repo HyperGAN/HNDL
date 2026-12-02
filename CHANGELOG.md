@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.14.0 (2026-12-02)
 
 - Require PyTorch 2.13 or newer in the 2.x series for the runtime, CPU CI and release smoke tests.
 
