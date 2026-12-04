@@ -208,7 +208,21 @@ gpt = network(
 )
 ```
 
-`for _ in range(4):` repeats its body four times and builds exactly the layers you would get by writing it out four times; inside a loop, `name="block"` names the copies `block0` to `block3`. The count is an integer literal and there is no loop variable, so rebinding is how iterations connect: `h = add(h, feed_forward(layer_norm(h), 512))` in a loop stacks residual blocks. Layers that differ by iteration, such as per-stage widths, belong in native Python with `network_from_callable`.
+`for _ in range(4):` builds four copies. An explicit operator name such as `name="block"` produces `block0` through `block3`. A macro can also take a `name` prefix. Each enclosing loop contributes an index to an explicit macro prefix.
+
+```python
+def block(h, c, expansion=4):
+    b = linear(h, c * expansion, name="up")
+    return add(h, linear(gelu(b), c, name="down"))
+
+h = x
+for c, repeats in ((64, 2), (96, 3)):
+    h = linear(h, c)
+    for _ in range(repeats):
+        h = block(h, c, name="blk")
+```
+
+This produces names such as `blk_0_0_up` and `blk_1_2_down`. Macro defaults accept literals and previously defined constants. Scalar arguments support `+`, `-`, `*`, `//` and `/`. A positive integer literal, uppercase constant, tuple-loop variable or macro parameter can supply a repeat count.
 
 `transformer_block` is a pre-norm block with multi-head attention and a feed-forward branch; `attention`, `cross_attention`, `feed_forward`, `swiglu`, `rms_norm`, `moe`, and `hopfield` are available separately for other layouts. `dtype` selects the parameter and activation dtype for the whole plan; reduced precision is qualified on CUDA. The [catalog](https://hypergan.github.io/HNDL/operators/) lists every operator with its arguments, shape relation, and runnable examples, and [docs/networks.md](https://hypergan.github.io/HNDL/networks/) shows complete networks (LeNet, DCGAN, U-Net, ResNet-18, ViT, GPT, and more) written this way.
 
@@ -434,7 +448,7 @@ generator = network_file(
 )
 ```
 
-File loading reads bounded UTF-8 text and uses the same declarative parser as `network(...)`. There are no imports, attribute lookups, conditionals, loops other than `for _ in range(N):`, or arbitrary function calls in configs. Calls identify operations already registered by your application. A config cannot register or import an implementation.
+File loading reads bounded UTF-8 text and uses the same declarative parser as `network(...)`. There are no imports, attribute lookups, conditionals, unbounded loops, or arbitrary function calls in configs. Calls identify operations already registered by your application. A config cannot register or import an implementation.
 
 The loader translates an explicitly allowed subset of Python's AST into graph data. It never executes config code with `eval` or `exec`, and invalid input never falls back to native Python. The loader parses in process, bounds source size and nesting before parsing so pathological input fails with an `HNDLError` instead of a crash, and bounds graph and model size. See the [loading and trust contract](https://hypergan.github.io/HNDL/SPEC/#loading-limits-and-trust-boundaries). Registered implementations remain trusted application code.
 

@@ -11,11 +11,11 @@ from dataclasses import replace
 import os
 from typing import TYPE_CHECKING
 
-from .capture import Capture, Symbol, _DEFAULT, _error
+from .capture import Capture, Symbol, _DEFAULT, _NODE_ID, _error, scope
 from .errors import HNDLError
 from .registry import Registry
 from .settings import initializer
-from ._parser import MAX_SOURCE_BYTES, parse as _parse
+from ._parser import MAX_DEPTH, MAX_LOOP_DEPTH, MAX_SOURCE_BYTES, fold_scalar, parse as _parse
 
 if TYPE_CHECKING:
     from .types import Graph, ResolvedPlan
@@ -40,6 +40,8 @@ class _Interpreter:
         self.constants = {}
         self.macros = {}
         self.macro_call_counts = {}
+        self.macro_stack = []
+        self.scoped_loop_depth = 0
         # One [index, count] per enclosing loop, outermost first.
         self.iterations = []
         # Loop-suffixed node IDs, for a duplicate-name message that explains them.
@@ -97,28 +99,33 @@ class _Interpreter:
     def for_statement(self, statement):
         capture = self.capture
         count = statement["count"]
-        # Fail before emitting anything: the parser multiplied out the body.
-        if len(capture.nodes) + statement["nodes"] > capture.max_nodes:
-            body = statement["nodes"] // (count if count else 1)
-            prefix = f"range({_amount(count)})" if statement.get("type") != "tuple" else f"tuple loop of {count} items"
+        if statement["count_name"] is not None:
+            count = self.locals.get(statement["count_name"])
+            if type(count) is not int or count <= 0:
+                raise _error("E_ARGUMENT", "range() requires a positive integer", self.where(statement["source"]))
+        if len(self.iterations) >= MAX_LOOP_DEPTH:
+            raise _error("E_RESOURCE", "Expanded loops exceed the loop depth limit", self.where(statement["source"]))
+        body = statement["body_nodes"]
+        items = statement["items"]
+        if len(capture.nodes) + count * body > capture.max_nodes:
+            prefix = f"range({_amount(count)})" if items is None else f"tuple loop of {count} items"
             raise _error("E_RESOURCE", f"{prefix} repeats a body of {_amount(body)} node"
                          f"{'' if body == 1 else 's'}; unrolled, the graph would exceed max_nodes "
                          f"({capture.max_nodes})", self.where(statement["source"]))
         level = [0, count]
         self.iterations.append(level)
+        targets = statement["targets"]
+        saved = {key: self.locals[key] for key in targets if key in self.locals}
         try:
-            if statement.get("type") == "tuple":
-                target = statement["target"]
-                for index, item in enumerate(statement["items"]):
-                    level[0] = index
-                    self.locals[target] = item
-                    self.run(statement["body"])
-                self.locals.pop(statement["target"], None)
-            else:
-                for index in range(count):
-                    level[0] = index
-                    self.run(statement["body"])
+            for index in range(count):
+                level[0] = index
+                if items is not None:
+                    self.locals.update(zip(targets, items[index]))
+                self.run(statement["body"])
         finally:
+            for key in targets:
+                self.locals.pop(key, None)
+            self.locals.update(saved)
             self.iterations.pop()
 
     STATEMENTS = {
@@ -131,9 +138,11 @@ class _Interpreter:
 
     def where(self, source):
         """``source`` plus the loop iterations it is running in, if any."""
-        if not self.iterations:
-            return source
-        return {**source, "iterations": [list(level) for level in self.iterations]}
+        if self.macro_stack:
+            source = {**source, "macros": list(self.macro_stack)}
+        if self.iterations:
+            source = {**source, "iterations": [list(level) for level in self.iterations]}
+        return source
 
     def node_name(self, name, source):
         """Append the iteration suffix to an explicit name inside a loop.
@@ -143,6 +152,13 @@ class _Interpreter:
         """
         if type(name) is not str:
             return name
+        iterations = self.iterations[self.scoped_loop_depth:]
+        if self.macro_stack:
+            # Capture checks the fully qualified ID after applying its scope.
+            if not iterations:
+                return name
+            suffix = "_".join(str(index) for index, _ in iterations)
+            return name + ("_" if name[-1:].isdigit() else "") + suffix
         earlier = self.suffixed.get(name)
         if not self.iterations:
             if earlier is not None:
@@ -181,6 +197,13 @@ class _Interpreter:
             matches = difflib.get_close_matches(name, candidates, n=1)
             suggestion = f". Did you mean {matches[0]!r}?" if matches else ""
             raise _error("E_NAME", f"Undefined tensor variable {name!r}{suggestion}", self.where(expression["source"]))
+        if kind == "arithmetic":
+            left = self.evaluate(expression["left"])
+            right = self.evaluate(expression["right"])
+            try:
+                return fold_scalar(expression["operation"], left, right)
+            except HNDLError as exc:
+                raise _error(exc.code, exc.message, self.where(expression["source"])) from None
         if kind == "literal":
             return expression["value"]
         if kind in ("tuple", "list", "tensor_tuple"):
@@ -199,7 +222,6 @@ class _Interpreter:
             except HNDLError as exc:
                 raise _error(exc.code, exc.message, self.where(expression["source"])) from None
         if kind == "macro_call":
-            from .capture import ops
             macro_name = expression["name"]
             macro = self.macros[macro_name]
             call_idx = self.macro_call_counts.get(macro_name, 0)
@@ -208,6 +230,19 @@ class _Interpreter:
 
             args = tuple(self.evaluate(item) for item in expression["args"])
             kwargs = {name: self.evaluate(value) for name, value in expression["kwargs"]}
+            source = self.where(expression["source"])
+            if len(self.macro_stack) >= MAX_DEPTH:
+                raise _error("E_RESOURCE", "Macro expansion exceeds nesting limit", source)
+            if len(self.capture.nodes) + macro["nodes"] > self.capture.max_nodes:
+                raise _error("E_RESOURCE", f"Macro {macro_name} expansion exceeds max_nodes", source)
+            depth = self.scoped_loop_depth
+            if "name" in kwargs:
+                scope_prefix = kwargs.pop("name")
+                if type(scope_prefix) is not str or not _NODE_ID.fullmatch(scope_prefix):
+                    raise _error("E_NAME", "Macro name= must match [a-z][a-z0-9_]*", source)
+                for index, _ in self.iterations[depth:]:
+                    scope_prefix += f"_{index}"
+                depth = len(self.iterations)
             params = macro["params"]
             if len(args) > len(params):
                 raise _error("E_ARGUMENT", f"Macro {macro_name} accepts at most {len(params)} positional arguments, got {len(args)}", self.where(expression["source"]))
@@ -218,30 +253,29 @@ class _Interpreter:
                 if k not in params:
                     raise _error("E_ARGUMENT", f"Macro {macro_name} has no parameter {k!r}", self.where(expression["source"]))
                 frame[k] = v
+            for param, value in macro["defaults"].items():
+                if param not in frame:
+                    frame[param] = self.evaluate(value)
             missing = [p for p in params if p not in frame]
             if missing:
                 raise _error("E_ARGUMENT", f"Macro {macro_name} missing required argument(s): {', '.join(missing)}", self.where(expression["source"]))
 
-            saved_locals = dict(self.locals)
-            self.locals.update(frame)
-            ret_val = None
-            has_return = False
+            saved_locals = self.locals
+            self.locals = {**self.locals, **frame}
+            saved_depth = self.scoped_loop_depth
+            self.scoped_loop_depth = depth
+            self.macro_stack.append({"macro": macro_name, "scope": scope_prefix, **expression["source"]})
             try:
-                with ops.scope(scope_prefix):
+                with scope(scope_prefix):
                     for stmt in macro["body"]:
                         if stmt["kind"] == "return":
-                            has_return = True
-                            if stmt["value"] is not None:
-                                ret_val = self.evaluate(stmt["value"])
-                            else:
-                                ret_val = self.capture.current
-                            break
+                            return self.evaluate(stmt["value"]) if stmt["value"] else self.capture.current
                         self.STATEMENTS[stmt["kind"]](self, stmt)
+                    return self.capture.current
             finally:
                 self.locals = saved_locals
-            if has_return:
-                return ret_val
-            return self.capture.current
+                self.scoped_loop_depth = saved_depth
+                self.macro_stack.pop()
         # All nested arguments run in Python order before current is bound.
         op = self.capture.registry.get(expression["alias"])
         args = tuple(self.evaluate(item) for item in expression["args"])
