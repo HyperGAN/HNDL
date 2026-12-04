@@ -181,6 +181,11 @@ class Validator:
         self.macros = {}
         self.in_macro = False
         self.macro_params = set()
+        self.scalar_locals = set()
+
+    @property
+    def bound_values(self):
+        return self.macro_params | self.loop_names | self.scalar_locals
 
     def location(self, node):
         # col_offset counts UTF-8 bytes of the dedented line; report characters
@@ -235,7 +240,7 @@ class Validator:
         for arg in (node.left, node.right):
             if isinstance(arg, ast.BinOp):
                 value = self.arithmetic(arg, depth + 1)
-            elif isinstance(arg, ast.Name) and arg.id in self.macro_params | self.loop_names:
+            elif isinstance(arg, ast.Name) and arg.id in self.bound_values:
                 value = self.expression(arg, depth=depth + 1)
             else:
                 value = self._try_literal(arg, depth + 1)
@@ -287,6 +292,8 @@ class Validator:
         matching_constants = [name for name in non_discard if name in self.constants]
         if matching_constants:
             self.reject(f"Constant '{matching_constants[0]}' cannot be rebound", node, code="E_BINDING")
+        if any(name.isupper() and name in self.scalar_locals for name in non_discard):
+            self.reject("A scalar constant cannot be rebound", node, code="E_BINDING")
         if not unpack and len(names) == 1:
             name = names[0]
             if name.isupper():
@@ -294,8 +301,11 @@ class Validator:
                 if lit is not None:
                     self.constants[name] = lit["value"]
                     return {"kind": "constant_def", "name": name, "value": lit, "source": self.location(node)}
-        return {"kind": "assign", "targets": names, "unpack": unpack,
-                "value": self.expression(node.value, assignment=True, depth=depth + 1), "source": self.location(node)}
+        value = self.expression(node.value, assignment=True, depth=depth + 1)
+        self.scalar_locals.difference_update(names)
+        if not unpack and isinstance(node.value, ast.BinOp):
+            self.scalar_locals.add(names[0])
+        return {"kind": "assign", "targets": names, "unpack": unpack, "value": value, "source": self.location(node)}
 
     def def_statement(self, node, depth=1):
         if self.in_macro:
@@ -336,13 +346,19 @@ class Validator:
             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == name:
                 self.reject(f"Recursion is forbidden; macro {name!r} cannot call itself", node)
 
-        defaults = {param: self.literal(value, depth=depth + 1)
-                    for param, value in zip(reversed(params), reversed(node.args.defaults))}
+        defaults = {}
+        for param, value in zip(reversed(params), reversed(node.args.defaults)):
+            if any(isinstance(n, ast.Name) and n.id not in self.constants for n in ast.walk(value)):
+                self.reject("Macro defaults must be literals or defined constants", value)
+            defaults[param] = self.literal(value, depth=depth + 1)
+        outer_constants, outer_scalars = self.constants, self.scalar_locals
+        self.constants, self.scalar_locals = self.constants.copy(), self.scalar_locals.copy()
         self.in_macro = True
         self.macro_params = set(params)
         try:
             body = self.statements(node.body, depth=depth + 1)
         finally:
+            self.constants, self.scalar_locals = outer_constants, outer_scalars
             self.in_macro = False
             self.macro_params = set()
 
@@ -386,7 +402,7 @@ class Validator:
             if iterator.keywords or len(iterator.args) != 1:
                 self.reject("range() in a loop takes exactly one argument", iterator)
             arg = iterator.args[0]
-            if isinstance(arg, ast.Name) and arg.id in self.loop_names | self.macro_params:
+            if isinstance(arg, ast.Name) and arg.id in self.bound_values:
                 count_name = arg.id
                 count = 1  # Lower bound. Check the bound value before expanding the loop.
             else:
@@ -522,6 +538,8 @@ class Validator:
                     "kwargs": [[keyword.arg, self.expression(keyword.value, initializers=keyword.arg == "init", depth=depth + 1)]
                                for keyword in node.keywords],
                     "source": self.location(node)}
+        if isinstance(node, ast.BinOp):
+            return self.arithmetic(node, depth)
         if assignment:
             if isinstance(node, ast.Tuple) and node.elts and all(isinstance(item, (ast.Name, ast.Call)) for item in node.elts):
                 return {"kind": "tensor_tuple", "items": [self.expression(item, assignment=True, depth=depth + 1) for item in node.elts],
@@ -545,7 +563,7 @@ class Validator:
         self.reserved(node)
         if isinstance(node, ast.BinOp):
             return self.arithmetic(node, depth)
-        if isinstance(node, ast.Name) and node.id in self.loop_names | self.macro_params:
+        if isinstance(node, ast.Name) and node.id in self.bound_values:
             return self.expression(node, depth=depth + 1)
         if isinstance(node, ast.Name) and node.id in self.constants:
             return {"kind": "literal", "value": self.constants[node.id]}

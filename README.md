@@ -222,7 +222,7 @@ for c, repeats in ((64, 2), (96, 3)):
         h = block(h, c, name="blk")
 ```
 
-This produces names such as `blk_0_0_up` and `blk_1_2_down`. Macro defaults accept literals and previously defined constants. Scalar arguments support `+`, `-`, `*`, `//` and `/`. A positive integer literal, uppercase constant, tuple-loop variable or macro parameter can supply a repeat count.
+This produces names such as `blk_0_0_up` and `blk_1_2_down`. Macro defaults accept literals and previously defined constants. Local assignments can name intermediate scalar results such as `hidden = c * expansion`. Scalar arguments support `+`, `-`, `*`, `//` and `/`. A positive integer literal, uppercase constant, tuple-loop variable or macro parameter can supply a repeat count.
 
 `transformer_block` is a pre-norm block with multi-head attention and a feed-forward branch; `attention`, `cross_attention`, `feed_forward`, `swiglu`, `rms_norm`, `moe`, and `hopfield` are available separately for other layouts. `dtype` selects the parameter and activation dtype for the whole plan; reduced precision is qualified on CUDA. The [catalog](https://hypergan.github.io/HNDL/operators/) lists every operator with its arguments, shape relation, and runnable examples, and [docs/networks.md](https://hypergan.github.io/HNDL/networks/) shows complete networks (LeNet, DCGAN, U-Net, ResNet-18, ViT, GPT, and more) written this way.
 

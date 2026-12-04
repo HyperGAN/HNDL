@@ -71,3 +71,17 @@ for c, n in ((4, 1), (4, 2)):
 def test_invalid_or_unbounded_expansion(source, code):
     with pytest.raises(HNDLError, match=code):
         resolve(source, limits={"max_nodes": 16}, **SHAPES)
+
+
+def test_macro_local_scalar_temporaries_and_constants_are_reusable():
+    source = """def project(h, c):
+    K = 2
+    hidden = c * K
+    b = linear(h, hidden + 1)
+    return linear(b, c)
+project(x, 4)
+project(x, 3)
+"""
+    from hndl.config import capture_config
+    graph = capture_config(source, input_shape=("B", 4), output_shape=("B", 3))
+    assert [node.args["out_features"] for node in graph.nodes] == [9, 4, 7, 3]

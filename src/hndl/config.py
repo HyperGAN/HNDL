@@ -245,22 +245,23 @@ class _Interpreter:
                 depth = len(self.iterations)
             params = macro["params"]
             if len(args) > len(params):
-                raise _error("E_ARGUMENT", f"Macro {macro_name} accepts at most {len(params)} positional arguments, got {len(args)}", self.where(expression["source"]))
+                raise _error("E_ARGUMENT", f"Macro {macro_name} accepts at most {len(params)} positional arguments, got {len(args)}", source)
             frame = dict(zip(params, args))
             for k, v in kwargs.items():
                 if k in frame:
-                    raise _error("E_ARGUMENT", f"Macro {macro_name} parameter {k!r} bound twice", self.where(expression["source"]))
+                    raise _error("E_ARGUMENT", f"Macro {macro_name} parameter {k!r} bound twice", source)
                 if k not in params:
-                    raise _error("E_ARGUMENT", f"Macro {macro_name} has no parameter {k!r}", self.where(expression["source"]))
+                    raise _error("E_ARGUMENT", f"Macro {macro_name} has no parameter {k!r}", source)
                 frame[k] = v
             for param, value in macro["defaults"].items():
                 if param not in frame:
                     frame[param] = self.evaluate(value)
             missing = [p for p in params if p not in frame]
             if missing:
-                raise _error("E_ARGUMENT", f"Macro {macro_name} missing required argument(s): {', '.join(missing)}", self.where(expression["source"]))
+                raise _error("E_ARGUMENT", f"Macro {macro_name} missing required argument(s): {', '.join(missing)}", source)
 
-            saved_locals = self.locals
+            saved_locals, saved_constants = self.locals, self.constants
+            self.constants = saved_constants.copy()
             self.locals = {**self.locals, **frame}
             saved_depth = self.scoped_loop_depth
             self.scoped_loop_depth = depth
@@ -273,7 +274,7 @@ class _Interpreter:
                         self.STATEMENTS[stmt["kind"]](self, stmt)
                     return self.capture.current
             finally:
-                self.locals = saved_locals
+                self.locals, self.constants = saved_locals, saved_constants
                 self.scoped_loop_depth = saved_depth
                 self.macro_stack.pop()
         # All nested arguments run in Python order before current is bound.
