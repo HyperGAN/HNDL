@@ -46,11 +46,11 @@ def _reference(module):
     shape="x[B, C, H, W] -> out[B, C, H, W]",
     relation=_relation,
     args={
-        "scaled": Arg(bool, False, positional=False, since="0.15.0",
-                      help="Scale dot products by 1/sqrt(C // reduction) before softmax."),
         "reduction": Arg(int, 8, min=1,
                          help="How much narrower the query and key projections are than the input; must evenly "
                               "divide the channel width C. The SAGAN default of 8 gives C/8 query channels."),
+        "scaled": Arg(bool, False, positional=False, since="0.15.0",
+                      help="Scale dot products by 1/sqrt(C // reduction) before softmax."),
     },
     reference=_reference,
     examples=[
