@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hndl"
-version = "0.13.0"
+version = "0.15.0"
 description = "Human-readable neural network definitions with explicit shape constraints"
 readme = "README.md"
 license = "MIT"
@@ -24,7 +24,7 @@ classifiers = [
   "Programming Language :: Python :: 3.14",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
-dependencies = ["torch>=2.6,<3"]
+dependencies = ["torch>=2.13,<3"]
 
 [project.optional-dependencies]
 pretrained = ["safetensors>=0.4", "huggingface_hub>=0.23", "transformers>=4.40", "timm>=1.0"]

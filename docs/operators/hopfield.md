@@ -24,6 +24,12 @@ x[B, ..., D] -> out[B, ..., D]
 | `steps` | int | `1` | >= 1; <= 1024 | Number of retrieval updates applied in sequence; one update equals attention. |
 | `normalize` | bool | `True` | — | Layer-normalize the query over the last axis before the first update. |
 
+## Parameter roles
+
+| Parameter | Role |
+| --- | --- |
+| `stored` | `embedding` |
+
 ## Description
 
 A modern (continuous) Hopfield layer, following Ramsauer et al.,

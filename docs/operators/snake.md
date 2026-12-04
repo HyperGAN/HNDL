@@ -24,6 +24,12 @@ x[B, ...] -> out[B, ...]
 | `alpha` | float | `1.0` | — | Initial frequency scale parameter alpha. |
 | `eps` | float | `1e-09` | > 0.0 | Epsilon to prevent division by zero. |
 
+## Parameter roles
+
+| Parameter | Role |
+| --- | --- |
+| `alpha` | `operator_state` |
+
 ## Description
 
 Periodic activation function for neural audio and inductive bias.

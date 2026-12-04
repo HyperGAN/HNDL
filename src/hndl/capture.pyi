@@ -2039,8 +2039,8 @@ dtype.
         """
         ...
     @overload
-    def learned_scale(self, x: Symbol, *, init_value: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
-        """Multiply a tensor by one learned scalar.
+    def learned_scale(self, x: Symbol, *, per_channel: bool = False, init_value: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+        """Multiply a tensor by a learned scalar or per-channel gain.
 
         ``out = gamma * x`` where ``gamma`` is a single learned scalar shared by
 every element of the tensor:
@@ -2049,7 +2049,11 @@ every element of the tensor:
 out[i, ...] = gamma * x[i, ...]
 ```
 
-The one parameter is named ``gamma`` and has shape ``[1]``, so it is the
+With ``per_channel=True``, the resolved input shape determines the gain:
+``[1, C]`` or ``[1, 1, C]`` for feature-last vectors and sequences, and
+``[1, C, 1, 1]`` or ``[1, C, 1, 1, 1]`` for channel-first spatial tensors.
+
+The parameter is named ``gamma`` and defaults to shape ``[1]``. It is the
 target of construction overrides by that exact name:
 ``learned_scale(init={"gamma": 1.0})`` sets it and
 ``learned_scale(trainable={"gamma": False})`` freezes it. ``init_value``
@@ -2070,8 +2074,8 @@ not learned.
         """
         ...
     @overload
-    def learned_scale(self, *, init_value: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
-        """Multiply a tensor by one learned scalar.
+    def learned_scale(self, *, per_channel: bool = False, init_value: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+        """Multiply a tensor by a learned scalar or per-channel gain.
 
         ``out = gamma * x`` where ``gamma`` is a single learned scalar shared by
 every element of the tensor:
@@ -2080,7 +2084,11 @@ every element of the tensor:
 out[i, ...] = gamma * x[i, ...]
 ```
 
-The one parameter is named ``gamma`` and has shape ``[1]``, so it is the
+With ``per_channel=True``, the resolved input shape determines the gain:
+``[1, C]`` or ``[1, 1, C]`` for feature-last vectors and sequences, and
+``[1, C, 1, 1]`` or ``[1, C, 1, 1, 1]`` for channel-first spatial tensors.
+
+The parameter is named ``gamma`` and defaults to shape ``[1]``. It is the
 target of construction overrides by that exact name:
 ``learned_scale(init={"gamma": 1.0})`` sets it and
 ``learned_scale(trainable={"gamma": False})`` freezes it. ``init_value``
@@ -3444,7 +3452,7 @@ parameters and no train/eval difference.
         """
         ...
     @overload
-    def spatial_attention(self, x: Symbol, reduction: int = 8, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def spatial_attention(self, x: Symbol, reduction: int = 8, *, scaled: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
         """SAGAN self-attention over every position of a [B, C, H, W] feature map.
 
         The Self-Attention GAN block on a ``[B, C, H, W]`` feature map: every one
@@ -3496,7 +3504,7 @@ Networks" (ICML 2019, arXiv 2018), section 3: f and g project to
         """
         ...
     @overload
-    def spatial_attention(self, reduction: int = 8, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def spatial_attention(self, reduction: int = 8, *, scaled: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
         """SAGAN self-attention over every position of a [B, C, H, W] feature map.
 
         The Self-Attention GAN block on a ``[B, C, H, W]`` feature map: every one

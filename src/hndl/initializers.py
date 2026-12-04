@@ -60,7 +60,7 @@ def uniform(*, a: float = 0.0, b: float = 1.0) -> Mapping[str, Any]:
 
 
 def orthogonal(*, gain: float = 1.0) -> Mapping[str, Any]:
-    """``torch.nn.init.orthogonal_``; requires a parameter of rank >= 2."""
+    """Draw a scaled orthogonal matrix. Rank must be >= 2. Half-precision weights use float32 QR."""
     return initializer("orthogonal", {"gain": gain})
 
 

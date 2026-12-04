@@ -4,7 +4,7 @@
 
 Write your network in Python syntax, as a declarative config or a Python function. Give HNDL its input and output shapes, and it works out the connecting dimensions. Inspect what it built, access individual layers, and use the model in your PyTorch training code.
 
-**Status: 0.13.0.** Config strings with bounded `for` loops, named inputs and outputs, native Python functions, bidirectional shape inference, branches, a catalog of 84 documented operators from `linear` to `transformer_block`, a generic `pretrained(...)` loader for Hugging Face and timm checkpoints, and a PyTorch backend with float32/float16/bfloat16 plans. See the [operator catalog](https://hypergan.github.io/HNDL/operators/), the [authored networks](https://hypergan.github.io/HNDL/networks/), and the [implementation notes](https://hypergan.github.io/HNDL/IMPLEMENTATION/). Diagnostics below are illustrative.
+**Status: 0.15.0.** Config strings with bounded `for` loops, named inputs and outputs, native Python functions, bidirectional shape inference, branches, a catalog of 84 documented operators from `linear` to `transformer_block`, a generic `pretrained(...)` loader for Hugging Face and timm checkpoints, and a PyTorch backend with float32/float16/bfloat16 plans. See the [operator catalog](https://hypergan.github.io/HNDL/operators/), the [authored networks](https://hypergan.github.io/HNDL/networks/), and the [implementation notes](https://hypergan.github.io/HNDL/IMPLEMENTATION/). Diagnostics below are illustrative.
 
 Install on Linux with Python 3.11–3.14:
 
@@ -208,7 +208,21 @@ gpt = network(
 )
 ```
 
-`for _ in range(4):` repeats its body four times and builds exactly the layers you would get by writing it out four times; inside a loop, `name="block"` names the copies `block0` to `block3`. The count is an integer literal and there is no loop variable, so rebinding is how iterations connect: `h = add(h, feed_forward(layer_norm(h), 512))` in a loop stacks residual blocks. Layers that differ by iteration, such as per-stage widths, belong in native Python with `network_from_callable`.
+`for _ in range(4):` builds four copies. An explicit operator name such as `name="block"` produces `block0` through `block3`. A macro can also take a `name` prefix. Each enclosing loop contributes an index to an explicit macro prefix.
+
+```python
+def block(h, c, expansion=4):
+    b = linear(h, c * expansion, name="up")
+    return add(h, linear(gelu(b), c, name="down"))
+
+h = x
+for c, repeats in ((64, 2), (96, 3)):
+    h = linear(h, c)
+    for _ in range(repeats):
+        h = block(h, c, name="blk")
+```
+
+This produces names such as `blk_0_0_up` and `blk_1_2_down`. Macro defaults accept literals and previously defined constants. Local assignments can name intermediate scalar results such as `hidden = c * expansion`. Scalar arguments support `+`, `-`, `*`, `//` and `/`. A positive integer literal, uppercase constant, tuple-loop variable or macro parameter can supply a repeat count.
 
 `transformer_block` is a pre-norm block with multi-head attention and a feed-forward branch; `attention`, `cross_attention`, `feed_forward`, `swiglu`, `rms_norm`, `moe`, and `hopfield` are available separately for other layouts. `dtype` selects the parameter and activation dtype for the whole plan; reduced precision is qualified on CUDA. The [catalog](https://hypergan.github.io/HNDL/operators/) lists every operator with its arguments, shape relation, and runnable examples, and [docs/networks.md](https://hypergan.github.io/HNDL/networks/) shows complete networks (LeNet, DCGAN, U-Net, ResNet-18, ViT, GPT, and more) written this way.
 
@@ -415,6 +429,17 @@ model = network(
 
 The schemes are `xavier_uniform`, `xavier_normal`, `kaiming_uniform`, `kaiming_normal`, `truncated_normal`, `normal`, `uniform`, and `orthogonal`. Each one calls the `torch.nn.init` function of the same name, with the same keyword names and the same defaults, so `truncated_normal(std=0.02)` is `torch.nn.init.trunc_normal_(parameter, mean=0.0, std=0.02, a=-2.0, b=2.0)`. Draws happen inside the construction RNG scope, so the same plan and the same `initialization_seed` give the same values every time. Xavier, Kaiming, and orthogonal need a parameter with at least two dimensions, as they do in PyTorch.
 
+A built network exposes the initialization role of every named parameter. Apply a weight and bias policy to projections across all stages with one call:
+
+```python
+import hndl
+
+roles = {name: role for name, param, role in model.named_parameter_roles()}
+model.initialize_weights(weight=hndl.orthogonal(gain=1.0), bias=0.0, seed=42)
+```
+
+`hndl.parameter_roles(layer)` returns roles by relative parameter path, including nested layers. The policy initializes `projection_weight` and `bias` and preserves `norm_scale`, `norm_bias`, `residual_gate`, `embedding` and specialized `operator_state` such as a learned recurrence rate. Omit `weight` or `bias` to leave that role alone. Explicit per-node overrides and pretrained parameters are protected across ties by default. Set `respect_overrides=False` or `preserve_pretrained=False` to include those projection weights and biases. A supplied seed isolates the draw from the caller's RNG.
+
 The same names are plain functions in native Python: `from hndl import xavier_uniform` and then `ops.linear(64, init={"weight": xavier_uniform(gain=1.0), "bias": 0})` produces an identical plan.
 
 Both settings are saved in the resolved plan and applied whenever you build it. They do not change the inferred shapes. Gradients still flow through frozen layers to their inputs, and `model.train()` and `model.eval()` work normally. A state dictionary saves parameter values, so keep the plan alongside it to reconstruct the architecture and trainability settings.
@@ -434,7 +459,7 @@ generator = network_file(
 )
 ```
 
-File loading reads bounded UTF-8 text and uses the same declarative parser as `network(...)`. There are no imports, attribute lookups, conditionals, loops other than `for _ in range(N):`, or arbitrary function calls in configs. Calls identify operations already registered by your application. A config cannot register or import an implementation.
+File loading reads bounded UTF-8 text and uses the same declarative parser as `network(...)`. There are no imports, attribute lookups, conditionals, unbounded loops, or arbitrary function calls in configs. Calls identify operations already registered by your application. A config cannot register or import an implementation.
 
 The loader translates an explicitly allowed subset of Python's AST into graph data. It never executes config code with `eval` or `exec`, and invalid input never falls back to native Python. The loader parses in process, bounds source size and nesting before parsing so pathological input fails with an `HNDLError` instead of a crash, and bounds graph and model size. See the [loading and trust contract](https://hypergan.github.io/HNDL/SPEC/#loading-limits-and-trust-boundaries). Registered implementations remain trusted application code.
 

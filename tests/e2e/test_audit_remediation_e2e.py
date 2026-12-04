@@ -1055,7 +1055,7 @@ class TestTier2BoundaryCases:
         """[F9 Boundary 5] pyproject.toml dependencies and versions."""
         pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         assert 'requires-python = ">=3.11,<3.15"' in pyproject_text
-        assert 'dependencies = ["torch>=2.6,<3"]' in pyproject_text
+        assert 'dependencies = ["torch>=2.13,<3"]' in pyproject_text
 
     # --------------------------------------------------------------------------
     # F10: Documentation, typing & version sync (H-08, M-10, M-11, M-14)

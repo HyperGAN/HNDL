@@ -511,6 +511,12 @@ class ResolvedPlan(Immutable):
         lines = [repr(self), f"Semantic digest: {self.semantic_digest}"]
         for node in self.nodes:
             lines.append(f"{node.id}: " + ", ".join(f"{key}={plain(value)}" for key, value in node.provenance.items()))
+            if node.source:
+                for call in node.source.get("macros", ()):
+                    lines.append(f"  macro {call['macro']} ({call['scope']}) at line {call['line']}, column {call['column']}")
+                if node.source.get("iterations"):
+                    from .errors import describe_iterations
+                    lines.append("  " + describe_iterations(node.source["iterations"]))
             lines.append(f"  initialization={plain(node.initialization)}, trainability={plain(node.trainability)}")
         return "\n".join(lines)
 

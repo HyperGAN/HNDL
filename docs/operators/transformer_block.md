@@ -43,6 +43,13 @@ x[B, T, D] -> out[B, T, D]
 | `zero_centered` | bool | `False` | — | Initialize RMSNorm weight to 0.0 and evaluate as (1 + weight) * rms_norm(x). |
 | `post_norm` | bool | `False` | — | Post-LN transformer architecture instead of pre-LN. |
 
+## Parameter roles
+
+| Parameter | Role |
+| --- | --- |
+| `gamma1` | `residual_gate` |
+| `gamma2` | `residual_gate` |
+
 ## Description
 
 One pre-norm transformer block on a ``[B, T, D]`` sequence: ``B``

@@ -20,6 +20,13 @@ x[B, C, H, W] -> out[B, C, H, W]
 | Name | Type | Default | Constraints | Description |
 | --- | --- | --- | --- | --- |
 | `reduction` (positional) | int | `8` | >= 1 | How much narrower the query and key projections are than the input; must evenly divide the channel width C. The SAGAN default of 8 gives C/8 query channels. |
+| `scaled` | bool | `False` | — | Scale dot products by 1/sqrt(C // reduction) before softmax. |
+
+## Parameter roles
+
+| Parameter | Role |
+| --- | --- |
+| `gamma` | `residual_gate` |
 
 ## Description
 

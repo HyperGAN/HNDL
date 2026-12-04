@@ -23,7 +23,7 @@ from torch.nn.modules import module as _torch_module
 from .errors import HNDLError, describe_iterations
 from .inference import InferenceCache
 from .operator import COMPUTE_DTYPES
-from .settings import MATRIX_SCHEMES
+from .settings import MATRIX_SCHEMES, normalize_initialization
 from .types import _is_chain, batch_multiple, contract_header
 
 if TYPE_CHECKING:
@@ -41,6 +41,7 @@ __all__ = [
     "network_file",
     "network_from_callable",
     "parameter_counts",
+    "parameter_roles",
 ]
 
 # Build metadata a copied network shares with its original: immutable records
@@ -1160,6 +1161,55 @@ class GraphModule(nn.Module):
         single = bool(inputs and not named and self._single_output)
         return self._execute(self._bind(inputs, named), single=single, cache=cache)
 
+    def named_parameter_roles(self):
+        """Yield each parameter once under its named_parameters() path and semantic role."""
+        roles = parameter_roles(self)
+        by_id = {}
+        for name, param in self.named_parameters(remove_duplicate=False):
+            role = roles[name]
+            # A tied output projection can also be an embedding. Preserve the
+            # more specific role whichever alias was registered first.
+            if param not in by_id:
+                by_id[param] = (name, role)
+            elif by_id[param][1] in ("bias", "projection_weight") and role not in ("bias", "projection_weight"):
+                by_id[param] = (by_id[param][0], role)
+        for param, (name, role) in by_id.items():
+            yield name, param, role
+
+    @torch.no_grad()
+    def initialize_weights(self, *, weight=None, bias=None, seed=None,
+                           respect_overrides=True, preserve_pretrained=True):
+        """Initialize projection weights and biases in place. Omitted roles keep their values.
+
+        Constructor-specific state, embeddings and normalization parameters retain
+        their values. Explicit node overrides and checkpoint trunks are protected
+        by default, including aliases and nodes inside registered subgraphs.
+        """
+        policy = normalize_initialization({role: value for role, value in
+                                           (("projection_weight", weight), ("bias", bias))
+                                           if value is not None})["overrides"]
+        protected = set()
+        for module in self.modules():
+            if preserve_pretrained and _pretrained_module(module):
+                protected.update(module.parameters())
+            if respect_overrides and isinstance(module, GraphModule):
+                for node in module.plan.nodes:
+                    layer = module[node.id]
+                    protected.update(layer.get_parameter(path) for path in node.initialization["overrides"])
+
+        # Stage the values: a scheme or backend error must leave every live
+        # parameter (and its optimizer references and packed storage) intact.
+        assignments = {}
+        with _initialization_rng(self._runtime_device, seed):
+            for name, param, role in self.named_parameter_roles():
+                if role in policy and param not in protected:
+                    value = torch.empty_like(param)
+                    _apply_initializer(value, policy[role], name, None)
+                    assignments[param] = value
+        _check_initialization_storage(self, assignments)
+        for param, value in assignments.items():
+            param.copy_(value)
+
     def param_groups(self, weight_decay: float = 0.01) -> list[dict[str, Any]]:
         """Partition model parameters into weight-decay and no-decay groups."""
         all_params = list(self.parameters())
@@ -1370,6 +1420,14 @@ def construct(spec, node, device, dtype, initialization_seed=None):
     if device_obj.type == "meta":
         # The allocation-free probe only measures; never move a module onto meta.
         return layer
+    for path, role in spec.param_roles.items():
+        parent, _, name = path.rpartition(".")
+        if parent:
+            try:
+                child = layer.get_submodule(parent)
+            except AttributeError:  # Optional child omitted by this node's configuration.
+                continue
+            child.__hndl_param_roles__ = {**getattr(child, "__hndl_param_roles__", {}), name: role}
     return layer.to(device=device_obj, dtype=dtype)
 
 
@@ -1425,6 +1483,79 @@ def parameter_counts(
     return counts
 
 
+def _pretrained_module(module):
+    return getattr(getattr(module, "__hndl_operator__", None), "identity", None) == "pretrained"
+
+
+def _standard_roles(module):
+    if isinstance(module, (nn.Linear, nn.modules.conv._ConvNd)):
+        return {"weight": "projection_weight", "bias": "bias"}
+    if isinstance(module, (nn.LayerNorm, nn.GroupNorm, nn.RMSNorm, nn.modules.batchnorm._BatchNorm,
+                           nn.modules.instancenorm._InstanceNorm)):
+        return {"weight": "norm_scale", "bias": "norm_bias"}
+    if isinstance(module, (nn.Embedding, nn.EmbeddingBag)):
+        return {"weight": "embedding"}
+    if isinstance(module, nn.MultiheadAttention):
+        return {"in_proj_weight": "projection_weight", "q_proj_weight": "projection_weight",
+                "k_proj_weight": "projection_weight", "v_proj_weight": "projection_weight",
+                "in_proj_bias": "bias", "bias_k": "bias", "bias_v": "bias"}
+    return {}
+
+
+def parameter_roles(module: nn.Module) -> dict[str, str]:
+    """Map registered parameter paths (including aliases) to initialization roles.
+
+    Explicit operator declarations override the roles of nested torch layers.
+    Third-party operators can declare nonstandard paths with @operator(param_roles=...).
+    """
+    roles = {}
+    pretrained = []
+    for prefix, child in module.named_modules(remove_duplicate=False):
+        prefix = prefix + "." if prefix else ""
+        if _pretrained_module(child):
+            pretrained.append(prefix)
+        spec = getattr(child, "__hndl_operator__", None)
+        declared = {**_standard_roles(child), **getattr(spec, "param_roles", {}),
+                    **getattr(child, "__hndl_param_roles__", {})}
+        for path, role in declared.items():
+            # spectral_norm exposes the trainable weight under its original path.
+            if "." not in path and nn.utils.parametrize.is_parametrized(child, path):
+                path = f"parametrizations.{path}.original"
+            roles.setdefault(prefix + path, role)
+    result = {}
+    for path, _ in module.named_parameters(remove_duplicate=False):
+        if path in roles:
+            result[path] = roles[path]
+        elif any(path.startswith(prefix) for prefix in pretrained):
+            result[path] = "operator_state"
+        else:
+            raise HNDLError("E_INITIALIZATION", f"Missing parameter role for {path!r}; declare it with param_roles")
+    return result
+
+
+def _check_initialization_storage(module, assignments):
+    """Reject overlapping registered state while allowing disjoint packed views."""
+    if not assignments:
+        return
+    spans = {}
+    for tensor in itertools.chain(module.parameters(), module.buffers()):
+        if not tensor.numel():
+            continue
+        start = tensor.data_ptr()
+        extent = 1 + sum((n - 1) * stride for n, stride in zip(tensor.shape, tensor.stride()))
+        end = start + extent * tensor.element_size()
+        key = (tensor.device, tensor.untyped_storage().data_ptr())
+        spans.setdefault(key, []).append((start, end, tensor in assignments))
+    for intervals in spans.values():
+        previous_end = written_end = 0
+        for start, end, written in sorted(intervals):
+            if start < written_end or (written and start < previous_end):
+                raise HNDLError("E_INITIALIZATION", "Initializer targets overlapping registered parameter or buffer storage")
+            previous_end = max(previous_end, end)
+            if written:
+                written_end = end
+
+
 INITIALIZERS = {
     "xavier_uniform": nn.init.xavier_uniform_,
     "xavier_normal": nn.init.xavier_normal_,
@@ -1454,7 +1585,13 @@ def _apply_initializer(parameter, override, name, node_id):
     kind = override["kind"]
     arguments = {key: item for key, item in override.items() if key != "kind"}
     try:
-        INITIALIZERS[kind](parameter, **arguments)
+        if kind == "orthogonal" and parameter.dtype in (torch.float16, torch.bfloat16):
+            # QR is unavailable in reduced precision on CPU and CUDA.
+            work = torch.empty_like(parameter, dtype=torch.float32)
+            nn.init.orthogonal_(work, **arguments)
+            parameter.copy_(work)
+        else:
+            INITIALIZERS[kind](parameter, **arguments)
     except (ValueError, RuntimeError) as exc:
         raise HNDLError("E_INITIALIZATION",
                         f"Initializer {kind} cannot initialize parameter {name!r} with shape "

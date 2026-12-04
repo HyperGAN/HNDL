@@ -23,6 +23,12 @@ x[B, ..., D] -> out[B, ..., D]
 | `affine` | bool | `True` | — | Learn a per-feature gain of width D. When false the layer has no parameters. |
 | `zero_centered` | bool | `False` | — | Initialize weight to 0.0 and evaluate as (1 + weight) * rms_norm(x). |
 
+## Parameter roles
+
+| Parameter | Role |
+| --- | --- |
+| `weight` | `norm_scale` |
+
 ## Description
 
 Root-mean-square normalization of the last axis ``D``: the cheaper

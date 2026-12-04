@@ -33,6 +33,7 @@ def _reference(module):
 
 @operator(
     "adaln_zero",
+    param_roles={"modulation.weight": "residual_gate", "modulation.bias": "residual_gate"},
     summary="Rank-3 adaptive LayerNorm-Zero conditioning modulation for Diffusion Transformers.",
     shape="x[B, T, D], cond[B, D_cond] -> out[B, T, D]",
     args={

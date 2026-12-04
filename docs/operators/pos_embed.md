@@ -23,6 +23,12 @@ Relation: `out == x elementwise; T <= max_len`
 | --- | --- | --- | --- | --- |
 | `max_len` (positional) | int | required | >= 1; <= 2147483647 | Rows in the position table; the longest sequence this layer can encode. |
 
+## Parameter roles
+
+| Parameter | Role |
+| --- | --- |
+| `weight` | `embedding` |
+
 ## Description
 
 A learned absolute position encoding, added to the sequence:

@@ -1,3 +1,5 @@
+import math
+
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -29,6 +31,8 @@ def _reference(module):
         g = module.g_proj(x).reshape(batch, module.query_channels, positions)
         h = module.h_proj(x).reshape(batch, channels, positions)
         energy = torch.einsum("bcn,bcm->bnm", f, g)
+        if module.scaled:
+            energy = energy / math.sqrt(module.query_channels)
         beta = energy.softmax(dim=-1)
         attended = torch.einsum("bcm,bnm->bcn", h, beta)
         return module.gamma * attended.reshape(batch, channels, height, width) + x
@@ -37,6 +41,7 @@ def _reference(module):
 
 @operator(
     "spatial_attention",
+    param_roles={"gamma": "residual_gate"},
     summary="SAGAN self-attention over every position of a [B, C, H, W] feature map.",
     shape="x[B, C, H, W] -> out[B, C, H, W]",
     relation=_relation,
@@ -44,6 +49,8 @@ def _reference(module):
         "reduction": Arg(int, 8, min=1,
                          help="How much narrower the query and key projections are than the input; must evenly "
                               "divide the channel width C. The SAGAN default of 8 gives C/8 query channels."),
+        "scaled": Arg(bool, False, positional=False, since="0.15.0",
+                      help="Scale dot products by 1/sqrt(C // reduction) before softmax."),
     },
     reference=_reference,
     examples=[
@@ -108,10 +115,11 @@ class SpatialAttention(nn.Module):
     ``y = gamma * o + x`` with gamma initialized to 0.
     """
 
-    def __init__(self, reduction, *, C):
+    def __init__(self, reduction, *, C, scaled=False):
         super().__init__()
         if C % reduction:
             raise HNDLError("E_CONSTRAINT", f"reduction={reduction} must divide the channel width C={C}")
+        self.scaled = scaled
         self.reduction = reduction
         self.query_channels = C // reduction
         self.f_proj = nn.Conv2d(C, self.query_channels, kernel_size=1)
@@ -130,9 +138,12 @@ class SpatialAttention(nn.Module):
             fq = f.transpose(1, 2).unsqueeze(1).contiguous()
             gk = g.transpose(1, 2).unsqueeze(1).contiguous()
             hv = h.transpose(1, 2).unsqueeze(1).contiguous()
-            attended = F.scaled_dot_product_attention(fq, gk, hv, scale=1.0).squeeze(1).transpose(1, 2)
+            scale = None if self.scaled else 1.0
+            attended = F.scaled_dot_product_attention(fq, gk, hv, scale=scale).squeeze(1).transpose(1, 2)
         else:
             energy = torch.bmm(f.transpose(1, 2), g)
+            if self.scaled:
+                energy = energy / math.sqrt(self.query_channels)
             beta = energy.softmax(dim=-1)
             attended = torch.bmm(h, beta.transpose(1, 2))
         return torch.addcmul(x, attended.reshape(batch, channels, height, width), self.gamma)
