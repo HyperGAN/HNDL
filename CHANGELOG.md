@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add per-channel LayerScale gains to `learned_scale` and optional scaled dot products to `spatial_attention`. Both modes are opt-in.
+
 ## 0.14.0 (2026-12-02)
 
 - Require PyTorch 2.13 or newer in the 2.x series for the runtime, CPU CI and release smoke tests.

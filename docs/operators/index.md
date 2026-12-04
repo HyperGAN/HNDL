@@ -32,7 +32,7 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`broadcast_mul`](broadcast_mul.md) | Elementwise product of equal-rank tensors, broadcasting size-1 axes. |
 | [`clamp`](clamp.md) | Saturate every element into the closed interval [min, max]. |
 | [`constant`](constant.md) | Emit a tensor of a fixed shape filled with one constant value. |
-| [`learned_scale`](learned_scale.md) | Multiply a tensor by one learned scalar. |
+| [`learned_scale`](learned_scale.md) | Multiply a tensor by a learned scalar or per-channel gain. |
 | [`matmul`](matmul.md) | Batched matrix product of tensors with arbitrary leading batch dimensions. |
 | [`mul`](mul.md) | Elementwise product of two tensors with identical shapes. |
 | [`scale`](scale.md) | Multiply a tensor by a fixed scalar. |
