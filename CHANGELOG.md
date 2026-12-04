@@ -1,13 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.15.0 (2026-12-04)
 
 - Support orthogonal initialization of float16 and bfloat16 weights with a float32 QR decomposition.
-
 - Declare operator parameter roles, inspect them with `hndl.parameter_roles` or `network.named_parameter_roles()`, and initialize network projections and biases with a seeded policy that respects overrides, shared parameters and pretrained trunks.
-
 - Expand declarative stage macros with defaults, keyword arguments, scoped names, scalar arithmetic, tuple-unpacking loops and bound integer repeat counts. Plans record the macro call sites and loop iterations for each expanded node.
-
 - Add per-channel LayerScale gains to `learned_scale` and optional scaled dot products to `spatial_attention`. Both modes are opt-in.
 
 ## 0.14.0 (2026-12-02)
