@@ -21,6 +21,13 @@ x[B, C, H, W] -> out[B, C, H, W]
 | --- | --- | --- | --- | --- |
 | `eps` | float | `1e-06` | > 0 | Small positive constant to avoid division by zero. |
 
+## Parameter roles
+
+| Parameter | Role |
+| --- | --- |
+| `gamma` | `norm_scale` |
+| `beta` | `norm_bias` |
+
 ## Description
 
 Global Response Normalization (GRN) for ConvNeXt-V2.

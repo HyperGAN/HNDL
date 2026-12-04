@@ -26,6 +26,7 @@ def _reference(module):
 
 @operator(
     "cls_token",
+    param_roles={"token": "embedding"},
     summary="Prepend one learned classification token to a sequence.",
     shape="x[B, T, D] -> out[B, T_plus, D]",
     relation=_relation,

@@ -4,10 +4,8 @@ Source is parsed with :func:`ast.parse` and is never compiled or executed. The
 whole tree is checked against an allowlist before anything is looked up in a
 registry: statements are expression calls and assignments, calls name a
 registered operator alias directly, and arguments are literals, tensor names
-or nested calls. The one compound statement is a bounded loop,
-``for _ in range(N):`` with a positive integer literal ``N``, whose body is any
-of these statements. There are no imports, attribute access, subscripts,
-operators, conditionals or comprehensions, and no loop variable.
+or nested calls. Bounded loops and non-recursive macros expand into operator calls.
+Allowlisted arithmetic folds scalar configuration values before capture.
 
 Each accepted statement becomes a small record (``{"kind": "expr" | "assign" |
 "for", ...}``) that :mod:`hndl.config` interprets. A new statement type is one handler
@@ -20,11 +18,13 @@ import ast
 import io
 import keyword
 import math
+import operator
 import textwrap
 import tokenize
 import warnings
 
 from .errors import HNDLError
+from .operator import MAX_INTEGER_ARGUMENT
 from .settings import SCHEME_NAMES
 
 
@@ -58,6 +58,27 @@ _LOOP_FORM = "`for _ in range(N):`"
 _ESCAPE_HATCH = "use network_from_callable (native Python) for index-dependent logic"
 _OPERANDS = (tokenize.NAME, tokenize.NUMBER, tokenize.STRING)
 _LAYOUT = (tokenize.NL, tokenize.COMMENT)
+
+
+_ARITHMETIC = {"Add": operator.add, "Sub": operator.sub, "Mult": operator.mul,
+               "FloorDiv": operator.floordiv, "Div": operator.truediv}
+
+
+def fold_scalar(operation, left, right):
+    for value in (left, right):
+        if type(value) not in (int, float):
+            raise HNDLError("E_ARGUMENT", "Arithmetic operands must be scalar integers or floats")
+        if type(value) is int and abs(value) > MAX_INTEGER_ARGUMENT:
+            raise HNDLError("E_RESOURCE", "Integer arithmetic operand exceeds the integer limit")
+    try:
+        result = _ARITHMETIC[operation](left, right)
+    except ZeroDivisionError:
+        raise HNDLError("E_ARGUMENT", "Division by zero in scalar arithmetic") from None
+    if type(result) is int and abs(result) > MAX_INTEGER_ARGUMENT:
+        raise HNDLError("E_RESOURCE", "Integer arithmetic result exceeds the integer limit")
+    if type(result) is float and not math.isfinite(result):
+        raise HNDLError("E_ARGUMENT", "Scalar arithmetic result must be finite")
+    return result
 
 
 def _valid_name(name):
@@ -123,8 +144,7 @@ def _screen(source, offsets):
             if _counts(token, previous, following):
                 operators += 1
                 if operators > MAX_OPERATORS:
-                    fail("E_SYNTAX", f"Source uses more than {MAX_OPERATORS} Python operators or keywords; "
-                                     "the declarative subset accepts none of them", token)
+                    fail("E_SYNTAX", f"Source uses more than {MAX_OPERATORS} Python operators or keywords", token)
             if token.type == tokenize.OP and token.string in _OPENERS:
                 depth += 1
                 if depth > MAX_DEPTH:
@@ -155,11 +175,17 @@ class Validator:
         self.aliases = frozenset(aliases)
         self.offsets = offsets
         self.lines = lines
+        self.loop_names = set()
         self.loops = 0
         self.constants = {}
         self.macros = {}
         self.in_macro = False
         self.macro_params = set()
+        self.scalar_locals = set()
+
+    @property
+    def bound_values(self):
+        return self.macro_params | self.loop_names | self.scalar_locals
 
     def location(self, node):
         # col_offset counts UTF-8 bytes of the dedented line; report characters
@@ -198,10 +224,37 @@ class Validator:
             return None
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
             if isinstance(node.operand, ast.Constant) and type(node.operand.value) in (int, float):
-                value = node.operand.value
-                return {"kind": "literal", "value": -value if isinstance(node.op, ast.USub) else value}
-            return None
+                return self.literal(node, depth=depth + 1)
+        if isinstance(node, ast.BinOp):
+            expr = self.arithmetic(node, depth)
+            if expr["kind"] == "literal":
+                return expr
         return None
+
+    def arithmetic(self, node, depth):
+        self._check_depth(node, depth)
+        operation = type(node.op).__name__
+        if operation not in _ARITHMETIC:
+            self.reject("Scalar arithmetic permits only +, -, *, // and /", node)
+        operands = []
+        for arg in (node.left, node.right):
+            if isinstance(arg, ast.BinOp):
+                value = self.arithmetic(arg, depth + 1)
+            elif isinstance(arg, ast.Name) and arg.id in self.bound_values:
+                value = self.expression(arg, depth=depth + 1)
+            else:
+                value = self._try_literal(arg, depth + 1)
+                if value is None or type(value["value"]) not in (int, float):
+                    self.reject("Arithmetic operands must be scalar numbers, constants or bound parameters", arg)
+            operands.append(value)
+        left, right = operands
+        if left["kind"] == right["kind"] == "literal":
+            try:
+                return {"kind": "literal", "value": fold_scalar(operation, left["value"], right["value"])}
+            except HNDLError as exc:
+                self.reject(exc.message, node, exc.code)
+        return {"kind": "arithmetic", "operation": operation, "left": left, "right": right,
+                "source": self.location(node)}
 
     # Statements -----------------------------------------------------------
 
@@ -239,6 +292,8 @@ class Validator:
         matching_constants = [name for name in non_discard if name in self.constants]
         if matching_constants:
             self.reject(f"Constant '{matching_constants[0]}' cannot be rebound", node, code="E_BINDING")
+        if any(name.isupper() and name in self.scalar_locals for name in non_discard):
+            self.reject("A scalar constant cannot be rebound", node, code="E_BINDING")
         if not unpack and len(names) == 1:
             name = names[0]
             if name.isupper():
@@ -246,12 +301,19 @@ class Validator:
                 if lit is not None:
                     self.constants[name] = lit["value"]
                     return {"kind": "constant_def", "name": name, "value": lit, "source": self.location(node)}
-        return {"kind": "assign", "targets": names, "unpack": unpack,
-                "value": self.expression(node.value, assignment=True, depth=depth + 1), "source": self.location(node)}
+        value = self.expression(node.value, assignment=True, depth=depth + 1)
+        self.scalar_locals.difference_update(names)
+        if not unpack and isinstance(node.value, ast.BinOp):
+            self.scalar_locals.add(names[0])
+        return {"kind": "assign", "targets": names, "unpack": unpack, "value": value, "source": self.location(node)}
 
     def def_statement(self, node, depth=1):
         if self.in_macro:
             self.reject("Nested macro definitions are not permitted", node)
+        if self.loops:
+            self.reject("Macro definitions must be at module scope", node)
+        if node.decorator_list or node.returns or any(arg.annotation for arg in node.args.args):
+            self.reject("Macro decorators and annotations are not permitted", node)
         name = node.name
         if not _valid_name(name):
             self.reject("Macro name must be a valid identifier", node)
@@ -273,7 +335,7 @@ class Validator:
                 self.reject("Macro parameter must be a valid identifier", node)
             if p in self.aliases:
                 self.reject("Registered operator aliases cannot be used as parameters", node, code="E_NAME")
-            if p == LOOP_ITERATOR or p == LOOP_TARGET:
+            if p in (LOOP_ITERATOR, LOOP_TARGET, "name"):
                 self.reject(f"{p} cannot be used as a macro parameter", node)
             if p in self.constants:
                 self.reject(f"Macro parameter {p!r} collides with defined constant", node, code="E_BINDING")
@@ -284,19 +346,31 @@ class Validator:
             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == name:
                 self.reject(f"Recursion is forbidden; macro {name!r} cannot call itself", node)
 
+        defaults = {}
+        for param, value in zip(reversed(params), reversed(node.args.defaults)):
+            if any(isinstance(n, ast.Name) and n.id not in self.constants for n in ast.walk(value)):
+                self.reject("Macro defaults must be literals or defined constants", value)
+            defaults[param] = self.literal(value, depth=depth + 1)
+        outer_constants, outer_scalars = self.constants, self.scalar_locals
+        self.constants, self.scalar_locals = self.constants.copy(), self.scalar_locals.copy()
         self.in_macro = True
         self.macro_params = set(params)
         try:
             body = self.statements(node.body, depth=depth + 1)
         finally:
+            self.constants, self.scalar_locals = outer_constants, outer_scalars
             self.in_macro = False
             self.macro_params = set()
 
-        macro_nodes = sum(_node_count(s) for s in body)
+        macro_nodes = 0
+        for statement in body:
+            macro_nodes += _node_count(statement)
+            if statement["kind"] == "return":
+                break
         if not macro_nodes:
             self.reject("A macro body must call at least one operator", node)
 
-        rec = {"kind": "macro_def", "name": name, "params": params, "body": body,
+        rec = {"kind": "macro_def", "name": name, "params": params, "defaults": defaults, "body": body,
                "nodes": macro_nodes, "source": self.location(node)}
         self.macros[name] = rec
         return rec
@@ -304,6 +378,8 @@ class Validator:
     def return_statement(self, node, depth=1):
         if not self.in_macro:
             self.reject("return is only permitted inside a def macro", node)
+        if self.loops:
+            self.reject("return must be directly in the macro body", node)
         if node.value is None:
             return {"kind": "return", "value": None, "source": self.location(node)}
         return {"kind": "return", "value": self.expression(node.value, assignment=True, depth=depth + 1),
@@ -314,64 +390,72 @@ class Validator:
         iterator = node.iter
         is_tuple = isinstance(iterator, ast.Tuple)
 
+        targets = []
+        items = None
+        count_name = None
         if not is_tuple:
             if not isinstance(node.target, ast.Name) or node.target.id != LOOP_TARGET:
-                self.reject(f"The loop target must be _, as in {_LOOP_FORM}; loops have no usable loop variable, "
-                            f"so {_ESCAPE_HATCH}", node.target)
+                self.reject(f"The loop target must be _, as in {_LOOP_FORM}", node.target)
             if not (isinstance(iterator, ast.Call) and isinstance(iterator.func, ast.Name)
                     and iterator.func.id == LOOP_ITERATOR):
                 self.reject(f"Loops must iterate over range(N), as in {_LOOP_FORM}", iterator)
             if iterator.keywords or len(iterator.args) != 1:
-                self.reject("range() in a loop takes exactly one argument, a positive integer literal", iterator)
-            count_arg = iterator.args[0]
-            count_val = None
-            if isinstance(count_arg, ast.Name) and count_arg.id in self.constants:
-                val = self.constants[count_arg.id]
-                if type(val) is int and val > 0:
-                    count_val = val
-            elif isinstance(count_arg, ast.Constant) and type(count_arg.value) is int and count_arg.value > 0:
-                count_val = count_arg.value
-            if count_val is None:
-                self.reject("range() count must be a positive integer literal such as range(8); "
-                            "expressions, names, bools and zero or negative counts are not permitted", count_arg)
-            count = count_val
-            loop_type = "range"
-            target_name = LOOP_TARGET
-            items = None
+                self.reject("range() in a loop takes exactly one argument", iterator)
+            arg = iterator.args[0]
+            if isinstance(arg, ast.Name) and arg.id in self.bound_values:
+                count_name = arg.id
+                count = 1  # Lower bound. Check the bound value before expanding the loop.
+            else:
+                lit = self._try_literal(arg) if isinstance(arg, (ast.Name, ast.Constant)) else None
+                count = lit["value"] if lit else None
+                if type(count) is not int or count <= 0:
+                    self.reject("range() count must be a positive integer literal or bound integer", arg)
         else:
-            target = node.target
-            if not isinstance(target, ast.Name) or not _valid_name(target.id):
-                self.reject("The loop target must be an identifier", target)
-            target_name = target.id
-            if target_name in self.aliases:
-                self.reject("Registered operator aliases cannot be rebound", target, code="E_NAME")
-            if target_name == LOOP_ITERATOR:
-                self.reject(f"range cannot be rebound; it is only permitted as the loop iterator in {_LOOP_FORM}", target)
-            if target_name in self.constants:
-                self.reject(f"Constant '{target_name}' cannot be rebound", target, code="E_BINDING")
+            unpack = isinstance(node.target, ast.Tuple)
+            for target in node.target.elts if unpack else [node.target]:
+                if not isinstance(target, ast.Name) or not _valid_name(target.id):
+                    self.reject("Loop targets must be names or a flat tuple of names", target)
+                name = target.id
+                if name in self.aliases:
+                    self.reject("Registered operator aliases cannot be rebound", target, code="E_NAME")
+                if name == LOOP_ITERATOR:
+                    self.reject("range cannot be rebound", target)
+                if name in self.constants:
+                    self.reject(f"Constant '{name}' cannot be rebound", target, code="E_BINDING")
+                if name != LOOP_TARGET and name in targets:
+                    self.reject("Loop targets must be distinct", target)
+                targets.append(name)
             items = []
             for elt in iterator.elts:
-                lit = self._try_literal(elt, depth + 1)
-                if lit is None:
-                    self.reject("Loop tuple elements must be literals or defined constants", elt)
-                items.append(lit["value"])
+                if unpack and (not isinstance(elt, ast.Tuple) or len(elt.elts) != len(targets)):
+                    self.reject("Loop tuple must match the unpacking targets", elt)
+                row = []
+                for item in elt.elts if unpack else [elt]:
+                    lit = self._try_literal(item, depth + 1)
+                    if lit is None:
+                        self.reject("Loop tuple elements must be literals or defined constants", item)
+                    row.append(lit["value"])
+                items.append(row)
             count = len(items)
-            loop_type = "tuple"
 
         if node.orelse:
             self.reject("for ... else is not permitted", node.orelse[0])
         if self.loops >= MAX_LOOP_DEPTH:
             self.reject(f"Source nests loops more than {MAX_LOOP_DEPTH} levels deep", node, code="E_RESOURCE")
+        outer_names = self.loop_names
+        self.loop_names = outer_names.union(targets)
         self.loops += 1
         try:
             body = self.statements(node.body, depth=depth + 1)
         finally:
             self.loops -= 1
+            self.loop_names = outer_names
         nodes = sum(_node_count(statement) for statement in body)
         if not nodes:
             self.reject("A loop body must call at least one operator; assignments alone would repeat "
                         "without building anything", node)
-        return {"kind": "for", "type": loop_type, "target": target_name, "count": count, "items": items,
+        return {"kind": "for", "targets": targets, "count": count, "count_name": count_name, "items": items,
+                "body_nodes": nodes,
                 "body": body, "nodes": count * nodes, "source": self.location(node)}
 
     STATEMENTS = {
@@ -436,7 +520,7 @@ class Validator:
                 if any(isinstance(arg, ast.Starred) for arg in node.args):
                     self.reject("Star argument expansion is not permitted", node)
                 self.keywords(node)
-                return {"kind": "macro_call", "name": alias,
+                return {"kind": "macro_call", "name": alias, "nodes": self.macros[alias]["nodes"],
                         "args": [self.expression(arg, depth=depth + 1) for arg in node.args],
                         "kwargs": [[keyword.arg, self.expression(keyword.value, initializers=keyword.arg == "init", depth=depth + 1)]
                                    for keyword in node.keywords],
@@ -454,6 +538,8 @@ class Validator:
                     "kwargs": [[keyword.arg, self.expression(keyword.value, initializers=keyword.arg == "init", depth=depth + 1)]
                                for keyword in node.keywords],
                     "source": self.location(node)}
+        if isinstance(node, ast.BinOp):
+            return self.arithmetic(node, depth)
         if assignment:
             if isinstance(node, ast.Tuple) and node.elts and all(isinstance(item, (ast.Name, ast.Call)) for item in node.elts):
                 return {"kind": "tensor_tuple", "items": [self.expression(item, assignment=True, depth=depth + 1) for item in node.elts],
@@ -475,6 +561,10 @@ class Validator:
     def literal(self, node, *, initializers=False, call=False, depth=1):
         self._check_depth(node, depth)
         self.reserved(node)
+        if isinstance(node, ast.BinOp):
+            return self.arithmetic(node, depth)
+        if isinstance(node, ast.Name) and node.id in self.bound_values:
+            return self.expression(node, depth=depth + 1)
         if isinstance(node, ast.Name) and node.id in self.constants:
             return {"kind": "literal", "value": self.constants[node.id]}
         if isinstance(node, ast.Call):
@@ -523,7 +613,7 @@ def _node_count(record):
     if kind == "macro_def":
         return 0
     if kind == "macro_call":
-        return 1 + sum(map(_node_count, record["args"])) + sum(_node_count(value) for _, value in record["kwargs"])
+        return record["nodes"] + sum(map(_node_count, record["args"])) + sum(_node_count(value) for _, value in record["kwargs"])
     if kind == "call":
         return 1 + sum(map(_node_count, record["args"])) + sum(_node_count(value) for _, value in record["kwargs"])
     if kind in ("tuple", "list", "tensor_tuple"):

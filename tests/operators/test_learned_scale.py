@@ -90,3 +90,22 @@ def test_an_integer_init_value_is_stored_as_a_float_and_round_trips():
 def test_invalid_arguments_report_their_code(source, code):
     with pytest.raises(HNDLError, match=code):
         resolve(source, input_shape=("B", 4), output_shape=("B", 4))
+
+
+@pytest.mark.parametrize("shape,gain_shape", [
+    (("B", 6), (1, 6)), (("B", 3, 6), (1, 1, 6)),
+    (("B", 6, 3, 2), (1, 6, 1, 1)), (("B", 6, 3, 2, 4), (1, 6, 1, 1, 1)),
+])
+def test_per_channel_initialization_and_gradients(shape, gain_shape, device):
+    plan = resolve("learned_scale(per_channel=True, init_value=0.25)", input_shape=shape, output_shape=shape)
+    model = build(plan, device=device)
+    gamma = model["n0"].gamma
+    torch.testing.assert_close(gamma, torch.full(gain_shape, 0.25, device=device))
+    with torch.no_grad():
+        gamma.copy_(torch.arange(6, device=device).reshape(gain_shape))
+    x = torch.randn(2, *shape[1:], device=device, requires_grad=True)
+    out = model(x=x)["output"]
+    torch.testing.assert_close(out, gamma * x)
+    out.sum().backward()
+    torch.testing.assert_close(gamma.grad, x.sum_to_size(gain_shape))
+    torch.testing.assert_close(x.grad, gamma.expand_as(x))

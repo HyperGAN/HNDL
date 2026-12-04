@@ -24,6 +24,13 @@ x[B, T, D], cond[B, D_cond] -> out[B, T, D]
 | `eps` | float | `1e-06` | > 0 | Epsilon added to the variance in LayerNorm. |
 | `gate` | bool | `True` | — | Whether to output gate tensor. |
 
+## Parameter roles
+
+| Parameter | Role |
+| --- | --- |
+| `modulation.weight` | `residual_gate` |
+| `modulation.bias` | `residual_gate` |
+
 ## Description
 
 Rank-3 adaptive LayerNorm-Zero conditioning modulation for Diffusion Transformers.

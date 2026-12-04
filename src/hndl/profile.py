@@ -251,7 +251,9 @@ def _compute_node_parameters(
         return c, c
 
     if alias == "learned_scale":
-        return 1, 1
+        shape = in_shapes["x"]
+        count = shape[1 if len(shape) >= 4 else -1] if args.get("per_channel") else 1
+        return count, count
 
     if alias == "hopfield":
         patterns = int(args.get("patterns", 1))

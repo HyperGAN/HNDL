@@ -69,6 +69,7 @@ def _reference(module):
 
 @operator(
     "transformer_block",
+    param_roles={"gamma1": "residual_gate", "gamma2": "residual_gate"},
     summary="Pre-norm transformer block: residual self-attention followed by a residual feed-forward.",
     shape="x[B, T, D] -> out[B, T, D]",
     relation=_relation,

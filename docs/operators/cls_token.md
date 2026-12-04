@@ -21,6 +21,12 @@ Relation: `T_plus == T + 1; the feature width D is unchanged`
 
 This operator takes no scalar arguments.
 
+## Parameter roles
+
+| Parameter | Role |
+| --- | --- |
+| `token` | `embedding` |
+
 ## Description
 
 Prepends one learned vector to the position axis of a sequence:

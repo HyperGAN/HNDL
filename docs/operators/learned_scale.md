@@ -1,6 +1,6 @@
 # `learned_scale`
 
-Multiply a tensor by one learned scalar.
+Multiply a tensor by a learned scalar or per-channel gain.
 
 **Category:** arithmetic · **Identity:** `learned_scale@1`
 
@@ -19,7 +19,14 @@ x[B, ...] -> out[B, ...]
 
 | Name | Type | Default | Constraints | Description |
 | --- | --- | --- | --- | --- |
+| `per_channel` | bool | `False` | — | Learn one gain per feature (rank 2/3) or spatial channel (rank 4/5). |
 | `init_value` | float | `0.0` | — | Value the scalar gamma starts at; 0 makes the layer start as a zero map, the SAGAN convention for a gated residual branch. |
+
+## Parameter roles
+
+| Parameter | Role |
+| --- | --- |
+| `gamma` | `residual_gate` |
 
 ## Description
 
@@ -30,7 +37,11 @@ every element of the tensor:
 out[i, ...] = gamma * x[i, ...]
 ```
 
-The one parameter is named ``gamma`` and has shape ``[1]``, so it is the
+With ``per_channel=True``, the resolved input shape determines the gain:
+``[1, C]`` or ``[1, 1, C]`` for feature-last vectors and sequences, and
+``[1, C, 1, 1]`` or ``[1, C, 1, 1, 1]`` for channel-first spatial tensors.
+
+The parameter is named ``gamma`` and defaults to shape ``[1]``. It is the
 target of construction overrides by that exact name:
 ``learned_scale(init={"gamma": 1.0})`` sets it and
 ``learned_scale(trainable={"gamma": False})`` freezes it. ``init_value``

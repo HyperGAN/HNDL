@@ -714,3 +714,17 @@ def test_timm_provider_guards_missing_safetensors(monkeypatch):
     with pytest.raises(HNDLError, match="E_PRETRAINED.*safetensors"):
         provider.instantiate(weights=True)
 
+
+
+def test_network_initializer_preserves_pretrained_trunk_even_when_trainable(checkpoint, registry):
+    source = call(checkpoint, digest_of(checkpoint))[:-1] + ", trainable=True)\nlinear(2)"
+    model = network(source, input_shape=("B", 3, 8, 8), output_shape=("B", 2), registry=registry, device=DEVICE)
+    before = {n: p.clone() for n, p in model["n0"].named_parameters()}
+    assert all(p.requires_grad for p in model["n0"].parameters())
+    roles = {n: r for n, _, r in model.named_parameter_roles()}
+    assert roles.keys() == dict(model.named_parameters()).keys()
+    model.initialize_weights(weight=4, bias=1)
+    assert all(torch.equal(p, before[n]) for n, p in model["n0"].named_parameters())
+    assert torch.all(model["n1"].weight == 4)
+    model.initialize_weights(weight=4, bias=1, preserve_pretrained=False)
+    assert torch.all(model["n0"].model.head.weight == 4)

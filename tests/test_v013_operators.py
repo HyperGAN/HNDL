@@ -358,9 +358,10 @@ def test_hopfield_cuda_autocast_large_patterns():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("channels,reduction,extent", [(64, 8, 16), (256, 8, 16), (64, 1, 16)])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_spatial_attention_sdpa_parity_on_cuda(channels, reduction, extent, dtype):
+@pytest.mark.parametrize("scaled", [False, True])
+def test_spatial_attention_sdpa_parity_on_cuda(channels, reduction, extent, dtype, scaled):
     torch.manual_seed(12)
-    mod = SpatialAttention(reduction=reduction, C=channels).to(device="cuda:0", dtype=dtype)
+    mod = SpatialAttention(reduction=reduction, C=channels, scaled=scaled).to(device="cuda:0", dtype=dtype)
     with torch.no_grad():
         mod.gamma.fill_(0.7)
     ref_mod = copy.deepcopy(mod)

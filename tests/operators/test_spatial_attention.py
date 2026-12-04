@@ -33,9 +33,9 @@ add(o, saved)
 SHAPE = ("B", 64, 16, 16)
 
 
-def make_module(device, dtype, *, reduction=8, channels=64, seed=0):
+def make_module(device, dtype, *, reduction=8, channels=64, seed=0, scaled=False):
     torch.manual_seed(seed)
-    module = SpatialAttention(reduction=reduction, C=channels)
+    module = SpatialAttention(reduction=reduction, C=channels, scaled=scaled)
     return module.to(device=device, dtype=dtype).eval()
 
 
@@ -47,6 +47,8 @@ def explicit_spatial_attention(module, x):
     g = module.g_proj(x).reshape(batch, module.query_channels, positions)
     h = module.h_proj(x).reshape(batch, channels, positions)
     energy = (f.unsqueeze(-1) * g.unsqueeze(-2)).sum(1)          # [B, N_query, N_key]
+    if module.scaled:
+        energy = energy / module.query_channels ** 0.5
     beta = energy.softmax(-1)
     attended = (h.unsqueeze(-2) * beta.unsqueeze(1)).sum(-1)     # [B, C, N_query]
     return module.gamma * attended.reshape(batch, channels, height, width) + x
@@ -54,10 +56,11 @@ def explicit_spatial_attention(module, x):
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("reduction,channels,extent", [(8, 64, 4), (1, 4, 3), (2, 16, 5), (4, 8, 2)])
-def test_matches_the_explicit_block_forward_and_backward(device, reduction, channels, extent):
+@pytest.mark.parametrize("scaled", [False, True])
+def test_matches_the_explicit_block_forward_and_backward(device, reduction, channels, extent, scaled):
     dtype = torch.float64 if device == "cpu" else torch.float32
     tolerance = {} if device == "cpu" else {"atol": 1e-5, "rtol": 1e-4}
-    module = make_module(device, dtype, reduction=reduction, channels=channels, seed=channels + extent)
+    module = make_module(device, dtype, reduction=reduction, channels=channels, seed=channels + extent, scaled=scaled)
     with torch.no_grad():
         # gamma starts at zero, which would make both sides the identity.
         module.gamma.fill_(0.7)

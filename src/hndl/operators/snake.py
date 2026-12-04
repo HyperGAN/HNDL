@@ -93,6 +93,7 @@ def _reference(module):
 @operator(
     "snake",
     identity="snake",
+    param_roles={"alpha": "operator_state"},
     summary="Periodic activation: x + (1 / (alpha + eps)) * sin^2(alpha * x).",
     shape="x[B, ...] -> out[B, ...]",
     relation=_relation,

@@ -326,3 +326,29 @@ reproduces the old behavior:
 default leaves the argument out of the plan, and every other argument is
 recorded. Anything else (removing an argument, changing a default or what
 the operator computes) needs a new `version=`.
+
+
+## Parameter initialization roles
+
+Declare the role of each custom parameter by its path relative to the operator.
+Standard PyTorch linear, convolution, embedding and normalization layers already
+supply their roles. An explicit path also lets a composite operator specialize a
+child projection, as AdaLNZero does for its zero-initialized modulation.
+
+```python
+@operator("branch_gain", shape="x[B, ...] -> out[B, ...]",
+          summary="Scale a residual branch.", param_roles={"gamma": "residual_gate"})
+class BranchGain(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.gamma = nn.Parameter(torch.zeros(1))
+
+    def forward(self, x):
+        return self.gamma * x
+```
+
+The closed role set is `projection_weight`, `bias`, `norm_scale`, `norm_bias`,
+`residual_gate`, `embedding` and `operator_state`. Use `operator_state` for
+parameters with their own initialization semantics, such as recurrence rates or
+frequency parameters. Optional parameters may be declared and appear in
+`hndl.parameter_roles(module)` when present on the constructed module.

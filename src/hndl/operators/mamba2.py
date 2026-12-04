@@ -129,6 +129,7 @@ def _reference(module):
 @operator(
     "mamba2",
     identity="ssd",
+    param_roles={"A_log": "operator_state", "dt_bias": "operator_state", "D": "residual_gate"},
     summary="State Space Duality (SSD) block from Mamba-2.",
     shape="x[B, T, D] -> out[B, T, D]",
     relation=_relation,

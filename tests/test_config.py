@@ -88,7 +88,7 @@ def test_graph_binding_and_argument_errors(source, code):
     '"docstring"', 'x', '42', 'out = 42',
     'a = b = x', 'x += 1', 'x: int = 1', 'a, *b = split(64)',
     'linear = x', 'out = __secret', 'a, a = split(64)',
-    'linear(2 + 2)', 'linear(2**100)', 'linear(1j)',
+    'linear(2 % 2)', 'linear(2**100)', 'linear(1j)',
     'linear(1e999)', 'linear({"x": 1, "x": 2})',
     'linear({**{}})', 'linear(set())',
 ])

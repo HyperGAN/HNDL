@@ -27,6 +27,7 @@ def _reference(module):
 
 @operator(
     "pos_embed",
+    param_roles={"weight": "embedding"},
     summary="Add a learned position vector to every position of a sequence.",
     shape="x[B, T, D] -> out[B, T, D]",
     relation=_relation,

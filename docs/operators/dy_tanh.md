@@ -23,6 +23,14 @@ x[B, ..., D] -> out[B, ..., D]
 | `init_alpha` | float | `1.0` | — | Initial value for learned scalar alpha. |
 | `affine` | bool | `True` | — | Learn affine per-channel gamma and beta. |
 
+## Parameter roles
+
+| Parameter | Role |
+| --- | --- |
+| `alpha` | `norm_scale` |
+| `gamma` | `norm_scale` |
+| `beta` | `norm_bias` |
+
 ## Description
 
 Dynamic Tanh activation layer: y = gamma * tanh(alpha * x) + beta.

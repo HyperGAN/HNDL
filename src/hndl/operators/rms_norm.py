@@ -32,6 +32,7 @@ def _reference(module):
 
 @operator(
     "rms_norm",
+    param_roles={"weight": "norm_scale"},
     summary="Scale the last axis by its root-mean-square, with a learned per-feature gain.",
     shape="x[B, ..., D] -> out[B, ..., D]",
     args={

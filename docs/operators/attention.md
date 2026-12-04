@@ -39,6 +39,12 @@ x[B, T, D] -> out[B, T, D]
 | `logit_softcap` | float | `0.0` | >= 0.0 | Logit soft-capping value C; 0.0 means disabled. |
 | `eps` | float | `1e-06` | > 0 | Epsilon for QK normalization. |
 
+## Parameter roles
+
+| Parameter | Role |
+| --- | --- |
+| `relative_position_bias_table` | `embedding` |
+
 ## Description
 
 Multi-head self-attention on a ``[B, T, D]`` sequence: ``B`` examples of

@@ -28,6 +28,13 @@ x[B, T, D] -> out[B, T, D]
 | `bias` | bool | `False` | — | Add learned bias to input and output projections. |
 | `eps` | float | `1e-06` | > 0 | Epsilon for L2 norm and RMSNorm. |
 
+## Parameter roles
+
+| Parameter | Role |
+| --- | --- |
+| `A_log` | `operator_state` |
+| `rms_norm_weight` | `norm_scale` |
+
 ## Description
 
 Kimi Delta Attention (KDA) and Gated DeltaNet associative memory attention.

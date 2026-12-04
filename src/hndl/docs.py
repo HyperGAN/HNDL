@@ -96,6 +96,9 @@ def render_operator(spec, registry):
             lines += ["", f"Positional values fill `{spec.positional_rest}`."]
     else:
         lines.append("This operator takes no scalar arguments.")
+    if spec.param_roles:
+        lines += ["", "## Parameter roles", "", "| Parameter | Role |", "| --- | --- |"]
+        lines += [f"| `{path}` | `{role}` |" for path, role in spec.param_roles.items()]
     lines += ["", "## Description", "", spec.doc.strip(), ""]
     lines += ["## Examples", ""]
     for index, example in enumerate(spec.examples, 1):

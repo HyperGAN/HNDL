@@ -124,9 +124,9 @@ def test_constant_invalid_types_and_bounds_rejected() -> None:
         resolve("T = (1, 2)\nlinear(32)\n", input_shape=("B", 8), output_shape=("B", 32))
     assert exc_info.value.code == "E_SYNTAX"
 
-    # Arithmetic expression rejected
+    # Exponentiation is outside the scalar arithmetic allowlist
     with pytest.raises(HNDLError) as exc_info:
-        resolve("D = 32 + 32\nlinear(D)\n", input_shape=("B", 8), output_shape=("B", 64))
+        resolve("D = 32 ** 32\nlinear(D)\n", input_shape=("B", 8), output_shape=("B", 64))
     assert exc_info.value.code == "E_SYNTAX"
 
     # Non-positive range count constant rejected
