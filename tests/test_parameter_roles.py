@@ -108,3 +108,26 @@ def test_invalid_policy_is_atomic_and_custom_roles_are_checked():
     with pytest.raises(hndl.HNDLError, match="Unknown parameter role"):
         declare("unknown")
     assert hndl.parameter_roles(declare("residual_gate")) == {"gain": "residual_gate"}
+
+
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_orthogonal_on_reduced_precision_weights_matches_float32_qr(dtype):
+    shapes = dict(input_shape=("B", 8), output_shape=("B", 4), device="cpu")
+    reference = network("linear(4)", **shapes)
+    model = network('linear(4, init={"weight": orthogonal(gain=2.0)})', dtype=dtype, **shapes)
+    w = model["n0"].weight.detach().float()
+    torch.testing.assert_close(w @ w.T, torch.eye(4) * 4, rtol=0.01, atol=0.01)
+    for net in (reference, model):
+        net.initialize_weights(weight=hndl.orthogonal(gain=0.5), seed=123, respect_overrides=False)
+    assert torch.equal(reference["n0"].weight.to(getattr(torch, dtype)), model["n0"].weight)
+
+
+def test_subgraph_overrides_survive_outer_initialization():
+    shape = ("B", 4)
+    reg = hndl.Registry.builtins()
+    sub = hndl.resolve('linear(4, init={"weight": 0.25})', input_shape=shape, output_shape=shape)
+    reg.subgraph("trunk", sub)
+    model = network("trunk()\nlinear(4)", input_shape=shape, output_shape=shape, device="cpu", registry=reg)
+    model.initialize_weights(weight=7)
+    assert torch.all(model["n0"].submodel["n0"].weight == 0.25)
+    assert torch.all(model["n1"].weight == 7)

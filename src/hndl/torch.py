@@ -1422,8 +1422,11 @@ def construct(spec, node, device, dtype, initialization_seed=None):
         return layer
     for path, role in spec.param_roles.items():
         parent, _, name = path.rpartition(".")
-        if parent and path in dict(layer.named_parameters()):
-            child = layer.get_submodule(parent)
+        if parent:
+            try:
+                child = layer.get_submodule(parent)
+            except AttributeError:  # Optional child omitted by this node's configuration.
+                continue
             child.__hndl_param_roles__ = {**getattr(child, "__hndl_param_roles__", {}), name: role}
     return layer.to(device=device_obj, dtype=dtype)
 
@@ -1582,7 +1585,13 @@ def _apply_initializer(parameter, override, name, node_id):
     kind = override["kind"]
     arguments = {key: item for key, item in override.items() if key != "kind"}
     try:
-        INITIALIZERS[kind](parameter, **arguments)
+        if kind == "orthogonal" and parameter.dtype in (torch.float16, torch.bfloat16):
+            # QR is unavailable in reduced precision on CPU and CUDA.
+            work = torch.empty_like(parameter, dtype=torch.float32)
+            nn.init.orthogonal_(work, **arguments)
+            parameter.copy_(work)
+        else:
+            INITIALIZERS[kind](parameter, **arguments)
     except (ValueError, RuntimeError) as exc:
         raise HNDLError("E_INITIALIZATION",
                         f"Initializer {kind} cannot initialize parameter {name!r} with shape "
