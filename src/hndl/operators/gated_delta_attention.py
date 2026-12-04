@@ -145,6 +145,7 @@ def _reference(module):
 
 @operator(
     "gated_delta_attention",
+    param_roles={"A_log": "operator_state", "rms_norm_weight": "norm_scale"},
     summary="Kimi Delta Attention (KDA) and Gated DeltaNet with chunkwise parallel WY evaluation.",
     shape="x[B, T, D] -> out[B, T, D]",
     relation=_relation,

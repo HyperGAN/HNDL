@@ -6,6 +6,7 @@ from ..operator import Arg, Example, operator
 
 @operator(
     "learned_scale",
+    param_roles={"gamma": "residual_gate"},
     summary="Multiply a tensor by a learned scalar or per-channel gain.",
     shape="x[B, ...] -> out[B, ...]",
     args={

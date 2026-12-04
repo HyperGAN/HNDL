@@ -29,6 +29,14 @@ x[B, T, D] -> out[B, T, D]
 | `bias` | bool | `False` | — | Whether linear projections have bias. |
 | `conv_bias` | bool | `True` | — | Whether depthwise conv1d has bias. |
 
+## Parameter roles
+
+| Parameter | Role |
+| --- | --- |
+| `A_log` | `operator_state` |
+| `dt_bias` | `operator_state` |
+| `D` | `residual_gate` |
+
 ## Description
 
 Mamba-2 State Space Duality (SSD) layer.

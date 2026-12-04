@@ -28,6 +28,7 @@ def _reference(module):
 
 @operator(
     "hopfield",
+    param_roles={"stored": "embedding"},
     summary="Retrieve learned patterns by iterating the modern Hopfield update on the last axis.",
     shape="x[B, ..., D] -> out[B, ..., D]",
     relation=non_image,

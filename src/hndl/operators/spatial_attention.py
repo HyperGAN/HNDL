@@ -41,6 +41,7 @@ def _reference(module):
 
 @operator(
     "spatial_attention",
+    param_roles={"gamma": "residual_gate"},
     summary="SAGAN self-attention over every position of a [B, C, H, W] feature map.",
     shape="x[B, C, H, W] -> out[B, C, H, W]",
     relation=_relation,

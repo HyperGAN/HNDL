@@ -36,6 +36,8 @@ MAX_STRING_BYTES = 16_384
 SUPPORTED_RANKS = (2, 3, 4, 5)
 COMPUTE_DTYPES = ("float32", "float16", "bfloat16")
 INDEX_DTYPES = ("int64", "int32", "bool")
+PARAMETER_ROLES = frozenset({"projection_weight", "bias", "norm_scale", "norm_bias",
+                             "residual_gate", "embedding", "operator_state"})
 RESERVED = frozenset({"name", "policy", "init", "trainable"})
 PAIR = "pair"
 INTS = "ints"
@@ -455,8 +457,17 @@ class Operator(Immutable):
     reference: Callable[..., Any] | None = None
     init_symbols: tuple[str, ...] = ()
     init_shapes: tuple[str, ...] = ()
+    param_roles: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        if not isinstance(self.param_roles, Mapping):
+            _registry_error("param_roles must map relative parameter paths to roles")
+        for path, role in self.param_roles.items():
+            if not isinstance(path, str) or not all(re.fullmatch(r"[A-Za-z0-9_]+", part) for part in path.split(".")):
+                _registry_error(f"Invalid parameter path {path!r} in param_roles")
+            if not isinstance(role, str) or role not in PARAMETER_ROLES:
+                _registry_error(f"Unknown parameter role {role!r} for {path!r}")
+        object.__setattr__(self, "param_roles", MappingProxyType(dict(self.param_roles)))
         object.__setattr__(self, "args", MappingProxyType(dict(self.args)))
         object.__setattr__(self, "policies", MappingProxyType(dict(self.policies)))
         if self.positional_rest is not None:
@@ -574,6 +585,7 @@ def make_operator(
     finalize: Callable[..., Any] | None = None,
     reference: Callable[..., Any] | None = None,
     args: Mapping[str, Arg] | None = None,
+    param_roles: Mapping[str, str] | None = None,
     shape: str = "",
     examples: Sequence[Example | tuple[Any, ...]] = (),
     outputs_from: str | None = None,
@@ -671,6 +683,7 @@ def make_operator(
         module=cls, positional_rest=positional_rest, outputs_from=outputs_from, batch=batch,
         policies=policies, validate=validate, finalize=finalize, reference=reference,
         init_symbols=init_symbols, init_shapes=init_shapes,
+        param_roles={} if param_roles is None else param_roles,
     )
 
 

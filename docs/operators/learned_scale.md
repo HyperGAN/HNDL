@@ -22,6 +22,12 @@ x[B, ...] -> out[B, ...]
 | `per_channel` | bool | `False` | — | Learn one gain per feature (rank 2/3) or spatial channel (rank 4/5). |
 | `init_value` | float | `0.0` | — | Value the scalar gamma starts at; 0 makes the layer start as a zero map, the SAGAN convention for a gated residual branch. |
 
+## Parameter roles
+
+| Parameter | Role |
+| --- | --- |
+| `gamma` | `residual_gate` |
+
 ## Description
 
 ``out = gamma * x`` where ``gamma`` is a single learned scalar shared by

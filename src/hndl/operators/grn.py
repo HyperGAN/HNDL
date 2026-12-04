@@ -21,6 +21,7 @@ def _reference(module):
 
 @operator(
     "grn",
+    param_roles={"gamma": "norm_scale", "beta": "norm_bias"},
     summary="Global Response Normalization (GRN) for ConvNeXt-V2.",
     shape="x[B, C, H, W] -> out[B, C, H, W]",
     args={

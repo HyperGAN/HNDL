@@ -29,6 +29,7 @@ __all__ = [
     "operator",
     "ops",
     "orthogonal",
+    "parameter_roles",
     "resolve",
     "resolve_callable",
     "resolve_file",
@@ -41,6 +42,9 @@ __all__ = [
 
 
 def __getattr__(name: str) -> Any:
+    if name == "parameter_roles":
+        from .torch import parameter_roles
+        return parameter_roles
     if name == "torch":
         import hndl.torch as torch_module
 

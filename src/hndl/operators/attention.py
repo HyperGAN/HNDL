@@ -185,6 +185,7 @@ def _reference(module):
 
 @operator(
     "attention",
+    param_roles={"relative_position_bias_table": "embedding"},
     summary="Multi-head self-attention over a [B, T, D] sequence.",
     shape="x[B, T, D] -> out[B, T, D]",
     relation=_relation,
