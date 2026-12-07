@@ -202,6 +202,110 @@ match exactly. Both tensor inputs must be supplied explicitly.
         """
         ...
     @overload
+    def ark_attention(self, x: Symbol, heads: int, *, kv_heads: int = 0, head_dim: int = 0, router_threshold: float = 0.5, target_kv_fraction: float = 0.1, feature_map: str = "elu_plus_one", lora_rank: int = 8, routing: str = "learned", decay: bool = True, bias: bool = False, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+        """Attention Routing Kernels (Ark): a learned router sends each token, per KV group, to a KV cache (exponential kernel) or a fixed-size recurrent state (linear kernel).
+
+        Attention Routing Kernels (Ark), from Bick et al., "Not Every Token
+Deserves Softmax" (arXiv:2612.06276).
+
+For each token, in each KV group, a learned router (Eq. 7)
+
+```text
+r_tilde = sigmoid(W_R x_t)          # one row of W_R per KV group, no bias
+r       = 1[r_tilde > tau]          # equality routes to the recurrent state
+```
+
+sends the entry to exactly one of two memories: retained entries stay in a
+KV cache and are read through the exponential kernel; the rest are folded
+into a fixed-size recurrent state ``S`` (``head_dim x head_dim``) with
+normalizer state ``z``, read through the linear kernel
+``phi(q)^T phi(k)`` with ``phi = 1 + ELU`` by default. Both branches share
+one scalar data-dependent forget gate ``f_t in (0, 1)`` per KV group and
+one output denominator (Eq. 5):
+
+```text
+S_t = f_t S_{t-1} + (1 - r_t) phi(k_t) v_t^T
+z_t = f_t z_{t-1} + (1 - r_t) phi(k_t)
+o_t = [S_t^T phi(q_t) + sum_{j in R(t)} exp(q_t^T k_j) f_{j:t} v_j]
+      / [phi(q_t)^T z_t + sum_{j in R(t)} exp(q_t^T k_j) f_{j:t}]
+```
+
+The exponential branch uses the base Q/K projections; the linear branch
+adds low-rank Q/K adapters (``lora_rank``, up-projections zero-initialized)
+before its own QK-RMSNorm; each branch RMS-normalizes its queries and keys
+separately. There are no short convolutions and no RoPE: decay is the
+positional mechanism, applied at every position including retained ones.
+The merged output is RMS-normalized, multiplied by a swish (SiLU) output
+gate and projected back to ``D``.
+
+The forward pass uses hard routing decisions, so the language-modeling
+loss gives the router no gradient (paper Section 3.2); the router is
+trained by :meth:`router_losses`, whose approximation and budget losses
+update only ``router_proj``. :meth:`initial_state` and :meth:`step`
+implement the Section 4.4 decode: a fixed-size recurrent state plus only
+the retained KV entries. :meth:`memory_accounting` reports the Section
+4.5 carried-memory elements for a routing mask.
+
+The paper leaves two details open; this implementation chooses: the decay
+gate is a per-KV-group sigmoid projection whose bias starts at 3.0
+(``f`` near 0.95), and the QK LoRA rank defaults to 8. The Triton
+chunkwise/packed kernels of paper Section 4 are not reproduced; this is
+the portable PyTorch form, mathematically identical to Eq. 4-6.
+        """
+        ...
+    @overload
+    def ark_attention(self, heads: int, *, kv_heads: int = 0, head_dim: int = 0, router_threshold: float = 0.5, target_kv_fraction: float = 0.1, feature_map: str = "elu_plus_one", lora_rank: int = 8, routing: str = "learned", decay: bool = True, bias: bool = False, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+        """Attention Routing Kernels (Ark): a learned router sends each token, per KV group, to a KV cache (exponential kernel) or a fixed-size recurrent state (linear kernel).
+
+        Attention Routing Kernels (Ark), from Bick et al., "Not Every Token
+Deserves Softmax" (arXiv:2612.06276).
+
+For each token, in each KV group, a learned router (Eq. 7)
+
+```text
+r_tilde = sigmoid(W_R x_t)          # one row of W_R per KV group, no bias
+r       = 1[r_tilde > tau]          # equality routes to the recurrent state
+```
+
+sends the entry to exactly one of two memories: retained entries stay in a
+KV cache and are read through the exponential kernel; the rest are folded
+into a fixed-size recurrent state ``S`` (``head_dim x head_dim``) with
+normalizer state ``z``, read through the linear kernel
+``phi(q)^T phi(k)`` with ``phi = 1 + ELU`` by default. Both branches share
+one scalar data-dependent forget gate ``f_t in (0, 1)`` per KV group and
+one output denominator (Eq. 5):
+
+```text
+S_t = f_t S_{t-1} + (1 - r_t) phi(k_t) v_t^T
+z_t = f_t z_{t-1} + (1 - r_t) phi(k_t)
+o_t = [S_t^T phi(q_t) + sum_{j in R(t)} exp(q_t^T k_j) f_{j:t} v_j]
+      / [phi(q_t)^T z_t + sum_{j in R(t)} exp(q_t^T k_j) f_{j:t}]
+```
+
+The exponential branch uses the base Q/K projections; the linear branch
+adds low-rank Q/K adapters (``lora_rank``, up-projections zero-initialized)
+before its own QK-RMSNorm; each branch RMS-normalizes its queries and keys
+separately. There are no short convolutions and no RoPE: decay is the
+positional mechanism, applied at every position including retained ones.
+The merged output is RMS-normalized, multiplied by a swish (SiLU) output
+gate and projected back to ``D``.
+
+The forward pass uses hard routing decisions, so the language-modeling
+loss gives the router no gradient (paper Section 3.2); the router is
+trained by :meth:`router_losses`, whose approximation and budget losses
+update only ``router_proj``. :meth:`initial_state` and :meth:`step`
+implement the Section 4.4 decode: a fixed-size recurrent state plus only
+the retained KV entries. :meth:`memory_accounting` reports the Section
+4.5 carried-memory elements for a routing mask.
+
+The paper leaves two details open; this implementation chooses: the decay
+gate is a per-KV-group sigmoid projection whose bias starts at 3.0
+(``f`` near 0.95), and the QK LoRA rank defaults to 8. The Triton
+chunkwise/packed kernels of paper Section 4 are not reproduced; this is
+the portable PyTorch form, mathematically identical to Eq. 4-6.
+        """
+        ...
+    @overload
     def attention(self, x: Symbol, heads: int, *, causal: bool = False, dropout: float = 0.0, bias: bool = True, equalized: bool = False, qkv_bias: bool = True, out_bias: bool = True, rope: bool = False, relative_position_bias: bool = False, spatial_shape: int | tuple[int, int] = (0, 0), kv_heads: int = 0, head_dim: int = 0, qk_norm: str = "none", rope_theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, window_size: int = 0, logit_softcap: float = 0.0, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
         """Multi-head self-attention over a [B, T, D] sequence.
 

@@ -533,7 +533,7 @@ class ArkAttention(nn.Module):
         group = self.heads // self.kv_heads
         bt = self._branch_tensors(x.detach(), detach_params=True)
         calc = bt["calc_dtype"]
-        q_exp, k_exp, v = bt["q_exp"], bt["k_exp"], bt["v"]
+        q_exp, k_exp = bt["q_exp"], bt["k_exp"]
         phi_q, phi_k, f = bt["phi_q"], bt["phi_k"], bt["f"]
 
         cum_log = torch.cumsum(torch.log(f.clamp(min=_EPS_FLOOR)), dim=-1)

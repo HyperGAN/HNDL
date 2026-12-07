@@ -92,6 +92,7 @@ are generated from those declarations by `python -m hndl.docs`.
 
 | Operator | Summary |
 | --- | --- |
+| [`ark_attention`](ark_attention.md) | Attention Routing Kernels (Ark): a learned router sends each token, per KV group, to a KV cache (exponential kernel) or a fixed-size recurrent state (linear kernel). |
 | [`attention`](attention.md) | Multi-head self-attention over a [B, T, D] sequence. |
 | [`cls_token`](cls_token.md) | Prepend one learned classification token to a sequence. |
 | [`cross_attention`](cross_attention.md) | Multi-head attention with queries from one sequence and keys and values from another. |
