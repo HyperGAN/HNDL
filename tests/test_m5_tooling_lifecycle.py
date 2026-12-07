@@ -331,7 +331,7 @@ class TestFeature42CLITooling:
         exit_code = main(["check", str(EXAMPLES_DIR)])
         assert exit_code == 0
         captured = capsys.readouterr().out
-        assert "25 passed, 0 failed" in captured
+        assert "26 passed, 0 failed" in captured
 
     def test_cli_error_on_nonexistent_file(self):
         exit_code = main(["inspect", "nonexistent_file.hndl"])
