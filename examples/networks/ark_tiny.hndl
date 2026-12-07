@@ -1,0 +1,20 @@
+# Tiny Ark decoder (Bick et al., "Not Every Token Deserves Softmax",
+# arXiv:2612.06276): a homogeneous stack of Ark blocks -- no hand-tuned
+# layer ratio. Each block pairs an ark_attention mixer (4 query heads,
+# 2 KV groups; per-token routing between the KV cache and a fixed-size
+# recurrent state) with a SwiGLU feed-forward, pre-normed and residual.
+#
+# The router is frozen in this recipe: by design (paper Section 3.2) it
+# receives no gradient from the language-modeling loss -- the forward pass
+# uses hard routing decisions -- and is trained separately through the
+# operator's router_losses() objective. Freezing it here states that
+# contract instead of leaving a parameter that can never move.
+
+h = embedding(256, 128, name="tok_emb")
+
+for _ in range(4):
+    h = add(h, ark_attention(rms_norm(h, name="ark_norm"), 4, kv_heads=2, name="ark", trainable={"router_proj.weight": False}))
+    h = add(h, swiglu(rms_norm(h, name="ffn_norm"), 384, bias=False, name="ffn"))
+
+rms_norm(h, name="final_norm")
+linear(bias=False, name="lm_head")

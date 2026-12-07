@@ -275,6 +275,15 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
         gate_rank = int(args.get("gate_rank", 0) or max(head_dim, max(1, d // 16)))
         return (op, d, heads, head_dim, conv_size, decay_kind, gate_rank)
 
+    if op == "ark_attention@1":
+        d = int(in_s["x"][-1])
+        heads = int(args["heads"])
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        head_dim = int(args.get("head_dim", 0) or (d // heads))
+        lora_rank = int(args.get("lora_rank", 8))
+        feature_map = str(args.get("feature_map", "elu_plus_one"))
+        return (op, d, heads, kv_heads, head_dim, lora_rank, feature_map)
+
     if op == "ssd@1":
         d_model = int(args.get("d_model", 0) or in_s["x"][-1])
         d_state = int(args.get("d_state", 64))

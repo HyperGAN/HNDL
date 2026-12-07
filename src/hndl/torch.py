@@ -1920,7 +1920,8 @@ def _build(plan, *, device, initialization_seed=None, registry=None, facade=Fals
     if checkpoint is True:
         HEAVY_BLOCKS = {
             "transformer_block", "moe", "attention", "cross_attention",
-            "latent_attention", "gated_delta_attention", "joint_attention", "mamba2"
+            "latent_attention", "gated_delta_attention", "joint_attention", "mamba2",
+            "ark_attention"
         }
         checkpoint_nodes = {
             node.id for node in plan.nodes

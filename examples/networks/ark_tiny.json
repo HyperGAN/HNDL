@@ -1,0 +1,16 @@
+{
+  "title": "Tiny Ark Decoder",
+  "description": "A 64-token Ark language model (Bick et al., arXiv:2612.06276): learned token embeddings, 4 homogeneous Ark blocks -- each an ark_attention mixer (4 query heads, 2 KV groups, per-token routing between a KV cache and a fixed-size recurrent state, scalar decay gate, linear-branch QK LoRA) with a SwiGLU feed-forward, pre-normed and residual -- followed by final RMSNorm and a linear head. The router is frozen in the recipe because it receives no language-modeling gradient by design and is trained through the operator's router_losses() objective.",
+  "input_shape": [
+    "B",
+    64
+  ],
+  "output_shape": [
+    "B",
+    64,
+    256
+  ],
+  "input_dtype": "int64",
+  "parameters": 934024,
+  "reference": "Architecture follows Bick et al. 2026, \"Not Every Token Deserves Softmax\" (arXiv:2612.06276); parameter count checked against plain PyTorch: embedding 256*128 = 32,768, 4 Ark blocks each (RMSNorm 128 + ark_attention 69,378 + RMSNorm 128 + SwiGLU 147,456 = 217,090) = 868,360, final RMSNorm 128, head 128*256 = 32,768; total 32,768 + 868,360 + 128 + 32,768 = 934,024. One ark_attention block: Q 128*128 + K 128*64 + V 128*64 + output 128*128 + gate 128*128 = 65,536 projections, router 128*2 = 256, decay 128*2+2 = 258, QK LoRA 2*128*8 + 2*64*8 = 3,072, QK/output norms 4*32 + 128 = 256; block total 69,378."
+}

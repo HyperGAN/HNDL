@@ -413,6 +413,29 @@ def _compute_node_parameters(
         total = q_proj + k_proj + v_proj + conv_params + b_proj + alpha_down + alpha_up + a_log + gate_down + gate_up + rms_norm_w + o_proj
         return total, total
 
+    if alias == "ark_attention":
+        d = in_shapes["x"][-1]
+        heads = int(args["heads"])
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        head_dim = int(args.get("head_dim", 0) or (d // heads))
+        q_dim = heads * head_dim
+        kv_dim = kv_heads * head_dim
+        bias = bool(args.get("bias", False))
+        lora_rank = int(args.get("lora_rank", 8))
+
+        q_proj = d * q_dim + (q_dim if bias else 0)
+        k_proj = d * kv_dim + (kv_dim if bias else 0)
+        v_proj = d * kv_dim + (kv_dim if bias else 0)
+        o_proj = q_dim * d + (d if bias else 0)
+        gate_proj = d * q_dim + (q_dim if bias else 0)
+        router_proj = d * kv_heads
+        decay_proj = d * kv_heads + kv_heads
+        lora = (2 * q_dim * lora_rank + 2 * kv_dim * lora_rank) if lora_rank > 0 else 0
+        norms = 4 * head_dim + q_dim
+
+        total = q_proj + k_proj + v_proj + o_proj + gate_proj + router_proj + decay_proj + lora + norms
+        return total, total
+
     if alias in ("mamba2", "ssd"):
         d_model = int(args.get("d_model", 0) or in_shapes["x"][-1])
         d_state = int(args.get("d_state", 64))
@@ -734,6 +757,27 @@ def _compute_node_flops(
         o_proj = 2 * b * t * inner_dim * d
         return qkv_projs + conv_flops + b_proj + alpha_projs + gate_projs + recurrence + norm_flops + o_proj
 
+    if alias == "ark_attention":
+        b, t, d = in_shapes["x"]
+        heads = int(args["heads"])
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        head_dim = int(args.get("head_dim", 0) or (d // heads))
+        q_dim = heads * head_dim
+        kv_dim = kv_heads * head_dim
+        lora_rank = int(args.get("lora_rank", 8))
+
+        qkv_projs = 2 * b * t * d * (q_dim + 2 * kv_dim)
+        router_decay = 4 * b * t * d * kv_heads
+        lora = (4 * b * t * lora_rank * (q_dim + kv_dim)) if lora_rank > 0 else 0
+        # Exponential branch pairwise work; an upper bound, since in practice
+        # it runs only over the retained entries.
+        exp_attn = 4 * b * heads * t * t * head_dim
+        # Recurrent state update and readout per step.
+        recurrence = 4 * b * t * heads * head_dim * head_dim
+        gate_o = 4 * b * t * d * q_dim
+        norm_flops = 10 * b * t * (q_dim + kv_dim)
+        return qkv_projs + router_decay + lora + exp_attn + recurrence + gate_o + norm_flops
+
     if alias in ("mamba2", "ssd"):
         b, t, _ = in_shapes["x"]
         d_model = int(args.get("d_model", 0) or in_shapes["x"][-1])
@@ -883,6 +927,17 @@ def _compute_kv_cache_bytes(
         conv_channels = 3 * heads * head_dim
         history = max(0, args.get("conv_size", 4) - 1)
         return recurrent_state + batch * conv_channels * history * dtype_size
+
+    if alias == "ark_attention":
+        batch, _, width = in_shapes["x"]
+        heads = args["heads"]
+        kv_heads = args.get("kv_heads", 0) or heads
+        head_dim = args.get("head_dim", 0) or width // heads
+        # Fixed recurrent state (S and z) per KV group, held in float32. The
+        # retained KV cache is data-dependent (it holds only the entries the
+        # router retained), so it is excluded here, as for the other
+        # data-dependent caches.
+        return batch * kv_heads * (head_dim ** 2 + head_dim) * max(4, dtype_size)
 
     if alias in ("mamba2", "ssd"):
         batch = in_shapes["x"][0]
