@@ -6,6 +6,7 @@ from .config import resolve, resolve_file
 from .errors import HNDLError
 from .initializers import (kaiming_normal, kaiming_uniform, normal, orthogonal,
                            truncated_normal, uniform, xavier_normal, xavier_uniform)
+from .matching import NodeMatch, PlanAlignment, align_plans
 from .operator import Arg, Example, NodeView, Policy, operator
 from .profile import PlanProfile
 from .registry import Registry
@@ -15,7 +16,9 @@ __all__ = [
     "Arg",
     "Example",
     "HNDLError",
+    "NodeMatch",
     "NodeView",
+    "PlanAlignment",
     "PlanDiff",
     "PlanProfile",
     "Policy",
@@ -23,6 +26,7 @@ __all__ = [
     "ResolvedPlan",
     "Symbol",
     "__version__",
+    "align_plans",
     "kaiming_normal",
     "kaiming_uniform",
     "normal",

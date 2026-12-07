@@ -6,11 +6,13 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 import copy
+from dataclasses import dataclass
 import heapq
 import itertools
 import operator
 import os
 from pathlib import Path
+import re
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 import weakref
@@ -22,6 +24,7 @@ from torch.nn.modules import module as _torch_module
 
 from .errors import HNDLError, describe_iterations
 from .inference import InferenceCache
+from .matching import _json_plain, align_plans
 from .operator import COMPUTE_DTYPES
 from .settings import MATRIX_SCHEMES, normalize_initialization
 from .types import _is_chain, batch_multiple, contract_header
@@ -33,10 +36,14 @@ if TYPE_CHECKING:
 __all__ = [
     "GraphModule",
     "InferenceCache",
+    "KeyMatch",
     "Network",
+    "WeightMatchReceipt",
     "build",
     "construct",
+    "load_matched_state_dict",
     "load_weights",
+    "match_state_dict",
     "network",
     "network_file",
     "network_from_callable",
@@ -2201,4 +2208,613 @@ def load_weights(
 
     with model.allow_state_mutation():
         model.load_state_dict(remapped, strict=strict)
+
+
+@dataclass(frozen=True)
+class KeyMatch:
+    """One matched source-to-target parameter key pair."""
+
+    source_key: str
+    target_key: str
+    source_node: str | None
+    target_node: str | None
+    tier: int
+    score: float
+    shape: tuple[int, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source_key": self.source_key,
+            "target_key": self.target_key,
+            "source_node": self.source_node,
+            "target_node": self.target_node,
+            "tier": int(self.tier),
+            "score": float(self.score),
+            "shape": list(self.shape),
+        }
+
+
+@dataclass(frozen=True)
+class WeightMatchReceipt:
+    """Structured receipt describing matched, unmatched, and ambiguous weights."""
+
+    matched: tuple[KeyMatch, ...]
+    unmatched_target: tuple[str, ...]
+    unmatched_source: tuple[str, ...]
+    ambiguous: tuple[dict[str, Any], ...]
+    buffers_loaded: tuple[str, ...]
+    buffers_unmatched_target: tuple[str, ...]
+    matched_param_count: int
+    total_target_param_count: int
+    new_param_count: int
+    dropped_source_param_count: int
+    alignment: dict[str, Any] | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "matched": [m.to_dict() for m in self.matched],
+            "unmatched_target": list(self.unmatched_target),
+            "unmatched_source": list(self.unmatched_source),
+            "ambiguous": [_json_plain(entry) for entry in self.ambiguous],
+            "buffers_loaded": list(self.buffers_loaded),
+            "buffers_unmatched_target": list(self.buffers_unmatched_target),
+            "matched_param_count": int(self.matched_param_count),
+            "total_target_param_count": int(self.total_target_param_count),
+            "new_param_count": int(self.new_param_count),
+            "dropped_source_param_count": int(self.dropped_source_param_count),
+            "alignment": _json_plain(self.alignment) if self.alignment is not None else None,
+        }
+
+
+_RE_TRAILING_AUTO = re.compile(r"_n[0-9]+$")
+_RE_BARE_AUTO = re.compile(r"^n[0-9]+$")
+
+
+def _dtype_compatible(src: torch.Tensor, dst: torch.Tensor) -> bool:
+    """Enforce floating/integer/bool/complex dtype family compatibility."""
+    if dst.is_floating_point():
+        return src.is_floating_point()
+    if dst.is_complex():
+        return src.is_complex()
+    if dst.dtype == torch.bool:
+        return src.dtype == torch.bool
+    return not src.is_floating_point() and not src.is_complex() and src.dtype != torch.bool
+
+
+def _parse_node_subpath(
+    key: str,
+    known_node_ids: set[str] | None = None,
+) -> tuple[str | None, str]:
+    """Extract ``(node_id, subpath)`` from a state-dict key with prefix normalization."""
+    rest: str | None = None
+    if key.startswith("nodes.n_"):
+        rest = key[8:]
+    elif ".nodes.n_" in key:
+        rest = key.split(".nodes.n_", 1)[1]
+    elif key.startswith("n_"):
+        cand = key[2:]
+        nid, sep, sub = cand.partition(".")
+        if sep and (known_node_ids is None or nid in known_node_ids):
+            return nid, sub
+    if rest is not None:
+        nid, sep, sub = rest.partition(".")
+        if sep and (known_node_ids is None or nid in known_node_ids):
+            return nid, sub
+        return None, key
+    if known_node_ids is not None:
+        nid, sep, sub = key.partition(".")
+        if sep and nid in known_node_ids:
+            return nid, sub
+    return None, key
+
+
+def _normalize_to_target_key(key: str, target_keys: set[str]) -> str:
+    """Normalize wrapper/node prefixes (``nodes.n_``, ``network.nodes.n_``, etc.) to a target key."""
+    if key in target_keys:
+        return key
+    for prefix in ("network.", "module.", "model."):
+        if key.startswith(prefix):
+            stripped = key[len(prefix):]
+            if stripped in target_keys:
+                return stripped
+    if ".nodes.n_" in key:
+        cand = "nodes.n_" + key.split(".nodes.n_", 1)[1]
+        if cand in target_keys:
+            return cand
+    if key.startswith("n_"):
+        cand = "nodes." + key
+        if cand in target_keys:
+            return cand
+    cand = "nodes.n_" + key
+    if cand in target_keys:
+        return cand
+    return key
+
+
+def _strip_auto_id(node_id: str) -> str:
+    if _RE_BARE_AUTO.match(node_id):
+        return ""
+    return _RE_TRAILING_AUTO.sub("", node_id)
+
+
+def _tensor_storage_key(tensor: torch.Tensor) -> tuple[Any, ...] | None:
+    if tensor.numel() == 0:
+        return None
+    try:
+        ptr = tensor.untyped_storage().data_ptr()
+    except Exception:
+        return None
+    if ptr == 0:
+        return None
+    return (tensor.device, ptr, int(tensor.storage_offset()), tuple(tensor.shape), tuple(tensor.stride()))
+
+
+def _plan_state_dict_match(
+    model: nn.Module,
+    state_dict: Mapping[str, torch.Tensor],
+    *,
+    source_plan: ResolvedPlan | None = None,
+    source_buffers: Mapping[str, torch.Tensor] | None = None,
+    min_similarity: float = 0.45,
+    strict_ambiguous: bool = False,
+    copy_buffers: bool = True,
+) -> tuple[
+    WeightMatchReceipt,
+    list[tuple[torch.Tensor, torch.Tensor]],
+    list[tuple[torch.Tensor, torch.Tensor]],
+]:
+    if not isinstance(state_dict, Mapping):
+        raise TypeError(f"state_dict must be a Mapping, got {type(state_dict).__name__}")
+    if source_buffers is not None and not isinstance(source_buffers, Mapping):
+        raise TypeError(f"source_buffers must be a Mapping or None, got {type(source_buffers).__name__}")
+
+    target_plan = getattr(model, "plan", None)
+    if source_plan is not None and target_plan is None:
+        raise TypeError("model must be an HNDL GraphModule/Network with a .plan when source_plan is provided")
+
+    target_node_ids: set[str] | None = (
+        {n.id for n in target_plan.nodes} if target_plan is not None else None
+    )
+    target_tied_paths: set[tuple[str, str]] = set()
+    if target_plan is not None:
+        for node in target_plan.nodes:
+            for target_p in node.parameter_ties:
+                target_tied_paths.add((node.id, target_p))
+
+    # Collect unique canonical target parameters (respecting parameter ties)
+    target_params: list[tuple[str, nn.Parameter, str | None, str]] = []
+    seen_param_ids: set[int] = set()
+    for t_key, t_param in model.named_parameters(remove_duplicate=False):
+        t_nid, t_sub = _parse_node_subpath(t_key, target_node_ids)
+        if id(t_param) in seen_param_ids or (t_nid is not None and (t_nid, t_sub) in target_tied_paths):
+            continue
+        seen_param_ids.add(id(t_param))
+        target_params.append((t_key, t_param, t_nid, t_sub))
+
+    # Collect unique target buffers
+    target_bufs: list[tuple[str, torch.Tensor, str | None, str]] = []
+    seen_buf_ids: set[int] = set()
+    for b_key, b_tensor in model.named_buffers(remove_duplicate=False):
+        if b_tensor is None or id(b_tensor) in seen_buf_ids:
+            continue
+        seen_buf_ids.add(id(b_tensor))
+        b_nid, b_sub = _parse_node_subpath(b_key, target_node_ids)
+        target_bufs.append((b_key, b_tensor, b_nid, b_sub))
+
+    # Filter state_dict & source_buffers to Tensor values deterministically
+    src_tensors: dict[str, torch.Tensor] = {
+        k: v for k, v in state_dict.items() if isinstance(v, torch.Tensor)
+    }
+    src_buf_tensors: dict[str, torch.Tensor] = (
+        {k: v for k, v in source_buffers.items() if isinstance(v, torch.Tensor)}
+        if source_buffers is not None
+        else {}
+    )
+
+    matched: list[KeyMatch] = []
+    unmatched_target: list[str] = []
+    buffers_loaded: list[str] = []
+    buffers_unmatched_target: list[str] = []
+    param_copy_ops: list[tuple[torch.Tensor, torch.Tensor]] = []
+    buf_copy_ops: list[tuple[torch.Tensor, torch.Tensor]] = []
+    consumed_source_keys: set[str] = set()
+    consumed_storage_keys: set[tuple[Any, ...]] = set()
+    matched_param_count = 0
+    total_target_param_count = sum(p.numel() for _, p, _, _ in target_params)
+    new_param_count = 0
+
+    alignment_dict: dict[str, Any] | None = None
+    ambiguous: tuple[dict[str, Any], ...] = ()
+    source_tied_paths: set[tuple[str, str]] = set()
+
+    if source_plan is not None:
+        plan_alignment = align_plans(
+            source_plan,
+            target_plan,
+            min_similarity=min_similarity,
+            strict_ambiguous=strict_ambiguous,
+        )
+        alignment_dict = plan_alignment.to_dict()
+        ambiguous = plan_alignment.ambiguous
+        target_to_source = plan_alignment.target_to_source()
+
+        source_node_ids = {n.id for n in source_plan.nodes}
+        source_tie_owner: dict[tuple[str, str], tuple[str, str]] = {}
+        for s_node in source_plan.nodes:
+            for tp, ref in s_node.parameter_ties.items():
+                source_tied_paths.add((s_node.id, tp))
+                if "." in ref:
+                    owner_nid, owner_sub = ref.split(".", 1)
+                    source_tie_owner[(s_node.id, tp)] = (owner_nid, owner_sub)
+
+        src_by_pair: dict[tuple[str, str], tuple[str, torch.Tensor]] = {}
+        for s_key, s_val in src_tensors.items():
+            s_nid, s_sub = _parse_node_subpath(s_key, source_node_ids)
+            if s_nid is not None and (s_nid, s_sub) not in src_by_pair:
+                src_by_pair[(s_nid, s_sub)] = (s_key, s_val)
+
+        src_buf_by_pair: dict[tuple[str, str], tuple[str, torch.Tensor, bool]] = {}
+        for s_key, s_val in src_buf_tensors.items():
+            s_nid, s_sub = _parse_node_subpath(s_key, source_node_ids)
+            if s_nid is not None and (s_nid, s_sub) not in src_buf_by_pair:
+                src_buf_by_pair[(s_nid, s_sub)] = (s_key, s_val, False)
+        for s_key, s_val in src_tensors.items():
+            s_nid, s_sub = _parse_node_subpath(s_key, source_node_ids)
+            if s_nid is not None and (s_nid, s_sub) not in src_buf_by_pair:
+                src_buf_by_pair[(s_nid, s_sub)] = (s_key, s_val, True)
+
+        def _lookup_source_param(src_nid: str, subpath: str) -> tuple[str, torch.Tensor] | None:
+            hit = src_by_pair.get((src_nid, subpath))
+            if hit is not None:
+                return hit
+            owner = source_tie_owner.get((src_nid, subpath))
+            if owner is not None:
+                return src_by_pair.get(owner)
+            return None
+
+        # Match parameters via aligned nodes
+        for t_key, t_param, t_nid, t_sub in target_params:
+            node_match = target_to_source.get(t_nid) if t_nid is not None else None
+            hit = _lookup_source_param(node_match.source_node, t_sub) if node_match is not None else None
+            if (
+                hit is not None
+                and tuple(hit[1].shape) == tuple(t_param.shape)
+                and _dtype_compatible(hit[1], t_param)
+            ):
+                orig_s_key, s_tensor = hit
+                matched.append(
+                    KeyMatch(
+                        source_key=orig_s_key,
+                        target_key=t_key,
+                        source_node=node_match.source_node,
+                        target_node=t_nid,
+                        tier=node_match.tier,
+                        score=node_match.score,
+                        shape=tuple(t_param.shape),
+                    )
+                )
+                param_copy_ops.append((t_param, s_tensor))
+                consumed_source_keys.add(orig_s_key)
+                s_storage = _tensor_storage_key(s_tensor)
+                if s_storage is not None:
+                    consumed_storage_keys.add(s_storage)
+                matched_param_count += t_param.numel()
+            else:
+                unmatched_target.append(t_key)
+                new_param_count += t_param.numel()
+
+        # Match buffers via aligned nodes
+        for b_key, b_tensor, b_nid, b_sub in target_bufs:
+            node_match = target_to_source.get(b_nid) if b_nid is not None else None
+            hit_buf = src_buf_by_pair.get((node_match.source_node, b_sub)) if node_match is not None else None
+            compatible = (
+                hit_buf is not None
+                and tuple(hit_buf[1].shape) == tuple(b_tensor.shape)
+                and _dtype_compatible(hit_buf[1], b_tensor)
+            )
+            if compatible and hit_buf is not None:
+                orig_s_key, s_buf, from_state_dict = hit_buf
+                if from_state_dict:
+                    consumed_source_keys.add(orig_s_key)
+                if copy_buffers:
+                    buffers_loaded.append(b_key)
+                    buf_copy_ops.append((b_tensor, s_buf))
+                else:
+                    buffers_unmatched_target.append(b_key)
+            else:
+                buffers_unmatched_target.append(b_key)
+
+        # Compute unmatched_source & dropped_source_param_count (excluding tied aliases)
+        unmatched_source_list: list[str] = []
+        dropped_source_param_count = 0
+        seen_dropped_storage: set[tuple[Any, ...]] = set()
+        for s_key, s_val in src_tensors.items():
+            if s_key in consumed_source_keys:
+                continue
+            s_nid, s_sub = _parse_node_subpath(s_key, source_node_ids)
+            if s_nid is not None and (s_nid, s_sub) in source_tied_paths:
+                continue
+            s_storage = _tensor_storage_key(s_val)
+            if s_storage is not None and s_storage in consumed_storage_keys:
+                continue
+            unmatched_source_list.append(s_key)
+            if s_storage is None or s_storage not in seen_dropped_storage:
+                dropped_source_param_count += s_val.numel()
+                if s_storage is not None:
+                    seen_dropped_storage.add(s_storage)
+    else:
+        # Tier 4 fallback: state-dict-only matching (no source_plan)
+        target_param_keys = {t_key for t_key, _, _, _ in target_params}
+        target_buf_keys = {b_key for b_key, _, _, _ in target_bufs}
+        all_target_keys = target_param_keys | target_buf_keys
+
+        # Pass 4a: Exact key match (with prefix normalization) + shape & dtype gate
+        norm_to_src: dict[str, tuple[str, torch.Tensor]] = {}
+        for s_key, s_val in src_tensors.items():
+            norm_k = _normalize_to_target_key(s_key, all_target_keys)
+            if norm_k not in norm_to_src:
+                norm_to_src[norm_k] = (s_key, s_val)
+
+        matched_by_tkey: dict[str, tuple[KeyMatch, torch.Tensor, torch.Tensor]] = {}
+        rem_target_params: list[tuple[str, nn.Parameter, str | None, str]] = []
+
+        for t_key, t_param, t_nid, t_sub in target_params:
+            hit = norm_to_src.get(t_key)
+            if (
+                hit is not None
+                and hit[0] not in consumed_source_keys
+                and tuple(hit[1].shape) == tuple(t_param.shape)
+                and _dtype_compatible(hit[1], t_param)
+            ):
+                orig_s_key, s_tensor = hit
+                s_nid, _ = _parse_node_subpath(orig_s_key, None)
+                km = KeyMatch(
+                    source_key=orig_s_key,
+                    target_key=t_key,
+                    source_node=s_nid,
+                    target_node=t_nid,
+                    tier=4,
+                    score=1.0,
+                    shape=tuple(t_param.shape),
+                )
+                matched_by_tkey[t_key] = (km, t_param, s_tensor)
+                consumed_source_keys.add(orig_s_key)
+                s_storage = _tensor_storage_key(s_tensor)
+                if s_storage is not None:
+                    consumed_storage_keys.add(s_storage)
+            else:
+                rem_target_params.append((t_key, t_param, t_nid, t_sub))
+
+        # Pass 4b: Unique stripped-auto-ID key match + shape & dtype gate
+        if rem_target_params:
+            src_stripped: dict[tuple[str, str, tuple[int, ...]], list[tuple[str, torch.Tensor, str | None]]] = {}
+            for s_key, s_val in src_tensors.items():
+                if s_key in consumed_source_keys:
+                    continue
+                s_nid, s_sub = _parse_node_subpath(s_key, None)
+                if s_nid is None:
+                    continue
+                strip_key = (_strip_auto_id(s_nid), s_sub, tuple(s_val.shape))
+                src_stripped.setdefault(strip_key, []).append((s_key, s_val, s_nid))
+
+            tgt_stripped: dict[tuple[str, str, tuple[int, ...]], list[tuple[str, nn.Parameter, str | None]]] = {}
+            for t_key, t_param, t_nid, t_sub in rem_target_params:
+                if t_nid is None:
+                    continue
+                strip_key = (_strip_auto_id(t_nid), t_sub, tuple(t_param.shape))
+                tgt_stripped.setdefault(strip_key, []).append((t_key, t_param, t_nid))
+
+            for strip_key, t_items in tgt_stripped.items():
+                if len(t_items) != 1:
+                    continue
+                s_items = src_stripped.get(strip_key)
+                if not s_items or len(s_items) != 1:
+                    continue
+                t_key, t_param, t_nid = t_items[0]
+                orig_s_key, s_tensor, s_nid = s_items[0]
+                if orig_s_key in consumed_source_keys or not _dtype_compatible(s_tensor, t_param):
+                    continue
+                km = KeyMatch(
+                    source_key=orig_s_key,
+                    target_key=t_key,
+                    source_node=s_nid,
+                    target_node=t_nid,
+                    tier=4,
+                    score=0.8,
+                    shape=tuple(t_param.shape),
+                )
+                matched_by_tkey[t_key] = (km, t_param, s_tensor)
+                consumed_source_keys.add(orig_s_key)
+                s_storage = _tensor_storage_key(s_tensor)
+                if s_storage is not None:
+                    consumed_storage_keys.add(s_storage)
+
+        for t_key, t_param, _, _ in target_params:
+            entry = matched_by_tkey.get(t_key)
+            if entry is not None:
+                km, tp, st = entry
+                matched.append(km)
+                param_copy_ops.append((tp, st))
+                matched_param_count += tp.numel()
+            else:
+                unmatched_target.append(t_key)
+                new_param_count += t_param.numel()
+
+        # Buffers under Tier 4: exact normalized match, then unique stripped-auto-ID match
+        norm_buf_src: dict[str, tuple[str, torch.Tensor, bool]] = {}
+        for s_key, s_val in src_buf_tensors.items():
+            norm_k = _normalize_to_target_key(s_key, target_buf_keys)
+            if norm_k not in norm_buf_src:
+                norm_buf_src[norm_k] = (s_key, s_val, False)
+        for s_key, s_val in src_tensors.items():
+            if s_key in consumed_source_keys:
+                continue
+            norm_k = _normalize_to_target_key(s_key, target_buf_keys)
+            if norm_k not in norm_buf_src:
+                norm_buf_src[norm_k] = (s_key, s_val, True)
+
+        buf_matched_map: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        rem_target_bufs: list[tuple[str, torch.Tensor, str | None, str]] = []
+        used_buf_keys: set[tuple[bool, str]] = set()
+
+        for b_key, b_tensor, b_nid, b_sub in target_bufs:
+            hit_buf = norm_buf_src.get(b_key)
+            if (
+                hit_buf is not None
+                and tuple(hit_buf[1].shape) == tuple(b_tensor.shape)
+                and _dtype_compatible(hit_buf[1], b_tensor)
+            ):
+                orig_s_key, s_buf, from_sd = hit_buf
+                if from_sd:
+                    consumed_source_keys.add(orig_s_key)
+                used_buf_keys.add((from_sd, orig_s_key))
+                buf_matched_map[b_key] = (b_tensor, s_buf)
+            else:
+                rem_target_bufs.append((b_key, b_tensor, b_nid, b_sub))
+
+        if rem_target_bufs:
+            src_buf_stripped: dict[tuple[str, str, tuple[int, ...]], list[tuple[str, torch.Tensor, bool]]] = {}
+            for from_sd, pool in ((False, src_buf_tensors), (True, src_tensors)):
+                for s_key, s_val in pool.items():
+                    if (from_sd and s_key in consumed_source_keys) or (from_sd, s_key) in used_buf_keys:
+                        continue
+                    s_nid, s_sub = _parse_node_subpath(s_key, None)
+                    if s_nid is None:
+                        continue
+                    sk = (_strip_auto_id(s_nid), s_sub, tuple(s_val.shape))
+                    src_buf_stripped.setdefault(sk, []).append((s_key, s_val, from_sd))
+
+            tgt_buf_stripped: dict[tuple[str, str, tuple[int, ...]], list[tuple[str, torch.Tensor]]] = {}
+            for b_key, b_tensor, b_nid, b_sub in rem_target_bufs:
+                if b_nid is None:
+                    continue
+                sk = (_strip_auto_id(b_nid), b_sub, tuple(b_tensor.shape))
+                tgt_buf_stripped.setdefault(sk, []).append((b_key, b_tensor))
+
+            for sk, t_items in tgt_buf_stripped.items():
+                if len(t_items) != 1:
+                    continue
+                s_items = src_buf_stripped.get(sk)
+                if not s_items or len(s_items) != 1:
+                    continue
+                b_key, b_tensor = t_items[0]
+                orig_s_key, s_buf, from_sd = s_items[0]
+                if not _dtype_compatible(s_buf, b_tensor):
+                    continue
+                if from_sd:
+                    consumed_source_keys.add(orig_s_key)
+                buf_matched_map[b_key] = (b_tensor, s_buf)
+
+        for b_key, _, _, _ in target_bufs:
+            if b_key in buf_matched_map and copy_buffers:
+                buffers_loaded.append(b_key)
+                buf_copy_ops.append(buf_matched_map[b_key])
+            else:
+                buffers_unmatched_target.append(b_key)
+
+        unmatched_source_list = []
+        dropped_source_param_count = 0
+        seen_dropped_storage = set()
+        for s_key, s_val in src_tensors.items():
+            if s_key in consumed_source_keys:
+                continue
+            s_storage = _tensor_storage_key(s_val)
+            if s_storage is not None and s_storage in consumed_storage_keys:
+                continue
+            unmatched_source_list.append(s_key)
+            if s_storage is None or s_storage not in seen_dropped_storage:
+                dropped_source_param_count += s_val.numel()
+                if s_storage is not None:
+                    seen_dropped_storage.add(s_storage)
+
+    receipt = WeightMatchReceipt(
+        matched=tuple(matched),
+        unmatched_target=tuple(unmatched_target),
+        unmatched_source=tuple(unmatched_source_list),
+        ambiguous=ambiguous,
+        buffers_loaded=tuple(buffers_loaded),
+        buffers_unmatched_target=tuple(buffers_unmatched_target),
+        matched_param_count=matched_param_count,
+        total_target_param_count=total_target_param_count,
+        new_param_count=new_param_count,
+        dropped_source_param_count=dropped_source_param_count,
+        alignment=alignment_dict,
+    )
+    return receipt, param_copy_ops, buf_copy_ops
+
+
+def _refresh_after_inplace_weight_load(model: nn.Module) -> None:
+    """Invalidate derived operator caches and GraphModule watch/validation state after in-place copies."""
+    for sub in model.modules():
+        if getattr(sub, "_weight_absorption", False) and hasattr(sub, "absorb_weights"):
+            sub.absorb_weights()
+        if getattr(sub, "_hndl_packing", False):
+            from .operators._packing import clear_packed_cache
+
+            clear_packed_cache(sub)
+        freq_cache = getattr(sub, "_freq_cache", None)
+        if isinstance(freq_cache, dict):
+            freq_cache.clear()
+    if isinstance(model, GraphModule):
+        global _watch_generation
+        _watch_generation = next(_ticks)
+        model.rebind_state()
+
+
+def match_state_dict(
+    model: GraphModule | Network,
+    state_dict: Mapping[str, torch.Tensor],
+    *,
+    source_plan: ResolvedPlan | None = None,
+    source_buffers: Mapping[str, torch.Tensor] | None = None,
+    min_similarity: float = 0.45,
+    strict_ambiguous: bool = False,
+) -> WeightMatchReceipt:
+    """Compute a deterministic weight-matching plan without mutating ``model``."""
+    receipt, _, _ = _plan_state_dict_match(
+        model,
+        state_dict,
+        source_plan=source_plan,
+        source_buffers=source_buffers,
+        min_similarity=min_similarity,
+        strict_ambiguous=strict_ambiguous,
+        copy_buffers=True,
+    )
+    return receipt
+
+
+def load_matched_state_dict(
+    model: GraphModule | Network,
+    state_dict: Mapping[str, torch.Tensor],
+    *,
+    source_plan: ResolvedPlan | None = None,
+    source_buffers: Mapping[str, torch.Tensor] | None = None,
+    min_similarity: float = 0.45,
+    strict_ambiguous: bool = False,
+    copy_buffers: bool = True,
+) -> WeightMatchReceipt:
+    """Transfer matching weights (and optionally buffers) into ``model`` strictly in-place.
+
+    Every matched tensor is copied with ``target.copy_(src.detach().to(...))``
+    under ``torch.no_grad()``, preserving every live parameter object's ``id(p)``
+    and optimizer/wrapper references.
+    """
+    receipt, param_copy_ops, buf_copy_ops = _plan_state_dict_match(
+        model,
+        state_dict,
+        source_plan=source_plan,
+        source_buffers=source_buffers,
+        min_similarity=min_similarity,
+        strict_ambiguous=strict_ambiguous,
+        copy_buffers=copy_buffers,
+    )
+    with torch.no_grad():
+        for target_param, src_tensor in param_copy_ops:
+            target_param.copy_(src_tensor.detach().to(device=target_param.device, dtype=target_param.dtype))
+        if copy_buffers:
+            for target_buf, src_buf in buf_copy_ops:
+                target_buf.copy_(src_buf.detach().to(device=target_buf.device, dtype=target_buf.dtype))
+    _refresh_after_inplace_weight_load(model)
+    return receipt
+
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Add deterministic, torch-free name-then-structure IR weight matching (`hndl.align_plans`, `ResolvedPlan.align()`, `NodeMatch`, `PlanAlignment`) with 4-tier alignment (semantic-digest fast path, explicit node IDs, canonical macro/loop/scope keys, and structural DAG similarity with exact Hungarian bipartite matching and an ambiguity guard).
+- Add in-place matched weight loading (`hndl.torch.match_state_dict`, `hndl.torch.load_matched_state_dict`, `KeyMatch`, `WeightMatchReceipt`) preserving live parameter object identities, honoring parameter ties and shape/dtype compatibility gates, supporting buffer transfer and `GraphModule` cache invalidation, and providing a state-dict-only Tier 4 fallback when no source plan is available.
+- Record digest-neutral capture hints (`explicit_name`, `local_name`, `macro_body_index`) in `node.source` during macro, loop, and scoped capture without changing `semantic_digest` or saved 0.6.0 plan bytes.
+
 ## 0.15.0 (2026-12-04)
 
 - Support orthogonal initialization of float16 and bfloat16 weights with a float32 QR decomposition.

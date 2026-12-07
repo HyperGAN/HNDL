@@ -41,6 +41,8 @@ class _Interpreter:
         self.macros = {}
         self.macro_call_counts = {}
         self.macro_stack = []
+        self.macro_explicit_stack = []
+        self.macro_body_counts = []
         self.scoped_loop_depth = 0
         # One [index, count] per enclosing loop, outermost first.
         self.iterations = []
@@ -236,7 +238,8 @@ class _Interpreter:
             if len(self.capture.nodes) + macro["nodes"] > self.capture.max_nodes:
                 raise _error("E_RESOURCE", f"Macro {macro_name} expansion exceeds max_nodes", source)
             depth = self.scoped_loop_depth
-            if "name" in kwargs:
+            macro_explicit = "name" in kwargs
+            if macro_explicit:
                 scope_prefix = kwargs.pop("name")
                 if type(scope_prefix) is not str or not _NODE_ID.fullmatch(scope_prefix):
                     raise _error("E_NAME", "Macro name= must match [a-z][a-z0-9_]*", source)
@@ -266,6 +269,8 @@ class _Interpreter:
             saved_depth = self.scoped_loop_depth
             self.scoped_loop_depth = depth
             self.macro_stack.append({"macro": macro_name, "scope": scope_prefix, **expression["source"]})
+            self.macro_explicit_stack.append(macro_explicit)
+            self.macro_body_counts.append(0)
             try:
                 with scope(scope_prefix):
                     for stmt in macro["body"]:
@@ -277,13 +282,25 @@ class _Interpreter:
                 self.locals, self.constants = saved_locals, saved_constants
                 self.scoped_loop_depth = saved_depth
                 self.macro_stack.pop()
+                self.macro_explicit_stack.pop()
+                self.macro_body_counts.pop()
         # All nested arguments run in Python order before current is bound.
         op = self.capture.registry.get(expression["alias"])
         args = tuple(self.evaluate(item) for item in expression["args"])
         kwargs = {name: self.evaluate(value) for name, value in expression["kwargs"]}
         source = self.where(expression["source"])
+        raw_local_name = kwargs["name"] if "name" in kwargs and isinstance(kwargs["name"], str) else None
         if "name" in kwargs:
             kwargs["name"] = self.node_name(kwargs["name"], source)
+        if self.macro_stack:
+            body_index = self.macro_body_counts[-1]
+            self.macro_body_counts[-1] = body_index + 1
+            source = {
+                **source,
+                "explicit_name": (raw_local_name is not None) and all(self.macro_explicit_stack),
+                "local_name": raw_local_name,
+                "macro_body_index": body_index,
+            }
         return self.capture.emit(op, args, kwargs, source=source)
 
 

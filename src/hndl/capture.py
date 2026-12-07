@@ -26,6 +26,8 @@ _ACTIVE: ContextVar[Capture | None] = ContextVar("hndl_capture", default=None)
 _SCOPE_PREFIX: ContextVar[str] = ContextVar("hndl_scope_prefix", default="")
 _DEFAULT = object()
 _NODE_ID = re.compile(r"[a-z][a-z0-9_]*\Z")
+_AUTO_NODE_ID = re.compile(r"n[0-9]+\Z")
+_SCOPED_AUTO_ID = re.compile(r".+_n[0-9]+\Z")
 
 
 @contextmanager
@@ -208,7 +210,8 @@ class Capture:
         # built-ins, and nowhere else.
         args = list(positional)
         kwargs = dict(keyword)
-        name = kwargs.pop("name", _DEFAULT)
+        raw_name = kwargs.pop("name", _DEFAULT)
+        name = raw_name
         tie = kwargs.pop("tie", _DEFAULT)
         if tie is not _DEFAULT:
             if not isinstance(tie, Mapping):
@@ -267,6 +270,19 @@ class Capture:
             metadata["policy"] = profile.identity
         if tie is not _DEFAULT:
             metadata["tie"] = dict(tie)
+        # Digest-neutral capture hints for name-then-structure weight matching.
+        # Omitted for plain top-level non-ambiguous names to preserve exact
+        # byte-for-byte JSON compatibility with saved 0.6.0 plans.
+        if "explicit_name" not in metadata:
+            if curr_scope:
+                metadata["explicit_name"] = raw_name is not _DEFAULT
+                metadata["local_name"] = raw_name if isinstance(raw_name, str) else None
+            elif isinstance(raw_name, str) and (
+                _AUTO_NODE_ID.fullmatch(raw_name) is not None
+                or _SCOPED_AUTO_ID.fullmatch(raw_name) is not None
+            ):
+                metadata["explicit_name"] = True
+                metadata["local_name"] = raw_name
         # A variadic output operator fixes its port count from its own
         # arguments, so the ports come from the normalized call, not the
         # declaration alone.

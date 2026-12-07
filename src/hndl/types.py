@@ -18,6 +18,7 @@ from .settings import (DEFAULT_INITIALIZATION, DEFAULT_TRAINABILITY,
                        validate_initialization, validate_trainability)
 
 if TYPE_CHECKING:
+    from .matching import PlanAlignment
     from .registry import Registry
 
 
@@ -591,6 +592,18 @@ class ResolvedPlan(Immutable):
     def diff(self, other: ResolvedPlan) -> PlanDiff:
         """Compare this plan structurally and semantically against another plan."""
         return diff_plans(self, other)
+
+    def align(
+        self,
+        other: ResolvedPlan,
+        *,
+        min_similarity: float = 0.45,
+        strict_ambiguous: bool = False,
+    ) -> PlanAlignment:
+        """Align this (source) plan's stateful nodes to ``other`` (target) plan."""
+        from .matching import align_plans
+
+        return align_plans(self, other, min_similarity=min_similarity, strict_ambiguous=strict_ambiguous)
 
 
 @dataclass(frozen=True)
