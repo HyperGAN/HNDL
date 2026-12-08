@@ -1,0 +1,22 @@
+# David Louapre's LoopNet architecture (dlouapre/looped-transformers):
+# Prelude (1 block) -> Looped Core (2 shared blocks repeated via loop() with
+# zero-initialized state and additive input injection) -> Coda (1 block) ->
+# LayerNorm -> last query token readout -> classifier head, with per-example
+# boolean key masking via masked_attention.
+
+def block(h, mask):
+    h = add(h, masked_attention(layer_norm(h, name="ln1"), mask, 4, name="attn"))
+    return add(h, feed_forward(layer_norm(h, name="ln2"), 512, activation="gelu", name="mlp"))
+
+def core_step(h, e, mask):
+    h = add(h, e)
+    h = block(h, mask, name="b0")
+    return block(h, mask, name="b1")
+
+e = block(x, mask, name="prelude")
+h0 = zeros_like(e, name="h0")
+h = loop(core_step, h0, const={"e": e, "mask": mask}, steps=6, name="core")
+h = block(h, mask, name="coda")
+h = layer_norm(h, name="out_norm")
+q = pool_tokens(h, "last", name="query_tok")
+linear(q, 32, name="head")

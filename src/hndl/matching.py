@@ -63,12 +63,14 @@ _ALWAYS_STATELESS_OPS: frozenset[str] = frozenset({
     "softplus@1",
     "split@1",
     "stochastic_depth@1",
+    "stop_grad@1",
     "sub@1",
     "sum@1",
     "tanh@1",
     "transpose@1",
     "upsample@1",
     "where@1",
+    "zeros_like@1",
 })
 
 _RE_AUTO_ID = re.compile(r"^n[0-9]+$")
@@ -234,12 +236,32 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
         dout = int(args.get("out_features") or out_s["out"][-1])
         return (op, din, hidden, dout)
 
-    if op == "attention@1":
+    if op in ("attention@1", "masked_attention@1"):
         d = int(in_s["x"][-1])
         heads = int(args["heads"])
         head_dim = int(args.get("head_dim", 0) or (d // heads))
         kv_heads = int(args.get("kv_heads", 0) or heads)
         return (op, d, heads, head_dim, kv_heads)
+
+    if op == "ark_attention@1":
+        d = int(in_s["x"][-1])
+        heads = int(args["heads"])
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        head_dim = int(args.get("head_dim", 0) or (d // heads))
+        v_head_dim = int(args.get("v_head_dim", 0) or head_dim)
+        lora_rank = int(args.get("lora_rank", 32))
+        return (op, d, heads, kv_heads, head_dim, v_head_dim, lora_rank)
+
+    if op == "loop@1":
+        body_sig = tuple((n.op, _param_shape_signature(n)) for n in node.body.nodes) if node.body is not None else ()
+        return (
+            op,
+            tuple(args.get("state_ports", ())),
+            tuple(args.get("const_ports", ())),
+            args.get("step_input"),
+            args.get("halt_port"),
+            body_sig,
+        )
 
     if op == "cross_attention@1":
         d = int(in_s["x"][-1])

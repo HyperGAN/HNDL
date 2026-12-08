@@ -175,12 +175,15 @@ def _packed(owner, key, parameters, *, stacked=False, group_sizes=None):
             return layout.value()
         return _fallback_pack(tuple(parameters), stacked, group_sizes)
     parameters = tuple(parameters)
+    if layout is not None and layout.matches(parameters):
+        layout.token = token
+        return layout.value()
     blocked = getattr(owner, "_hndl_packing_blocked", ())
+    shared = getattr(owner, "_hndl_packing_shared", ())
     if (len({id(p) for p in parameters}) != len(parameters)
-            or any(id(p) in blocked or type(p) is not nn.Parameter for p in parameters)):
+            or any(id(p) in blocked or id(p) in shared or type(p) is not nn.Parameter for p in parameters)):
         return _fallback_pack(parameters, stacked, group_sizes)
-    if layout is None or not layout.matches(parameters):
-        layout = layouts[key] = _Layout(parameters, stacked, _bindings(owner, key), group_sizes=group_sizes)
+    layout = layouts[key] = _Layout(parameters, stacked, _bindings(owner, key), group_sizes=group_sizes)
     layout.token = token
     return layout.value()
 
@@ -263,18 +266,66 @@ def guard_expert_pair_input(owner, names, inputs, weights):
     return _guard_packed_input(owner, ("experts_group", tuple(names), "weight"), inputs, weights)
 
 
+def _candidate_groups(child, expert_children):
+    entries = []
+    groups = []
+    if all(hasattr(child, name) for name in ("q_proj", "k_proj", "v_proj")):
+        if getattr(child, "_packed_context_kv", False):
+            groups.append(("k_proj", "v_proj"))
+        elif child.q_proj.in_features == child.k_proj.in_features:
+            groups.append(("q_proj", "k_proj", "v_proj"))
+        else:
+            groups.append(("k_proj", "v_proj"))
+    if all(hasattr(child, name) for name in ("x_q_proj", "x_k_proj", "x_v_proj")):
+        groups.append(("x_q_proj", "x_k_proj", "x_v_proj"))
+    if all(hasattr(child, name) for name in ("c_q_proj", "c_k_proj", "c_v_proj")):
+        groups.append(("c_q_proj", "c_k_proj", "c_v_proj"))
+    if (hasattr(child, "k_up") and hasattr(child, "v_up")
+            and not getattr(child, "is_weight_absorbed", False)):
+        groups.append(("k_up", "v_up"))
+    if id(child) not in expert_children and all(hasattr(child, name) for name in ("gate", "up")):
+        groups.append(("gate", "up"))
+    for names in groups:
+        layers = tuple(getattr(child, name) for name in names)
+        if not all(_plain_linear(layer) for layer in layers):
+            continue
+        entries.append(((names, "weight"), tuple(layer.weight for layer in layers), False, None))
+        if all(layer.bias is not None for layer in layers):
+            entries.append(((names, "bias"), tuple(layer.bias for layer in layers), False, None))
+    if hasattr(child, "experts") and isinstance(child.experts, nn.ModuleList) and child.experts:
+        for name in ("gate", "up", "down"):
+            if all(_plain_linear(getattr(expert, name, None)) for expert in child.experts):
+                entries.append((
+                    ("experts", name, "weight"),
+                    tuple(expert._modules[name]._parameters["weight"] for expert in child.experts),
+                    True,
+                    None,
+                ))
+                if all(getattr(expert, name).bias is not None for expert in child.experts):
+                    entries.append((
+                        ("experts", name, "bias"),
+                        tuple(expert._modules[name]._parameters["bias"] for expert in child.experts),
+                        True,
+                        None,
+                    ))
+    return entries
+
+
 def prepare_packed(module, *, trusted=False):
     """Enable packed projections recursively; keep parameter IDs and state keys.
 
-    Tied parameters and distinct parameters sharing storage keep their existing
-    layout. Hooks on individual projections continue to run via the plain path.
+    Tied blocks whose projection tuples always appear together in the exact
+    same order share one canonical packed layout. Conflicting ties and distinct
+    parameters sharing storage keep their existing layout. Hooks on individual
+    projections continue to run via the plain path.
     """
     named = tuple(module.named_parameters(remove_duplicate=False))
     counts = Counter(id(p) for _, p in named)
     storage_ids = {}
     owned_storage = {}
     expert_children = set()
-    for child in module.modules():
+    all_children = tuple(module.modules())
+    for child in all_children:
         for layout in getattr(child, "_hndl_packed_layouts", {}).values():
             key = (layout.packed.device, layout.packed.untyped_storage().data_ptr())
             owned_storage.setdefault(key, set()).update(id(p) for p in layout.parameters)
@@ -283,13 +334,45 @@ def prepare_packed(module, *, trusted=False):
     for _, parameter in named:
         key = (parameter.device, parameter.untyped_storage().data_ptr())
         storage_ids.setdefault(key, set()).add(id(parameter))
-    blocked = {id(p) for _, p in named if counts[id(p)] > 1}
-    blocked.update(identity for key, identities in storage_ids.items()
-                   if len(identities) > 1 and not identities <= owned_storage.get(key, set())
-                   for identity in identities)
-    for child in module.modules():
+    storage_blocked = {
+        identity
+        for key, identities in storage_ids.items()
+        if len(identities) > 1 and not identities <= owned_storage.get(key, set())
+        for identity in identities
+    }
+
+    child_candidates = {}
+    sig_entries = {}
+    param_to_sigs = {}
+    for child in all_children:
+        cands = _candidate_groups(child, expert_children)
+        child_candidates[id(child)] = cands
+        for key, params, stacked, group_sizes in cands:
+            sig = (tuple(id(p) for p in params), stacked, group_sizes)
+            sig_entries.setdefault(sig, []).append((child, key, params, stacked, group_sizes))
+            for p in params:
+                param_to_sigs.setdefault(id(p), set()).add(sig)
+
+    shared_packable_sigs = set()
+    for sig, entries in sig_entries.items():
+        if len(entries) <= 1:
+            continue
+        pids, _, _ = sig
+        params = entries[0][2]
+        if (len(set(pids)) == len(pids)
+                and all(type(p) is nn.Parameter for p in params)
+                and all(pid not in storage_blocked for pid in pids)
+                and all(param_to_sigs[pid] == {sig} for pid in pids)
+                and all(counts[pid] == len(entries) for pid in pids)):
+            shared_packable_sigs.add(sig)
+
+    unblocked_tied = {pid for sig in shared_packable_sigs for pid in sig[0]}
+    blocked = ({id(p) for _, p in named if counts[id(p)] > 1} - unblocked_tied) | storage_blocked
+
+    for child in all_children:
         child._hndl_packing = True
         child._hndl_packing_blocked = frozenset(blocked)
+        child._hndl_packing_shared = frozenset(unblocked_tied)
         child.__dict__.setdefault("_hndl_packed_layouts", {})
         layouts = child._hndl_packed_layouts
         for key, layout in tuple(layouts.items()):
@@ -301,37 +384,32 @@ def prepare_packed(module, *, trusted=False):
         else:
             child.__dict__.pop("_hndl_packing_owner", None)
             child.__dict__.pop("_hndl_packing_module_id", None)
-        groups = []
-        if all(hasattr(child, name) for name in ("q_proj", "k_proj", "v_proj")):
-            if getattr(child, "_packed_context_kv", False):
-                groups.append(("k_proj", "v_proj"))
-            elif child.q_proj.in_features == child.k_proj.in_features:
-                groups.append(("q_proj", "k_proj", "v_proj"))
-            else:
-                groups.append(("k_proj", "v_proj"))
-        if all(hasattr(child, name) for name in ("x_q_proj", "x_k_proj", "x_v_proj")):
-            groups.append(("x_q_proj", "x_k_proj", "x_v_proj"))
-        if all(hasattr(child, name) for name in ("c_q_proj", "c_k_proj", "c_v_proj")):
-            groups.append(("c_q_proj", "c_k_proj", "c_v_proj"))
-        if (hasattr(child, "k_up") and hasattr(child, "v_up")
-                and not getattr(child, "is_weight_absorbed", False)):
-            groups.append(("k_up", "v_up"))
-        if id(child) not in expert_children and all(hasattr(child, name) for name in ("gate", "up")):
-            groups.append(("gate", "up"))
-        for names in groups:
-            layers = tuple(getattr(child, name) for name in names)
-            if not all(_plain_linear(layer) for layer in layers):
-                continue
-            _packed(child, (names, "weight"), (layer.weight for layer in layers))
-            if all(layer.bias is not None for layer in layers):
-                _packed(child, (names, "bias"), (layer.bias for layer in layers))
         if hasattr(child, "experts") and isinstance(child.experts, nn.ModuleList):
             child._hndl_grouped_mm = hasattr(torch, "_grouped_mm")
-            for name in ("gate", "up", "down"):
-                if child.experts and all(_plain_linear(getattr(expert, name, None)) for expert in child.experts):
-                    expert_parameters(child, name)
-                    if all(getattr(expert, name).bias is not None for expert in child.experts):
-                        expert_parameters(child, name, "bias")
+
+    for sig in shared_packable_sigs:
+        entries = sig_entries[sig]
+        _, _, params, stacked, group_sizes = entries[0]
+        combined_bindings = tuple(b for child, key, _, _, _ in entries for b in _bindings(child, key))
+        reused = None
+        for child, key, _, _, _ in entries:
+            existing = child._hndl_packed_layouts.get(key)
+            if (existing is not None and existing.matches(params)
+                    and existing.storage_matches() and existing.bindings == combined_bindings):
+                reused = existing
+                break
+        if reused is None:
+            reused = _Layout(params, stacked, combined_bindings, group_sizes=group_sizes)
+        reused.token = _trust_token(entries[0][0])
+        for child, key, _, _, _ in entries:
+            child._hndl_packed_layouts[key] = reused
+
+    for child in all_children:
+        for key, params, stacked, group_sizes in child_candidates[id(child)]:
+            sig = (tuple(id(p) for p in params), stacked, group_sizes)
+            if sig in shared_packable_sigs:
+                continue
+            _packed(child, key, params, stacked=stacked, group_sizes=group_sizes)
     return module
 
 
@@ -342,6 +420,7 @@ def clear_packed(module):
         child.__dict__.pop("_hndl_grouped_mm", None)
         child.__dict__.pop("_hndl_packed_layouts", None)
         child.__dict__.pop("_hndl_packing_blocked", None)
+        child.__dict__.pop("_hndl_packing_shared", None)
         child.__dict__.pop("_hndl_packing_owner", None)
         child.__dict__.pop("_hndl_packing_module_id", None)
     return module

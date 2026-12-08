@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import copy
 from dataclasses import dataclass
 import heapq
@@ -13,6 +13,7 @@ import operator
 import os
 from pathlib import Path
 import re
+import threading
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 import weakref
@@ -23,11 +24,11 @@ from torch import nn
 from torch.nn.modules import module as _torch_module
 
 from .errors import HNDLError, describe_iterations
-from .inference import InferenceCache
+from .inference import InferenceCache, _kv_reuse_scope
 from .matching import _json_plain, align_plans
 from .operator import COMPUTE_DTYPES
 from .settings import MATRIX_SCHEMES, normalize_initialization
-from .types import _is_chain, batch_multiple, contract_header
+from .types import LOOP_OP, _is_chain, batch_multiple, contract_header
 
 if TYPE_CHECKING:
     from .registry import Registry
@@ -37,6 +38,7 @@ __all__ = [
     "GraphModule",
     "InferenceCache",
     "KeyMatch",
+    "LoopModule",
     "Network",
     "WeightMatchReceipt",
     "build",
@@ -57,7 +59,36 @@ SHARED_METADATA = frozenset({"plan", "build_receipt", "_port_orders", "_port_dty
                              "_input_names", "_input_set", "_input_dtypes", "_output_dtypes",
                              "_build_dtype", "_node_labels", "_single_output",
                              "_spec_inputs", "_spec_outputs", "_spec_in", "_spec_out",
-                             "_symbolic_compute_ports", "_output_is_compute", "checkpoint_nodes"})
+                             "_symbolic_compute_ports", "_output_is_compute", "checkpoint_nodes",
+                             "_loop_nodes", "_has_early_exit"})
+
+_LOOP_RUNTIME_DEPTH = 0
+_LOOP_RUNTIME_STACKS = {}
+
+
+def _get_loop_runtime() -> dict[str, Any] | None:
+    if not _LOOP_RUNTIME_DEPTH:
+        return None
+    stack = _LOOP_RUNTIME_STACKS.get(threading.get_ident())
+    return stack[-1] if stack else None
+
+
+def _push_loop_runtime(state: dict[str, Any]) -> int:
+    global _LOOP_RUNTIME_DEPTH
+    tid = threading.get_ident()
+    _LOOP_RUNTIME_STACKS.setdefault(tid, []).append(state)
+    _LOOP_RUNTIME_DEPTH += 1
+    return tid
+
+
+def _pop_loop_runtime(tid: int) -> None:
+    global _LOOP_RUNTIME_DEPTH
+    _LOOP_RUNTIME_DEPTH -= 1
+    stack = _LOOP_RUNTIME_STACKS.get(tid)
+    if stack:
+        stack.pop()
+        if not stack:
+            _LOOP_RUNTIME_STACKS.pop(tid, None)
 
 DTYPES = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16,
           "float64": torch.float64, "int64": torch.int64, "int32": torch.int32, "bool": torch.bool}
@@ -246,6 +277,229 @@ class OutputDict(dict):
         raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
 
 
+def _broadcast_halt_weight(weight: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    while weight.ndim < target.ndim:
+        weight = weight.unsqueeze(-1)
+    return weight
+
+
+class LoopModule(nn.Module):
+    """Recurrent loop executing one shared body GraphModule for R passes."""
+
+    _supports_inference_cache = True
+
+    def __init__(
+        self,
+        node,
+        *,
+        device,
+        registry=None,
+        limits=None,
+        checkpoint=False,
+        init_policy="default",
+        _allow_meta=False,
+        _inherit_seed_mode=False,
+    ):
+        super().__init__()
+        self.node_id = node.id
+        self.default_steps = int(node.args["steps"])
+        self.state_ports = tuple(node.args["state_ports"])
+        self.const_ports = tuple(node.args["const_ports"])
+        self.step_input = node.args.get("step_input")
+        self.step_dtype = node.args.get("step_dtype", "int64")
+        self.backprop_steps = node.args.get("backprop_steps")
+        self.halt_port = node.args.get("halt_port")
+        self.halt_mode = node.args.get("halt_mode", "ponder")
+        self.halt_threshold = float(node.args.get("halt_threshold", 0.99))
+        self.kv_mode = node.args.get("kv_mode", "per_iteration")
+        self.body = _build(
+            node.body,
+            device=device,
+            initialization_seed=None,
+            registry=registry,
+            facade=False,
+            limits=limits,
+            checkpoint=checkpoint,
+            init_policy=init_policy,
+            _allow_meta=_allow_meta,
+            _inherit_seed_mode=_inherit_seed_mode,
+        )
+        sources = []
+        state_index = {port: idx for idx, port in enumerate(self.state_ports)}
+        const_index = {port: idx for idx, port in enumerate(self.const_ports)}
+        for name in self.body._input_names:
+            if name in state_index:
+                sources.append((0, state_index[name]))
+            elif name in const_index:
+                sources.append((1, const_index[name]))
+            else:
+                sources.append((2, 0))
+        self._body_input_sources = tuple(sources)
+        self._single_body_out = (self.halt_port is None and len(self.state_ports) == 1)
+
+    def _assemble_inputs(self, state_vals, const_vals, step_tensor):
+        result = []
+        for kind, idx in self._body_input_sources:
+            if kind == 0:
+                result.append(state_vals[idx])
+            elif kind == 1:
+                result.append(const_vals[idx])
+            else:
+                result.append(step_tensor)
+        return tuple(result)
+
+    def _run_body_once(self, body_inputs, cache, effective_node_id, step_idx):
+        if cache is not None:
+            from .streaming import execute_nested
+            with cache._scope(f"{effective_node_id}/iter{step_idx}"):
+                return execute_nested(
+                    self.body,
+                    body_inputs,
+                    cache,
+                    single=self._single_body_out,
+                    input_axes=getattr(self, "_hndl_stream_input_axes", None),
+                )
+        return self.body._execute(body_inputs, single=self._single_body_out)
+
+    def forward(self, *inputs, cache=None, node_id=None):
+        n_state = len(self.state_ports)
+        state_vals = list(inputs[:n_state])
+        const_vals = inputs[n_state:]
+        batch = state_vals[0].shape[0]
+        device = state_vals[0].device
+
+        rt = _get_loop_runtime()
+        steps = rt["steps"].get(self.node_id, self.default_steps) if rt is not None else self.default_steps
+        trace = rt["trace"] if rt is not None else None
+        effective_node_id = node_id if isinstance(node_id, str) and node_id else self.node_id
+
+        trace_states = [] if trace is not None else None
+        trace_halts = [] if (trace is not None and self.halt_port is not None) else None
+
+        grad_enabled = self.training and torch.is_grad_enabled()
+        no_grad_until = (
+            steps - self.backprop_steps
+            if (grad_enabled and self.backprop_steps is not None and steps > self.backprop_steps)
+            else 0
+        )
+
+        use_reuse = self.kv_mode == "reuse_first"
+        reuse_store = {} if use_reuse else None
+
+        use_halt = self.halt_port is not None
+        use_early_exit = use_halt and self.halt_mode == "early_exit" and not self.training
+        remaining = None
+        accum = None
+        cum_halt = None
+        halted = None
+
+        step_tensor_dtype = (
+            torch.int64 if self.step_dtype == "int64" else self.body._runtime_dtype
+        ) if self.step_input is not None else None
+
+        for step_idx in range(steps):
+            if no_grad_until > 0 and step_idx == no_grad_until:
+                state_vals = [s.detach() for s in state_vals]
+                if remaining is not None:
+                    remaining = remaining.detach()
+                if accum is not None:
+                    accum = [a.detach() for a in accum]
+
+            step_tensor = (
+                torch.full((batch, 1), step_idx, device=device, dtype=step_tensor_dtype)
+                if self.step_input is not None
+                else None
+            )
+            body_inputs = self._assemble_inputs(state_vals, const_vals, step_tensor)
+
+            if use_reuse:
+                if cache is not None:
+                    mode = "record_cached" if step_idx == 0 else "reuse_cached"
+                else:
+                    mode = "record" if step_idx == 0 else "reuse"
+                reuse_cm = _kv_reuse_scope((mode, reuse_store, {}))
+            else:
+                reuse_cm = nullcontext()
+            with reuse_cm:
+                if step_idx < no_grad_until:
+                    with torch.no_grad():
+                        raw = self._run_body_once(body_inputs, cache, effective_node_id, step_idx)
+                else:
+                    raw = self._run_body_once(body_inputs, cache, effective_node_id, step_idx)
+
+            if self._single_body_out:
+                next_states = [raw]
+                halt_val = None
+            else:
+                next_states = [raw[port] for port in self.state_ports]
+                halt_val = raw[self.halt_port] if use_halt else None
+
+            if not use_halt:
+                state_vals = next_states
+            elif use_early_exit:
+                h_prob = halt_val.clamp(0.0, 1.0)
+                if remaining is None:
+                    remaining = torch.ones_like(h_prob)
+                    cum_halt = torch.zeros_like(h_prob)
+                    halted = torch.zeros(h_prob.shape, dtype=torch.bool, device=h_prob.device)
+                already_halted = halted
+                state_vals = [
+                    torch.where(_broadcast_halt_weight(already_halted, nxt), prev, nxt)
+                    for prev, nxt in zip(state_vals, next_states)
+                ]
+                p_t = remaining * h_prob
+                cum_halt = cum_halt + p_t
+                remaining = remaining - p_t
+                halted = already_halted | (cum_halt >= self.halt_threshold)
+            else:
+                h_prob = halt_val.clamp(0.0, 1.0)
+                if remaining is None:
+                    remaining = torch.ones_like(h_prob)
+                if step_idx < steps - 1:
+                    p_t = remaining * h_prob
+                    remaining = remaining - p_t
+                else:
+                    p_t = remaining
+                if accum is None:
+                    accum = [_broadcast_halt_weight(p_t, s) * s for s in next_states]
+                else:
+                    accum = [a + _broadcast_halt_weight(p_t, s) * s for a, s in zip(accum, next_states)]
+                state_vals = next_states
+
+            if trace_states is not None:
+                if n_state == 1:
+                    trace_states.append(state_vals[0])
+                else:
+                    trace_states.append({p: v for p, v in zip(self.state_ports, state_vals)})
+            if trace_halts is not None:
+                trace_halts.append(halt_val)
+
+            if use_early_exit and halted is not None:
+                capturing = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+                can_break = (not _is_compiling() and not capturing
+                             and (cache is None or self.kv_mode == "reuse_first"))
+                if can_break and bool(halted.all().item()):
+                    break
+
+        if trace is not None:
+            trace[self.node_id] = trace_states
+            if trace_halts is not None:
+                trace[f"{self.node_id}:halt"] = trace_halts
+
+        final_states = accum if (use_halt and not use_early_exit) else state_vals
+        return final_states[0] if n_state == 1 else tuple(final_states)
+
+    def extra_repr(self):
+        parts = [f"steps={self.default_steps}", f"kv_mode={self.kv_mode!r}"]
+        if self.step_input is not None:
+            parts.append(f"step_input={self.step_input!r}")
+        if self.backprop_steps is not None:
+            parts.append(f"backprop_steps={self.backprop_steps}")
+        if self.halt_port is not None:
+            parts.append(f"halt_port={self.halt_port!r}, halt_mode={self.halt_mode!r}")
+        return ", ".join(parts)
+
+
 class GraphModule(nn.Module):
     """Execute a frozen graph once per node and return named output tensors.
 
@@ -302,6 +556,25 @@ class GraphModule(nn.Module):
         produced = {f"input:{name}": entry["dtype"] for name, entry in plan.inputs.items()}
         produced_is_compute = {f"input:{name}": entry["dtype"] in COMPUTE_DTYPES for name, entry in plan.inputs.items()}
         for node in plan.nodes:
+            if node.op == LOOP_OP:
+                declared = {}
+                for port, producer_ref in node.inputs.items():
+                    d = produced[producer_ref]
+                    declared[port] = d
+                    if produced_is_compute.get(producer_ref, False):
+                        self._symbolic_compute_ports.add((node.id, port))
+                for port in node.outputs:
+                    producer_ref = node.inputs[port]
+                    d = produced[producer_ref]
+                    declared[port] = d
+                    if produced_is_compute.get(producer_ref, False):
+                        self._symbolic_compute_ports.add((node.id, port))
+                self._port_dtypes[node.id] = {port: None if name == "any" else DTYPES[name] for port, name in declared.items()}
+                for port in node.outputs:
+                    ref = f"node:{node.id}/{port}"
+                    produced[ref] = plan.dtype if declared[port] == "any" else declared[port]
+                    produced_is_compute[ref] = (node.id, port) in self._symbolic_compute_ports
+                continue
             spec = plan.registry.by_identity(node.op)
             declared = {}
             for port in (*node.inputs, *node.outputs):
@@ -332,6 +605,23 @@ class GraphModule(nn.Module):
                 ref = f"node:{node.id}/{port}"
                 produced[ref] = plan.dtype if declared[port] == "any" else declared[port]
                 produced_is_compute[ref] = (node.id, port) in self._symbolic_compute_ports
+
+        loop_nodes: dict[str, int] = {}
+        has_early_exit = False
+
+        def _collect_loops(p):
+            nonlocal has_early_exit
+            for n in p.nodes:
+                if n.op == LOOP_OP:
+                    loop_nodes[n.id] = int(n.args["steps"])
+                    if n.args.get("halt_port") is not None and n.args.get("halt_mode") == "early_exit":
+                        has_early_exit = True
+                    if n.body is not None:
+                        _collect_loops(n.body)
+
+        _collect_loops(plan)
+        self._loop_nodes = MappingProxyType(loop_nodes)
+        self._has_early_exit = has_early_exit
 
         self._output_dtypes = MappingProxyType(
             {name: DTYPES[produced[entry["ref"]]] for name, entry in plan.outputs.items()})
@@ -1130,6 +1420,35 @@ class GraphModule(nn.Module):
             return values[output_slots[0][1]]
         return OutputDict((name, values[slot]) for name, slot in output_slots)
 
+    def _resolve_loop_steps(self, loop_steps) -> dict[str, int]:
+        resolved = dict(self._loop_nodes)
+        if loop_steps is None:
+            return resolved
+        if type(loop_steps) is int:
+            if loop_steps < 1:
+                raise HNDLError("E_ARGUMENT", f"loop_steps must be a positive integer, got {loop_steps}")
+            if len(self._loop_nodes) != 1:
+                raise HNDLError("E_ARGUMENT", f"Scalar loop_steps requires exactly 1 loop node, found {len(self._loop_nodes)}")
+            only_id = next(iter(self._loop_nodes))
+            resolved[only_id] = loop_steps
+            return resolved
+        if isinstance(loop_steps, Mapping):
+            for key, value in loop_steps.items():
+                if key not in self._loop_nodes:
+                    raise HNDLError("E_ARGUMENT", f"Unknown loop node {key!r} in loop_steps; available: {sorted(self._loop_nodes)}")
+                if type(value) is not int or value < 1:
+                    raise HNDLError("E_ARGUMENT", f"loop_steps[{key!r}] must be a positive integer, got {value!r}")
+                resolved[key] = value
+            return resolved
+        raise HNDLError("E_ARGUMENT", f"loop_steps must be a positive integer or mapping of loop node ID to int, got {type(loop_steps).__name__}")
+
+    def _active_loop_steps_key(self) -> tuple[tuple[str, int], ...]:
+        if not self._loop_nodes:
+            return ()
+        rt = _get_loop_runtime()
+        steps = rt["steps"] if rt is not None else self._loop_nodes
+        return tuple((nid, steps.get(nid, default)) for nid, default in sorted(self._loop_nodes.items()))
+
     def _bind_cache_port(self, args, named, cache):
         if isinstance(cache, InferenceCache):
             if "cache" in self._input_names[len(args):]:
@@ -1161,12 +1480,30 @@ class GraphModule(nn.Module):
         self,
         *inputs: torch.Tensor,
         cache: InferenceCache | None = None,
+        loop_steps: int | Mapping[str, int] | None = None,
+        loop_trace: dict[str, Any] | None = None,
         **named: torch.Tensor,
     ) -> torch.Tensor | dict[str, torch.Tensor]:
         if cache is not None and "cache" in self._input_set:
             cache = self._bind_cache_port(inputs, named, cache)
+        if loop_steps is not None and isinstance(loop_steps, torch.Tensor) and "loop_steps" in self._input_set:
+            named["loop_steps"] = loop_steps
+            loop_steps = None
+        if loop_trace is not None and isinstance(loop_trace, torch.Tensor) and "loop_trace" in self._input_set:
+            named["loop_trace"] = loop_trace
+            loop_trace = None
+        if loop_trace is not None and not isinstance(loop_trace, dict):
+            raise HNDLError("E_ARGUMENT", f"loop_trace must be a dict, got {type(loop_trace).__name__}")
         single = bool(inputs and not named and self._single_output)
-        return self._execute(self._bind(inputs, named), single=single, cache=cache)
+        bound = self._bind(inputs, named)
+        if loop_steps is not None or loop_trace is not None:
+            resolved_steps = self._resolve_loop_steps(loop_steps)
+            token = _push_loop_runtime({"steps": resolved_steps, "trace": loop_trace})
+            try:
+                return self._execute(bound, single=single, cache=cache)
+            finally:
+                _pop_loop_runtime(token)
+        return self._execute(bound, single=single, cache=cache)
 
     def named_parameter_roles(self):
         """Yield each parameter once under its named_parameters() path and semantic role."""
@@ -1235,6 +1572,17 @@ class GraphModule(nn.Module):
         decay_params: list[torch.nn.Parameter] = []
         no_decay_params: list[torch.nn.Parameter] = []
 
+        all_plan_nodes = {}
+
+        def _index_nodes(p):
+            for n in p.nodes:
+                alias = p._operation_name(n.op) if hasattr(p, "_operation_name") else n.op.split("@")[0]
+                all_plan_nodes.setdefault(n.id, alias)
+                if n.body is not None:
+                    _index_nodes(n.body)
+
+        _index_nodes(self.plan)
+
         seen = set()
         for name, param in self.named_parameters():
             if id(param) in seen:
@@ -1255,12 +1603,9 @@ class GraphModule(nn.Module):
             for part in parts:
                 if part.startswith("n_"):
                     nid = part[2:]
-                    for n in self.plan.nodes:
-                        if n.id == nid:
-                            alias = self.plan._operation_name(n.op) if hasattr(self.plan, "_operation_name") else n.op.split("@")[0]
-                            if alias in no_decay_node_ops:
-                                is_no_decay_node = True
-                            break
+                    if all_plan_nodes.get(nid) in no_decay_node_ops:
+                        is_no_decay_node = True
+                        break
 
             if is_no_decay_node:
                 no_decay_params.append(param)
@@ -1314,6 +1659,8 @@ class GraphModule(nn.Module):
         return iter(self.nodes.values())
 
     def _alias(self, op: str) -> str:
+        if op == LOOP_OP:
+            return "loop"
         registry = self.plan.registry
         try:
             return registry.by_identity(op).alias if registry is not None else op.split("@")[0]
@@ -1347,11 +1694,29 @@ class Network(GraphModule):
         self,
         *inputs: torch.Tensor,
         cache: InferenceCache | None = None,
+        loop_steps: int | Mapping[str, int] | None = None,
+        loop_trace: dict[str, Any] | None = None,
         **named: torch.Tensor,
     ) -> torch.Tensor | dict[str, torch.Tensor]:
         if cache is not None and "cache" in self._input_set:
             cache = self._bind_cache_port(inputs, named, cache)
-        return self._execute(self._bind(inputs, named), single=self._single_output, cache=cache)
+        if loop_steps is not None and isinstance(loop_steps, torch.Tensor) and "loop_steps" in self._input_set:
+            named["loop_steps"] = loop_steps
+            loop_steps = None
+        if loop_trace is not None and isinstance(loop_trace, torch.Tensor) and "loop_trace" in self._input_set:
+            named["loop_trace"] = loop_trace
+            loop_trace = None
+        if loop_trace is not None and not isinstance(loop_trace, dict):
+            raise HNDLError("E_ARGUMENT", f"loop_trace must be a dict, got {type(loop_trace).__name__}")
+        bound = self._bind(inputs, named)
+        if loop_steps is not None or loop_trace is not None:
+            resolved_steps = self._resolve_loop_steps(loop_steps)
+            token = _push_loop_runtime({"steps": resolved_steps, "trace": loop_trace})
+            try:
+                return self._execute(bound, single=self._single_output, cache=cache)
+            finally:
+                _pop_loop_runtime(token)
+        return self._execute(bound, single=self._single_output, cache=cache)
 
 
 @contextmanager
@@ -1390,7 +1755,7 @@ def _symbol_values(spec, node):
     return values
 
 
-def construct(spec, node, device, dtype, initialization_seed=None):
+def construct(spec, node, device, dtype, initialization_seed=None, *, _inherit_seed_mode=False):
     """Instantiate one operator's module from concrete plan arguments."""
     # A resolved node omits arguments added after release that hold their
     # default (``Arg(since=...)``); the module still receives every argument.
@@ -1406,6 +1771,7 @@ def construct(spec, node, device, dtype, initialization_seed=None):
     prev_dtype = torch.get_default_dtype()
     set_default = (
         initialization_seed is None
+        and not _inherit_seed_mode
         and dtype is not None
         and hasattr(dtype, "is_floating_point")
         and dtype.is_floating_point
@@ -1477,6 +1843,10 @@ def parameter_counts(
     layers = {}
     with registry.activated():
         for node in plan.nodes:
+            if node.op == LOOP_OP:
+                inner_counts = parameter_counts(node.body, registry=registry, unique=unique)
+                counts[node.id] = None if any(v is None for v in inner_counts.values()) else sum(inner_counts.values())
+                continue
             spec = registry.by_identity(node.op)
             try:
                 layer = construct(spec, node, "meta", DTYPES[plan.dtype])
@@ -1702,8 +2072,28 @@ def _set_parameter_or_buffer(module: nn.Module, name: str, tensor: torch.Tensor)
     setattr(curr, parts[-1], tensor)
 
 
+def _collect_wildcard_entries(module: nn.Module, prefix: str):
+    """Collect matching parameters and persistent buffers under ``prefix``."""
+    params: dict[str, tuple[str, nn.Parameter]] = {}
+    for full_name, param in module.named_parameters(remove_duplicate=False):
+        if prefix == "" or full_name.startswith(prefix):
+            rel = full_name[len(prefix):]
+            params[rel] = (full_name, param)
+    bufs: dict[str, tuple[str, torch.Tensor]] = {}
+    for mod_path, submod in module.named_modules(remove_duplicate=False):
+        non_persistent = getattr(submod, "_non_persistent_buffers_set", ())
+        for buf_name, buf in submod._buffers.items():
+            if buf is None or buf_name in non_persistent:
+                continue
+            full_name = f"{mod_path}.{buf_name}" if mod_path else buf_name
+            if prefix == "" or full_name.startswith(prefix):
+                rel = full_name[len(prefix):]
+                bufs[rel] = (full_name, buf)
+    return params, bufs
+
+
 def _tie_parameters(layer, node, modules, *, compute_dtype=None):
-    """Bind declared ties to earlier layers on the build or meta device."""
+    """Bind declared ties (exact or wildcard) to earlier layers on the build or meta device."""
     tied_tensors = set()
     for target_p, source_ref in node.parameter_ties.items():
         if "." not in source_ref:
@@ -1713,6 +2103,56 @@ def _tie_parameters(layer, node, modules, *, compute_dtype=None):
         if source_key not in modules:
             raise HNDLError("E_SCHEMA", f"Tied parameter source node {source_node_id!r} not found or not preceding {node.id}", node=node.id)
         source_layer = modules[source_key]
+        if target_p == "*" or target_p.endswith(".*"):
+            if source_p != "*" and not source_p.endswith(".*"):
+                raise HNDLError("E_SCHEMA", f"Wildcard tie target {target_p!r} requires wildcard source, got {source_ref!r}", node=node.id)
+            target_prefix = "" if target_p == "*" else target_p[:-1]
+            source_prefix = "" if source_p == "*" else source_p[:-1]
+            if target_prefix:
+                try:
+                    layer.get_submodule(target_prefix[:-1])
+                except AttributeError:
+                    raise HNDLError("E_SCHEMA", f"Tied parameter target prefix {target_p!r} does not exist on {node.id}", node=node.id)
+            if source_prefix:
+                try:
+                    source_layer.get_submodule(source_prefix[:-1])
+                except AttributeError:
+                    raise HNDLError("E_SCHEMA", f"Tied parameter source prefix {source_ref!r} does not exist", node=node.id)
+            t_params, t_bufs = _collect_wildcard_entries(layer, target_prefix)
+            s_params, s_bufs = _collect_wildcard_entries(source_layer, source_prefix)
+            if set(t_params) != set(s_params):
+                raise HNDLError(
+                    "E_SCHEMA",
+                    f"Wildcard tie parameter mismatch between {node.id}.{target_p} and {source_ref}: "
+                    f"target={sorted(t_params)}, source={sorted(s_params)}",
+                    node=node.id,
+                )
+            if set(t_bufs) != set(s_bufs):
+                raise HNDLError(
+                    "E_SCHEMA",
+                    f"Wildcard tie persistent buffer mismatch between {node.id}.{target_p} and {source_ref}: "
+                    f"target={sorted(t_bufs)}, source={sorted(s_bufs)}",
+                    node=node.id,
+                )
+            for t_map, s_map in ((t_params, s_params), (t_bufs, s_bufs)):
+                for rel, (t_full, target_tensor) in t_map.items():
+                    s_full, source_tensor = s_map[rel]
+                    if source_tensor.shape != target_tensor.shape:
+                        raise HNDLError(
+                            "E_SCHEMA",
+                            f"Tied parameter shape mismatch: {source_node_id}.{s_full} shape {list(source_tensor.shape)} != {t_full} shape {list(target_tensor.shape)}",
+                            node=node.id,
+                        )
+                    both_cast = compute_dtype is not None and source_tensor.is_floating_point() and target_tensor.is_floating_point()
+                    if source_tensor.dtype != target_tensor.dtype and not both_cast:
+                        raise HNDLError(
+                            "E_SCHEMA",
+                            f"Tied parameter dtype mismatch: {source_node_id}.{s_full} dtype {source_tensor.dtype} != {t_full} dtype {target_tensor.dtype}",
+                            node=node.id,
+                        )
+                    _set_parameter_or_buffer(layer, t_full, source_tensor)
+                    tied_tensors.add(source_tensor)
+            continue
         try:
             source_tensor = _get_parameter_or_buffer(source_layer, source_p)
         except AttributeError:
@@ -1888,14 +2328,27 @@ def _apply_depth_scaled_init(plan: ResolvedPlan, modules: Mapping[str, nn.Module
                     param.mul_(lambda_factor)
 
 
-def _build(plan, *, device, initialization_seed=None, registry=None, facade=False, limits=None, checkpoint=False, init_policy="default"):
+def _build(
+    plan,
+    *,
+    device,
+    initialization_seed=None,
+    registry=None,
+    facade=False,
+    limits=None,
+    checkpoint=False,
+    init_policy="default",
+    _allow_meta=False,
+    _inherit_seed_mode=False,
+):
     if plan.dtype not in ("float32", "float16", "bfloat16"):
         raise HNDLError("E_SCHEMA", f"Unsupported plan dtype {plan.dtype!r}")
     dtype = DTYPES[plan.dtype]
     device = torch.device(device)
     if device.type == "cpu":
         device = torch.device("cpu")
-    if device.type not in ("cpu", "cuda"):
+    allowed_devices = ("cpu", "cuda", "meta") if _allow_meta else ("cpu", "cuda")
+    if device.type not in allowed_devices:
         raise HNDLError("E_SCHEMA", f"Unsupported execution device {device}; use cpu or cuda")
     if device.type == "cuda":
         if not torch.cuda.is_available():
@@ -1914,19 +2367,28 @@ def _build(plan, *, device, initialization_seed=None, registry=None, facade=Fals
     stamp = getattr(plan, "_validated_stamp", None)
     if stamp != (id(registry), limits_items) and stamp != (id(registry), bounds_items):
         plan = validate_concrete_plan(plan, registry=registry, limits=limits)
-    specs = {node.id: registry.by_identity(node.op) for node in plan.nodes}
-    port_orders = {node.id: specs[node.id].input_ports_for(node.args) for node in plan.nodes}
+    specs = {node.id: (None if node.op == LOOP_OP else registry.by_identity(node.op)) for node in plan.nodes}
+    port_orders = {
+        node.id: (
+            (tuple(node.args["state_ports"]) + tuple(node.args["const_ports"]))
+            if node.op == LOOP_OP
+            else specs[node.id].input_ports_for(node.args)
+        )
+        for node in plan.nodes
+    }
 
     if checkpoint is True:
         HEAVY_BLOCKS = {
-            "transformer_block", "moe", "attention", "cross_attention",
-            "latent_attention", "gated_delta_attention", "joint_attention", "mamba2"
+            "transformer_block", "moe", "attention", "masked_attention", "cross_attention",
+            "latent_attention", "gated_delta_attention", "ark_attention", "joint_attention", "mamba2",
         }
         checkpoint_nodes = {
             node.id for node in plan.nodes
-            if (node.op.split("@")[0] in HEAVY_BLOCKS
+            if specs[node.id] is not None and (
+                node.op.split("@")[0] in HEAVY_BLOCKS
                 or getattr(specs[node.id], "alias", "") in HEAVY_BLOCKS
-                or getattr(specs[node.id], "identity", "") in HEAVY_BLOCKS)
+                or getattr(specs[node.id], "identity", "") in HEAVY_BLOCKS
+            )
         }
     elif isinstance(checkpoint, (Sequence, set)) and not isinstance(checkpoint, str):
         checkpoint_nodes = set(checkpoint)
@@ -1943,25 +2405,31 @@ def _build(plan, *, device, initialization_seed=None, registry=None, facade=Fals
     unbounded = set()
     tie_sources = {ref.split(".", 1)[0] for node in plan.nodes for ref in node.parameter_ties.values()}
     probes = {}
-    with registry.activated():
-        for node in plan.nodes:
-            # If an earlier source cannot be probed, size this node after
-            # binding the real tensors. This also handles transitive ties.
-            if any(ref.split(".", 1)[0] in unbounded for ref in node.parameter_ties.values()):
-                unbounded.add(node.id)
-                continue
-            try:
-                probe = construct(specs[node.id], node, "meta", dtype)
-            except Exception:
-                unbounded.add(node.id)
-                continue
-            tied = _tie_parameters(probe, node, probes, compute_dtype=dtype) if node.parameter_ties else ()
-            total += _state_bytes(probe, dtype, tied_tensors=tied)
-            if total > bounds["max_state_bytes"]:
-                raise HNDLError("E_RESOURCE", "Plan exceeds max_state_bytes before allocation", node=node.id)
-            if node.id in tie_sources:
-                probes[f"n_{node.id}"] = probe
-    probes.clear()
+    if device.type != "meta":
+        with registry.activated():
+            for node in plan.nodes:
+                # If an earlier source cannot be probed, size this node after
+                # binding the real tensors. This also handles transitive ties.
+                if any(ref.split(".", 1)[0] in unbounded for ref in node.parameter_ties.values()):
+                    unbounded.add(node.id)
+                    continue
+                try:
+                    if node.op == LOOP_OP:
+                        probe = LoopModule(
+                            node, device="meta", registry=registry, limits=bounds, _allow_meta=True,
+                        )
+                    else:
+                        probe = construct(specs[node.id], node, "meta", dtype)
+                except Exception:
+                    unbounded.add(node.id)
+                    continue
+                tied = _tie_parameters(probe, node, probes, compute_dtype=dtype) if node.parameter_ties else ()
+                total += _state_bytes(probe, dtype, tied_tensors=tied)
+                if total > bounds["max_state_bytes"]:
+                    raise HNDLError("E_RESOURCE", "Plan exceeds max_state_bytes before allocation", node=node.id)
+                if node.id in tie_sources:
+                    probes[f"n_{node.id}"] = probe
+        probes.clear()
 
     modules = OrderedDict()
     module_owners, tensor_owners, storage_owners = {}, {}, {}
@@ -1974,36 +2442,93 @@ def _build(plan, *, device, initialization_seed=None, registry=None, facade=Fals
             owned.append((tensor_owners, id(tensor)))
             storage = tensor.untyped_storage()
             if storage.nbytes():
-                owned.append((storage_owners, (tensor.device, storage.data_ptr())))
+                s_key = (tensor.device, storage._cdata) if tensor.device.type == "meta" else (tensor.device, storage.data_ptr())
+                owned.append((storage_owners, s_key))
         for owners, key in owned:
             if key in owners and owners[key] != node_id:
                 raise HNDLError("E_REGISTRY", f"{node_id}: operator reuses a module or registered state from node {owners[key]}; each node must own an independent instance")
         for owners, key in owned:
             owners[key] = node_id
 
+    seed_mode = _inherit_seed_mode or (initialization_seed is not None)
     with registry.activated(), _initialization_rng(device, initialization_seed):
         for node in plan.nodes:
-            layer = construct(specs[node.id], node, device, dtype, initialization_seed=initialization_seed)
-            tied_tensors = _tie_parameters(layer, node, modules)
+            if node.op == LOOP_OP:
+                layer = LoopModule(
+                    node,
+                    device=device,
+                    registry=registry,
+                    limits=bounds,
+                    checkpoint=checkpoint if isinstance(checkpoint, bool) else False,
+                    init_policy=init_policy,
+                    _allow_meta=(device.type == "meta"),
+                    _inherit_seed_mode=seed_mode,
+                )
+            else:
+                layer = construct(
+                    specs[node.id], node, device, dtype,
+                    initialization_seed=initialization_seed,
+                    _inherit_seed_mode=_inherit_seed_mode,
+                )
+            tied_tensors = _tie_parameters(layer, node, modules, compute_dtype=(dtype if device.type == "meta" else None))
             check_ownership(layer, node.id, tied_tensors=tied_tensors)
-            if node.id in unbounded:
+            if device.type == "meta":
+                total += _state_bytes(layer, dtype, tied_tensors=tied_tensors)
+                if total > bounds["max_state_bytes"]:
+                    raise HNDLError("E_RESOURCE", "Plan exceeds max_state_bytes before allocation", node=node.id)
+            elif node.id in unbounded:
                 total += _state_bytes(layer, tied_tensors=tied_tensors)
                 if total > bounds["max_state_bytes"]:
                     raise HNDLError("E_RESOURCE", "Plan exceeds max_state_bytes", node=node.id)
             modules[f"n_{node.id}"] = layer
-        # Resolve every target before applying settings to any graph node.
-        settings = [_prepare_parameter_settings(modules[f"n_{node.id}"], node, dtype) for node in plan.nodes]
-        with torch.no_grad():
+        if device.type != "meta":
+            # Resolve every target before applying settings to any graph node.
+            settings = [
+                [] if node.op == LOOP_OP else _prepare_parameter_settings(modules[f"n_{node.id}"], node, dtype)
+                for node in plan.nodes
+            ]
+            # Validate cross-node init / trainability consistency on tied parameters before mutating anything.
+            seen_init: dict[int, tuple[Any, str, str]] = {}
+            seen_trainable: dict[int, tuple[bool, str, str]] = {}
             for node, assignments in zip(plan.nodes, settings):
                 for parameter, target, override, trainable in assignments:
+                    pid = id(parameter)
                     if override is not None:
-                        _apply_initializer(parameter, override, target, node.id)
+                        ident = _initializer_identity(override)
+                        if pid in seen_init and seen_init[pid][0] != ident:
+                            prev_node = seen_init[pid][1]
+                            raise HNDLError(
+                                "E_INITIALIZATION",
+                                f"Conflicting initialization for tied parameter {target!r}: "
+                                f"node {prev_node!r} and node {node.id!r} specify different initializers",
+                                node=node.id,
+                            )
+                        seen_init.setdefault(pid, (ident, node.id, target))
                     if trainable is not None:
-                        parameter.requires_grad_(trainable)
-                modules[f"n_{node.id}"].train(modules[f"n_{node.id}"].training)
+                        if pid in seen_trainable and seen_trainable[pid][0] != trainable:
+                            prev_val, prev_node, _ = seen_trainable[pid]
+                            raise HNDLError(
+                                "E_TRAINABILITY",
+                                f"Conflicting trainability for tied parameter {target!r}: "
+                                f"node {prev_node!r} set {prev_val}, node {node.id!r} set {trainable}",
+                                node=node.id,
+                            )
+                        seen_trainable.setdefault(pid, (trainable, node.id, target))
 
-        if init_policy == "depth_scaled":
-            _apply_depth_scaled_init(plan, modules)
+            applied_init: set[int] = set()
+            with torch.no_grad():
+                for node, assignments in zip(plan.nodes, settings):
+                    for parameter, target, override, trainable in assignments:
+                        pid = id(parameter)
+                        if override is not None and pid not in applied_init:
+                            _apply_initializer(parameter, override, target, node.id)
+                            applied_init.add(pid)
+                        if trainable is not None:
+                            parameter.requires_grad_(trainable)
+                    modules[f"n_{node.id}"].train(modules[f"n_{node.id}"].training)
+
+            if init_policy == "depth_scaled":
+                _apply_depth_scaled_init(plan, modules)
 
     receipt = {"torch_version": str(torch.__version__), "device": str(device), "dtype": plan.dtype,
                "initialization_seed": initialization_seed,
@@ -2376,17 +2901,28 @@ def _plan_state_dict_match(
         {n.id for n in target_plan.nodes} if target_plan is not None else None
     )
     target_tied_paths: set[tuple[str, str]] = set()
+    target_tied_wildcards: list[tuple[str, str]] = []
     if target_plan is not None:
         for node in target_plan.nodes:
             for target_p in node.parameter_ties:
-                target_tied_paths.add((node.id, target_p))
+                if target_p == "*" or target_p.endswith(".*"):
+                    target_tied_wildcards.append((node.id, "" if target_p == "*" else target_p[:-1]))
+                else:
+                    target_tied_paths.add((node.id, target_p))
+
+    def _is_target_tied(nid: str | None, sub: str) -> bool:
+        if nid is None:
+            return False
+        if (nid, sub) in target_tied_paths:
+            return True
+        return any(w_nid == nid and (w_pfx == "" or sub.startswith(w_pfx)) for w_nid, w_pfx in target_tied_wildcards)
 
     # Collect unique canonical target parameters (respecting parameter ties)
     target_params: list[tuple[str, nn.Parameter, str | None, str]] = []
     seen_param_ids: set[int] = set()
     for t_key, t_param in model.named_parameters(remove_duplicate=False):
         t_nid, t_sub = _parse_node_subpath(t_key, target_node_ids)
-        if id(t_param) in seen_param_ids or (t_nid is not None and (t_nid, t_sub) in target_tied_paths):
+        if id(t_param) in seen_param_ids or _is_target_tied(t_nid, t_sub):
             continue
         seen_param_ids.add(id(t_param))
         target_params.append((t_key, t_param, t_nid, t_sub))
@@ -2440,12 +2976,25 @@ def _plan_state_dict_match(
 
         source_node_ids = {n.id for n in source_plan.nodes}
         source_tie_owner: dict[tuple[str, str], tuple[str, str]] = {}
+        source_tie_wildcards: list[tuple[str, str, str, str]] = []
         for s_node in source_plan.nodes:
             for tp, ref in s_node.parameter_ties.items():
-                source_tied_paths.add((s_node.id, tp))
                 if "." in ref:
                     owner_nid, owner_sub = ref.split(".", 1)
-                    source_tie_owner[(s_node.id, tp)] = (owner_nid, owner_sub)
+                    if tp == "*" or tp.endswith(".*"):
+                        tp_pfx = "" if tp == "*" else tp[:-1]
+                        sp_pfx = "" if owner_sub == "*" else owner_sub[:-1]
+                        source_tie_wildcards.append((s_node.id, tp_pfx, owner_nid, sp_pfx))
+                    else:
+                        source_tied_paths.add((s_node.id, tp))
+                        source_tie_owner[(s_node.id, tp)] = (owner_nid, owner_sub)
+
+        def _is_source_tied(s_nid: str | None, s_sub: str) -> bool:
+            if s_nid is None:
+                return False
+            if (s_nid, s_sub) in source_tied_paths:
+                return True
+            return any(wn == s_nid and (wp == "" or s_sub.startswith(wp)) for wn, wp, _, _ in source_tie_wildcards)
 
         src_by_pair: dict[tuple[str, str], tuple[str, torch.Tensor]] = {}
         for s_key, s_val in src_tensors.items():
@@ -2470,6 +3019,10 @@ def _plan_state_dict_match(
             owner = source_tie_owner.get((src_nid, subpath))
             if owner is not None:
                 return src_by_pair.get(owner)
+            for wn, wp, owner_nid, sp_pfx in source_tie_wildcards:
+                if wn == src_nid and (wp == "" or subpath.startswith(wp)):
+                    mapped_sub = sp_pfx + subpath[len(wp):]
+                    return src_by_pair.get((owner_nid, mapped_sub))
             return None
 
         # Match parameters via aligned nodes
@@ -2532,7 +3085,7 @@ def _plan_state_dict_match(
             if s_key in consumed_source_keys:
                 continue
             s_nid, s_sub = _parse_node_subpath(s_key, source_node_ids)
-            if s_nid is not None and (s_nid, s_sub) in source_tied_paths:
+            if _is_source_tied(s_nid, s_sub):
                 continue
             s_storage = _tensor_storage_key(s_val)
             if s_storage is not None and s_storage in consumed_storage_keys:

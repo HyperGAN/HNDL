@@ -216,6 +216,73 @@ class _Interpreter:
             return values if kind == "list" else tuple(values)
         if kind == "dict":
             return {key: self.evaluate(value) for key, value in expression["items"]}
+        if kind == "tensor_dict":
+            result = {}
+            for key, value in expression["items"]:
+                item = self.evaluate(value)
+                if not isinstance(item, Symbol):
+                    raise _error("E_OUTPUT_ARITY", f"Tensor dictionary entry {key!r} must be a tensor symbol",
+                                 self.where(expression["source"]))
+                result[key] = item
+            return result
+        if kind == "loop_call":
+            macro_name = expression["macro"]
+            macro = self.macros[macro_name]
+            state_val = self.evaluate(expression["state"])
+            kwargs = {name: self.evaluate(value) for name, value in expression["kwargs"]}
+            source = self.where(expression["source"])
+            if "steps" not in kwargs:
+                raise _error("E_ARGUMENT", "loop() requires steps (positive integer)", source)
+            raw_local_name = kwargs["name"] if "name" in kwargs and isinstance(kwargs["name"], str) else None
+            if "name" in kwargs:
+                kwargs["name"] = self.node_name(kwargs["name"], source)
+            if self.macro_stack:
+                body_index = self.macro_body_counts[-1]
+                self.macro_body_counts[-1] = body_index + 1
+                source = {
+                    **source,
+                    "explicit_name": (raw_local_name is not None) and all(self.macro_explicit_stack),
+                    "local_name": raw_local_name,
+                    "macro_body_index": body_index,
+                }
+
+            def _build_loop_body(body_capture, state_ports, const_ports):
+                child = _Interpreter(body_capture)
+                child.macros = dict(self.macros)
+                child.constants = dict(self.constants)
+                params = macro["params"]
+                param_set = set(params)
+                missing_in_macro = [p for p in body_capture.inputs if p not in param_set]
+                if missing_in_macro:
+                    raise _error(
+                        "E_ARGUMENT",
+                        f"Loop macro {macro_name!r} does not declare parameter(s): {', '.join(missing_in_macro)}",
+                        source,
+                    )
+                for p in params:
+                    if p not in body_capture.inputs:
+                        if p in macro["defaults"]:
+                            child.locals[p] = child.evaluate(macro["defaults"][p])
+                        else:
+                            raise _error(
+                                "E_ARGUMENT",
+                                f"Loop macro {macro_name!r} has unbound parameter {p!r}",
+                                source,
+                            )
+                for stmt in macro["body"]:
+                    if stmt["kind"] == "return":
+                        return child.evaluate(stmt["value"]) if stmt["value"] else body_capture.current
+                    child.STATEMENTS[stmt["kind"]](child, stmt)
+                return body_capture.current
+
+            return self.capture.emit_loop(
+                None,
+                state_val,
+                source=source,
+                _body_builder=_build_loop_body,
+                _body_params=macro["params"],
+                **kwargs,
+            )
         if kind == "init_call":
             # A scheme record is plain data: no registry lookup, no emitted node.
             arguments = {name: self.evaluate(value) for name, value in expression["kwargs"]}

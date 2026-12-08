@@ -52,8 +52,13 @@ _SEPARATORS = frozenset({",", ";", "=", ":"})
 # Keywords the grammar accepts. ``for`` and ``in`` open a loop, which nests by
 # indentation rather than by AST expression depth; ``_screen`` bounds it.
 _ACCEPTED_KEYWORDS = frozenset({"True", "False", "None", "for", "in", "def", "return"})
-# The loop placeholder and iterator: never values, never operator aliases.
-LOOP_TARGET, LOOP_ITERATOR = "_", "range"
+# The loop placeholder, iterator and structured loop construct: never values, never operator aliases.
+LOOP_TARGET, LOOP_ITERATOR, LOOP_CONSTRUCT = "_", "range", "loop"
+_LOOP_KWARGS = frozenset({
+    "state", "const", "steps", "step_input", "step_dtype",
+    "backprop_steps", "halt_port", "halt_mode", "halt_threshold",
+    "kv_mode", "name",
+})
 _LOOP_FORM = "`for _ in range(N):`"
 _ESCAPE_HATCH = "use network_from_callable (native Python) for index-dependent logic"
 _OPERANDS = (tokenize.NAME, tokenize.NUMBER, tokenize.STRING)
@@ -289,6 +294,8 @@ class Validator:
             self.reject("Registered operator aliases cannot be rebound", node, code="E_NAME")
         if LOOP_ITERATOR in names:
             self.reject(f"range cannot be rebound; it is only permitted as the loop iterator in {_LOOP_FORM}", node)
+        if LOOP_CONSTRUCT in names:
+            self.reject("loop cannot be rebound; it is reserved for structured recurrent loops", node)
         matching_constants = [name for name in non_discard if name in self.constants]
         if matching_constants:
             self.reject(f"Constant '{matching_constants[0]}' cannot be rebound", node, code="E_BINDING")
@@ -321,6 +328,8 @@ class Validator:
             self.reject("Registered operator aliases cannot be rebound", node, code="E_NAME")
         if name == LOOP_ITERATOR:
             self.reject(f"range cannot be rebound; it is only permitted as the loop iterator in {_LOOP_FORM}", node)
+        if name == LOOP_CONSTRUCT:
+            self.reject("loop cannot be rebound; it is reserved for structured recurrent loops", node)
         if name == LOOP_TARGET:
             self.reject("_ cannot be used as a macro name", node)
         if name in self.constants:
@@ -335,7 +344,7 @@ class Validator:
                 self.reject("Macro parameter must be a valid identifier", node)
             if p in self.aliases:
                 self.reject("Registered operator aliases cannot be used as parameters", node, code="E_NAME")
-            if p in (LOOP_ITERATOR, LOOP_TARGET, "name"):
+            if p in (LOOP_ITERATOR, LOOP_CONSTRUCT, LOOP_TARGET, "name"):
                 self.reject(f"{p} cannot be used as a macro parameter", node)
             if p in self.constants:
                 self.reject(f"Macro parameter {p!r} collides with defined constant", node, code="E_BINDING")
@@ -343,8 +352,12 @@ class Validator:
             self.reject("Macro parameters must be distinct", node)
 
         for n in ast.walk(node):
-            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == name:
-                self.reject(f"Recursion is forbidden; macro {name!r} cannot call itself", node)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
+                if n.func.id == name:
+                    self.reject(f"Recursion is forbidden; macro {name!r} cannot call itself", node)
+                if (n.func.id == LOOP_CONSTRUCT and n.args
+                        and isinstance(n.args[0], ast.Name) and n.args[0].id == name):
+                    self.reject(f"Recursion is forbidden; macro {name!r} cannot loop over itself", node)
 
         defaults = {}
         for param, value in zip(reversed(params), reversed(node.args.defaults)):
@@ -382,6 +395,9 @@ class Validator:
             self.reject("return must be directly in the macro body", node)
         if node.value is None:
             return {"kind": "return", "value": None, "source": self.location(node)}
+        if isinstance(node.value, ast.Dict):
+            return {"kind": "return", "value": self._tensor_dict(node.value, depth=depth + 1),
+                    "source": self.location(node)}
         return {"kind": "return", "value": self.expression(node.value, assignment=True, depth=depth + 1),
                 "source": self.location(node)}
 
@@ -420,6 +436,8 @@ class Validator:
                     self.reject("Registered operator aliases cannot be rebound", target, code="E_NAME")
                 if name == LOOP_ITERATOR:
                     self.reject("range cannot be rebound", target)
+                if name == LOOP_CONSTRUCT:
+                    self.reject("loop cannot be rebound", target)
                 if name in self.constants:
                     self.reject(f"Constant '{name}' cannot be rebound", target, code="E_BINDING")
                 if name != LOOP_TARGET and name in targets:
@@ -490,6 +508,8 @@ class Validator:
                         f"loop variable, so {_ESCAPE_HATCH}", node)
         if name == LOOP_ITERATOR:
             self.reject(f"range is only permitted as the loop iterator in {_LOOP_FORM}", node)
+        if isinstance(node, ast.Name) and node.id == LOOP_CONSTRUCT:
+            self.reject("loop is reserved for structured recurrent loop calls loop(macro, state, ...)", node)
         comprehension = self.COMPREHENSIONS.get(type(node))
         if comprehension is not None:
             self.reject(f"{comprehension} are not permitted; use {_LOOP_FORM} to repeat statements", node)
@@ -498,6 +518,74 @@ class Validator:
 
     COMPREHENSIONS = {ast.ListComp: "List comprehensions", ast.SetComp: "Set comprehensions",
                       ast.DictComp: "Dict comprehensions", ast.GeneratorExp: "Generator expressions"}
+
+    def _tensor_dict(self, node, depth=1):
+        self._check_depth(node, depth)
+        if not isinstance(node, ast.Dict):
+            self.reject("Expected a dictionary mapping port names to tensor expressions", node)
+        pairs = []
+        keys = set()
+        for key, value in zip(node.keys, node.values):
+            if not isinstance(key, ast.Constant) or type(key.value) is not str:
+                self.reject("Tensor dictionaries require unique string keys", node)
+            if key.value in keys:
+                self.reject("Duplicate dictionary key", key)
+            keys.add(key.value)
+            pairs.append([key.value, self.expression(value, assignment=True, depth=depth + 1)])
+        return {"kind": "tensor_dict", "items": pairs, "source": self.location(node)}
+
+    def _loop_call(self, node, depth=1):
+        self._check_depth(node, depth)
+        if any(isinstance(arg, ast.Starred) for arg in node.args):
+            self.reject("Star argument expansion is not permitted", node)
+        kw_names = self.keywords(node)
+        unknown = sorted(set(kw_names) - _LOOP_KWARGS)
+        if unknown:
+            self.reject(f"Unknown loop() argument(s): {', '.join(unknown)}", node, code="E_ARGUMENT")
+        if len(node.args) < 1:
+            self.reject("loop() requires a defined macro name as its first argument", node, code="E_ARGUMENT")
+        if len(node.args) > 3:
+            self.reject("loop() accepts at most 3 positional arguments (body, state, steps)", node, code="E_ARGUMENT")
+        body_arg = node.args[0]
+        if not isinstance(body_arg, ast.Name):
+            self.reject("loop() first argument must be a defined def macro name", body_arg, code="E_SYNTAX")
+        if body_arg.id not in self.macros:
+            self.reject(f"loop() target macro {body_arg.id!r} is not defined", body_arg, code="E_NAME")
+        kw_map = {kw.arg: kw.value for kw in node.keywords}
+        if len(node.args) >= 2:
+            if "state" in kw_map:
+                self.reject("loop() state supplied positionally and by keyword", node, code="E_ARGUMENT")
+            state_node = node.args[1]
+        elif "state" in kw_map:
+            state_node = kw_map["state"]
+        else:
+            self.reject("loop() requires an initial state tensor or dict of state tensors", node, code="E_ARGUMENT")
+        if isinstance(state_node, ast.Dict):
+            state_rec = self._tensor_dict(state_node, depth=depth + 1)
+        else:
+            state_rec = self.expression(state_node, assignment=True, depth=depth + 1)
+        parsed_kwargs = []
+        if len(node.args) == 3:
+            if "steps" in kw_map:
+                self.reject("loop() steps supplied positionally and by keyword", node, code="E_ARGUMENT")
+            parsed_kwargs.append(["steps", self.literal(node.args[2], depth=depth + 1)])
+        for kw in node.keywords:
+            if kw.arg == "state":
+                continue
+            if kw.arg == "const":
+                if isinstance(kw.value, ast.Constant) and kw.value.value is None:
+                    parsed_kwargs.append(["const", {"kind": "literal", "value": None}])
+                else:
+                    parsed_kwargs.append(["const", self._tensor_dict(kw.value, depth=depth + 1)])
+            else:
+                parsed_kwargs.append([kw.arg, self.literal(kw.value, depth=depth + 1)])
+        return {
+            "kind": "loop_call",
+            "macro": body_arg.id,
+            "state": state_rec,
+            "kwargs": parsed_kwargs,
+            "source": self.location(node),
+        }
 
     def expression(self, node, *, assignment=False, initializers=False, depth=1):
         self._check_depth(node, depth)
@@ -516,6 +604,8 @@ class Validator:
             if not isinstance(node.func, ast.Name):
                 self.reject("Calls must name a registered operator directly", node)
             alias = node.func.id
+            if alias == LOOP_CONSTRUCT:
+                return self._loop_call(node, depth=depth + 1)
             if alias in self.macros:
                 if any(isinstance(arg, ast.Starred) for arg in node.args):
                     self.reject("Star argument expansion is not permitted", node)
@@ -616,6 +706,10 @@ def _node_count(record):
         return record["nodes"] + sum(map(_node_count, record["args"])) + sum(_node_count(value) for _, value in record["kwargs"])
     if kind == "call":
         return 1 + sum(map(_node_count, record["args"])) + sum(_node_count(value) for _, value in record["kwargs"])
+    if kind == "loop_call":
+        return 1 + _node_count(record["state"]) + sum(_node_count(value) for _, value in record["kwargs"])
+    if kind == "tensor_dict":
+        return sum(_node_count(value) for _, value in record["items"])
     if kind in ("tuple", "list", "tensor_tuple"):
         return sum(map(_node_count, record["items"]))
     return 0  # names, literals, dicts and initializer calls hold no operator call
@@ -625,8 +719,8 @@ def parse(source, aliases):
     """Validate ``source`` against the allowlist and return its statement records."""
     source = _source_text(source)
     aliases = tuple(aliases)
-    if "x" in aliases or "out" in aliases or LOOP_ITERATOR in aliases:
-        raise HNDLError("E_NAME", "Operator aliases x, out and range are reserved by the declarative frontend")
+    if "x" in aliases or "out" in aliases or LOOP_ITERATOR in aliases or LOOP_CONSTRUCT in aliases:
+        raise HNDLError("E_NAME", "Operator aliases x, out, range and loop are reserved by the declarative frontend")
     shadowed = sorted(SCHEME_NAMES.intersection(aliases))
     if shadowed:
         raise HNDLError("E_NAME", "Operator aliases shadow initializer schemes reserved by the "

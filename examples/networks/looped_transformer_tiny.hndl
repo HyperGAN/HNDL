@@ -1,0 +1,26 @@
+# Tiny looped causal transformer (Prelude -> Recurrent Core -> Coda) with
+# GLM-5.4 / Louapre per-token gated carry and sandwich-normalized blocks.
+# Runs 4 core passes by default and scales to arbitrary loop_steps at runtime.
+
+def core_step(h, e):
+    inp = add(h, e)
+    c = transformer_block(
+        inp, 4, hidden=384, ffn_kind="swiglu", norm="rms_norm",
+        causal=True, rope=True, sandwich_norm=True, bias=False, name="blk",
+    )
+    g_in = concat(layer_norm(c, name="gn1"), layer_norm(h, name="gn2"), axis=2)
+    g = sigmoid(linear(g_in, 1, name="gate"))
+    return add(h, broadcast_mul(sub(c, h), g))
+
+emb = embedding(256, 128, name="tok_emb")
+e = transformer_block(
+    emb, 4, hidden=384, ffn_kind="swiglu", norm="rms_norm",
+    causal=True, rope=True, sandwich_norm=True, bias=False, name="prelude",
+)
+h = loop(core_step, e, const={"e": e}, steps=4, name="core")
+h = transformer_block(
+    h, 4, hidden=384, ffn_kind="swiglu", norm="rms_norm",
+    causal=True, rope=True, sandwich_norm=True, bias=False, name="coda",
+)
+rms_norm(h, name="final_norm")
+linear(bias=False, name="lm_head")

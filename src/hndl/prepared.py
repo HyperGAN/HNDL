@@ -478,12 +478,22 @@ class PreparedNetwork(nn.Module):
         return entry
 
     def _capture_supported(self, inputs):
-        for node in self.source.plan.nodes:
-            layer = self.source.nodes["n_" + node.id]
-            builtin = type(layer).__module__.startswith(("hndl.operators.", "torch.nn."))
-            pretrained = self.source.plan.registry.by_identity(node.op).alias == "pretrained"
-            if not getattr(layer, "_hndl_cuda_graph_safe", builtin and not pretrained):
-                raise HNDLError("E_UNSUPPORTED", f"CUDA capture requires an explicit _hndl_cuda_graph_safe declaration for {node.id!r}")
+        from .types import LOOP_OP
+
+        def _check_graph(graph_mod):
+            for node in graph_mod.plan.nodes:
+                layer = graph_mod.nodes["n_" + node.id]
+                if node.op == LOOP_OP:
+                    if node.args.get("halt_port") is not None and node.args.get("halt_mode") == "early_exit":
+                        raise HNDLError("E_UNSUPPORTED", f"CUDA capture does not support early_exit loop {node.id!r}")
+                    _check_graph(layer.body)
+                    continue
+                builtin = type(layer).__module__.startswith(("hndl.operators.", "torch.nn."))
+                pretrained = graph_mod.plan.registry.by_identity(node.op).alias == "pretrained"
+                if not getattr(layer, "_hndl_cuda_graph_safe", builtin and not pretrained):
+                    raise HNDLError("E_UNSUPPORTED", f"CUDA capture requires an explicit _hndl_cuda_graph_safe declaration for {node.id!r}")
+
+        _check_graph(self.source)
         if any(layer._forward_hooks or layer._forward_pre_hooks for layer in self.source.modules()):
             raise HNDLError("E_UNSUPPORTED", "CUDA replay cannot execute Python forward hooks; use generated execution")
         storage = sum((1 + sum((size - 1) * stride for size, stride in zip(v.shape, v.stride())))
@@ -549,9 +559,10 @@ class PreparedNetwork(nn.Module):
             return self._run_graph(inputs, key)
         return checked if checked is not None else self._export_module(*inputs)
 
-    def forward(self, *args, cache=None, **named):
+    def forward(self, *args, cache=None, loop_steps=None, loop_trace=None, **named):
         last = self._last_fast
-        if last is not None and cache is None and not named and len(args) == 1:
+        if (last is not None and cache is None and loop_steps is None
+                and loop_trace is None and not named and len(args) == 1):
             x = args[0]
             (source, epoch, generation, training, shape, dtype, device,
              fast_fn, all_hooks, same, copies, views, store_lens, tensor_ids) = last
@@ -586,77 +597,101 @@ class PreparedNetwork(nn.Module):
                 or self.source._forward_pre_hooks or self.source._backward_hooks):
             # Root hooks belong to the original module; let PyTorch invoke
             # them with that module and its normal input/output conventions.
-            return self.source(*args, cache=cache, **named)
+            return self.source(*args, cache=cache, loop_steps=loop_steps, loop_trace=loop_trace, **named)
         if cache is not None and "cache" in self.source._input_set:
             cache = self.source._bind_cache_port(args, named, cache)
+        if loop_steps is not None and isinstance(loop_steps, torch.Tensor) and "loop_steps" in self.source._input_set:
+            named["loop_steps"] = loop_steps
+            loop_steps = None
+        if loop_trace is not None and isinstance(loop_trace, torch.Tensor) and "loop_trace" in self.source._input_set:
+            named["loop_trace"] = loop_trace
+            loop_trace = None
+        if loop_trace is not None and not isinstance(loop_trace, dict):
+            raise HNDLError("E_ARGUMENT", f"loop_trace must be a dict, got {type(loop_trace).__name__}")
         inputs = self.source._bind(args, named)
-        if _runtime._is_compiling():
-            if cache is not None or self.backend == "cuda_graph":
-                raise HNDLError("E_UNSUPPORTED", "Compile the generated executor without a stateful cache or CUDA graph wrapper")
-            if self._epoch != self.source._preparation_epoch:
-                raise HNDLError("E_RUNTIME", "prepared executor changed; call source.rebind_state() before compiled execution")
-            # Dynamo specializes these port checks as guards during tracing.
-            # The raw export module remains available for unchecked tensor programs.
-            outputs = self.source._run_checked(inputs, compiling=True)
-            if self.source._single_output:
-                return self._format(next(iter(outputs.values())), args, named, compiling=True)
-            return outputs
-        if self.backend == "generated" and cache is None:
-            if (self._epoch != self.source._preparation_epoch
-                    or self._generation != _runtime._watch_generation
-                    or self.source._stores_changed()):
-                self._refresh()
-            generation = self._generation
-            key = self.source._signature(inputs)
-            if key not in self._validated_keys:
-                result = self.source._execute(inputs, single=self._source_single_output)
-                single_tensor = inputs[0] if (self._single_input and type(inputs[0]) is _Tensor) else None
-                self._record_validated(key, single_tensor)
-            else:
-                export_mod = self._export_module
-                if (export_mod._can_direct_forward
-                        and not any(export_mod._hook_dicts)
-                        and not _get_tracing_state()):
-                    result = export_mod._forward_fast(*inputs)
-                else:
-                    result = export_mod.forward(*inputs)
-                if _runtime._watch_generation != generation:
-                    new_gen = _runtime._watch_generation
-                    self.source._verify_state("forward")
-                    self.source._state_checked(new_gen)
+        has_loop_override = (loop_steps is not None or loop_trace is not None)
+        resolved_steps = self.source._resolve_loop_steps(loop_steps) if (has_loop_override or self.source._loop_nodes) else {}
+        frozen_loop_steps = tuple(sorted(resolved_steps.items())) if resolved_steps else ()
+        skip_cuda_graph = (loop_trace is not None) or self.source._has_early_exit
+        loop_tok = _runtime._push_loop_runtime({"steps": resolved_steps, "trace": loop_trace}) if has_loop_override else None
+        try:
+            if _runtime._is_compiling():
+                if cache is not None or self.backend == "cuda_graph":
+                    raise HNDLError("E_UNSUPPORTED", "Compile the generated executor without a stateful cache or CUDA graph wrapper")
+                if self._epoch != self.source._preparation_epoch:
+                    raise HNDLError("E_RUNTIME", "prepared executor changed; call source.rebind_state() before compiled execution")
+                # Dynamo specializes these port checks as guards during tracing.
+                # The raw export module remains available for unchecked tensor programs.
+                outputs = self.source._run_checked(inputs, compiling=True)
+                if self.source._single_output:
+                    return self._format(next(iter(outputs.values())), args, named, compiling=True)
+                return outputs
+            if self.backend == "generated" and cache is None:
+                if (self._epoch != self.source._preparation_epoch
+                        or self._generation != _runtime._watch_generation
+                        or self.source._stores_changed()):
                     self._refresh()
-                elif (self._single_input and not _runtime._autocast_enabled()
-                        and type(inputs[0]) is _Tensor):
-                    self._last_fast = self._make_fast_entry(generation, inputs[0])
-            return result if self._always_single else self._format(result, args, named)
-        with self._lock:
-            if (self._epoch != getattr(self.source, "_preparation_epoch", 0)
-                    or self._generation != _runtime._watch_generation
-                    or self.source._stores_changed()):
-                self._refresh()
-            if cache is not None:
+                generation = self._generation
+                key = self.source._signature(inputs)
+                if key not in self._validated_keys:
+                    result = self.source._execute(inputs, single=self._source_single_output)
+                    single_tensor = inputs[0] if (not has_loop_override and self._single_input and type(inputs[0]) is _Tensor) else None
+                    self._record_validated(key, single_tensor)
+                else:
+                    export_mod = self._export_module
+                    if (export_mod._can_direct_forward
+                            and not any(export_mod._hook_dicts)
+                            and not _get_tracing_state()):
+                        result = export_mod._forward_fast(*inputs)
+                    else:
+                        result = export_mod.forward(*inputs)
+                    if _runtime._watch_generation != generation:
+                        new_gen = _runtime._watch_generation
+                        self.source._verify_state("forward")
+                        self.source._state_checked(new_gen)
+                        self._refresh()
+                    elif (not has_loop_override and self._single_input and not _runtime._autocast_enabled()
+                            and type(inputs[0]) is _Tensor):
+                        self._last_fast = self._make_fast_entry(generation, inputs[0])
+                return result if self._always_single else self._format(result, args, named)
+            with self._lock:
+                if (self._epoch != getattr(self.source, "_preparation_epoch", 0)
+                        or self._generation != _runtime._watch_generation
+                        or self.source._stores_changed()):
+                    self._refresh()
+                if cache is not None:
+                    if self.backend == "cuda_graph":
+                        raise HNDLError("E_UNSUPPORTED", "stateful decoding uses generated execution, not CUDA replay")
+                    return self.source._execute(inputs, single=self.source._single_output, cache=cache)
+                key = (self.source.training, torch.is_grad_enabled(), torch.is_inference_mode_enabled(),
+                       _runtime._autocast_enabled(), _signature(inputs))
+                graph_key = (key, frozen_loop_steps) if frozen_loop_steps else key
+                checked = None
+                if graph_key not in self._validated:
+                    # Execute the checked path once, retaining its rich port errors.
+                    checked = self.source._execute(inputs, single=self._source_single_output)
+                    self._validated[graph_key] = True
+                    if len(self._validated) > 64:
+                        self._validated.popitem(last=False)
+                    self._validated_keys = frozenset(self._validated)
+                    if self.backend == "generated":
+                        return self._format(checked, args, named)
                 if self.backend == "cuda_graph":
-                    raise HNDLError("E_UNSUPPORTED", "stateful decoding uses generated execution, not CUDA replay")
-                return self.source(*args, cache=cache, **named)
-            key = (self.source.training, torch.is_grad_enabled(), torch.is_inference_mode_enabled(),
-                   _runtime._autocast_enabled(), _signature(inputs))
-            checked = None
-            if key not in self._validated:
-                # Execute the checked path once, retaining its rich port errors.
-                checked = self.source._execute(inputs, single=self._source_single_output)
-                self._validated[key] = True
-                if len(self._validated) > 64:
-                    self._validated.popitem(last=False)
-                self._validated_keys = frozenset(self._validated)
-                if self.backend == "generated":
-                    return self._format(checked, args, named)
-            if self.backend == "cuda_graph":
-                result = self._run_graph(inputs, key)
-            elif self.backend == "auto":
-                result = self._run_auto(inputs, key, checked)
-            else:
-                result = self._export_module.forward(*inputs)
-            return self._format(result, args, named)
+                    if skip_cuda_graph:
+                        result = checked if checked is not None else self._export_module.forward(*inputs)
+                    else:
+                        result = self._run_graph(inputs, graph_key)
+                elif self.backend == "auto":
+                    if skip_cuda_graph:
+                        result = checked if checked is not None else self._export_module(*inputs)
+                    else:
+                        result = self._run_auto(inputs, graph_key, checked)
+                else:
+                    result = self._export_module.forward(*inputs)
+                return self._format(result, args, named)
+        finally:
+            if loop_tok is not None:
+                _runtime._pop_loop_runtime(loop_tok)
 
     def _format(self, result, args, named, compiling=False):
         if self.source._single_output:
