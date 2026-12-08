@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.16.0 (2026-12-07)
 
 - Add `ark_attention` operator implementing Attention Routing Kernels (Ark, arXiv:2612.06276) with per-KV-group causal token routing, linear-branch QK LoRA adapters, separate per-branch QK-RMSNorm, shared scalar temporal decay (plus `policy="nope"`), log-space chunkwise linear recurrence, packed/static exponential branch, exact single-denominator merge, per-head output RMSNorm + Swish gating, runtime routing interventions (`configure_routing`), dual recurrent + soft-budget ragged KV `InferenceCache` decoding, and router supervision helpers (`hndl.ark_router_supervision`, `hndl.ArkBudgetController`).
 - Add first-class structured `loop(...)` recurrent subgraph IR (`loop@1`, schema 2 for looped plans with schema 1 kept byte-identical for non-looped plans) in both `.hndl` declarative configs and `ops.loop(...)`, supporting runtime test-time compute scaling (`loop_steps`), intermediate state capture (`loop_trace`), loop-step conditioning (`step_input`), Huginn-style truncated BPTT (`backprop_steps`), ACT/Ouro adaptive halting (`halt_port`, `halt_mode="ponder"|"early_exit"`), per-iteration and reuse-first `InferenceCache` decoding (`kv_mode`), `PreparedNetwork` CUDA graph keying, static profiling (`plan.profile(loop_steps=...)`, `applied_parameters`), and standalone PyTorch codegen.
