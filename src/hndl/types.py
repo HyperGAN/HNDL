@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 EXTERNAL_INPUT = "x"
 EXTERNAL_OUTPUT = "output"
+LOOP_OP = "loop@1"
 MAX_EXTERNAL_PORTS = 32
 BATCH = "B"
 MAX_BATCH_MULTIPLE = 1024
@@ -247,6 +248,28 @@ def _frozen_ports(mapping):
     return MappingProxyType({name: MappingProxyType(dict(entry)) for name, entry in mapping.items()})
 
 
+def _has_loop(nodes: Collection[Any]) -> bool:
+    for node in nodes:
+        if node.op == LOOP_OP:
+            return True
+        if node.body is not None and _has_loop(node.body.nodes):
+            return True
+    return False
+
+
+def _has_loop_serialized(nodes: Any) -> bool:
+    if not isinstance(nodes, list):
+        return False
+    for item in nodes:
+        if isinstance(item, dict):
+            if item.get("op") == LOOP_OP:
+                return True
+            body = item.get("body")
+            if isinstance(body, dict) and _has_loop_serialized(body.get("nodes")):
+                return True
+    return False
+
+
 def _is_chain(plan: ResolvedPlan | Graph) -> bool:
     """A chain has one external input feeding one unary node after another."""
     if len(plan.inputs) != 1 or len(plan.outputs) != 1:
@@ -255,7 +278,7 @@ def _is_chain(plan: ResolvedPlan | Graph) -> bool:
     previous = f"input:{next(iter(plan.inputs))}"
     for node in plan.nodes:
         variadic = False
-        if registry is not None:
+        if node.op != LOOP_OP and registry is not None:
             try:
                 variadic = tuple(node.outputs) != registry.by_identity(node.op).output_ports
             except HNDLError:
@@ -297,6 +320,7 @@ class Node(Immutable):
     source: Mapping[str, Any] | None = None
     initialization: Mapping[str, Any] = field(default_factory=lambda: DEFAULT_INITIALIZATION, kw_only=True)
     trainability: Mapping[str, Any] = field(default_factory=lambda: DEFAULT_TRAINABILITY, kw_only=True)
+    body: Graph | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if not isinstance(self.args, Mapping):
@@ -307,6 +331,10 @@ class Node(Immutable):
             raise TypeError(f"Node outputs must be a sequence of strings, got {type(self.outputs).__name__}")
         if not all(isinstance(port, str) for port in self.outputs):
             raise TypeError("All output ports must be strings")
+        if self.body is not None:
+            expected_body = ResolvedPlan if isinstance(self, ResolvedNode) else Graph
+            if not isinstance(self.body, expected_body):
+                raise TypeError(f"Node body must be {expected_body.__name__} or None, got {type(self.body).__name__}")
         object.__setattr__(self, "args", freeze(self.args))
         object.__setattr__(self, "inputs", freeze(self.inputs))
         object.__setattr__(self, "outputs", tuple(self.outputs))
@@ -346,6 +374,7 @@ class ResolvedNode(Node):
     input_shapes: Mapping[str, tuple[int | str, ...]] = field(default_factory=dict)
     output_shapes: Mapping[str, tuple[int | str, ...]] = field(default_factory=dict)
     provenance: Mapping[str, Any] = field(default_factory=dict)
+    body: ResolvedPlan | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -363,6 +392,8 @@ class ResolvedNode(Node):
             "id", "op", "args", "inputs", "outputs", "input_shapes", "output_shapes",
             "initialization", "trainability"
         )}
+        if self.body is not None:
+            result["body"] = self.body._data(semantic=semantic)
         if semantic and self.parameter_ties:
             result["tie"] = plain(self.parameter_ties)
         if not semantic:
@@ -432,6 +463,49 @@ class ResolvedPlan(Immutable):
         return f'{{"artifact_digest":"{artifact_digest}",{data_str[1:]}'
 
     @classmethod
+    def _from_data(cls, data: dict[str, Any], effective_registry: Registry, *, is_body: bool = False) -> ResolvedPlan:
+        expected = {"schema_version", "resolution_version", "nodes", "input_shape", "output_shape",
+                    "output_ref", "dtype", "input_dtype", "frontend"}
+        if set(data) - {"inputs", "outputs"} != expected:
+            raise ValueError("unexpected or missing plan fields")
+        serialized_nodes = data["nodes"]
+        if not isinstance(serialized_nodes, list):
+            raise HNDLError("E_SCHEMA", "Saved nodes must be a list")
+        has_loop = _has_loop_serialized(serialized_nodes)
+        expected_schema = 2 if has_loop else 1
+        if (type(data["schema_version"]) is not int or data["schema_version"] != expected_schema
+                or type(data["resolution_version"]) is not int or data["resolution_version"] != 1):
+            if expected_schema == 1:
+                raise HNDLError("E_STATE_VERSION", "Expected plan schema 1 and resolution version 1")
+            raise HNDLError("E_STATE_VERSION", "Expected plan schema 2 for plans containing loop nodes and resolution version 1")
+        data = dict(data)
+        serialized_nodes = data.pop("nodes")
+        required_node_fields = {"id", "op", "args", "inputs", "outputs", "input_shapes", "output_shapes",
+                                "initialization", "trainability", "source", "provenance"}
+        restored_nodes = []
+        for item in serialized_nodes:
+            if type(item) is not dict:
+                raise HNDLError("E_SCHEMA", "Saved schema 1 nodes require all canonical fields, including initialization and trainability")
+            is_loop_node = item.get("op") == LOOP_OP
+            if is_loop_node:
+                if data["schema_version"] != 2 or set(item) != (required_node_fields | {"body"}):
+                    raise HNDLError("E_SCHEMA", "Saved loop nodes require all canonical fields plus body")
+                item_copy = dict(item)
+                body_data = item_copy.pop("body")
+                if type(body_data) is not dict:
+                    raise HNDLError("E_SCHEMA", "Saved loop body must be a plan object")
+                item_copy["body"] = cls._from_data(body_data, effective_registry, is_body=True)
+                restored_nodes.append(ResolvedNode(**item_copy))
+            else:
+                if set(item) != required_node_fields:
+                    raise HNDLError("E_SCHEMA", "Saved schema 1 nodes require all canonical fields, including initialization and trainability")
+                restored_nodes.append(ResolvedNode(**item))
+        for key, fields in (("inputs", ("name", "shape", "dtype")), ("outputs", ("name", "ref", "shape"))):
+            if key in data:
+                data[f"named_{key}"] = _saved_ports(data.pop(key), key, fields)
+        return cls(nodes=tuple(restored_nodes), registry=effective_registry, **data)
+
+    @classmethod
     def from_json(
         cls,
         source: str,
@@ -457,36 +531,29 @@ class ResolvedPlan(Immutable):
                         "output_ref", "dtype", "input_dtype", "frontend", "semantic_digest", "artifact_digest"}
             if set(data) - {"inputs", "outputs"} != expected:
                 raise ValueError("unexpected or missing plan fields")
-            if (type(data["schema_version"]) is not int or data["schema_version"] != 1
+            has_loop = _has_loop_serialized(data.get("nodes"))
+            expected_schema = 2 if has_loop else 1
+            if (type(data["schema_version"]) is not int or data["schema_version"] != expected_schema
                     or type(data["resolution_version"]) is not int or data["resolution_version"] != 1):
-                raise HNDLError("E_STATE_VERSION", "Expected plan schema 1 and resolution version 1")
+                if expected_schema == 1:
+                    raise HNDLError("E_STATE_VERSION", "Expected plan schema 1 and resolution version 1")
+                raise HNDLError("E_STATE_VERSION", "Expected plan schema 2 for plans containing loop nodes and resolution version 1")
             # The digests detect corruption and hand edits; they are not a
             # signature. Consistency with the operators is checked below.
             artifact = data.pop("artifact_digest")
             if artifact != _digest_plain(data):
                 raise HNDLError("E_INTEGRITY", _CORRUPTED.format(field="artifact_digest"))
             semantic = data.pop("semantic_digest")
-            serialized_nodes = data.pop("nodes")
-            if not isinstance(serialized_nodes, list):
-                raise HNDLError("E_SCHEMA", "Saved nodes must be a list")
-            required_node_fields = {"id", "op", "args", "inputs", "outputs", "input_shapes", "output_shapes",
-                                    "initialization", "trainability", "source", "provenance"}
-            if any(type(item) is not dict or set(item) != required_node_fields for item in serialized_nodes):
-                raise HNDLError("E_SCHEMA", "Saved schema 1 nodes require all canonical fields, including initialization and trainability")
-            nodes = tuple(ResolvedNode(**item) for item in serialized_nodes)
-            for key, fields in (("inputs", ("name", "shape", "dtype")), ("outputs", ("name", "ref", "shape"))):
-                if key in data:
-                    data[f"named_{key}"] = _saved_ports(data.pop(key), key, fields)
             from .registry import Registry as _Registry
             effective_registry = _Registry.builtins() if registry is None else registry
-            plan = cls(nodes=nodes, registry=effective_registry, **data)
+            plan = cls._from_data(data, effective_registry)
             if semantic != plan.semantic_digest:
                 # Through 0.11.0, schema 1 stored ties in the checksummed
                 # artifact but excluded them from the semantic digest.
                 legacy = plan._data(semantic=True)
                 for node in legacy["nodes"]:
                     node.pop("tie", None)
-                if not any(node.parameter_ties for node in nodes) or semantic != _digest_plain(legacy):
+                if plan.schema_version != 1 or not any(node.parameter_ties for node in plan.nodes) or semantic != _digest_plain(legacy):
                     raise HNDLError("E_INTEGRITY", _CORRUPTED.format(field="semantic_digest"))
                 warnings.warn("Upgraded saved plan semantic digest to include parameter ties; "
                               "save it again with to_json() to record the new digest.", stacklevel=2)
@@ -498,6 +565,8 @@ class ResolvedPlan(Immutable):
             raise HNDLError("E_SCHEMA", f"Invalid saved plan: {error}") from error
 
     def _operation_name(self, op: str) -> str:
+        if op == LOOP_OP:
+            return "loop"
         if self.registry is not None:
             try:
                 return self.registry.by_identity(op).alias
@@ -519,6 +588,10 @@ class ResolvedPlan(Immutable):
                     from .errors import describe_iterations
                     lines.append("  " + describe_iterations(node.source["iterations"]))
             lines.append(f"  initialization={plain(node.initialization)}, trainability={plain(node.trainability)}")
+            if node.body is not None:
+                lines.append(f"  loop body (steps={node.args.get('steps')}):")
+                for sub_line in node.body.describe().splitlines():
+                    lines.append("    " + sub_line)
         return "\n".join(lines)
 
     def to_python_source(self, class_name: str = "Model", *args: Any, **kwargs: Any) -> str:
@@ -533,11 +606,13 @@ class ResolvedPlan(Immutable):
         *,
         cache_capacity: int | None = None,
         absorbed_mla: bool | Collection[str] = False,
+        loop_steps: int | Mapping[str, int] | None = None,
     ) -> Any:
         """Evaluate parameter counts, FLOPs, peak memory, and KV state memory statically."""
         from .profile import profile_plan
         return profile_plan(self, batch_size=batch_size, sequence_lengths=sequence_lengths,
-                            cache_capacity=cache_capacity, absorbed_mla=absorbed_mla)
+                            cache_capacity=cache_capacity, absorbed_mla=absorbed_mla,
+                            loop_steps=loop_steps)
 
     def to_mermaid(self) -> str:
         """Render this plan as a shape-annotated Mermaid flowchart diagram."""
@@ -549,6 +624,8 @@ class ResolvedPlan(Immutable):
 
         for node in self.nodes:
             op_name = self._operation_name(node.op)
+            if node.op == LOOP_OP:
+                op_name = f"loop(x{node.args.get('steps', '?')})"
             sanitized = node.id.replace("-", "_").replace(".", "_")
             in_s = ", ".join(f"{p}:{format_shape(s)}" for p, s in node.input_shapes.items()) if len(node.input_shapes) > 1 else (format_shape(next(iter(node.input_shapes.values()))) if node.input_shapes else "")
             out_s = ", ".join(f"{p}:{format_shape(s)}" for p, s in node.output_shapes.items()) if len(node.output_shapes) > 1 else (format_shape(next(iter(node.output_shapes.values()))) if node.output_shapes else "")
@@ -677,6 +754,13 @@ def diff_plans(plan1: ResolvedPlan, plan2: ResolvedPlan) -> PlanDiff:
                 changes["input_shapes"] = (dict(n1.input_shapes), dict(n2.input_shapes))
             if n1.output_shapes != n2.output_shapes:
                 changes["output_shapes"] = (dict(n1.output_shapes), dict(n2.output_shapes))
+            if (n1.body is None) != (n2.body is None) or (
+                n1.body is not None and n2.body is not None and n1.body.semantic_digest != n2.body.semantic_digest
+            ):
+                changes["body"] = (
+                    n1.body.semantic_digest if n1.body is not None else None,
+                    n2.body.semantic_digest if n2.body is not None else None,
+                )
             if changes:
                 modified[nid] = changes
 
@@ -688,16 +772,29 @@ def diff_plans(plan1: ResolvedPlan, plan2: ResolvedPlan) -> PlanDiff:
             elif n1.output_shapes != n2.output_shapes:
                 shape_deltas[nid] = (tuple(n1.output_shapes.values()), tuple(n2.output_shapes.values()))
 
-    prof1 = plan1.profile(batch_size=1)
-    prof2 = plan2.profile(batch_size=1)
+    def _safe_profile(plan: ResolvedPlan) -> tuple[int, int]:
+        try:
+            prof = plan.profile(batch_size=1)
+            return prof.total_parameters, prof.forward_flops
+        except HNDLError:
+            params, flops = 0, 0
+            for node in plan.nodes:
+                if node.op == LOOP_OP and node.body is not None:
+                    bp, bf = _safe_profile(node.body)
+                    params += bp
+                    flops += bf * int(node.args.get("steps", 1))
+            return params, flops
+
+    p1, f1 = _safe_profile(plan1)
+    p2, f2 = _safe_profile(plan2)
 
     return PlanDiff(
         added_nodes=added,
         removed_nodes=removed,
         modified_nodes=MappingProxyType(modified),
         shape_deltas=MappingProxyType(shape_deltas),
-        param_delta=prof2.total_parameters - prof1.total_parameters,
-        flop_delta=prof2.forward_flops - prof1.forward_flops,
+        param_delta=p2 - p1,
+        flop_delta=f2 - f1,
         same_digest=(plan1.semantic_digest == plan2.semantic_digest),
     )
 
@@ -712,6 +809,8 @@ def format_plan_table(plan: ResolvedPlan, label: str) -> str:
         op_name = plan._operation_name(node.op) if hasattr(plan, "_operation_name") else (
             node.op.split("@")[0] if "@" in node.op else node.op
         )
+        if node.op == LOOP_OP:
+            op_name = f"loop(x{node.args.get('steps', '?')})"
         if chain:
             rows.append((str(index), node.id, op_name,
                          format_shape(next(iter(node.input_shapes.values()))),

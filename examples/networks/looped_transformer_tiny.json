@@ -1,0 +1,9 @@
+{
+  "title": "Tiny Looped Causal Transformer",
+  "description": "A recurrent-depth causal language model following the Prelude -> Looped Core -> Coda layout with sandwich-normalized RoPE+SwiGLU transformer blocks and a per-token gated carry update across passes. Stores one copy of the core block weights and executes 4 core passes by default (6 effective layers) while supporting runtime test-time compute scaling via loop_steps and per-iteration KV caching.",
+  "input_shape": ["B", 64],
+  "input_dtype": "int64",
+  "output_shape": ["B", 64, 256],
+  "parameters": 706945,
+  "reference": "Louapre, \"Looped Transformers\" (Hugging Face Space, 2026) and Geiping et al., \"Scaling up Test-Time Compute with Latent Reasoning\" (Huginn, 2025); 1 prelude + 1 shared core (default 4 passes) + 1 coda at width 128 (706,945 stored parameters, 1,349,764 applied parameters at 4 passes)."
+}

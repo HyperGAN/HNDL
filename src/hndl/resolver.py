@@ -6,16 +6,19 @@ from dataclasses import replace
 from collections.abc import Mapping
 import heapq
 import keyword
+import math
 from math import prod
 import re
 import warnings
 
 from .errors import HNDLError, source_location
-from .operator import COMPUTE_DTYPES, ELLIPSIS, INDEX_DTYPES, NodeView, SUPPORTED_RANKS, Sym
+from .operator import (COMPUTE_DTYPES, ELLIPSIS, INDEX_DTYPES, MAX_INTEGER_ARGUMENT,
+                       NodeView, SUPPORTED_RANKS, Sym)
 from .registry import Registry, normalize_arguments
 from .settings import (DEFAULT_INITIALIZATION, DEFAULT_TRAINABILITY, SCHEME_NAMES,
                       validate_initialization, validate_trainability)
-from .types import (BATCH, EXTERNAL_INPUT, EXTERNAL_OUTPUT, Graph, Node, ResolvedNode, ResolvedPlan,
+from .types import (BATCH, EXTERNAL_INPUT, EXTERNAL_OUTPUT, LOOP_OP, Graph, Node,
+                    ResolvedNode, ResolvedPlan, _has_loop, _validate_port_name,
                     batch_multiple, format_shape)
 
 
@@ -29,6 +32,18 @@ DEFAULT_LIMITS = {
     "max_iterations": 256,
 }
 _ID = re.compile(r"[a-z][a-z0-9_]*\Z")
+_MAX_LOOP_DEPTH = 8
+_LOOP_ARG_DEFAULTS = {
+    "const_ports": (),
+    "step_input": None,
+    "step_dtype": "int64",
+    "backprop_steps": None,
+    "halt_port": None,
+    "halt_mode": "ponder",
+    "halt_threshold": 0.99,
+    "kv_mode": "per_iteration",
+}
+_LOOP_ARG_KEYS = frozenset({"steps", "state_ports", *_LOOP_ARG_DEFAULTS})
 
 
 def _limits(overrides):
@@ -49,6 +64,8 @@ def _validate_port_reservations(ports, registry):
         raise HNDLError("E_SCHEMA", f"External port names must not be Python keywords: {', '.join(keywords)}")
     if "range" in ports:
         raise HNDLError("E_NAME", "External port names collide with reserved loop iterator: range")
+    if "loop" in ports:
+        raise HNDLError("E_NAME", "External port names collide with reserved construct: loop")
     schemes = sorted(ports & SCHEME_NAMES)
     if schemes:
         raise HNDLError("E_NAME", f"External port names collide with initializer schemes: {', '.join(schemes)}")
@@ -80,22 +97,165 @@ def _contract(shape, label, limits, *, multiples=False):
     return tuple(shape)
 
 
-def _normalize_graph_nodes(graph, registry, limits):
-    if len(graph.nodes) > limits["max_nodes"]:
+def _scope_prefixes(scope: str) -> list[str]:
+    parts = scope.split("_")
+    return ["_".join(parts[:i]) for i in range(len(parts), 0, -1)]
+
+
+def _node_macro_scope(node: Node) -> str | None:
+    if not isinstance(node.source, Mapping):
+        return None
+    macros = node.source.get("macros")
+    if not macros:
+        return None
+    scopes = [entry["scope"] for entry in macros if isinstance(entry, Mapping) and isinstance(entry.get("scope"), str)]
+    return "_".join(scopes) if scopes else None
+
+
+def _validate_tie_pair(target_p: str, source_ref: str, node_id: str) -> tuple[str, str]:
+    if not isinstance(target_p, str) or not isinstance(source_ref, str) or not target_p or "." not in source_ref:
+        raise HNDLError("E_SCHEMA", f"Invalid tie reference {source_ref!r}", node=node_id)
+    source_node_id, param = source_ref.split(".", 1)
+    if not source_node_id or not param or "*" in source_node_id:
+        raise HNDLError("E_SCHEMA", f"Invalid tie reference {source_ref!r}", node=node_id)
+    tp_wild = target_p == "*" or target_p.endswith(".*")
+    sp_wild = param == "*" or param.endswith(".*")
+    if ("*" in target_p and not tp_wild) or ("*" in param and not sp_wild):
+        raise HNDLError("E_SCHEMA", f"Wildcard ties only support '*' or 'prefix.*'; got {target_p!r} -> {source_ref!r}", node=node_id)
+    if tp_wild != sp_wild:
+        raise HNDLError("E_SCHEMA", f"Wildcard tie target and source must both use '*' or 'prefix.*'; got {target_p!r} -> {source_ref!r}", node=node_id)
+    if tp_wild and target_p != "*":
+        tp_pfx = target_p[:-2]
+        if not tp_pfx or "*" in tp_pfx or tp_pfx.startswith(".") or tp_pfx.endswith(".") or ".." in tp_pfx:
+            raise HNDLError("E_SCHEMA", f"Invalid wildcard tie target prefix {target_p!r}", node=node_id)
+    if sp_wild and param != "*":
+        sp_pfx = param[:-2]
+        if not sp_pfx or "*" in sp_pfx or sp_pfx.startswith(".") or sp_pfx.endswith(".") or ".." in sp_pfx:
+            raise HNDLError("E_SCHEMA", f"Invalid wildcard tie source prefix {param!r}", node=node_id)
+    return source_node_id, param
+
+
+def _normalize_loop_node(node: Node, graph: Graph, registry: Registry, limits: dict[str, int], depth: int):
+    if depth >= _MAX_LOOP_DEPTH:
+        raise HNDLError("E_RESOURCE", f"Nested loop depth exceeds limit ({_MAX_LOOP_DEPTH})", node=node.id)
+    if not isinstance(node.body, Graph):
+        raise HNDLError("E_SCHEMA", "Loop node requires a Graph body", node=node.id)
+    if not node.body.nodes:
+        raise HNDLError("E_SCHEMA", "Loop body must contain at least one node", node=node.id)
+    if node.body.dtype != graph.dtype:
+        raise HNDLError("E_DTYPE", f"Loop body dtype {node.body.dtype!r} must match plan dtype {graph.dtype!r}", node=node.id)
+    if node.initialization != DEFAULT_INITIALIZATION or node.trainability != DEFAULT_TRAINABILITY:
+        raise HNDLError("E_ARGUMENT", "Loop nodes do not accept init or trainable overrides; place them on body nodes", node=node.id)
+    raw_args = dict(node.args)
+    unknown = sorted(set(raw_args) - _LOOP_ARG_KEYS)
+    if unknown:
+        raise HNDLError("E_ARGUMENT", f"Unknown loop arguments: {', '.join(unknown)}", node=node.id)
+    if "steps" not in raw_args or "state_ports" not in raw_args:
+        raise HNDLError("E_ARGUMENT", "Loop node requires steps and state_ports", node=node.id)
+    args = {**_LOOP_ARG_DEFAULTS, **raw_args}
+    steps = args["steps"]
+    if type(steps) is not int or steps < 1 or steps > MAX_INTEGER_ARGUMENT:
+        raise HNDLError("E_ARGUMENT", f"Loop steps must be a positive integer, got {steps!r}", node=node.id)
+    raw_state = args["state_ports"]
+    if isinstance(raw_state, str) or not isinstance(raw_state, (tuple, list)) or not raw_state:
+        raise HNDLError("E_SCHEMA", "Loop state_ports must be a non-empty sequence of port names", node=node.id)
+    state_ports = tuple(raw_state)
+    for port in state_ports:
+        _validate_port_name(port, "loop state port")
+    if len(set(state_ports)) != len(state_ports):
+        raise HNDLError("E_SCHEMA", "Loop state_ports must be distinct", node=node.id)
+    raw_const = args["const_ports"]
+    if isinstance(raw_const, str) or not isinstance(raw_const, (tuple, list)):
+        raise HNDLError("E_SCHEMA", "Loop const_ports must be a sequence of port names", node=node.id)
+    const_ports = tuple(raw_const)
+    for port in const_ports:
+        _validate_port_name(port, "loop const port")
+    if len(set(const_ports)) != len(const_ports):
+        raise HNDLError("E_SCHEMA", "Loop const_ports must be distinct", node=node.id)
+    if set(state_ports) & set(const_ports):
+        raise HNDLError("E_BINDING", "Loop state_ports and const_ports must be disjoint", node=node.id)
+    step_input = args["step_input"]
+    if step_input is not None:
+        _validate_port_name(step_input, "loop step_input")
+        if step_input in state_ports or step_input in const_ports:
+            raise HNDLError("E_BINDING", "Loop step_input must not collide with state or const ports", node=node.id)
+    step_dtype = args["step_dtype"]
+    if step_dtype not in ("int64", "compute"):
+        raise HNDLError("E_ARGUMENT", f"Loop step_dtype must be 'int64' or 'compute', got {step_dtype!r}", node=node.id)
+    if step_input is None and step_dtype != "int64":
+        raise HNDLError("E_ARGUMENT", "Loop step_dtype requires step_input to be set", node=node.id)
+    backprop_steps = args["backprop_steps"]
+    if backprop_steps is not None and (type(backprop_steps) is not int or backprop_steps < 1 or backprop_steps > MAX_INTEGER_ARGUMENT):
+        raise HNDLError("E_ARGUMENT", f"Loop backprop_steps must be a positive integer or None, got {backprop_steps!r}", node=node.id)
+    halt_port = args["halt_port"]
+    if halt_port is not None:
+        _validate_port_name(halt_port, "loop halt_port")
+        if halt_port in state_ports:
+            raise HNDLError("E_BINDING", "Loop halt_port must not collide with state ports", node=node.id)
+    halt_mode = args["halt_mode"]
+    if halt_mode not in ("ponder", "early_exit"):
+        raise HNDLError("E_ARGUMENT", f"Loop halt_mode must be 'ponder' or 'early_exit', got {halt_mode!r}", node=node.id)
+    if halt_port is None and halt_mode != "ponder":
+        raise HNDLError("E_ARGUMENT", "Loop halt_mode requires halt_port to be set", node=node.id)
+    halt_threshold = args["halt_threshold"]
+    if (type(halt_threshold) not in (int, float) or isinstance(halt_threshold, bool)
+            or not math.isfinite(halt_threshold) or not (0.0 < float(halt_threshold) <= 1.0)):
+        raise HNDLError("E_ARGUMENT", f"Loop halt_threshold must be in (0, 1], got {halt_threshold!r}", node=node.id)
+    halt_threshold = float(halt_threshold)
+    if halt_port is None and halt_threshold != 0.99:
+        raise HNDLError("E_ARGUMENT", "Loop halt_threshold requires halt_port to be set", node=node.id)
+    kv_mode = args["kv_mode"]
+    if kv_mode not in ("per_iteration", "reuse_first"):
+        raise HNDLError("E_ARGUMENT", f"Loop kv_mode must be 'per_iteration' or 'reuse_first', got {kv_mode!r}", node=node.id)
+
+    expected_inputs = (*state_ports, *const_ports)
+    if set(node.inputs) != set(expected_inputs):
+        raise HNDLError("E_BINDING", f"Loop {node.id!r} inputs must be {expected_inputs}, got {tuple(node.inputs)}", node=node.id)
+    if tuple(node.outputs) != state_ports:
+        raise HNDLError("E_BINDING", f"Loop {node.id!r} outputs must be {state_ports}, got {tuple(node.outputs)}", node=node.id)
+    expected_body_in = (*state_ports, *const_ports, *((step_input,) if step_input is not None else ()))
+    if set(node.body.inputs) != set(expected_body_in):
+        raise HNDLError("E_BINDING", f"Loop {node.id!r} body inputs must be {expected_body_in}, got {tuple(node.body.inputs)}", node=node.id)
+    expected_body_out = (*state_ports, *((halt_port,) if halt_port is not None else ()))
+    if set(node.body.outputs) != set(expected_body_out):
+        raise HNDLError("E_BINDING", f"Loop {node.id!r} body outputs must be {expected_body_out}, got {tuple(node.body.outputs)}", node=node.id)
+    _validate_port_reservations(set(expected_body_in) | set(expected_body_out), registry)
+
+    args["state_ports"] = state_ports
+    args["const_ports"] = const_ports
+    args["halt_threshold"] = halt_threshold
+    source = dict(node.source or {})
+    if "tie" in source:
+        raise HNDLError("E_ARGUMENT", "Loop nodes do not accept tie; place tie on body nodes", node=node.id)
+    source.pop("tie_scope", None)
+    origins = {key: "explicit" if key in raw_args else "operator default" for key in args}
+    origins.update(source.get("argument_origins", {}))
+    source["argument_origins"] = origins
+    return replace(node, args=args, source=source)
+
+
+def _normalize_graph_nodes(graph, registry, limits, *, depth=0, node_budget=None):
+    if node_budget is None:
+        node_budget = [0]
+    node_budget[0] += len(graph.nodes)
+    if len(graph.nodes) > limits["max_nodes"] or node_budget[0] > limits["max_nodes"]:
         raise HNDLError("E_RESOURCE", "Graph exceeds max_nodes")
     lookup = {}
     specs = {}
     declarations = {}
     nodes_by_id = {}
     nodes_by_binding = {}
-    for n in graph.nodes:
+    binding_entries: dict[str, list[tuple[int, Node, str | None]]] = {}
+    for idx, n in enumerate(graph.nodes):
         if isinstance(n, Node):
             if isinstance(n.id, str) and n.id not in nodes_by_id:
                 nodes_by_id[n.id] = n
             if isinstance(n.source, Mapping):
                 binding = n.source.get("binding")
-                if isinstance(binding, str) and binding not in nodes_by_binding:
-                    nodes_by_binding[binding] = n
+                if isinstance(binding, str):
+                    if binding not in nodes_by_binding:
+                        nodes_by_binding[binding] = n
+                    binding_entries.setdefault(binding, []).append((idx, n, _node_macro_scope(n)))
     edge_count = 0
     for index, node in enumerate(graph.nodes):
         if not isinstance(node, Node) or not isinstance(node.id, str) or not _ID.fullmatch(node.id):
@@ -105,9 +265,15 @@ def _normalize_graph_nodes(graph, registry, limits):
         edge_count += len(node.inputs)
         if edge_count > limits["max_edges"]:
             raise HNDLError("E_RESOURCE", "Graph exceeds max_edges")
-        spec = registry.by_identity(node.op)
         if node.source is not None and not isinstance(node.source, Mapping):
             raise HNDLError("E_SCHEMA", "Node source metadata must be a mapping", node=node.id)
+        if node.op == LOOP_OP:
+            normalized_node = _normalize_loop_node(node, graph, registry, limits, depth)
+            lookup[node.id] = normalized_node
+            specs[node.id] = None
+            declarations[node.id] = index
+            continue
+        spec = registry.by_identity(node.op)
         args = normalize_arguments(spec, (), node.args)
         # A variadic output operator derives its ports from its own arguments.
         output_ports = spec.output_ports_for(args)
@@ -116,6 +282,7 @@ def _normalize_graph_nodes(graph, registry, limits):
         if spec.variadic is not None and args["input_count"] > limits["max_edges"]:
             raise HNDLError("E_RESOURCE", f"{spec.alias} input_count exceeds max_edges", node=node.id)
         source = dict(node.source or {})
+        tie_scope = source.pop("tie_scope", None)
         origins = {key: "explicit" if key in node.args else "operator default" for key in args}
         if "policy" in node.args:
             policy = spec.policies[node.args["policy"]]
@@ -130,14 +297,34 @@ def _normalize_graph_nodes(graph, registry, limits):
             raise HNDLError("E_BINDING", f"Required input ports are {ports}, got {tuple(node.inputs)}", node=node.id)
         if "tie" in source:
             tie = source["tie"]
+            if isinstance(tie, str):
+                if not tie or not tie.isidentifier() or tie.startswith("__"):
+                    raise HNDLError("E_SCHEMA", f"Invalid tie reference {tie!r}", node=node.id)
+                tie = {"*": f"{tie}.*"}
             if not isinstance(tie, Mapping):
                 raise HNDLError("E_SCHEMA", "tie must be a mapping", node=node.id)
             normalized_tie = {}
             for target_p, source_ref in tie.items():
-                if not isinstance(target_p, str) or not isinstance(source_ref, str) or "." not in source_ref:
-                    raise HNDLError("E_SCHEMA", f"Invalid tie reference {source_ref!r}", node=node.id)
-                source_node_id, param = source_ref.split(".", 1)
-                matching = nodes_by_id.get(source_node_id)
+                source_node_id, param = _validate_tie_pair(target_p, source_ref, node.id)
+                matching = None
+                if isinstance(tie_scope, str) and tie_scope:
+                    for pfx in _scope_prefixes(tie_scope):
+                        matching = nodes_by_id.get(f"{pfx}_{source_node_id}")
+                        if matching is not None:
+                            break
+                if matching is None:
+                    matching = nodes_by_id.get(source_node_id)
+                if matching is None and isinstance(tie_scope, str) and tie_scope:
+                    candidates = binding_entries.get(source_node_id, ())
+                    for pfx in _scope_prefixes(tie_scope):
+                        exact = [n for _, n, ms in candidates if ms == pfx]
+                        if exact:
+                            matching = exact[0]
+                            break
+                        prefixed = [n for _, n, _ in candidates if n.id.startswith(f"{pfx}_")]
+                        if prefixed:
+                            matching = prefixed[0]
+                            break
                 if matching is None:
                     matching = nodes_by_binding.get(source_node_id)
                 if matching is None:
@@ -211,10 +398,65 @@ def _validate_reachability(graph, lookup, dependencies, external):
         raise HNDLError("E_BINDING", f"Declared inputs are never used: {', '.join(unused)}")
 
 
-def _propagate_dtypes(graph, ordered, specs):
+def _propagate_dtypes(
+    graph,
+    ordered,
+    specs,
+    *,
+    registry=None,
+    limits=None,
+    input_dtypes=None,
+    loop_bodies=None,
+    depth=0,
+    node_budget=None,
+):
     # Port dtypes are static per operator; check every edge once.
-    dtypes = {f"input:{name}": entry["dtype"] for name, entry in graph.inputs.items()}
+    if input_dtypes is None:
+        dtypes = {f"input:{name}": entry["dtype"] for name, entry in graph.inputs.items()}
+    else:
+        dtypes = {f"input:{name}": dtype for name, dtype in input_dtypes.items()}
     for node in ordered:
+        if node.op == LOOP_OP:
+            state_ports = node.args["state_ports"]
+            const_ports = node.args["const_ports"]
+            step_input = node.args.get("step_input")
+            step_dtype = node.args.get("step_dtype", "int64")
+            halt_port = node.args.get("halt_port")
+            body_in_dtypes = {port: dtypes[node.inputs[port]] for port in (*state_ports, *const_ports)}
+            if step_input is not None:
+                body_in_dtypes[step_input] = "int64" if step_dtype == "int64" else graph.dtype
+            if registry is not None and limits is not None:
+                body_ordered, body_specs, body_dtypes, body_sub_loops = _ordered_nodes(
+                    node.body,
+                    registry,
+                    limits,
+                    input_dtypes=body_in_dtypes,
+                    depth=depth + 1,
+                    node_budget=node_budget,
+                )
+                if loop_bodies is not None:
+                    loop_bodies[node.id] = (node.body, body_ordered, body_specs, body_dtypes, body_in_dtypes, body_sub_loops)
+                for s in state_ports:
+                    out_dt = body_dtypes[node.body.outputs[s]["ref"]]
+                    if out_dt != body_in_dtypes[s]:
+                        raise HNDLError(
+                            "E_DTYPE",
+                            f"Loop state port {s!r} input dtype {body_in_dtypes[s]} does not match body output dtype {out_dt}",
+                            node=node.id,
+                            **source_location(node.source),
+                        )
+                if halt_port is not None:
+                    halt_dt = body_dtypes[node.body.outputs[halt_port]["ref"]]
+                    if halt_dt != graph.dtype:
+                        raise HNDLError(
+                            "E_DTYPE",
+                            f"Loop halt port {halt_port!r} must carry compute dtype {graph.dtype}, got {halt_dt}",
+                            node=node.id,
+                            **source_location(node.source),
+                        )
+            for s in state_ports:
+                dtypes[f"node:{node.id}/{s}"] = body_in_dtypes[s]
+            continue
         spec = specs[node.id]
         for port, ref in node.inputs.items():
             expected = spec.port_dtype(port, graph.dtype)
@@ -231,12 +473,23 @@ def _propagate_dtypes(graph, ordered, specs):
     return dtypes
 
 
-def _ordered_nodes(graph, registry, limits):
-    lookup, specs, declarations = _normalize_graph_nodes(graph, registry, limits)
+def _ordered_nodes(graph, registry, limits, *, input_dtypes=None, depth=0, node_budget=None):
+    lookup, specs, declarations = _normalize_graph_nodes(graph, registry, limits, depth=depth, node_budget=node_budget)
     ordered, dependencies, external = _topological_sort(graph, lookup, declarations)
     _validate_reachability(graph, lookup, dependencies, external)
-    dtypes = _propagate_dtypes(graph, ordered, specs)
-    return ordered, specs, dtypes
+    loop_bodies = {}
+    dtypes = _propagate_dtypes(
+        graph,
+        ordered,
+        specs,
+        registry=registry,
+        limits=limits,
+        input_dtypes=input_dtypes,
+        loop_bodies=loop_bodies,
+        depth=depth,
+        node_budget=node_budget,
+    )
+    return ordered, specs, dtypes, loop_bodies
 
 
 def _canonical_arguments(spec, args, source):
@@ -258,30 +511,82 @@ def _canonical_arguments(spec, args, source):
     return args, source
 
 
+def _node_alias(specs, node_id):
+    spec = specs.get(node_id)
+    return spec.alias if spec is not None else "loop"
+
+
 class _Solver:
-    def __init__(self, graph, nodes, specs, limits, dtypes=None):
+    def __init__(
+        self,
+        graph,
+        nodes,
+        specs,
+        limits,
+        dtypes=None,
+        *,
+        loop_bodies=None,
+        registry=None,
+        batch_override=None,
+        allow_open_contracts=False,
+    ):
         self.graph, self.nodes, self.specs, self.limits = graph, nodes, specs, limits
         self.dtypes = {} if dtypes is None else dtypes
-        self.batch = graph.input_shape[0]
+        self.registry = registry
+        self.batch = batch_override if batch_override is not None else graph.input_shape[0]
         # The batch entry every port of the node being solved shares, unless the
         # operator declares that it moves tensors across the batch axis itself.
         self.node_batch = None
         self.origins = {}
+        self.shapes = {}
         for name, entry in graph.inputs.items():
+            if allow_open_contracts and not entry["shape"]:
+                continue
             for axis in range(len(entry["shape"])):
                 self.origins[(f"input:{name}", axis)] = f"external input contract '{name}'"
-        for name, entry in graph.outputs.items():
-            for axis in range(len(entry["shape"])):
-                self.origins[(entry["ref"], axis)] = f"external output contract '{name}'"
-        self.shapes = {f"input:{name}": list(entry["shape"]) for name, entry in graph.inputs.items()}
+            self.shapes[f"input:{name}"] = list(entry["shape"])
         self.args = {node.id: dict(node.args) for node in nodes}
         self.changed = False
         self.node = None
         self.intervals = {}
-        for entry in graph.outputs.values():
+        for name, entry in graph.outputs.items():
+            if allow_open_contracts and not entry["shape"]:
+                continue
+            for axis in range(len(entry["shape"])):
+                self.origins[(entry["ref"], axis)] = f"external output contract '{name}'"
             self.set_shape(entry["ref"], entry["shape"])
-        self.views = {node.id: NodeView(self, node, specs[node.id]) for node in nodes}
-        self.node_refs = {node.id: (None if specs[node.id].batch == "relation" else self.port_refs(node)) for node in nodes}
+        self.views = {
+            node.id: (None if node.op == LOOP_OP else NodeView(self, node, specs[node.id]))
+            for node in nodes
+        }
+        self.node_refs = {
+            node.id: (
+                self.port_refs(node)
+                if node.op == LOOP_OP
+                else (None if specs[node.id].batch == "relation" else self.port_refs(node))
+            )
+            for node in nodes
+        }
+        self.loop_solvers = {}
+        loop_bodies = loop_bodies or {}
+        for node in nodes:
+            if node.op == LOOP_OP:
+                body_graph, body_ordered, body_specs, body_dtypes, body_in_dtypes, body_sub_loops = loop_bodies[node.id]
+                inner = _Solver(
+                    body_graph,
+                    body_ordered,
+                    body_specs,
+                    limits,
+                    body_dtypes,
+                    loop_bodies=body_sub_loops,
+                    registry=registry,
+                    batch_override=self.batch,
+                    allow_open_contracts=True,
+                )
+                step_input = node.args.get("step_input")
+                if step_input is not None:
+                    inner.set_shape(f"input:{step_input}", [self.batch, 1])
+                self.loop_solvers[node.id] = (inner, body_graph, body_in_dtypes)
 
     def error(self, code, message):
         source = self.node.source if self.node and self.node.source else {}
@@ -308,7 +613,7 @@ class _Solver:
         old = self.shapes.get(ref)
         if old is None:
             self.shapes[ref] = values
-            origin = f"node '{self.node.id}' ({self.specs[self.node.id].alias})" if self.node else "contract"
+            origin = f"node '{self.node.id}' ({_node_alias(self.specs, self.node.id)})" if self.node else "contract"
             for axis, val in enumerate(values):
                 if val is not None and (ref, axis) not in self.origins:
                     self.origins[(ref, axis)] = origin
@@ -316,7 +621,7 @@ class _Solver:
             return
         if len(old) != len(values):
             old_orig = self.origins.get((ref, 0), "existing contract")
-            new_orig = f"node '{self.node.id}' ({self.specs[self.node.id].alias})" if self.node else "incoming contract"
+            new_orig = f"node '{self.node.id}' ({_node_alias(self.specs, self.node.id)})" if self.node else "incoming contract"
             self.error(code, f"Rank conflict for {ref}: {len(old)} (established by {old_orig}) versus {len(values)} (required by {new_orig}); full shapes: {format_shape(old)} vs {format_shape(values)}")
         for index, value in enumerate(values):
             if value is None:
@@ -324,12 +629,12 @@ class _Solver:
             if old[index] is None:
                 old[index] = value
                 self.origins[(ref, index)] = (
-                    f"node '{self.node.id}' ({self.specs[self.node.id].alias})" if self.node else "contract"
+                    f"node '{self.node.id}' ({_node_alias(self.specs, self.node.id)})" if self.node else "contract"
                 )
                 self.changed = True
             elif old[index] != value:
                 old_orig = self.origins.get((ref, index), "existing contract")
-                new_orig = f"node '{self.node.id}' ({self.specs[self.node.id].alias})" if self.node else "incoming contract"
+                new_orig = f"node '{self.node.id}' ({_node_alias(self.specs, self.node.id)})" if self.node else "incoming contract"
                 if index == 0:
                     self.error(code, f"Batch {old[index]!r} (established by {old_orig}) at {ref} conflicts with required {value!r} (required by {new_orig}); full shapes: {format_shape(old)} vs {format_shape(values)}")
                 else:
@@ -449,7 +754,67 @@ class _Solver:
     def port_refs(self, node):
         return list(node.inputs.values()) + [f"node:{node.id}/{port}" for port in node.outputs]
 
+    def _apply_loop(self, node):
+        self.node = node
+        inner, body_graph, _ = self.loop_solvers[node.id]
+        state_ports = node.args["state_ports"]
+        const_ports = node.args["const_ports"]
+        step_input = node.args.get("step_input")
+        refs = self.node_refs[node.id]
+        self.node_batch = None
+        self.share_batch(refs)
+
+        for s in state_ports:
+            self.equal(node.inputs[s], f"node:{node.id}/{s}")
+        self.share_batch(refs)
+
+        effective_batch = self.node_batch if self.node_batch is not None else self.batch
+        if step_input is not None:
+            inner.set_shape(f"input:{step_input}", [effective_batch, 1])
+        for s in state_ports:
+            shape = self.shapes.get(node.inputs[s])
+            if shape is not None:
+                inner.set_shape(f"input:{s}", shape)
+                inner.set_shape(body_graph.outputs[s]["ref"], shape)
+        for c in const_ports:
+            shape = self.shapes.get(node.inputs[c])
+            if shape is not None:
+                inner.set_shape(f"input:{c}", shape)
+
+        for inner_iter in range(self.limits["max_iterations"]):
+            inner.changed = False
+            for s in state_ports:
+                inner.equal(f"input:{s}", body_graph.outputs[s]["ref"])
+            for sub_node in inner.nodes:
+                inner.apply(sub_node)
+            if inner_iter > 0 and not inner.changed:
+                break
+            inner.changed = False
+            for s in state_ports:
+                inner.equal(f"input:{s}", body_graph.outputs[s]["ref"])
+            for sub_node in reversed(inner.nodes):
+                inner.apply(sub_node)
+            if not inner.changed:
+                break
+        else:
+            self.error("E_RESOURCE", "Shape rules inside loop body exceeded max_iterations")
+
+        for s in state_ports:
+            for ref_in_body in (f"input:{s}", body_graph.outputs[s]["ref"]):
+                shape = inner.shapes.get(ref_in_body)
+                if shape is not None:
+                    self.set_shape(node.inputs[s], shape)
+                    self.set_shape(f"node:{node.id}/{s}", shape)
+        for c in const_ports:
+            shape = inner.shapes.get(f"input:{c}")
+            if shape is not None:
+                self.set_shape(node.inputs[c], shape)
+        self.share_batch(refs)
+
     def apply(self, node):
+        if node.op == LOOP_OP:
+            self._apply_loop(node)
+            return
         self.node = node
         spec = self.specs[node.id]
         view = self.views[node.id]
@@ -521,7 +886,7 @@ class _Solver:
                 if origin is None:
                     if ref.startswith("node:"):
                         node_id = ref.split("/")[0].split(":")[1]
-                        origin = f"node '{node_id}' ({self.specs[node_id].alias})" if node_id in self.specs else f"node '{node_id}'"
+                        origin = f"node '{node_id}' ({_node_alias(self.specs, node_id)})" if node_id in self.specs else f"node '{node_id}'"
                     elif ref.startswith("input:"):
                         origin = f"external input contract '{ref.split(':', 1)[1]}'"
                     elif ref.startswith("output:"):
@@ -547,6 +912,107 @@ class _Solver:
             if symbol in values:
                 view.arg(arg_name, values[symbol])
 
+    def _finalize_nodes(self):
+        resolved = []
+        for node in self.nodes:
+            self.node = node
+            args = self.args[node.id]
+            for port, ref in list(node.inputs.items()) + [(port, f"node:{node.id}/{port}") for port in node.outputs]:
+                shape = self.shapes.get(ref)
+                if shape is None or any(value is None for value in shape):
+                    interval = next((bounds for (r, ax), bounds in self.intervals.items()
+                                     if r == ref and bounds[0] < bounds[1]
+                                     and (shape is None or (ax < len(shape) and shape[ax] is None))), None)
+                    detail = f"; inverse allows {interval}" if interval else ""
+                    self.error("E_AMBIGUOUS", f"Shape for {port} ({ref}) remains ambiguous{detail}; supply a dimension or a policy")
+            input_shapes = {key: tuple(self.shapes[ref]) for key, ref in node.inputs.items()}
+            output_shapes = {key: tuple(self.shapes[f"node:{node.id}/{key}"]) for key in node.outputs}
+            if node.op == LOOP_OP:
+                inner, body_graph, body_in_dtypes = self.loop_solvers[node.id]
+                body_resolved = inner._finalize_nodes()
+                state_ports = args["state_ports"]
+                const_ports = args["const_ports"]
+                step_input = args.get("step_input")
+                halt_port = args.get("halt_port")
+                body_inputs = {}
+                for port in body_graph.inputs:
+                    b_shape = inner.shapes.get(f"input:{port}")
+                    if b_shape is None or any(v is None for v in b_shape):
+                        self.error("E_AMBIGUOUS", f"Loop body input {port!r} shape remains ambiguous")
+                    body_inputs[port] = {
+                        "shape": _contract(tuple(b_shape), f"{node.id} body input[{port}]", self.limits, multiples=True),
+                        "dtype": body_in_dtypes[port],
+                    }
+                body_outputs = {}
+                for port, entry in body_graph.outputs.items():
+                    b_shape = inner.shapes.get(entry["ref"])
+                    if b_shape is None or any(v is None for v in b_shape):
+                        self.error("E_AMBIGUOUS", f"Loop body output {port!r} shape remains ambiguous")
+                    body_outputs[port] = {
+                        "ref": entry["ref"],
+                        "shape": _contract(tuple(b_shape), f"{node.id} body output[{port}]", self.limits, multiples=True),
+                    }
+                effective_batch = input_shapes[state_ports[0]][0]
+                for s in state_ports:
+                    if body_inputs[s]["shape"] != input_shapes[s] or body_outputs[s]["shape"] != output_shapes[s] or input_shapes[s] != output_shapes[s]:
+                        self.error("E_CONSTRAINT", f"Loop state port {s!r} input/output shapes must match across loop boundary")
+                for c in const_ports:
+                    if body_inputs[c]["shape"] != input_shapes[c]:
+                        self.error("E_CONSTRAINT", f"Loop const port {c!r} shape must match outer input shape")
+                if step_input is not None and body_inputs[step_input]["shape"] != (effective_batch, 1):
+                    self.error("E_CONSTRAINT", f"Loop step_input {step_input!r} must have shape [{effective_batch}, 1], got {format_shape(body_inputs[step_input]['shape'])}")
+                if halt_port is not None:
+                    halt_shape = body_outputs[halt_port]["shape"]
+                    if len(halt_shape) not in (2, 3) or halt_shape[0] != effective_batch or halt_shape[-1] != 1:
+                        self.error("E_CONSTRAINT", f"Loop halt_port {halt_port!r} must have shape [{effective_batch}, 1] or [{effective_batch}, T, 1], got {format_shape(halt_shape)}")
+                    for s in state_ports:
+                        st_shape = output_shapes[s]
+                        if len(halt_shape) == 3 and (len(st_shape) < 3 or st_shape[1] != halt_shape[1]):
+                            self.error("E_CONSTRAINT", f"Loop halt_port {halt_port!r} shape {format_shape(halt_shape)} is incompatible with state {s!r} shape {format_shape(st_shape)}")
+                leading_in = next(iter(body_inputs.values()))
+                leading_out = next(iter(body_outputs.values()))
+                body_plan = ResolvedPlan(
+                    body_resolved,
+                    leading_in["shape"],
+                    leading_out["shape"],
+                    leading_out["ref"],
+                    body_graph.dtype,
+                    body_graph.frontend,
+                    self.registry,
+                    schema_version=2 if _has_loop(body_resolved) else 1,
+                    input_dtype=leading_in["dtype"],
+                    named_inputs=body_inputs,
+                    named_outputs=body_outputs,
+                )
+                object.__setattr__(body_plan, "_validated_stamp", (id(self.registry), tuple(sorted(self.limits.items()))))
+                source = node.source
+                source_origins = source.get("argument_origins", {}) if source else {}
+                origins = {name: source_origins.get(name, "explicit" if name in node.args else "operator default") for name in args}
+                resolved.append(ResolvedNode(
+                    id=node.id, op=node.op, args=args, inputs=node.inputs, outputs=node.outputs, source=source,
+                    input_shapes=input_shapes, output_shapes=output_shapes, provenance=origins,
+                    initialization=node.initialization, trainability=node.trainability,
+                    body=body_plan,
+                ))
+                continue
+            spec = self.specs[node.id]
+            missing = [name for name, arg in spec.args.items() if arg.inferable and name not in args]
+            if missing:
+                self.error("E_UNRESOLVED", f"{spec.alias} could not infer {', '.join(missing)}")
+            if spec.finalize is not None:
+                args = dict(spec.finalize(dict(args), input_shapes, output_shapes))
+            args, source = _canonical_arguments(spec, args, node.source)
+            origins = {}
+            source_origins = source.get("argument_origins", {}) if source else {}
+            for name in args:
+                origins[name] = source_origins.get(name, "explicit" if name in node.args else "inferred")
+            resolved.append(ResolvedNode(
+                id=node.id, op=node.op, args=args, inputs=node.inputs, outputs=node.outputs, source=source,
+                input_shapes=input_shapes, output_shapes=output_shapes, provenance=origins,
+                initialization=node.initialization, trainability=node.trainability,
+            ))
+        return tuple(resolved)
+
     def run(self):
         for iteration in range(self.limits["max_iterations"]):
             self.changed = False
@@ -561,37 +1027,7 @@ class _Solver:
                 break
         else:
             self.error("E_RESOURCE", "Shape rules exceeded max_iterations")
-        resolved = []
-        for node in self.nodes:
-            self.node = node
-            spec = self.specs[node.id]
-            args = self.args[node.id]
-            for port, ref in list(node.inputs.items()) + [(port, f"node:{node.id}/{port}") for port in node.outputs]:
-                shape = self.shapes.get(ref)
-                if shape is None or any(value is None for value in shape):
-                    interval = next((bounds for (r, ax), bounds in self.intervals.items()
-                                     if r == ref and bounds[0] < bounds[1]
-                                     and (shape is None or (ax < len(shape) and shape[ax] is None))), None)
-                    detail = f"; inverse allows {interval}" if interval else ""
-                    self.error("E_AMBIGUOUS", f"Shape for {port} ({ref}) remains ambiguous{detail}; supply a dimension or a policy")
-            missing = [name for name, arg in spec.args.items() if arg.inferable and name not in args]
-            if missing:
-                self.error("E_UNRESOLVED", f"{spec.alias} could not infer {', '.join(missing)}")
-            input_shapes = {key: tuple(self.shapes[ref]) for key, ref in node.inputs.items()}
-            output_shapes = {key: tuple(self.shapes[f"node:{node.id}/{key}"]) for key in node.outputs}
-            if spec.finalize is not None:
-                args = dict(spec.finalize(dict(args), input_shapes, output_shapes))
-            args, source = _canonical_arguments(spec, args, node.source)
-            origins = {}
-            source_origins = source.get("argument_origins", {}) if source else {}
-            for name in args:
-                origins[name] = source_origins.get(name, "explicit" if name in node.args else "inferred")
-            resolved.append(ResolvedNode(
-                id=node.id, op=node.op, args=args, inputs=node.inputs, outputs=node.outputs, source=source,
-                input_shapes=input_shapes, output_shapes=output_shapes, provenance=origins,
-                initialization=node.initialization, trainability=node.trainability,
-            ))
-        return tuple(resolved)
+        return self._finalize_nodes()
 
 
 def resolve_graph(
@@ -629,21 +1065,39 @@ def resolve_graph(
     batches = {entry["shape"][0] for entry in (*inputs.values(), *outputs.values())}
     if len(batches) > 1:
         raise HNDLError("E_CONSTRAINT", "Input and output must declare the same batch dimension")
-    nodes, specs, dtypes = _ordered_nodes(graph, registry, limits)
-    solver = _Solver(graph, nodes, specs, limits, dtypes)
+    nodes, specs, dtypes, loop_bodies = _ordered_nodes(graph, registry, limits)
+    solver = _Solver(graph, nodes, specs, limits, dtypes, loop_bodies=loop_bodies, registry=registry)
     # Relations that look up host-registered providers see this registry, never a global.
     with registry.activated():
         resolved = solver.run()
     leading_input = next(iter(inputs.values()))
     leading_output = next(iter(outputs.values()))
     plan = ResolvedPlan(resolved, leading_input["shape"], leading_output["shape"], leading_output["ref"],
-                        graph.dtype, graph.frontend, registry, input_dtype=leading_input["dtype"],
+                        graph.dtype, graph.frontend, registry,
+                        schema_version=2 if _has_loop(resolved) else 1,
+                        input_dtype=leading_input["dtype"],
                         named_inputs=inputs, named_outputs=outputs)
     object.__setattr__(plan, "_validated_stamp", (id(registry), tuple(sorted(limits.items()))))
     return plan
 
 
 _shape_text = format_shape
+
+
+def _plan_to_graph(plan: ResolvedPlan) -> Graph:
+    return Graph(
+        tuple(
+            Node(
+                node.id, node.op, node.args, node.inputs, node.outputs, node.source,
+                initialization=node.initialization, trainability=node.trainability,
+                body=_plan_to_graph(node.body) if node.body is not None else None,
+            )
+            for node in plan.nodes
+        ),
+        plan.input_shape, plan.output_shape, plan.output_ref, plan.dtype, plan.frontend,
+        input_dtype=plan.input_dtype, named_inputs=plan.named_inputs,
+        named_outputs=plan.named_outputs,
+    )
 
 
 def _plan_differences(plan, verified, registry):
@@ -662,13 +1116,23 @@ def _plan_differences(plan, verified, registry):
     resolved = {node.id: node for node in verified.nodes}
     for saved in plan.nodes:
         node = resolved[saved.id]
-        spec = registry.by_identity(saved.op)
         for kind, saved_ports, ports in (("input", saved.input_shapes, node.input_shapes),
                                          ("output", saved.output_shapes, node.output_shapes)):
             for port, shape in saved_ports.items():
                 if tuple(ports[port]) != tuple(shape):
                     conflicts.append(f"node {saved.id}: {kind} {port} is saved as {_shape_text(shape)} "
                                      f"but the equations give {_shape_text(ports[port])}")
+        if saved.op == LOOP_OP:
+            for name in sorted(set(saved.args) | set(node.args)):
+                if saved.args.get(name) != node.args.get(name):
+                    conflicts.append(f"node {saved.id}: {name} is saved as {saved.args.get(name)!r} "
+                                     f"but the equations give {node.args.get(name)!r}")
+            if saved.body is not None and node.body is not None:
+                sub_benign, sub_conflicts = _plan_differences(saved.body, node.body, registry)
+                benign.extend(f"node {saved.id} body: {msg}" for msg in sub_benign)
+                conflicts.extend(f"node {saved.id} body: {msg}" for msg in sub_conflicts)
+            continue
+        spec = registry.by_identity(saved.op)
         for name in sorted(set(saved.args) | set(node.args)):
             if name in saved.args and name in node.args:
                 if saved.args[name] != node.args[name]:
@@ -705,6 +1169,10 @@ def _completed(plan, verified, registry):
     nodes = []
     for saved in plan.nodes:
         node = resolved[saved.id]
+        if saved.op == LOOP_OP:
+            body = _completed(saved.body, node.body, registry) if saved.body is not None and node.body is not None else saved.body
+            nodes.append(replace(saved, body=body))
+            continue
         changed = set(saved.args) ^ set(node.args)
         provenance = {name: saved.provenance.get(name, node.provenance.get(name)) for name in node.args}
         source = saved.source
@@ -738,11 +1206,19 @@ def validate_concrete_plan(
     registry = registry or plan.registry or Registry.builtins()
     bounds = _limits(limits)
     stamp = (id(registry), tuple(sorted(bounds.items())))
-    if (type(plan.schema_version) is not int or plan.schema_version != 1
+    expected_schema = 2 if _has_loop(plan.nodes) else 1
+    if (type(plan.schema_version) is not int or plan.schema_version != expected_schema
             or type(plan.resolution_version) is not int or plan.resolution_version != 1):
-        raise HNDLError("E_STATE_VERSION", "Expected plan schema 1 and resolution version 1")
+        if expected_schema == 1:
+            raise HNDLError("E_STATE_VERSION", "Expected plan schema 1 and resolution version 1")
+        raise HNDLError("E_STATE_VERSION", "Expected plan schema 2 for plans containing loop nodes and resolution version 1")
     for node in plan.nodes:
-        registry.by_identity(node.op)
+        if node.op == LOOP_OP:
+            if not isinstance(node.body, ResolvedPlan):
+                raise HNDLError("E_SCHEMA", "Loop node requires a resolved body plan", node=node.id)
+            validate_concrete_plan(node.body, registry=registry, limits=bounds)
+        else:
+            registry.by_identity(node.op)
         if set(node.input_shapes) != set(node.inputs) or set(node.output_shapes) != set(node.outputs):
             raise HNDLError("E_SCHEMA", "Saved port contracts are incomplete", node=node.id)
         for shape in (*node.input_shapes.values(), *node.output_shapes.values()):
@@ -753,11 +1229,7 @@ def validate_concrete_plan(
             validate_trainability(node.trainability)
     if getattr(plan, "_validated_stamp", None) == stamp:
         return plan
-    graph = Graph(tuple(Node(node.id, node.op, node.args, node.inputs, node.outputs, node.source,
-                             initialization=node.initialization, trainability=node.trainability) for node in plan.nodes),
-                  plan.input_shape, plan.output_shape, plan.output_ref, plan.dtype, plan.frontend,
-                  input_dtype=plan.input_dtype, named_inputs=plan.named_inputs,
-                  named_outputs=plan.named_outputs)
+    graph = _plan_to_graph(plan)
     verified = resolve_graph(graph, registry, bounds)
     if plan.semantic_digest == verified.semantic_digest:
         if plan.registry is registry:

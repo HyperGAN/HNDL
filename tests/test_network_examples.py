@@ -45,6 +45,8 @@ def test_network_builds_and_runs(name, device):
         shape = (2, *entry["shape"][1:])
         if entry["dtype"] in ("int64", "int32"):
             inputs[port_name] = torch.randint(0, 8, shape, device=device, dtype=getattr(torch, entry["dtype"]))
+        elif entry["dtype"] == "bool":
+            inputs[port_name] = torch.randint(0, 2, shape, device=device, dtype=torch.bool)
         else:
             inputs[port_name] = torch.randn(shape, device=device, dtype=DTYPES[plan.dtype], requires_grad=True)
     outputs = model(**inputs)

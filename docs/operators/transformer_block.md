@@ -42,6 +42,7 @@ x[B, T, D] -> out[B, T, D]
 | `out_bias` | bool | `True` | — | Learn bias on attention output projection. |
 | `zero_centered` | bool | `False` | — | Initialize RMSNorm weight to 0.0 and evaluate as (1 + weight) * rms_norm(x). |
 | `post_norm` | bool | `False` | — | Post-LN transformer architecture instead of pre-LN. |
+| `sandwich_norm` | bool | `False` | — | Apply an additional normalization after each attention and FFN sublayer before the residual addition (Huginn / Gemma-2 style). |
 
 ## Parameter roles
 
@@ -75,6 +76,7 @@ directions of the resolver.
 | `attn.{q,k,v,o}_proj.weight` | `[D, D]` |
 | `attn.{q,k,v,o}_proj.bias` | `[D]` |
 | `norm2.weight`, `norm2.bias` | `[D]` (no `bias` with `rms_norm`) |
+| `norm1_post.*`, `norm2_post.*` | `[D]`, only when `sandwich_norm=True` |
 | `ffn.up.weight`, `ffn.up.bias` | `[hidden, D]`, `[hidden]` |
 | `ffn.down.weight`, `ffn.down.bias` | `[D, hidden]`, `[D]` |
 | `gamma1`, `gamma2` | `[D]`, only when `layer_scale` |
@@ -97,7 +99,11 @@ default ``mlp_ratio=4`` gives the classic ``4 * D`` transformer MLP.
 **Normalization.** ``norm="layer_norm"`` re-centers and rescales each
 position; ``norm="rms_norm"`` only rescales and has no bias. Both use
 ``eps`` and both are affine. ``rms_norm`` accumulates its mean square in
-float32 before casting back, as that operator documents.
+float32 before casting back, as that operator documents. With
+``sandwich_norm=True`` (mutually exclusive with ``post_norm=True``), an
+additional normalization submodule (``norm1_post`` and ``norm2_post``) of
+the same kind is applied after the attention and feed-forward sublayers
+before layer scaling and residual addition (Huginn / Gemma-2 style).
 
 **Layer scale.** With ``layer_scale=True`` each branch is multiplied by a
 learned vector of width ``D`` — ``gamma1`` for attention and ``gamma2``
@@ -186,3 +192,21 @@ index  name  operation          input shape  output shape
 ```
 
 Parameters: 2,536
+
+### Example 4
+
+Sandwich-norm block: extra RMS normalization after each sublayer before residual addition.
+
+```python
+transformer_block(2, norm="rms_norm", sandwich_norm=True)
+```
+
+Input `['B', 6, 16]` → output `['B', 6, 16]`.
+
+```text
+Network: [B, 6, 16] -> [B, 6, 16]  dtype=float32
+index  name  operation          input shape  output shape
+0      n0    transformer_block  [B, 6, 16]   [B, 6, 16]
+```
+
+Parameters: 3,280

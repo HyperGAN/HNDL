@@ -6,16 +6,18 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 import inspect
+import math
 import re
 import sys
 from typing import TYPE_CHECKING, Any
 
 from .errors import HNDLError, source_location
+from .operator import MAX_INTEGER_ARGUMENT
 from .registry import Registry, normalize_arguments
 from .resolver import _limits, _validate_port_reservations
 from .settings import normalize_settings
-from .types import (EXTERNAL_INPUT, EXTERNAL_OUTPUT, Graph, Node, named_contracts,
-                    named_dtypes)
+from .types import (EXTERNAL_INPUT, EXTERNAL_OUTPUT, LOOP_OP, Graph, Node,
+                    _validate_port_name, named_contracts, named_dtypes)
 
 if TYPE_CHECKING:
     from .operator import Operator
@@ -72,6 +74,42 @@ class Symbol:
 
 def _error(code, message, source=None, node=None):
     return HNDLError(code, message, node=node, **source_location(source))
+
+
+def _validate_tie_entry(tp: Any, sp: Any, source=None, node=None) -> None:
+    if not isinstance(tp, str) or not isinstance(sp, str) or not tp or "." not in sp:
+        raise _error("E_SCHEMA", f"Invalid tie reference {sp!r} for {tp!r}; expected 'source_node.param'", source, node=node)
+    src_node, src_path = sp.split(".", 1)
+    if not src_node or not src_path or "*" in src_node:
+        raise _error("E_SCHEMA", f"Invalid tie reference {sp!r} for {tp!r}; expected 'source_node.param'", source, node=node)
+    tp_wild = tp == "*" or tp.endswith(".*")
+    sp_wild = src_path == "*" or src_path.endswith(".*")
+    if ("*" in tp and not tp_wild) or ("*" in src_path and not sp_wild):
+        raise _error("E_SCHEMA", f"Wildcard ties only support '*' or 'prefix.*'; got {tp!r} -> {sp!r}", source, node=node)
+    if tp_wild != sp_wild:
+        raise _error("E_SCHEMA", f"Wildcard tie target and source must both use '*' or 'prefix.*'; got {tp!r} -> {sp!r}", source, node=node)
+    if tp_wild and tp != "*":
+        tp_pfx = tp[:-2]
+        if not tp_pfx or "*" in tp_pfx or tp_pfx.startswith(".") or tp_pfx.endswith(".") or ".." in tp_pfx:
+            raise _error("E_SCHEMA", f"Invalid wildcard tie target prefix {tp!r}", source, node=node)
+    if sp_wild and src_path != "*":
+        sp_pfx = src_path[:-2]
+        if not sp_pfx or "*" in sp_pfx or sp_pfx.startswith(".") or sp_pfx.endswith(".") or ".." in sp_pfx:
+            raise _error("E_SCHEMA", f"Invalid wildcard tie source prefix {sp!r}", source, node=node)
+
+
+def _normalize_tie(tie: Any, source=None, node=None) -> dict[str, str]:
+    if isinstance(tie, str):
+        if not tie or not tie.isidentifier() or tie.startswith("__"):
+            raise _error("E_SCHEMA", f"Invalid shorthand tie target {tie!r}; expected a node name or binding", source, node=node)
+        return {"*": f"{tie}.*"}
+    if not isinstance(tie, Mapping):
+        raise _error("E_SCHEMA", "tie must be a source node name or mapping of target parameter to source parameter path", source, node=node)
+    result = {}
+    for tp, sp in tie.items():
+        _validate_tie_entry(tp, sp, source=source, node=node)
+        result[tp] = sp
+    return result
 
 
 def _rethrow_with_source(exc, source, node_context):
@@ -213,12 +251,7 @@ class Capture:
         raw_name = kwargs.pop("name", _DEFAULT)
         name = raw_name
         tie = kwargs.pop("tie", _DEFAULT)
-        if tie is not _DEFAULT:
-            if not isinstance(tie, Mapping):
-                raise _error("E_SCHEMA", "tie must be a mapping of target parameter to source parameter path", source)
-            for tp, sp in tie.items():
-                if not isinstance(tp, str) or not isinstance(sp, str) or "." not in sp:
-                    raise _error("E_SCHEMA", f"Invalid tie reference {sp!r} for {tp!r}; expected 'source_node.param'", source)
+        normalized_tie = _normalize_tie(tie, source=source) if tie is not _DEFAULT else None
 
         curr_scope = _SCOPE_PREFIX.get()
         node_context = (
@@ -268,8 +301,10 @@ class Capture:
         }
         if profile:
             metadata["policy"] = profile.identity
-        if tie is not _DEFAULT:
-            metadata["tie"] = dict(tie)
+        if normalized_tie is not None:
+            metadata["tie"] = normalized_tie
+            if curr_scope:
+                metadata["tie_scope"] = curr_scope
         # Digest-neutral capture hints for name-then-structure weight matching.
         # Omitted for plain top-level non-ambiguous names to preserve exact
         # byte-for-byte JSON compatibility with saved 0.6.0 plans.
@@ -299,6 +334,289 @@ class Capture:
             return outputs
         self.current = outputs[0]
         return outputs[0]
+
+    def emit_loop(
+        self,
+        body_fn: Callable[..., Any] | None,
+        state: Symbol | Mapping[str, Symbol],
+        *,
+        const: Mapping[str, Symbol] | None = None,
+        steps: Any,
+        step_input: str | None = None,
+        step_dtype: str = "int64",
+        backprop_steps: int | None = None,
+        halt_port: str | None = None,
+        halt_mode: str = "ponder",
+        halt_threshold: float = 0.99,
+        kv_mode: str = "per_iteration",
+        name: Any = _DEFAULT,
+        source: Mapping[str, Any] | None = None,
+        _body_builder: Callable[..., Any] | None = None,
+        _body_params: Sequence[str] | None = None,
+    ) -> Symbol | tuple[Symbol, ...]:
+        curr_scope = _SCOPE_PREFIX.get()
+        raw_name = _DEFAULT if name is None else name
+        node_context = (
+            f"{curr_scope}_{raw_name}" if curr_scope else raw_name
+        ) if (raw_name is not _DEFAULT and isinstance(raw_name, str) and _NODE_ID.fullmatch(raw_name)) else None
+
+        if _body_builder is None and not callable(body_fn):
+            raise _error("E_ARGUMENT", "loop() first argument must be a callable", source, node=node_context)
+        if type(steps) is not int or steps < 1 or steps > MAX_INTEGER_ARGUMENT:
+            raise _error("E_ARGUMENT", f"loop() steps must be a positive integer, got {steps!r}", source, node=node_context)
+        if step_input is not None:
+            try:
+                _validate_port_name(step_input, "step_input")
+            except HNDLError as exc:
+                _rethrow_with_source(exc, source, node_context)
+        if step_dtype not in ("int64", "compute"):
+            raise _error("E_ARGUMENT", f"loop() step_dtype must be 'int64' or 'compute', got {step_dtype!r}", source, node=node_context)
+        if step_input is None and step_dtype != "int64":
+            raise _error("E_ARGUMENT", "loop() step_dtype requires step_input to be set", source, node=node_context)
+        if backprop_steps is not None and (type(backprop_steps) is not int or backprop_steps < 1 or backprop_steps > MAX_INTEGER_ARGUMENT):
+            raise _error("E_ARGUMENT", f"loop() backprop_steps must be a positive integer or None, got {backprop_steps!r}", source, node=node_context)
+        if halt_port is not None:
+            try:
+                _validate_port_name(halt_port, "halt_port")
+            except HNDLError as exc:
+                _rethrow_with_source(exc, source, node_context)
+        if halt_mode not in ("ponder", "early_exit"):
+            raise _error("E_ARGUMENT", f"loop() halt_mode must be 'ponder' or 'early_exit', got {halt_mode!r}", source, node=node_context)
+        if halt_port is None and halt_mode != "ponder":
+            raise _error("E_ARGUMENT", "loop() halt_mode requires halt_port to be set", source, node=node_context)
+        if (type(halt_threshold) not in (int, float) or isinstance(halt_threshold, bool)
+                or not math.isfinite(halt_threshold) or not (0.0 < float(halt_threshold) <= 1.0)):
+            raise _error("E_ARGUMENT", f"loop() halt_threshold must be in (0, 1], got {halt_threshold!r}", source, node=node_context)
+        halt_threshold = float(halt_threshold)
+        if halt_port is None and halt_threshold != 0.99:
+            raise _error("E_ARGUMENT", "loop() halt_threshold requires halt_port to be set", source, node=node_context)
+        if kv_mode not in ("per_iteration", "reuse_first"):
+            raise _error("E_ARGUMENT", f"loop() kv_mode must be 'per_iteration' or 'reuse_first', got {kv_mode!r}", source, node=node_context)
+
+        const_map: dict[str, Symbol] = {}
+        if const is not None:
+            if not isinstance(const, Mapping):
+                raise _error("E_ARGUMENT", "loop() const must be a mapping of port name to symbolic tensor", source, node=node_context)
+            for key, val in const.items():
+                try:
+                    _validate_port_name(key, "const port")
+                except HNDLError as exc:
+                    _rethrow_with_source(exc, source, node_context)
+                const_map[key] = self._symbol(val, source, node=node_context)
+
+        excluded = set(const_map) | ({step_input} if step_input is not None else set())
+        if isinstance(state, Symbol):
+            state_sym = self._symbol(state, source, node=node_context)
+            chosen_port = None
+            candidate_names: list[str] = []
+            if _body_params is not None:
+                candidate_names.extend(_body_params)
+            elif callable(body_fn):
+                try:
+                    sig = inspect.signature(body_fn)
+                except (TypeError, ValueError):
+                    sig = None
+                if sig is not None:
+                    for pname, param in sig.parameters.items():
+                        if param.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+                            candidate_names.append(pname)
+            for pname in candidate_names:
+                if pname not in excluded and _NODE_ID.fullmatch(pname):
+                    try:
+                        _validate_port_reservations({pname}, self.registry)
+                        chosen_port = pname
+                        break
+                    except HNDLError:
+                        continue
+            if chosen_port is None:
+                for fallback in ("state", "h", "x"):
+                    if fallback not in excluded:
+                        try:
+                            _validate_port_reservations({fallback}, self.registry)
+                            chosen_port = fallback
+                            break
+                        except HNDLError:
+                            continue
+            if chosen_port is None:
+                raise _error("E_BINDING", "Could not choose a non-colliding loop state port name", source, node=node_context)
+            state_ports = (chosen_port,)
+            state_map = {chosen_port: state_sym}
+            single_state = True
+        elif isinstance(state, Mapping):
+            if not state:
+                raise _error("E_ARGUMENT", "loop() state mapping must not be empty", source, node=node_context)
+            state_map = {}
+            for key, val in state.items():
+                try:
+                    _validate_port_name(key, "state port")
+                except HNDLError as exc:
+                    _rethrow_with_source(exc, source, node_context)
+                state_map[key] = self._symbol(val, source, node=node_context)
+            state_ports = tuple(state_map.keys())
+            single_state = False
+        else:
+            raise _error("E_CAPTURE", "loop() state must be a symbolic tensor or mapping of state tensors", source, node=node_context)
+
+        const_ports = tuple(const_map.keys())
+        if set(state_ports) & set(const_ports):
+            raise _error("E_BINDING", "loop() state and const port names must be disjoint", source, node=node_context)
+        if step_input is not None and (step_input in state_map or step_input in const_map):
+            raise _error("E_BINDING", "loop() step_input must not collide with state or const ports", source, node=node_context)
+        if halt_port is not None and halt_port in state_map:
+            raise _error("E_BINDING", "loop() halt_port must not collide with state ports", source, node=node_context)
+        all_ports = set(state_ports) | set(const_ports)
+        if step_input is not None:
+            all_ports.add(step_input)
+        if halt_port is not None:
+            all_ports.add(halt_port)
+        try:
+            _validate_port_reservations(all_ports, self.registry)
+        except HNDLError as exc:
+            _rethrow_with_source(exc, source, node_context)
+
+        if raw_name is _DEFAULT:
+            node_name = f"{curr_scope}_n{len(self.nodes)}" if curr_scope else f"n{len(self.nodes)}"
+        else:
+            if type(raw_name) is not str or _NODE_ID.fullmatch(raw_name) is None:
+                raise _error("E_NAME", "Node names must match [a-z][a-z0-9_]*", source)
+            node_name = f"{curr_scope}_{raw_name}" if curr_scope else raw_name
+        if node_name in self._ids:
+            raise _error("E_NAME", f"Duplicate node name {node_name!r}", source, node=node_name)
+        if len(self.nodes) >= self.max_nodes:
+            raise _error("E_RESOURCE", "Graph exceeds max_nodes", source, node=node_name)
+
+        body_in_ports = (*state_ports, *const_ports, *((step_input,) if step_input is not None else ()))
+        body_out_ports = (*state_ports, *((halt_port,) if halt_port is not None else ()))
+        body_input_shapes = {p: () for p in body_in_ports}
+        body_input_dtypes = {p: self.dtype for p in body_in_ports}
+        if step_input is not None:
+            body_input_dtypes[step_input] = "int64" if step_dtype == "int64" else self.dtype
+        body_output_shapes = {p: () for p in body_out_ports}
+
+        body_capture = Capture(
+            input_shape=body_input_shapes,
+            output_shape=body_output_shapes,
+            dtype=self.dtype,
+            registry=self.registry,
+            frontend=self.frontend,
+            limits={"max_nodes": self.max_nodes},
+            input_dtype=body_input_dtypes,
+        )
+        scope_token = _SCOPE_PREFIX.set("")
+        try:
+            with body_capture:
+                if _body_builder is not None:
+                    raw_out = _body_builder(body_capture, state_ports, const_ports)
+                else:
+                    raw_out = self._invoke_loop_callable(body_fn, body_capture, state_ports, const_ports, step_input, single_state, source, node_name)
+                if raw_out is None:
+                    if len(body_out_ports) == 1 and body_capture.current is not None:
+                        selected = {body_out_ports[0]: body_capture.current}
+                    else:
+                        raise _error("E_OUTPUT", f"Loop body must return outputs for {body_out_ports}", source, node=node_name)
+                elif isinstance(raw_out, Symbol):
+                    if len(body_out_ports) != 1:
+                        raise _error("E_OUTPUT", f"Loop body must return outputs for {body_out_ports}, got one tensor", source, node=node_name)
+                    selected = {body_out_ports[0]: raw_out}
+                elif isinstance(raw_out, Mapping):
+                    selected = dict(raw_out)
+                elif isinstance(raw_out, tuple):
+                    if len(raw_out) != len(body_out_ports):
+                        raise _error("E_OUTPUT", f"Loop body returned {len(raw_out)} values; expected {len(body_out_ports)} for {body_out_ports}", source, node=node_name)
+                    selected = dict(zip(body_out_ports, raw_out))
+                else:
+                    raise _error("E_OUTPUT", "Loop body must return a symbolic tensor, tuple of symbolic tensors, or dict of named symbolic tensors", source, node=node_name)
+                if not body_capture.nodes:
+                    raise _error("E_SCHEMA", "Loop body must contain at least one operation", source, node=node_name)
+                body_graph = (
+                    body_capture.finish(selected)
+                    if body_capture.named_outputs
+                    else body_capture.finish(selected[body_out_ports[0]])
+                )
+        finally:
+            _SCOPE_PREFIX.reset(scope_token)
+
+        loop_args = {
+            "steps": steps,
+            "state_ports": state_ports,
+            "const_ports": const_ports,
+            "step_input": step_input,
+            "step_dtype": step_dtype,
+            "backprop_steps": backprop_steps,
+            "halt_port": halt_port,
+            "halt_mode": halt_mode,
+            "halt_threshold": halt_threshold,
+            "kv_mode": kv_mode,
+        }
+        metadata = dict(source or {})
+        metadata["argument_origins"] = {
+            "steps": "explicit",
+            "state_ports": "explicit",
+            "const_ports": "explicit" if const_ports else "operator default",
+            "step_input": "explicit" if step_input is not None else "operator default",
+            "step_dtype": "explicit" if step_dtype != "int64" else "operator default",
+            "backprop_steps": "explicit" if backprop_steps is not None else "operator default",
+            "halt_port": "explicit" if halt_port is not None else "operator default",
+            "halt_mode": "explicit" if halt_mode != "ponder" else "operator default",
+            "halt_threshold": "explicit" if halt_threshold != 0.99 else "operator default",
+            "kv_mode": "explicit" if kv_mode != "per_iteration" else "operator default",
+        }
+        if "explicit_name" not in metadata:
+            if curr_scope:
+                metadata["explicit_name"] = raw_name is not _DEFAULT
+                metadata["local_name"] = raw_name if isinstance(raw_name, str) else None
+            elif isinstance(raw_name, str) and (
+                _AUTO_NODE_ID.fullmatch(raw_name) is not None
+                or _SCOPED_AUTO_ID.fullmatch(raw_name) is not None
+            ):
+                metadata["explicit_name"] = True
+                metadata["local_name"] = raw_name
+
+        outer_inputs = {port: sym.ref for port, sym in (*state_map.items(), *const_map.items())}
+        node = Node(
+            id=node_name,
+            op=LOOP_OP,
+            args=loop_args,
+            inputs=outer_inputs,
+            outputs=state_ports,
+            source=metadata,
+            body=body_graph,
+        )
+        self.nodes.append(node)
+        self._ids.add(node_name)
+        outputs = tuple(Symbol(self, f"node:{node_name}/{port}") for port in state_ports)
+        if len(outputs) == 1:
+            self.current = outputs[0]
+            return outputs[0]
+        self.current = None
+        return outputs
+
+    @staticmethod
+    def _invoke_loop_callable(body_fn, body_capture, state_ports, const_ports, step_input, single_state, source, node_name):
+        body_inputs = body_capture.inputs
+        try:
+            sig = inspect.signature(body_fn)
+        except (TypeError, ValueError):
+            sig = None
+        if sig is not None:
+            params = sig.parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            kw_names = {
+                pname for pname, p in params.items()
+                if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            }
+            if has_varkw or set(body_inputs) <= kw_names:
+                return body_fn(**body_inputs)
+            if single_state:
+                other_keys = (*const_ports, *((step_input,) if step_input is not None else ()))
+                if not other_keys:
+                    return body_fn(body_inputs[state_ports[0]])
+                if set(other_keys) <= kw_names:
+                    return body_fn(body_inputs[state_ports[0]], **{k: body_inputs[k] for k in other_keys})
+        try:
+            return body_fn(**body_inputs)
+        except TypeError as exc:
+            raise _error("E_ARGUMENT", f"Failed to invoke loop body callable: {exc}", source, node=node_name) from None
 
     def finish(self, selected: Any = _DEFAULT) -> Graph:
         if self.named_outputs:
@@ -406,7 +724,7 @@ def build_operator_signature(op: Operator) -> inspect.Signature:
     params.append(inspect.Parameter("policy", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=str | None))
     params.append(inspect.Parameter("init", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=Mapping[str, Any] | None))
     params.append(inspect.Parameter("trainable", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=Mapping[str, bool] | bool | None))
-    params.append(inspect.Parameter("tie", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=Mapping[str, str] | None))
+    params.append(inspect.Parameter("tie", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=str | Mapping[str, str] | None))
 
     ret_type = (
         tuple[Symbol, ...]
@@ -432,6 +750,46 @@ class OperatorNamespace:
         self._registry = registry
 
     scope = staticmethod(scope)
+
+    @staticmethod
+    def loop(
+        body: Callable[..., Any],
+        state: Symbol | Mapping[str, Symbol] = _DEFAULT,
+        steps: Any = _DEFAULT,
+        *,
+        const: Mapping[str, Symbol] | None = None,
+        step_input: str | None = None,
+        step_dtype: str = "int64",
+        backprop_steps: int | None = None,
+        halt_port: str | None = None,
+        halt_mode: str = "ponder",
+        halt_threshold: float = 0.99,
+        kv_mode: str = "per_iteration",
+        name: str | None = None,
+    ) -> Symbol | tuple[Symbol, ...]:
+        capture = _ACTIVE.get()
+        if capture is None:
+            raise HNDLError("E_CAPTURE", "Symbolic operations require an active authoring capture")
+        if state is _DEFAULT:
+            raise HNDLError("E_ARGUMENT", "loop() requires an initial state tensor or dict of state tensors")
+        if steps is _DEFAULT:
+            raise HNDLError("E_ARGUMENT", "loop() requires steps (positive integer)")
+        lineno = sys._getframe(1).f_lineno
+        return capture.emit_loop(
+            body,
+            state,
+            const=const,
+            steps=steps,
+            step_input=step_input,
+            step_dtype=step_dtype,
+            backprop_steps=backprop_steps,
+            halt_port=halt_port,
+            halt_mode=halt_mode,
+            halt_threshold=halt_threshold,
+            kv_mode=kv_mode,
+            name=_DEFAULT if name is None else name,
+            source={"line": lineno},
+        )
 
     def __repr__(self) -> str:
         return "hndl.ops" if self._registry is None else f"<operators of {self._registry!r}>"

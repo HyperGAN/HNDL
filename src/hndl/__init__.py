@@ -14,6 +14,7 @@ from .types import PlanDiff, ResolvedPlan
 
 __all__ = [
     "Arg",
+    "ArkBudgetController",
     "Example",
     "HNDLError",
     "NodeMatch",
@@ -27,6 +28,7 @@ __all__ = [
     "Symbol",
     "__version__",
     "align_plans",
+    "ark_router_supervision",
     "kaiming_normal",
     "kaiming_uniform",
     "normal",
@@ -49,6 +51,9 @@ def __getattr__(name: str) -> Any:
     if name == "parameter_roles":
         from .torch import parameter_roles
         return parameter_roles
+    if name in ("ArkBudgetController", "ark_router_supervision"):
+        from . import ark
+        return getattr(ark, name)
     if name == "torch":
         import hndl.torch as torch_module
 

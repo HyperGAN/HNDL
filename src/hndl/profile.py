@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from .registry import Registry
 from .resolver import _propagate_dtypes
-from .types import batch_multiple
+from .types import LOOP_OP, batch_multiple
 
 if TYPE_CHECKING:
     from .types import ResolvedPlan
@@ -63,6 +63,11 @@ class PlanProfile:
 
     cache_capacity: int | None = None
     absorbed_mla_nodes: tuple[str, ...] = ()
+    applied_parameters: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.applied_parameters is None:
+            object.__setattr__(self, "applied_parameters", self.active_parameters)
 
     def __getitem__(self, node_id: str) -> NodeProfile:
         return self._by_id[node_id]
@@ -91,6 +96,10 @@ class PlanProfile:
             "============================================================",
             f"  Total Parameters:       {self.total_parameters:>14,d}",
             f"  Active Parameters:      {self.active_parameters:>14,d}",
+        ]
+        if self.applied_parameters is not None and self.applied_parameters != self.active_parameters:
+            lines.append(f"  Applied Parameters:     {self.applied_parameters:>14,d}")
+        lines.extend([
             f"  Forward FLOPs:          {self.forward_flops:>14,d}",
             f"  Training FLOPs (est):   {self.training_flops:>14,d}",
             f"  Peak Activation Memory: {self._format_bytes(self.peak_activation_bytes):>14}",
@@ -98,7 +107,7 @@ class PlanProfile:
             f"  Cache capacity:         {self.cache_capacity if self.cache_capacity is not None else 'per-node sequence length'}",
             f"  Absorbed MLA nodes:     {', '.join(self.absorbed_mla_nodes) or 'none'}",
             "============================================================",
-        ]
+        ])
         return "\n".join(lines)
 
     __str__ = summary
@@ -314,6 +323,58 @@ def _compute_node_parameters(
         total = q_proj + k_proj + v_proj + o_proj + qk_params + rpb_params
         return total, total
 
+    if alias == "masked_attention":
+        d = in_shapes["x"][-1]
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (d // heads))
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        bias = bool(args.get("bias", True))
+        q_dim = heads * head_dim
+        kv_dim = kv_heads * head_dim
+        q_proj = d * q_dim + (q_dim if bias else 0)
+        k_proj = d * kv_dim + (kv_dim if bias else 0)
+        v_proj = d * kv_dim + (kv_dim if bias else 0)
+        o_proj = q_dim * d + (d if bias else 0)
+        qk_norm = str(args.get("qk_norm", "none"))
+        if qk_norm == "rms_norm":
+            qk_params = 2 * head_dim
+        elif qk_norm == "layer_norm":
+            qk_params = 4 * head_dim
+        else:
+            qk_params = 0
+        total = q_proj + k_proj + v_proj + o_proj + qk_params
+        return total, total
+
+    if alias == "ark_attention":
+        d = in_shapes["x"][-1]
+        heads = int(args["heads"])
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        head_dim = int(args.get("head_dim", 0) or (d // heads))
+        v_head_dim = int(args.get("v_head_dim", 0) or head_dim)
+        lora_rank = int(args.get("lora_rank", 32))
+        qk_norm = bool(args.get("qk_norm", True))
+        use_decay = bool(args.get("use_decay", True))
+        bias = bool(args.get("bias", False))
+        router_bias = bool(args.get("router_bias", False))
+
+        q_dim = heads * head_dim
+        kv_k_dim = kv_heads * head_dim
+        kv_v_dim = kv_heads * v_head_dim
+        o_dim = heads * v_head_dim
+
+        q_proj = d * q_dim + (q_dim if bias else 0)
+        k_proj = d * kv_k_dim + (kv_k_dim if bias else 0)
+        v_proj = d * kv_v_dim + (kv_v_dim if bias else 0)
+        lora = (d * lora_rank + lora_rank * q_dim + d * lora_rank + lora_rank * kv_k_dim) if lora_rank > 0 else 0
+        qk_params = (4 * head_dim) if qk_norm else 0
+        router_p = d * kv_heads + (kv_heads if router_bias else 0)
+        f_proj_p = (d * kv_heads + kv_heads) if use_decay else 0
+        o_norm_p = v_head_dim
+        g_proj_p = d * o_dim + (o_dim if bias else 0)
+        o_proj_p = o_dim * d + (d if bias else 0)
+        total = q_proj + k_proj + v_proj + lora + qk_params + router_p + f_proj_p + o_norm_p + g_proj_p + o_proj_p
+        return total, total
+
     if alias == "cross_attention":
         d = in_shapes["x"][-1]
         d_cross = in_shapes["context"][-1]
@@ -469,10 +530,11 @@ def _compute_node_parameters(
         mlp_ratio = int(args.get("mlp_ratio", 4))
         hidden_dim = int(args.get("hidden") or args.get("hidden_dim", 0) or (d * mlp_ratio))
         layer_scale = bool(args.get("layer_scale", False))
+        sandwich_norm = bool(args.get("sandwich_norm", False))
 
         norm_params = d if norm == "rms_norm" else (d + (d if bias else 0))
-        norm1 = norm_params
-        norm2 = norm_params
+        norm_count = 4 if sandwich_norm else 2
+        norms = norm_count * norm_params
 
         q_dim = heads * head_dim
         kv_dim = kv_heads * head_dim
@@ -488,7 +550,7 @@ def _compute_node_parameters(
             ffn = d * hidden_dim + (hidden_dim if bias else 0) + hidden_dim * d + (d if bias else 0)
 
         gamma = (2 * d) if layer_scale else 0
-        total = norm1 + attn + norm2 + ffn + gamma
+        total = norms + attn + ffn + gamma
         return total, total
 
     if alias == "resblock":
@@ -650,7 +712,7 @@ def _compute_node_flops(
         flops += b * out_ch * hout * wout
         return flops
 
-    if alias in ("attention", "cross_attention"):
+    if alias in ("attention", "masked_attention", "cross_attention"):
         b = in_shapes["x"][0]
         t = in_shapes["x"][1]
         d = in_shapes["x"][2]
@@ -667,6 +729,35 @@ def _compute_node_flops(
         attn_v_matmul = 2 * b * heads * t * t_kv * head_dim
         out_proj = 2 * b * t * (heads * head_dim) * d
         return qkv_projs + qk_matmul + softmax_flops + attn_v_matmul + out_proj
+
+    if alias == "ark_attention":
+        b, t, d = in_shapes["x"]
+        heads = int(args["heads"])
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        head_dim = int(args.get("head_dim", 0) or (d // heads))
+        v_head_dim = int(args.get("v_head_dim", 0) or head_dim)
+        lora_rank = int(args.get("lora_rank", 32))
+        use_decay = bool(args.get("use_decay", True))
+        target_kv_ratio = float(args.get("target_kv_ratio", 0.1))
+        chunk_size = int(args.get("chunk_size", 64))
+
+        q_dim = heads * head_dim
+        kv_k_dim = kv_heads * head_dim
+        kv_v_dim = kv_heads * v_head_dim
+        o_dim = heads * v_head_dim
+
+        qkv_projs = 2 * b * t * d * (q_dim + kv_k_dim + kv_v_dim)
+        lora_flops = (2 * b * t * (2 * d * lora_rank + lora_rank * (q_dim + kv_k_dim))) if lora_rank > 0 else 0
+        router_and_decay = 2 * b * t * d * kv_heads * (2 if use_decay else 1)
+        exp_n = min(t, max(1, math.ceil(target_kv_ratio * t))) if target_kv_ratio > 0.0 else 0
+        exp_attn = (2 * b * heads * t * exp_n * (head_dim + v_head_dim) + 3 * b * heads * t * exp_n)
+        c = min(t, chunk_size)
+        lin_attn = (
+            2 * b * kv_heads * t * head_dim * v_head_dim
+            + 2 * b * heads * t * (head_dim * v_head_dim + c * (head_dim + v_head_dim))
+        )
+        out_gate = 5 * b * t * o_dim + 2 * b * t * d * o_dim + 9 * b * t * o_dim + 2 * b * t * o_dim * d
+        return qkv_projs + lora_flops + router_and_decay + exp_attn + lin_attn + out_gate
 
     if alias == "joint_attention":
         b, tx, d_x = in_shapes["x"]
@@ -820,10 +911,17 @@ def _compute_node_flops(
 
         norm_kind = str(args.get("norm", "layer_norm"))
         norm_mult = 5 if norm_kind == "rms_norm" else 8
-        norms = 2 * norm_mult * b * t * d
+        norm_count = 4 if args.get("sandwich_norm", False) else 2
+        norms = norm_count * norm_mult * b * t * d
         mult = 3 if ffn_kind == "swiglu" else 2
         ffn = mult * 2 * b * t * d * hidden_dim
         return attn_total + norms + ffn
+
+    if alias == "stop_grad":
+        return 0
+
+    if alias == "zeros_like":
+        return out_elements
 
     if alias == "rms_norm":
         return 5 * out_elements
@@ -875,6 +973,31 @@ def _compute_kv_cache_bytes(
             channels = heads * (content + rotary + value)
         return batch * (capacity or length) * channels * dtype_size
 
+    if alias == "ark_attention":
+        batch, length, width = in_shapes["x"]
+        positions = capacity or length
+        heads = int(args["heads"])
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        head_dim = int(args.get("head_dim", 0) or (width // heads))
+        v_head_dim = int(args.get("v_head_dim", 0) or head_dim)
+        use_decay = bool(args.get("use_decay", True))
+        target_kv_ratio = float(args.get("target_kv_ratio", 0.1))
+        kv_cap = (
+            min(positions, max(1, math.ceil(target_kv_ratio * positions)))
+            if target_kv_ratio > 0.0
+            else positions
+        )
+        calc_size = 8 if dtype_size == 8 else 4
+        v_mean = batch * kv_heads * head_dim * v_head_dim * calc_size
+        log_z = batch * kv_heads * head_dim * calc_size
+        cum_log_f = (batch * kv_heads * calc_size) if use_decay else 0
+        kv_k = batch * kv_heads * kv_cap * head_dim * dtype_size
+        kv_v = batch * kv_heads * kv_cap * v_head_dim * dtype_size
+        kv_log_f = (batch * kv_heads * kv_cap * calc_size) if use_decay else 0
+        kv_pos = batch * kv_heads * kv_cap * 4
+        kv_len = batch * kv_heads * 4
+        return v_mean + log_z + cum_log_f + kv_k + kv_v + kv_log_f + kv_pos + kv_len
+
     if alias == "gated_delta_attention":
         batch, _, width = in_shapes["x"]
         heads = args["heads"]
@@ -915,7 +1038,7 @@ def _tied_parameter_counts(plan, registry, specs):
     shared, shared_active = 0, 0
     with registry.activated():
         for node in plan.nodes:
-            if node.id not in involved:
+            if node.id not in involved or node.op == LOOP_OP:
                 continue
             spec = specs[node.id]
             layer = construct(spec, node, "meta", DTYPES[plan.dtype])
@@ -937,6 +1060,33 @@ def _tied_parameter_counts(plan, registry, specs):
     return counts, shared, shared_active
 
 
+def _resolve_loop_steps(plan: ResolvedPlan, loop_steps: int | Mapping[str, int] | None) -> dict[str, int]:
+    loop_ids = [node.id for node in plan.nodes if node.op == LOOP_OP]
+    resolved = {node.id: int(node.args["steps"]) for node in plan.nodes if node.op == LOOP_OP}
+    if loop_steps is None:
+        return resolved
+    if isinstance(loop_steps, bool):
+        raise ValueError("loop_steps must be a positive integer or a mapping of loop node IDs to positive integers")
+    if isinstance(loop_steps, int):
+        if loop_steps <= 0:
+            raise ValueError(f"loop_steps must be a positive integer, got {loop_steps!r}")
+        if len(loop_ids) != 1:
+            raise ValueError(
+                f"scalar loop_steps requires a plan with exactly one loop node (found {len(loop_ids)})"
+            )
+        resolved[loop_ids[0]] = loop_steps
+        return resolved
+    if isinstance(loop_steps, Mapping):
+        for key, value in loop_steps.items():
+            if key not in resolved:
+                raise ValueError(f"loop_steps names unknown loop node {key!r}")
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"loop_steps[{key!r}] must be a positive integer, got {value!r}")
+            resolved[key] = value
+        return resolved
+    raise ValueError("loop_steps must be a positive integer or a mapping of loop node IDs to positive integers")
+
+
 def profile_plan(
     plan: ResolvedPlan,
     batch_size: int = 1,
@@ -944,17 +1094,18 @@ def profile_plan(
     *,
     cache_capacity: int | None = None,
     absorbed_mla: bool | Collection[str] = False,
+    loop_steps: int | Mapping[str, int] | None = None,
 ) -> PlanProfile:
-    """Profile a plan at a given inference cache capacity and MLA storage mode."""
+    """Profile a plan at a given inference cache capacity, MLA mode, and loop steps."""
     if type(batch_size) is not int or batch_size <= 0:
         raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
     if cache_capacity is not None and (type(cache_capacity) is not int or cache_capacity <= 0):
         raise ValueError("cache_capacity must be a positive integer")
     seq_lens = sequence_lengths or {}
     registry = plan.registry or Registry.builtins()
-    specs = {node.id: registry.by_identity(node.op) for node in plan.nodes}
+    specs = {node.id: (None if node.op == LOOP_OP else registry.by_identity(node.op)) for node in plan.nodes}
     dtypes = _propagate_dtypes(plan, plan.nodes, specs)
-    mla = {node.id for node in plan.nodes if specs[node.id].alias == "latent_attention"}
+    mla = {node.id for node in plan.nodes if specs[node.id] is not None and specs[node.id].alias == "latent_attention"}
     if isinstance(absorbed_mla, bool):
         absorbed = mla if absorbed_mla else set()
     elif isinstance(absorbed_mla, Collection) and not isinstance(absorbed_mla, str):
@@ -963,6 +1114,7 @@ def profile_plan(
             raise ValueError("absorbed_mla must name latent_attention nodes in the plan")
     else:
         raise ValueError("absorbed_mla must be a boolean or a collection of latent_attention node IDs")
+    loop_step_map = _resolve_loop_steps(plan, loop_steps)
 
     counts, shared, shared_active = _tied_parameter_counts(plan, registry, specs)
     public = {entry["ref"] for entry in plan.outputs.values()}
@@ -973,21 +1125,62 @@ def profile_plan(
     }
     live = peak = sum(ref_bytes.values())
     profiles = []
+    applied_total = 0
     for i, node in enumerate(plan.nodes):
-        alias = specs[node.id].alias
-        if node.id in absorbed and node.args.get("bias", False):
-            raise ValueError(f"absorbed_mla requires bias=False at {node.id!r}")
         ins = {p: _resolve_shape(s, batch_size, seq_lens) for p, s in node.input_shapes.items()}
         outs = {p: _resolve_shape(s, batch_size, seq_lens) for p, s in node.output_shapes.items()}
-        total, active = _compute_node_parameters(alias, node.args, ins, outs)
-        if node.id in counts:
-            # Meta construction also covers custom nodes used in a tie.
-            inactive = total - active
-            total = counts[node.id]
-            active = max(0, total - inactive)
-        flops = _compute_node_flops(alias, node.args, ins, outs)
-        state = _compute_kv_cache_bytes(alias, node.args, ins, DTYPE_SIZES[plan.dtype],
-                                        cache_capacity, node.id in absorbed)
+        if node.op == LOOP_OP:
+            alias = "loop"
+            steps = loop_step_map[node.id]
+            body_prof = profile_plan(
+                node.body,
+                batch_size=batch_size,
+                sequence_lengths=seq_lens,
+                cache_capacity=cache_capacity,
+                absorbed_mla=absorbed_mla if isinstance(absorbed_mla, bool) else False,
+            )
+            total = body_prof.total_parameters
+            active = body_prof.active_parameters
+            applied_total += steps * (body_prof.applied_parameters if body_prof.applied_parameters is not None else active)
+            flops = steps * body_prof.forward_flops
+            kv_mode = node.args.get("kv_mode", "per_iteration")
+            state = body_prof.kv_cache_bytes if kv_mode == "reuse_first" else steps * body_prof.kv_cache_bytes
+            peak = max(peak, live + body_prof.peak_activation_bytes)
+        else:
+            spec = specs[node.id]
+            alias = spec.alias
+            if node.id in absorbed and node.args.get("bias", False):
+                raise ValueError(f"absorbed_mla requires bias=False at {node.id!r}")
+            sub_plan = getattr(getattr(spec, "module", None), "_subgraph_plan", None)
+            if sub_plan is not None:
+                sub_prof = profile_plan(
+                    sub_plan,
+                    batch_size=batch_size,
+                    sequence_lengths=seq_lens,
+                    cache_capacity=cache_capacity,
+                    absorbed_mla=absorbed_mla if isinstance(absorbed_mla, bool) else False,
+                )
+                total = sub_prof.total_parameters
+                active = sub_prof.active_parameters
+                if node.id in counts:
+                    inactive = total - active
+                    total = counts[node.id]
+                    active = max(0, total - inactive)
+                applied_total += sub_prof.applied_parameters if sub_prof.applied_parameters is not None else active
+                flops = sub_prof.forward_flops
+                state = sub_prof.kv_cache_bytes
+                peak = max(peak, live + sub_prof.peak_activation_bytes)
+            else:
+                total, active = _compute_node_parameters(alias, node.args, ins, outs)
+                if node.id in counts:
+                    # Meta construction also covers custom nodes used in a tie.
+                    inactive = total - active
+                    total = counts[node.id]
+                    active = max(0, total - inactive)
+                applied_total += active
+                flops = _compute_node_flops(alias, node.args, ins, outs)
+                state = _compute_kv_cache_bytes(alias, node.args, ins, DTYPE_SIZES[plan.dtype],
+                                                cache_capacity, node.id in absorbed)
         outputs = {}
         for port, shape in outs.items():
             ref = f"node:{node.id}/{port}"
@@ -1004,6 +1197,8 @@ def profile_plan(
 
     total = sum(p.total_parameters for p in profiles) - shared
     active = min(total, sum(p.active_parameters for p in profiles) - shared_active)
+    has_loops = any(node.op == LOOP_OP for node in plan.nodes)
+    applied = max(active, applied_total) if (has_loops or shared > 0) else active
     return PlanProfile(
         total_parameters=total,
         active_parameters=active,
@@ -1014,4 +1209,5 @@ def profile_plan(
         _by_id={p.id: p for p in profiles},
         cache_capacity=cache_capacity,
         absorbed_mla_nodes=tuple(sorted(absorbed)),
+        applied_parameters=applied,
     )

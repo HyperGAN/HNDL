@@ -37,6 +37,7 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`mul`](mul.md) | Elementwise product of two tensors with identical shapes. |
 | [`scale`](scale.md) | Multiply a tensor by a fixed scalar. |
 | [`sub`](sub.md) | Elementwise difference of two tensors with identical shapes. |
+| [`zeros_like`](zeros_like.md) | Emit a tensor of the same shape as the input filled with zeros (or a constant value). |
 
 ## convolution
 
@@ -53,6 +54,7 @@ are generated from those declarations by `python -m hndl.docs`.
 | --- | --- |
 | [`cast`](cast.md) | Explicit dtype conversion across graph edges. |
 | [`linear`](linear.md) | Fully connected layer: a learned affine map on the last axis. |
+| [`stop_grad`](stop_grad.md) | Pass values through unchanged while stopping gradient flow (explicit detach for truncated BPTT). |
 | [`where`](where.md) | Ternary conditional selection: out = where(cond, a, b). |
 
 ## memory
@@ -92,6 +94,7 @@ are generated from those declarations by `python -m hndl.docs`.
 
 | Operator | Summary |
 | --- | --- |
+| [`ark_attention`](ark_attention.md) | Attention Routing Kernel (Ark) hybrid softmax-and-linear attention with learned per-KV-head token routing. |
 | [`attention`](attention.md) | Multi-head self-attention over a [B, T, D] sequence. |
 | [`cls_token`](cls_token.md) | Prepend one learned classification token to a sequence. |
 | [`cross_attention`](cross_attention.md) | Multi-head attention with queries from one sequence and keys and values from another. |
@@ -103,6 +106,7 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`joint_attention`](joint_attention.md) | Dual-stream MMDiT joint self-attention across image and context streams. |
 | [`latent_attention`](latent_attention.md) | Multi-Head Latent Attention (MLA) with compressed KV cache and decoupled RoPE. |
 | [`mamba2`](mamba2.md) | State Space Duality (SSD) block from Mamba-2. |
+| [`masked_attention`](masked_attention.md) | Multi-head self-attention with an explicit per-example [B, T] or pairwise [B, T, T] boolean mask. |
 | [`moe`](moe.md) | Sparse mixture of experts: route every token to its top-k feed-forward experts. |
 | [`pool_tokens`](pool_tokens.md) | Reduce a [B, T, D] sequence to one [B, D] vector per example. |
 | [`pos_embed`](pos_embed.md) | Add a learned position vector to every position of a sequence. |

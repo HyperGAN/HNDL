@@ -4,7 +4,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from ..inference import _decode_mask, _kv_append
+from ..inference import _KV_REUSE_CTX, _decode_mask, _kv_append
 from ._attention_backend import clear_attention_cache, specialized_attention
 from ._packing import clear_packed_cache, project
 from ..errors import HNDLError
@@ -481,27 +481,48 @@ class Attention(nn.Module):
             raise HNDLError("E_UNSUPPORTED", "spatial attention cannot use an incremental sequence cache")
         if self.rope and self.rope_scaling == "yarn":
             raise HNDLError("E_UNSUPPORTED", "incremental YaRN requires a fixed frequency context; use a length-independent RoPE scaling")
-        state = cache._node(self, node_id, x, f"attention:{self.window_size}")
+        reuse_ctx = _KV_REUSE_CTX.get()
         batch, count, _ = x.shape
-        offset, end = state.position, state.position + count
-        if getattr(self, "_hndl_packing", False):
-            qp, kp, vp = project(self, x, ("q_proj", "k_proj", "v_proj"))
-            q = _split_heads(qp, self.heads, self.head_dim)
-            k = _split_heads(kp, self.kv_heads, self.head_dim)
-            v = _split_heads(vp, self.kv_heads, self.head_dim)
-        else:
+        if reuse_ctx is not None and reuse_ctx[0] == "reuse_cached":
+            _, store, call_counts = reuse_ctx
+            cidx = call_counts.get(id(self), 0)
+            call_counts[id(self)] = cidx + 1
+            k, v, offset, end = store[(id(self), cidx)]
             q = _split_heads(self.q_proj(x), self.heads, self.head_dim)
-            k = _split_heads(self.k_proj(x), self.kv_heads, self.head_dim)
-            v = _split_heads(self.v_proj(x), self.kv_heads, self.head_dim)
-        if self.qk_norm == "rms_norm":
-            q, k = self.q_norm(q), self.k_norm(k)
-        elif self.qk_norm == "l2_norm":
-            q = F.normalize(q, p=2, dim=-1, eps=self.eps)
-            k = F.normalize(k, p=2, dim=-1, eps=self.eps)
-        if self.rope:
-            cos, sin = self._get_rope_tables(end, x.device, q.dtype, start=offset, capacity=cache.max_seq_len)
-            q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
-        k, v = _kv_append(cache, state, k, v, self.window_size)
+            if self.qk_norm == "rms_norm":
+                q = self.q_norm(q)
+            elif self.qk_norm == "l2_norm":
+                q = F.normalize(q, p=2, dim=-1, eps=self.eps)
+            if self.rope:
+                cos, sin = self._get_rope_tables(end, x.device, q.dtype, start=offset, capacity=cache.max_seq_len)
+                q = _apply_rope(q, cos, sin)
+            state = None
+        else:
+            state = cache._node(self, node_id, x, f"attention:{self.window_size}")
+            offset, end = state.position, state.position + count
+            if getattr(self, "_hndl_packing", False):
+                qp, kp, vp = project(self, x, ("q_proj", "k_proj", "v_proj"))
+                q = _split_heads(qp, self.heads, self.head_dim)
+                k = _split_heads(kp, self.kv_heads, self.head_dim)
+                v = _split_heads(vp, self.kv_heads, self.head_dim)
+            else:
+                q = _split_heads(self.q_proj(x), self.heads, self.head_dim)
+                k = _split_heads(self.k_proj(x), self.kv_heads, self.head_dim)
+                v = _split_heads(self.v_proj(x), self.kv_heads, self.head_dim)
+            if self.qk_norm == "rms_norm":
+                q, k = self.q_norm(q), self.k_norm(k)
+            elif self.qk_norm == "l2_norm":
+                q = F.normalize(q, p=2, dim=-1, eps=self.eps)
+                k = F.normalize(k, p=2, dim=-1, eps=self.eps)
+            if self.rope:
+                cos, sin = self._get_rope_tables(end, x.device, q.dtype, start=offset, capacity=cache.max_seq_len)
+                q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
+            k, v = _kv_append(cache, state, k, v, self.window_size)
+            if reuse_ctx is not None and reuse_ctx[0] == "record_cached":
+                _, store, call_counts = reuse_ctx
+                cidx = call_counts.get(id(self), 0)
+                call_counts[id(self)] = cidx + 1
+                store[(id(self), cidx)] = (k, v, offset, end)
         key_count = k.shape[-2]
         query_offset = key_count - count
         if getattr(self, "_hndl_flex_attention", False) and (count > 1 or self.logit_softcap > 0.0):
@@ -515,7 +536,8 @@ class Attention(nn.Module):
             )
             if fused is not None:
                 result = self.o_proj(fused.transpose(1, 2).reshape(batch, count, self.heads * self.head_dim))
-                state.position = end
+                if state is not None:
+                    state.position = end
                 return result
         # SDPA's rectangular is_causal mask is top-left aligned. A decoding
         # chunk needs absolute, bottom-right alignment instead.
@@ -540,7 +562,8 @@ class Attention(nn.Module):
                 enable_gqa=self.kv_heads != self.heads,
             )
         result = self.o_proj(attended.transpose(1, 2).reshape(batch, count, self.heads * self.head_dim))
-        state.position = end
+        if state is not None:
+            state.position = end
         return result
 
     def forward(self, x, *, cache=None, node_id=None):
@@ -559,32 +582,58 @@ class Attention(nn.Module):
                                 f"spatial_shape={self.spatial_shape} covers {expected_tokens} tokens, "
                                 f"but the input carries T={positions}")
 
-        if getattr(self, "_hndl_packing", False):
-            qp, kp, vp = project(self, x, ("q_proj", "k_proj", "v_proj"))
-            q = _split_heads(qp, self.heads, self.head_dim)
-            k = _split_heads(kp, self.kv_heads, self.head_dim)
-            v = _split_heads(vp, self.kv_heads, self.head_dim)
-        else:
+        reuse_ctx = _KV_REUSE_CTX.get()
+        if reuse_ctx is not None and reuse_ctx[0] == "reuse":
+            _, store, call_counts = reuse_ctx
+            cidx = call_counts.get(id(self), 0)
+            call_counts[id(self)] = cidx + 1
+            k, v = store[(id(self), cidx)]
             q = _split_heads(self.q_proj(x), self.heads, self.head_dim)
-            k = _split_heads(self.k_proj(x), self.kv_heads, self.head_dim)
-            v = _split_heads(self.v_proj(x), self.kv_heads, self.head_dim)
+            mask = None
+            if self.relative_position_bias:
+                mask = self.position_bias().to(dtype=q.dtype)
+                if self.causal:
+                    mask = mask + self._get_causal_bias(positions, x.device, mask.dtype)
+            if self.qk_norm == "rms_norm":
+                q = self.q_norm(q)
+            elif self.qk_norm == "l2_norm":
+                q = F.normalize(q, p=2, dim=-1, eps=self.eps)
+            if self.rope:
+                cos, sin = self._get_rope_tables(positions, x.device, q.dtype)
+                q = _apply_rope(q, cos, sin)
+        else:
+            if getattr(self, "_hndl_packing", False):
+                qp, kp, vp = project(self, x, ("q_proj", "k_proj", "v_proj"))
+                q = _split_heads(qp, self.heads, self.head_dim)
+                k = _split_heads(kp, self.kv_heads, self.head_dim)
+                v = _split_heads(vp, self.kv_heads, self.head_dim)
+            else:
+                q = _split_heads(self.q_proj(x), self.heads, self.head_dim)
+                k = _split_heads(self.k_proj(x), self.kv_heads, self.head_dim)
+                v = _split_heads(self.v_proj(x), self.kv_heads, self.head_dim)
 
-        mask = None
-        if self.relative_position_bias:
-            mask = self.position_bias().to(dtype=q.dtype)
-            if self.causal:
-                mask = mask + self._get_causal_bias(positions, x.device, mask.dtype)
+            mask = None
+            if self.relative_position_bias:
+                mask = self.position_bias().to(dtype=q.dtype)
+                if self.causal:
+                    mask = mask + self._get_causal_bias(positions, x.device, mask.dtype)
 
-        if self.qk_norm == "rms_norm":
-            q = self.q_norm(q)
-            k = self.k_norm(k)
-        elif self.qk_norm == "l2_norm":
-            q = F.normalize(q, p=2, dim=-1, eps=self.eps)
-            k = F.normalize(k, p=2, dim=-1, eps=self.eps)
+            if self.qk_norm == "rms_norm":
+                q = self.q_norm(q)
+                k = self.k_norm(k)
+            elif self.qk_norm == "l2_norm":
+                q = F.normalize(q, p=2, dim=-1, eps=self.eps)
+                k = F.normalize(k, p=2, dim=-1, eps=self.eps)
 
-        if self.rope:
-            cos, sin = self._get_rope_tables(positions, x.device, q.dtype)
-            q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
+            if self.rope:
+                cos, sin = self._get_rope_tables(positions, x.device, q.dtype)
+                q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
+
+            if reuse_ctx is not None and reuse_ctx[0] == "record":
+                _, store, call_counts = reuse_ctx
+                cidx = call_counts.get(id(self), 0)
+                call_counts[id(self)] = cidx + 1
+                store[(id(self), cidx)] = (k, v)
 
         if getattr(self, "_hndl_flex_attention", False):
             fused = specialized_attention(

@@ -15,21 +15,58 @@ _TOKENWISE = frozenset({
     "identity", "dropout", "drop_path",
     "layer_norm", "rms_norm", "l2_norm", "softmax", "dy_tanh", "learned_scale",
     "scale", "cast", "add", "sub", "mul", "broadcast_mul", "broadcast_add", "where",
+    "zeros_like", "stop_grad",
     "swiglu", "feed_forward", "moe", "adaptive_norm", "adaln_zero", "split",
     "chunk", "concat", "sinusoidal_embed",
 })
 
 
-def _axes(model):
-    axes = {}
-    for name, entry in model.plan.inputs.items():
-        if len(entry["shape"]) == 3 or (len(entry["shape"]) == 2 and entry["dtype"] in {"int32", "int64"}):
-            axes[f"input:{name}"] = 1
-    if not axes:
-        raise HNDLError("E_UNSUPPORTED", "incremental graphs require rank-3 sequence inputs or rank-2 token IDs")
+def _axes_info(model, *, input_axes=None):
+    from .torch import LoopModule
+    from .types import LOOP_OP
+
+    if input_axes is None:
+        axes = {}
+        for name, entry in model.plan.inputs.items():
+            if len(entry["shape"]) == 3 or (len(entry["shape"]) == 2 and entry["dtype"] in {"int32", "int64"}):
+                axes[f"input:{name}"] = 1
+        if not axes:
+            raise HNDLError("E_UNSUPPORTED", "incremental graphs require rank-3 sequence inputs or rank-2 token IDs")
+    else:
+        axes = dict(input_axes)
     stateful = False
     for node in model.plan.nodes:
         layer = model.nodes["n_" + node.id]
+        if node.op == LOOP_OP and isinstance(layer, LoopModule):
+            streaming = [port for port, ref in node.inputs.items() if ref in axes]
+            body_input_axes = {f"input:{port}": axes[node.inputs[port]] for port in streaming}
+            body_axes, body_stateful = _axes_info(layer.body, input_axes=body_input_axes)
+            layer._hndl_stream_input_axes = body_input_axes
+            if body_stateful:
+                if not streaming:
+                    raise HNDLError("E_UNSUPPORTED", f"cached node {node.id!r} must consume a sequence")
+                stateful = True
+            for port, shape in node.output_shapes.items():
+                body_out_ref = layer.body.plan.outputs[port]["ref"]
+                if body_out_ref in body_axes:
+                    if len(shape) != 3:
+                        raise HNDLError("E_UNSUPPORTED", f"loop {node.id!r} must preserve the sequence axis")
+                    axes[f"node:{node.id}/{port}"] = body_axes[body_out_ref]
+            continue
+        if getattr(layer, "_subgraph_plan", None) is not None and hasattr(layer, "submodel"):
+            streaming = [port for port, ref in node.inputs.items() if ref in axes]
+            sub_input_axes = {f"input:{port}": axes[node.inputs[port]] for port in streaming}
+            sub_axes, sub_stateful = _axes_info(layer.submodel, input_axes=sub_input_axes)
+            layer._hndl_stream_input_axes = sub_input_axes
+            if sub_stateful:
+                if not streaming:
+                    raise HNDLError("E_UNSUPPORTED", f"cached node {node.id!r} must consume a sequence")
+                stateful = True
+            for port, shape in node.output_shapes.items():
+                sub_out_ref = layer.submodel.plan.outputs[port]["ref"]
+                if sub_out_ref in sub_axes:
+                    axes[f"node:{node.id}/{port}"] = sub_axes[sub_out_ref]
+            continue
         alias = model.plan.registry.by_identity(node.op).alias
         cached = getattr(layer, "_supports_inference_cache", False)
         builtin = type(layer).__module__.startswith(("hndl.operators.", "torch.nn."))
@@ -55,6 +92,11 @@ def _axes(model):
             if (len(shape) != 3 and not tokenwise_ids) or shape[1] != input_shape[1]:
                 raise HNDLError("E_UNSUPPORTED", f"{alias} {node.id!r} must preserve the sequence axis")
             axes[f"node:{node.id}/{port}"] = 1
+    return axes, stateful
+
+
+def _axes(model):
+    axes, stateful = _axes_info(model)
     if not stateful:
         raise HNDLError("E_UNSUPPORTED", "the graph has no incremental stateful operator")
     return axes
@@ -103,6 +145,47 @@ def _checked(model, inputs, cache, axes, count):
         _check(model, value, expected, dtype, port, ref, axes, count, batch)
         results[name] = value
     return next(iter(results.values())) if model._single_output else results
+
+
+def execute_nested(model, inputs, cache, *, single=False, input_axes=None):
+    """Run a loop body or registered subgraph inside an already-active InferenceCache session."""
+    from . import torch as runtime
+    from .prepared import execution_module
+
+    generation = runtime._watch_generation
+    token = (model._preparation_epoch, generation)
+    if getattr(model, "_stream_token", None) != token:
+        axes, _ = _axes_info(model, input_axes=input_axes)
+        model._stream_axes = axes
+        object.__setattr__(model, "_stream_executor", execution_module(model, cached=True))
+        model._stream_validated = set()
+        model._stream_token = token
+    axes = model._stream_axes
+    counts = {value.shape[axes[f"input:{name}"]]
+              for name, value in zip(model._input_names, inputs) if f"input:{name}" in axes}
+    if counts:
+        if len(counts) != 1 or next(iter(counts)) < 1:
+            raise HNDLError("E_RUNTIME", "incremental sequence inputs must have the same positive chunk length")
+        count = next(iter(counts))
+    else:
+        count = 0
+    signature = model._signature(inputs)
+    if signature not in model._stream_validated:
+        result = _checked(model, inputs, cache, axes, count)
+        if len(model._stream_validated) >= 64:
+            model._stream_validated.clear()
+        model._stream_validated.add(signature)
+    else:
+        exec_mod = model._stream_executor
+        if (exec_mod._can_direct_forward
+                and not any(exec_mod._hook_dicts)
+                and not _get_tracing_state()):
+            result = exec_mod._forward_fast(cache, *inputs)
+        else:
+            result = exec_mod.forward(cache, *inputs)
+    if model._single_output:
+        return result if single else runtime.OutputDict({next(iter(model.plan.outputs)): result})
+    return runtime.OutputDict(result)
 
 
 def execute(model, inputs, cache, *, single):

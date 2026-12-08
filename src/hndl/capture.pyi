@@ -48,7 +48,23 @@ class OperatorNamespace:
     def __dir__(self) -> list[str]: ...
     @staticmethod
     def scope(prefix: str): ...
-    def adaln_zero(self, x: Symbol, cond: Symbol, *, eps: float = 1e-06, gate: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> tuple[Symbol, ...]:
+    def loop(
+        self,
+        body: Callable[..., Any],
+        state: Symbol | Mapping[str, Symbol],
+        *,
+        const: Mapping[str, Symbol] | None = None,
+        steps: int = 1,
+        step_input: str | None = None,
+        step_dtype: str = 'int64',
+        backprop_steps: int | None = None,
+        halt_port: str | None = None,
+        halt_mode: str = 'ponder',
+        halt_threshold: float = 0.99,
+        kv_mode: str = 'per_iteration',
+        name: str | None = None,
+    ) -> Symbol | tuple[Symbol, ...]: ...
+    def adaln_zero(self, x: Symbol, cond: Symbol, *, eps: float = 1e-06, gate: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
         """Rank-3 adaptive LayerNorm-Zero conditioning modulation for Diffusion Transformers.
 
         Rank-3 adaptive LayerNorm-Zero conditioning modulation for Diffusion Transformers.
@@ -64,7 +80,7 @@ parameters:
         """
         ...
     @overload
-    def adaptive_avg_pool(self, x: Symbol, output_size: int | tuple[int, int] | None = None, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def adaptive_avg_pool(self, x: Symbol, output_size: int | tuple[int, int] | None = None, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Average-pool [B, C, H, W] images to a fixed output height and width.
 
         Averages each ``[B, C, H_in, W_in]`` feature map over a grid of
@@ -121,7 +137,7 @@ window loses precision, so pool in two stages if that matters.
         """
         ...
     @overload
-    def adaptive_avg_pool(self, output_size: int | tuple[int, int] | None = None, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def adaptive_avg_pool(self, output_size: int | tuple[int, int] | None = None, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Average-pool [B, C, H, W] images to a fixed output height and width.
 
         Averages each ``[B, C, H_in, W_in]`` feature map over a grid of
@@ -177,7 +193,7 @@ The average is accumulated in the input dtype; in ``float16`` a very large
 window loses precision, so pool in two stages if that matters.
         """
         ...
-    def adaptive_norm(self, x: Symbol, params: Symbol, *, eps: float = 1e-05, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def adaptive_norm(self, x: Symbol, params: Symbol, *, eps: float = 1e-05, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Instance-normalize features, then apply a per-example learned scale and bias.
 
         Population instance normalization followed by a learned affine that the
@@ -194,7 +210,7 @@ A zero ``params`` vector yields the normalized features. There are no
 running statistics and no parameters; train and eval behave identically.
         """
         ...
-    def add(self, a: Symbol, b: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def add(self, a: Symbol, b: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Elementwise sum of two tensors with identical shapes.
 
         ``out = a + b`` with no broadcasting; shapes, dtype, and batch must
@@ -202,7 +218,141 @@ match exactly. Both tensor inputs must be supplied explicitly.
         """
         ...
     @overload
-    def attention(self, x: Symbol, heads: int, *, causal: bool = False, dropout: float = 0.0, bias: bool = True, equalized: bool = False, qkv_bias: bool = True, out_bias: bool = True, rope: bool = False, relative_position_bias: bool = False, spatial_shape: int | tuple[int, int] = (0, 0), kv_heads: int = 0, head_dim: int = 0, qk_norm: str = "none", rope_theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, window_size: int = 0, logit_softcap: float = 0.0, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def ark_attention(self, x: Symbol, heads: int, *, kv_heads: int = 0, head_dim: int = 0, v_head_dim: int = 0, lora_rank: int = 32, feature_map: str = "elu", qk_norm: bool = True, use_decay: bool = True, threshold: float = 0.5, target_kv_ratio: float = 0.1, chunk_size: int = 64, bias: bool = False, router_bias: bool = False, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Attention Routing Kernel (Ark) hybrid softmax-and-linear attention with learned per-KV-head token routing.
+
+        Attention Routing Kernel (Ark; arXiv:2612.06276) causal hybrid attention.
+
+Routes each token independently per KV head ``g in {0, ..., kv_heads - 1}``
+between an exact exponential (softmax / KV-cache) branch and a compressed
+log-space linear (recurrent-state) branch sharing a single causal
+denominator:
+
+```text
+r_tilde[t, g] = sigmoid(router_proj(stop_grad(x[t]))[g])
+r[t, g]       = 1 if r_tilde[t, g] > threshold else 0
+
+s_exp[t, j]   = (q_exp[t] . k_exp[j]) / sqrt(head_dim) + L_g(t) - L_g(j)
+s_lin[t, j]   = logsumexp_d(log_phi(q_lin[t])_d + log_phi(k_lin[j])_d)
+                + L_g(t) - L_g(j) - 0.5 * log(head_dim)
+s[t, j]       = s_exp[t, j] if r[j, g] == 1 else s_lin[t, j]   (j <= t)
+o[t]          = sum_{j <= t} softmax_{j <= t}(s[t, j]) * v[j]
+out[t]        = o_proj(o_norm(o[t]) * silu(g_proj(x[t])))
+```
+
+**Axes and grouping.** Input and output tensors have shape ``[B, T, D]``.
+``heads`` query heads are partitioned evenly into ``kv_heads`` groups
+(``kv_heads=0`` defaults to ``heads``). Each KV group shares its keys,
+values, router decision, and decay trajectory across ``heads // kv_heads``
+query heads. ``head_dim=0`` defaults to ``D // heads`` and ``v_head_dim=0``
+defaults to ``head_dim``.
+
+**Routing and gradient isolation.** ``router_proj`` operates on
+``x.detach()`` so language-modeling loss never pushes gradients into the
+router and router supervision never perturbs the backbone. Hard routing
+assigns exact threshold equality (``r_tilde == threshold``) to the linear
+branch (``r = 0``). Use ``configure_routing(mode, ratio=..., period=...)``
+for runtime interventions (``"learned"``, ``"all_kv"``,
+``"all_recurrent"``, ``"periodic"``, ``"random"``), and
+``hndl.ark.ark_router_supervision`` with ``ArkBudgetController`` to train
+``router_proj``.
+
+**Decay and feature maps.** When ``use_decay=True`` (disabled by
+``policy="nope"``), ``f_proj`` produces per-KV-head log-decay steps
+``log_f = logsigmoid(f_proj(x))`` accumulated on the full unmasked timeline
+``L_g(t) = cumsum(log_f)``. Linear-branch queries and keys optionally add a
+zero-initialized low-rank residual (``lora_rank > 0``), undergo independent
+per-head RMSNorm when ``qk_norm=True``, and map to log-space via ``"elu"``
+(exact ``log(1 + ELU(u))``), ``"relu"`` (``log(relu(u) + eps)``), or
+``"exp"`` (``u``).
+
+**Chunkwise evaluation and incremental cache.** In ``forward()``, retained
+keys are packed per ``(b, g)`` in eager mode (or evaluated with static
+shapes under ``torch.compile`` / CUDA graph capture), compressed keys are
+evaluated with a log-space chunkwise recurrence of length ``chunk_size``,
+and both branches are combined in log-space. With an ``InferenceCache``,
+only retained tokens occupy KV slots (initially sized from
+``target_kv_ratio * max_seq_len`` and grown transparently up to
+``max_seq_len`` when needed), while compressed tokens update the constant-
+size recurrent state ``(v_mean, log_z)``.
+
+**Parameters.** Submodules are standard ``nn.Linear`` and ``RMSNorm``
+layers: ``q_proj``, ``k_proj``, ``v_proj``, optional ``lin_q_down``,
+``lin_q_up``, ``lin_k_down``, ``lin_k_up``, optional ``exp_q_norm``,
+``exp_k_norm``, ``lin_q_norm``, ``lin_k_norm``, ``router_proj``, optional
+``f_proj`` (bias initialized to ``+2.0``), ``o_norm``, ``g_proj``, and
+``o_proj``.
+        """
+        ...
+    @overload
+    def ark_attention(self, heads: int, *, kv_heads: int = 0, head_dim: int = 0, v_head_dim: int = 0, lora_rank: int = 32, feature_map: str = "elu", qk_norm: bool = True, use_decay: bool = True, threshold: float = 0.5, target_kv_ratio: float = 0.1, chunk_size: int = 64, bias: bool = False, router_bias: bool = False, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Attention Routing Kernel (Ark) hybrid softmax-and-linear attention with learned per-KV-head token routing.
+
+        Attention Routing Kernel (Ark; arXiv:2612.06276) causal hybrid attention.
+
+Routes each token independently per KV head ``g in {0, ..., kv_heads - 1}``
+between an exact exponential (softmax / KV-cache) branch and a compressed
+log-space linear (recurrent-state) branch sharing a single causal
+denominator:
+
+```text
+r_tilde[t, g] = sigmoid(router_proj(stop_grad(x[t]))[g])
+r[t, g]       = 1 if r_tilde[t, g] > threshold else 0
+
+s_exp[t, j]   = (q_exp[t] . k_exp[j]) / sqrt(head_dim) + L_g(t) - L_g(j)
+s_lin[t, j]   = logsumexp_d(log_phi(q_lin[t])_d + log_phi(k_lin[j])_d)
+                + L_g(t) - L_g(j) - 0.5 * log(head_dim)
+s[t, j]       = s_exp[t, j] if r[j, g] == 1 else s_lin[t, j]   (j <= t)
+o[t]          = sum_{j <= t} softmax_{j <= t}(s[t, j]) * v[j]
+out[t]        = o_proj(o_norm(o[t]) * silu(g_proj(x[t])))
+```
+
+**Axes and grouping.** Input and output tensors have shape ``[B, T, D]``.
+``heads`` query heads are partitioned evenly into ``kv_heads`` groups
+(``kv_heads=0`` defaults to ``heads``). Each KV group shares its keys,
+values, router decision, and decay trajectory across ``heads // kv_heads``
+query heads. ``head_dim=0`` defaults to ``D // heads`` and ``v_head_dim=0``
+defaults to ``head_dim``.
+
+**Routing and gradient isolation.** ``router_proj`` operates on
+``x.detach()`` so language-modeling loss never pushes gradients into the
+router and router supervision never perturbs the backbone. Hard routing
+assigns exact threshold equality (``r_tilde == threshold``) to the linear
+branch (``r = 0``). Use ``configure_routing(mode, ratio=..., period=...)``
+for runtime interventions (``"learned"``, ``"all_kv"``,
+``"all_recurrent"``, ``"periodic"``, ``"random"``), and
+``hndl.ark.ark_router_supervision`` with ``ArkBudgetController`` to train
+``router_proj``.
+
+**Decay and feature maps.** When ``use_decay=True`` (disabled by
+``policy="nope"``), ``f_proj`` produces per-KV-head log-decay steps
+``log_f = logsigmoid(f_proj(x))`` accumulated on the full unmasked timeline
+``L_g(t) = cumsum(log_f)``. Linear-branch queries and keys optionally add a
+zero-initialized low-rank residual (``lora_rank > 0``), undergo independent
+per-head RMSNorm when ``qk_norm=True``, and map to log-space via ``"elu"``
+(exact ``log(1 + ELU(u))``), ``"relu"`` (``log(relu(u) + eps)``), or
+``"exp"`` (``u``).
+
+**Chunkwise evaluation and incremental cache.** In ``forward()``, retained
+keys are packed per ``(b, g)`` in eager mode (or evaluated with static
+shapes under ``torch.compile`` / CUDA graph capture), compressed keys are
+evaluated with a log-space chunkwise recurrence of length ``chunk_size``,
+and both branches are combined in log-space. With an ``InferenceCache``,
+only retained tokens occupy KV slots (initially sized from
+``target_kv_ratio * max_seq_len`` and grown transparently up to
+``max_seq_len`` when needed), while compressed tokens update the constant-
+size recurrent state ``(v_mean, log_z)``.
+
+**Parameters.** Submodules are standard ``nn.Linear`` and ``RMSNorm``
+layers: ``q_proj``, ``k_proj``, ``v_proj``, optional ``lin_q_down``,
+``lin_q_up``, ``lin_k_down``, ``lin_k_up``, optional ``exp_q_norm``,
+``exp_k_norm``, ``lin_q_norm``, ``lin_k_norm``, ``router_proj``, optional
+``f_proj`` (bias initialized to ``+2.0``), ``o_norm``, ``g_proj``, and
+``o_proj``.
+        """
+        ...
+    @overload
+    def attention(self, x: Symbol, heads: int, *, causal: bool = False, dropout: float = 0.0, bias: bool = True, equalized: bool = False, qkv_bias: bool = True, out_bias: bool = True, rope: bool = False, relative_position_bias: bool = False, spatial_shape: int | tuple[int, int] = (0, 0), kv_heads: int = 0, head_dim: int = 0, qk_norm: str = "none", rope_theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, window_size: int = 0, logit_softcap: float = 0.0, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Multi-head self-attention over a [B, T, D] sequence.
 
         Multi-head self-attention on a ``[B, T, D]`` sequence: ``B`` examples of
@@ -305,7 +455,7 @@ Everything else stays in the plan compute dtype.
         """
         ...
     @overload
-    def attention(self, heads: int, *, causal: bool = False, dropout: float = 0.0, bias: bool = True, equalized: bool = False, qkv_bias: bool = True, out_bias: bool = True, rope: bool = False, relative_position_bias: bool = False, spatial_shape: int | tuple[int, int] = (0, 0), kv_heads: int = 0, head_dim: int = 0, qk_norm: str = "none", rope_theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, window_size: int = 0, logit_softcap: float = 0.0, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def attention(self, heads: int, *, causal: bool = False, dropout: float = 0.0, bias: bool = True, equalized: bool = False, qkv_bias: bool = True, out_bias: bool = True, rope: bool = False, relative_position_bias: bool = False, spatial_shape: int | tuple[int, int] = (0, 0), kv_heads: int = 0, head_dim: int = 0, qk_norm: str = "none", rope_theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, window_size: int = 0, logit_softcap: float = 0.0, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Multi-head self-attention over a [B, T, D] sequence.
 
         Multi-head self-attention on a ``[B, T, D]`` sequence: ``B`` examples of
@@ -408,7 +558,7 @@ Everything else stays in the plan compute dtype.
         """
         ...
     @overload
-    def avg_pool(self, x: Symbol, kernel_size: int | tuple[int, int], *, stride: int | tuple[int, int] = (0, 0), padding: int | tuple[int, int] = (0, 0), count_include_pad: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def avg_pool(self, x: Symbol, kernel_size: int | tuple[int, int], *, stride: int | tuple[int, int] = (0, 0), padding: int | tuple[int, int] = (0, 0), count_include_pad: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Two-dimensional average pooling over [B, C, H, W] images.
 
         Averages each ``kernel_size`` window of the spatial axes of a
@@ -431,7 +581,7 @@ loses precision.
         """
         ...
     @overload
-    def avg_pool(self, kernel_size: int | tuple[int, int], *, stride: int | tuple[int, int] = (0, 0), padding: int | tuple[int, int] = (0, 0), count_include_pad: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def avg_pool(self, kernel_size: int | tuple[int, int], *, stride: int | tuple[int, int] = (0, 0), padding: int | tuple[int, int] = (0, 0), count_include_pad: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Two-dimensional average pooling over [B, C, H, W] images.
 
         Averages each ``kernel_size`` window of the spatial axes of a
@@ -454,7 +604,7 @@ loses precision.
         """
         ...
     @overload
-    def batch_norm(self, x: Symbol, *, eps: float = 1e-05, momentum: float = 0.1, affine: bool = True, track_running_stats: bool = True, num_features: int | None = None, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def batch_norm(self, x: Symbol, *, eps: float = 1e-05, momentum: float = 0.1, affine: bool = True, track_running_stats: bool = True, num_features: int | None = None, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Normalize each channel over the batch and spatial axes, tracking running statistics.
 
         Normalizes each channel of axis 1 across the batch and every remaining
@@ -483,7 +633,7 @@ channel. Statistics are accumulated in the plan's compute dtype.
         """
         ...
     @overload
-    def batch_norm(self, *, eps: float = 1e-05, momentum: float = 0.1, affine: bool = True, track_running_stats: bool = True, num_features: int | None = None, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def batch_norm(self, *, eps: float = 1e-05, momentum: float = 0.1, affine: bool = True, track_running_stats: bool = True, num_features: int | None = None, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Normalize each channel over the batch and spatial axes, tracking running statistics.
 
         Normalizes each channel of axis 1 across the batch and every remaining
@@ -511,7 +661,7 @@ Parameters are `weight` and `bias` when `affine` is true, one value per
 channel. Statistics are accumulated in the plan's compute dtype.
         """
         ...
-    def broadcast_add(self, a: Symbol, b: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def broadcast_add(self, a: Symbol, b: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Elementwise sum of two tensors of equal rank, broadcasting size-1 axes.
 
         ``out = a + b`` with numpy-style broadcasting restricted to operands of
@@ -550,7 +700,7 @@ has no parameters and behaves identically in train and eval mode; the sum
 is computed in the plan compute dtype.
         """
         ...
-    def broadcast_mul(self, a: Symbol, b: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def broadcast_mul(self, a: Symbol, b: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Elementwise product of equal-rank tensors, broadcasting size-1 axes.
 
         Compute ``a * b`` with equal-rank, non-batch broadcasting.
@@ -563,7 +713,7 @@ Use ``mul`` when broadcasting should be forbidden.
         """
         ...
     @overload
-    def cast(self, x: Symbol, dtype: str = "compute", *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def cast(self, x: Symbol, dtype: str = "compute", *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Explicit dtype conversion across graph edges.
 
         Cast a tensor to a target data type across graph edges.
@@ -574,7 +724,7 @@ plan compute dtype (e.g. ``float32``, ``float16``, or ``bfloat16``).
         """
         ...
     @overload
-    def cast(self, dtype: str = "compute", *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def cast(self, dtype: str = "compute", *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Explicit dtype conversion across graph edges.
 
         Cast a tensor to a target data type across graph edges.
@@ -585,7 +735,7 @@ plan compute dtype (e.g. ``float32``, ``float16``, or ``bfloat16``).
         """
         ...
     @overload
-    def chunk(self, x: Symbol, chunks: int, *, dim: int = 1, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> tuple[Symbol, ...]:
+    def chunk(self, x: Symbol, chunks: int, *, dim: int = 1, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
         """Cut one axis into a fixed number of equal sections.
 
         Returns ``chunks`` equal sections of ``dim`` as views sharing autograd
@@ -616,7 +766,7 @@ section: the sections are views, not copies.
         """
         ...
     @overload
-    def chunk(self, chunks: int, *, dim: int = 1, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> tuple[Symbol, ...]:
+    def chunk(self, chunks: int, *, dim: int = 1, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
         """Cut one axis into a fixed number of equal sections.
 
         Returns ``chunks`` equal sections of ``dim`` as views sharing autograd
@@ -647,7 +797,7 @@ section: the sections are views, not copies.
         """
         ...
     @overload
-    def clamp(self, x: Symbol, min: float, max: float, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def clamp(self, x: Symbol, min: float, max: float, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Saturate every element into the closed interval [min, max].
 
         Elementwise ``out = min(max(x, min), max)``, computed as
@@ -667,7 +817,7 @@ activations are clamped without an upcast.
         """
         ...
     @overload
-    def clamp(self, min: float, max: float, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def clamp(self, min: float, max: float, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Saturate every element into the closed interval [min, max].
 
         Elementwise ``out = min(max(x, min), max)``, computed as
@@ -687,7 +837,7 @@ activations are clamped without an upcast.
         """
         ...
     @overload
-    def cls_token(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def cls_token(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Prepend one learned classification token to a sequence.
 
         Prepends one learned vector to the position axis of a sequence:
@@ -712,7 +862,7 @@ train and eval behave identically.
         """
         ...
     @overload
-    def cls_token(self, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def cls_token(self, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Prepend one learned classification token to a sequence.
 
         Prepends one learned vector to the position axis of a sequence:
@@ -736,7 +886,7 @@ It is a plain concatenation with no projection and no normalization;
 train and eval behave identically.
         """
         ...
-    def concat(self, *x: Symbol, input_count: int = ..., axis: int = 1, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def concat(self, *x: Symbol, input_count: int = ..., axis: int = 1, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Join two or more tensors along one axis.
 
         ``torch.cat(inputs, dim=axis)``. Every input is explicit; one missing
@@ -750,7 +900,7 @@ result apart again.
         """
         ...
     @overload
-    def constant(self, x: Symbol, shape: int | Sequence[int] = (), *, value: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def constant(self, x: Symbol, shape: int | Sequence[int] = (), *, value: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Emit a tensor of a fixed shape filled with one constant value.
 
         ``out = full([B, *shape], value)``: a source of fixed values with no
@@ -780,7 +930,7 @@ fixed from the input side or by its own arguments.
         """
         ...
     @overload
-    def constant(self, shape: int | Sequence[int] = (), *, value: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def constant(self, shape: int | Sequence[int] = (), *, value: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Emit a tensor of a fixed shape filled with one constant value.
 
         ``out = full([B, *shape], value)``: a source of fixed values with no
@@ -810,7 +960,7 @@ fixed from the input side or by its own arguments.
         """
         ...
     @overload
-    def conv(self, x: Symbol, out_channels: int | None = None, *, in_channels: int | None = None, kernel_size: int | tuple[int, int] = ..., stride: int | tuple[int, int] = (1, 1), padding: int | tuple[int, int] = (0, 0), dilation: int | tuple[int, int] = (1, 1), groups: int = 1, bias: bool = True, spectral_norm: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def conv(self, x: Symbol, out_channels: int | None = None, *, in_channels: int | None = None, kernel_size: int | tuple[int, int] = ..., stride: int | tuple[int, int] = (1, 1), padding: int | tuple[int, int] = (0, 0), dilation: int | tuple[int, int] = (1, 1), groups: int = 1, bias: bool = True, spectral_norm: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Two-dimensional convolution over [B, C, H, W] images.
 
         Cross-correlation of the input with ``out_channels`` learned kernels of
@@ -860,7 +1010,7 @@ behavior differs between training and evaluation.
         """
         ...
     @overload
-    def conv(self, out_channels: int | None = None, *, in_channels: int | None = None, kernel_size: int | tuple[int, int] = ..., stride: int | tuple[int, int] = (1, 1), padding: int | tuple[int, int] = (0, 0), dilation: int | tuple[int, int] = (1, 1), groups: int = 1, bias: bool = True, spectral_norm: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def conv(self, out_channels: int | None = None, *, in_channels: int | None = None, kernel_size: int | tuple[int, int] = ..., stride: int | tuple[int, int] = (1, 1), padding: int | tuple[int, int] = (0, 0), dilation: int | tuple[int, int] = (1, 1), groups: int = 1, bias: bool = True, spectral_norm: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Two-dimensional convolution over [B, C, H, W] images.
 
         Cross-correlation of the input with ``out_channels`` learned kernels of
@@ -910,7 +1060,7 @@ behavior differs between training and evaluation.
         """
         ...
     @overload
-    def conv1d(self, x: Symbol, out_channels: int | None = None, kernel_size: int = ..., *, in_channels: int | None = None, stride: int = 1, padding: int = 0, dilation: int = 1, groups: int = 1, bias: bool = True, spectral_norm: bool = False, causal: bool = False, channels_last: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def conv1d(self, x: Symbol, out_channels: int | None = None, kernel_size: int = ..., *, in_channels: int | None = None, stride: int = 1, padding: int = 0, dilation: int = 1, groups: int = 1, bias: bool = True, spectral_norm: bool = False, causal: bool = False, channels_last: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """One-dimensional convolution over [B, C, L] or [B, T, C] signals.
 
         Cross-correlation of the input with `out_channels` learned kernels of
@@ -930,7 +1080,7 @@ When `causal=True` and `stride=1`, `L_out == L_in` forms a bijective relation.
         """
         ...
     @overload
-    def conv1d(self, out_channels: int | None = None, kernel_size: int = ..., *, in_channels: int | None = None, stride: int = 1, padding: int = 0, dilation: int = 1, groups: int = 1, bias: bool = True, spectral_norm: bool = False, causal: bool = False, channels_last: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def conv1d(self, out_channels: int | None = None, kernel_size: int = ..., *, in_channels: int | None = None, stride: int = 1, padding: int = 0, dilation: int = 1, groups: int = 1, bias: bool = True, spectral_norm: bool = False, causal: bool = False, channels_last: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """One-dimensional convolution over [B, C, L] or [B, T, C] signals.
 
         Cross-correlation of the input with `out_channels` learned kernels of
@@ -950,7 +1100,7 @@ When `causal=True` and `stride=1`, `L_out == L_in` forms a bijective relation.
         """
         ...
     @overload
-    def coordinate_grid(self, x: Symbol, height: int, width: int, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def coordinate_grid(self, x: Symbol, height: int, width: int, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Emit a normalized 2D coordinate grid in (x, y) order.
 
         Emit ``[B,H,W,2]`` coordinates spanning [-1,1] including both endpoints.
@@ -964,7 +1114,7 @@ of the ``align_corners`` choice in a downstream sampler.
         """
         ...
     @overload
-    def coordinate_grid(self, height: int, width: int, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def coordinate_grid(self, height: int, width: int, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Emit a normalized 2D coordinate grid in (x, y) order.
 
         Emit ``[B,H,W,2]`` coordinates spanning [-1,1] including both endpoints.
@@ -977,7 +1127,7 @@ This is the endpoint convention of ``linspace(-1,1,extent)``, regardless
 of the ``align_corners`` choice in a downstream sampler.
         """
         ...
-    def cross_attention(self, x: Symbol, context: Symbol, heads: int, *, bias: bool = True, dropout: float = 0.0, qkv_bias: bool = True, out_bias: bool = True, kv_heads: int = 0, head_dim: int = 0, qk_norm: str = "none", logit_softcap: float = 0.0, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def cross_attention(self, x: Symbol, context: Symbol, heads: int, *, bias: bool = True, dropout: float = 0.0, qkv_bias: bool = True, out_bias: bool = True, kv_heads: int = 0, head_dim: int = 0, qk_norm: str = "none", logit_softcap: float = 0.0, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Multi-head attention with queries from one sequence and keys and values from another.
 
         Attends from a query sequence `x` of shape `[B, T, D]` to a context
@@ -1010,7 +1160,7 @@ the same arithmetic done by hand.
         """
         ...
     @overload
-    def deconv(self, x: Symbol, out_channels: int | None = None, *, in_channels: int | None = None, kernel_size: int | tuple[int, int] = ..., stride: int | tuple[int, int] = (1, 1), padding: int | tuple[int, int] = (0, 0), dilation: int | tuple[int, int] = (1, 1), output_padding: int | tuple[int, int] = (0, 0), groups: int = 1, bias: bool = True, spectral_norm: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def deconv(self, x: Symbol, out_channels: int | None = None, *, in_channels: int | None = None, kernel_size: int | tuple[int, int] = ..., stride: int | tuple[int, int] = (1, 1), padding: int | tuple[int, int] = (0, 0), dilation: int | tuple[int, int] = (1, 1), output_padding: int | tuple[int, int] = (0, 0), groups: int = 1, bias: bool = True, spectral_norm: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Transposed two-dimensional convolution, typically for upsampling.
 
         The gradient of ``conv`` with respect to its input, used as a learned
@@ -1042,7 +1192,7 @@ function of the stored state.
         """
         ...
     @overload
-    def deconv(self, out_channels: int | None = None, *, in_channels: int | None = None, kernel_size: int | tuple[int, int] = ..., stride: int | tuple[int, int] = (1, 1), padding: int | tuple[int, int] = (0, 0), dilation: int | tuple[int, int] = (1, 1), output_padding: int | tuple[int, int] = (0, 0), groups: int = 1, bias: bool = True, spectral_norm: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def deconv(self, out_channels: int | None = None, *, in_channels: int | None = None, kernel_size: int | tuple[int, int] = ..., stride: int | tuple[int, int] = (1, 1), padding: int | tuple[int, int] = (0, 0), dilation: int | tuple[int, int] = (1, 1), output_padding: int | tuple[int, int] = (0, 0), groups: int = 1, bias: bool = True, spectral_norm: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Transposed two-dimensional convolution, typically for upsampling.
 
         The gradient of ``conv`` with respect to its input, used as a learned
@@ -1074,7 +1224,7 @@ function of the stored state.
         """
         ...
     @overload
-    def deconv1d(self, x: Symbol, out_channels: int | None = None, kernel_size: int = ..., *, in_channels: int | None = None, stride: int = 1, padding: int = 0, dilation: int = 1, output_padding: int = 0, groups: int = 1, bias: bool = True, spectral_norm: bool = False, causal: bool = False, channels_last: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def deconv1d(self, x: Symbol, out_channels: int | None = None, kernel_size: int = ..., *, in_channels: int | None = None, stride: int = 1, padding: int = 0, dilation: int = 1, output_padding: int = 0, groups: int = 1, bias: bool = True, spectral_norm: bool = False, causal: bool = False, channels_last: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Transposed one-dimensional convolution for waveform synthesis and upsampling.
 
         The gradient of ``conv1d`` with respect to its input, used as a learned
@@ -1086,7 +1236,7 @@ and, when ``bias=True``, ``bias`` of shape ``[out_channels]``.
         """
         ...
     @overload
-    def deconv1d(self, out_channels: int | None = None, kernel_size: int = ..., *, in_channels: int | None = None, stride: int = 1, padding: int = 0, dilation: int = 1, output_padding: int = 0, groups: int = 1, bias: bool = True, spectral_norm: bool = False, causal: bool = False, channels_last: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def deconv1d(self, out_channels: int | None = None, kernel_size: int = ..., *, in_channels: int | None = None, stride: int = 1, padding: int = 0, dilation: int = 1, output_padding: int = 0, groups: int = 1, bias: bool = True, spectral_norm: bool = False, causal: bool = False, channels_last: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Transposed one-dimensional convolution for waveform synthesis and upsampling.
 
         The gradient of ``conv1d`` with respect to its input, used as a learned
@@ -1098,21 +1248,21 @@ and, when ``bias=True``, ``bias`` of shape ``[out_channels]``.
         """
         ...
     @overload
-    def drop_path(self, x: Symbol, drop_prob: float = 0.0, *, scale_by_keep: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def drop_path(self, x: Symbol, drop_prob: float = 0.0, *, scale_by_keep: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Stochastic depth (DropPath) residual regularization.
 
         Stochastic depth layer (DropPath) per sample across batches.
         """
         ...
     @overload
-    def drop_path(self, drop_prob: float = 0.0, *, scale_by_keep: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def drop_path(self, drop_prob: float = 0.0, *, scale_by_keep: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Stochastic depth (DropPath) residual regularization.
 
         Stochastic depth layer (DropPath) per sample across batches.
         """
         ...
     @overload
-    def dropout(self, x: Symbol, p: float = 0.1, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def dropout(self, x: Symbol, p: float = 0.1, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Randomly zero elements during training and rescale the rest.
 
         Elementwise dropout, computed out of place so shared branches are never
@@ -1156,7 +1306,7 @@ float16, or bfloat16); nothing is upcast.
         """
         ...
     @overload
-    def dropout(self, p: float = 0.1, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def dropout(self, p: float = 0.1, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Randomly zero elements during training and rescale the rest.
 
         Elementwise dropout, computed out of place so shared branches are never
@@ -1200,21 +1350,21 @@ float16, or bfloat16); nothing is upcast.
         """
         ...
     @overload
-    def dy_tanh(self, x: Symbol, dim: int | None = None, *, init_alpha: float = 1.0, affine: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def dy_tanh(self, x: Symbol, dim: int | None = None, *, init_alpha: float = 1.0, affine: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Dynamic Tanh activation with learned scalar alpha and affine scaling.
 
         Dynamic Tanh activation layer: y = gamma * tanh(alpha * x) + beta.
         """
         ...
     @overload
-    def dy_tanh(self, dim: int | None = None, *, init_alpha: float = 1.0, affine: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def dy_tanh(self, dim: int | None = None, *, init_alpha: float = 1.0, affine: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Dynamic Tanh activation with learned scalar alpha and affine scaling.
 
         Dynamic Tanh activation layer: y = gamma * tanh(alpha * x) + beta.
         """
         ...
     @overload
-    def elu(self, x: Symbol, alpha: float = 1.0, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def elu(self, x: Symbol, alpha: float = 1.0, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Exponential linear unit: identity above zero, saturating below.
 
         Elementwise exponential linear unit:
@@ -1236,7 +1386,7 @@ parameters, and behaves identically in train and eval mode.
         """
         ...
     @overload
-    def elu(self, alpha: float = 1.0, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def elu(self, alpha: float = 1.0, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Exponential linear unit: identity above zero, saturating below.
 
         Elementwise exponential linear unit:
@@ -1257,7 +1407,7 @@ The operation is computed out of place in the activation dtype
 parameters, and behaves identically in train and eval mode.
         """
         ...
-    def embedding(self, ids: Symbol, num_embeddings: int, dim: int | None = None, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def embedding(self, ids: Symbol, num_embeddings: int, dim: int | None = None, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Look up a learned vector for every integer token id.
 
         A learned lookup table: row ``i`` of ``weight`` is the vector for token
@@ -1288,7 +1438,7 @@ index and no norm clipping; train and eval behave identically.
         """
         ...
     @overload
-    def feed_forward(self, x: Symbol, hidden: int, *, activation: str = "gelu", dropout: float = 0.0, bias: bool = True, equalized: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def feed_forward(self, x: Symbol, hidden: int, *, activation: str = "gelu", dropout: float = 0.0, bias: bool = True, equalized: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Transformer feed-forward block: widen, activate, project back.
 
         The position-wise feed-forward network of a transformer block: a widening
@@ -1332,7 +1482,7 @@ dtype, with no upcasting.
         """
         ...
     @overload
-    def feed_forward(self, hidden: int, *, activation: str = "gelu", dropout: float = 0.0, bias: bool = True, equalized: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def feed_forward(self, hidden: int, *, activation: str = "gelu", dropout: float = 0.0, bias: bool = True, equalized: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Transformer feed-forward block: widen, activate, project back.
 
         The position-wise feed-forward network of a transformer block: a widening
@@ -1376,7 +1526,7 @@ dtype, with no upcasting.
         """
         ...
     @overload
-    def flatten(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def flatten(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Collapse every non-batch axis into one feature axis.
 
         Equivalent to ``x.reshape(batch, -1)``. The input rank can be inferred
@@ -1384,7 +1534,7 @@ backward only through the element count when the other axes are known.
         """
         ...
     @overload
-    def flatten(self, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def flatten(self, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Collapse every non-batch axis into one feature axis.
 
         Equivalent to ``x.reshape(batch, -1)``. The input rank can be inferred
@@ -1392,7 +1542,7 @@ backward only through the element count when the other axes are known.
         """
         ...
     @overload
-    def fourier_features(self, x: Symbol, num_frequencies: int, *, scale: float = 8.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def fourier_features(self, x: Symbol, num_frequencies: int, *, scale: float = 8.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Encode coordinates with a fixed random Fourier frequency table.
 
         With fixed ``frequencies ~ Normal(0, scale)``, compute
@@ -1405,7 +1555,7 @@ split their features afterwards. Gradients flow to the coordinates.
         """
         ...
     @overload
-    def fourier_features(self, num_frequencies: int, *, scale: float = 8.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def fourier_features(self, num_frequencies: int, *, scale: float = 8.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Encode coordinates with a fixed random Fourier frequency table.
 
         With fixed ``frequencies ~ Normal(0, scale)``, compute
@@ -1418,7 +1568,7 @@ split their features afterwards. Gradients flow to the coordinates.
         """
         ...
     @overload
-    def gated_delta_attention(self, x: Symbol, heads: int, *, head_dim: int = 0, decay_kind: str = "channel", gate_rank: int = 0, conv_size: int = 4, chunk_size: int = 64, bias: bool = False, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def gated_delta_attention(self, x: Symbol, heads: int, *, head_dim: int = 0, decay_kind: str = "channel", gate_rank: int = 0, conv_size: int = 4, chunk_size: int = 64, bias: bool = False, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Kimi Delta Attention (KDA) and Gated DeltaNet with chunkwise parallel WY evaluation.
 
         Kimi Delta Attention (KDA) and Gated DeltaNet associative memory attention.
@@ -1431,7 +1581,7 @@ inter-chunk states are propagated across chunks.
         """
         ...
     @overload
-    def gated_delta_attention(self, heads: int, *, head_dim: int = 0, decay_kind: str = "channel", gate_rank: int = 0, conv_size: int = 4, chunk_size: int = 64, bias: bool = False, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def gated_delta_attention(self, heads: int, *, head_dim: int = 0, decay_kind: str = "channel", gate_rank: int = 0, conv_size: int = 4, chunk_size: int = 64, bias: bool = False, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Kimi Delta Attention (KDA) and Gated DeltaNet with chunkwise parallel WY evaluation.
 
         Kimi Delta Attention (KDA) and Gated DeltaNet associative memory attention.
@@ -1443,7 +1593,7 @@ evaluates intra-chunk dependencies via ``torch.linalg.solve_triangular``, while
 inter-chunk states are propagated across chunks.
         """
         ...
-    def gather_token(self, x: Symbol, ids: Symbol, *, mode: str = "argmax", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def gather_token(self, x: Symbol, ids: Symbol, *, mode: str = "argmax", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Select the token of a sequence at the position holding the largest id.
 
         Picks one position out of a ``[B, T, D]`` sequence per example and
@@ -1494,7 +1644,7 @@ every unselected position at zero; ``ids`` is integer and carries none.
         """
         ...
     @overload
-    def gelu(self, x: Symbol, approximate: str = "none", *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def gelu(self, x: Symbol, approximate: str = "none", *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Gaussian error linear unit, x * Phi(x).
 
         Elementwise ``out = x * Phi(x)``, where ``Phi`` is the standard normal
@@ -1524,7 +1674,7 @@ plan's compute dtype.
         """
         ...
     @overload
-    def gelu(self, approximate: str = "none", *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def gelu(self, approximate: str = "none", *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Gaussian error linear unit, x * Phi(x).
 
         Elementwise ``out = x * Phi(x)``, where ``Phi`` is the standard normal
@@ -1554,7 +1704,7 @@ plan's compute dtype.
         """
         ...
     @overload
-    def global_avg_pool(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def global_avg_pool(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Average each channel over height and width, producing one value per channel.
 
         Computes ``out[b, c] = mean(x[b, c, :, :])`` on a ``[B, C, H, W]``
@@ -1577,7 +1727,7 @@ operation. The mean is accumulated in the input dtype.
         """
         ...
     @overload
-    def global_avg_pool(self, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def global_avg_pool(self, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Average each channel over height and width, producing one value per channel.
 
         Computes ``out[b, c] = mean(x[b, c, :, :])`` on a ``[B, C, H, W]``
@@ -1599,7 +1749,7 @@ output — so they must come from the network input or the preceding
 operation. The mean is accumulated in the input dtype.
         """
         ...
-    def grid_sample(self, x: Symbol, grid: Symbol, *, mode: str = "bilinear", padding_mode: str = "zeros", align_corners: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def grid_sample(self, x: Symbol, grid: Symbol, *, mode: str = "bilinear", padding_mode: str = "zeros", align_corners: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Sample an image using a per-example normalized coordinate grid.
 
         A direct ``torch.nn.functional.grid_sample`` with an explicit grid.
@@ -1613,7 +1763,7 @@ PyTorch's sampler does not support double backward.
         """
         ...
     @overload
-    def grn(self, x: Symbol, *, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def grn(self, x: Symbol, *, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Global Response Normalization (GRN) for ConvNeXt-V2.
 
         Global Response Normalization (GRN) for ConvNeXt-V2.
@@ -1626,7 +1776,7 @@ and recalibrates features via zero-initialized learned scale and bias:
         """
         ...
     @overload
-    def grn(self, *, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def grn(self, *, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Global Response Normalization (GRN) for ConvNeXt-V2.
 
         Global Response Normalization (GRN) for ConvNeXt-V2.
@@ -1639,7 +1789,7 @@ and recalibrates features via zero-initialized learned scale and bias:
         """
         ...
     @overload
-    def group_norm(self, x: Symbol, num_groups: int, *, num_channels: int | None = None, eps: float = 1e-05, affine: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def group_norm(self, x: Symbol, num_groups: int, *, num_channels: int | None = None, eps: float = 1e-05, affine: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Normalize channel groups per example, with learned per-channel affine.
 
         Splits the channel axis into ``num_groups`` groups and normalizes each
@@ -1649,7 +1799,7 @@ statistics. Behavior is identical in train and eval mode. Parameters are
         """
         ...
     @overload
-    def group_norm(self, num_groups: int, *, num_channels: int | None = None, eps: float = 1e-05, affine: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def group_norm(self, num_groups: int, *, num_channels: int | None = None, eps: float = 1e-05, affine: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Normalize channel groups per example, with learned per-channel affine.
 
         Splits the channel axis into ``num_groups`` groups and normalizes each
@@ -1659,7 +1809,7 @@ statistics. Behavior is identical in train and eval mode. Parameters are
         """
         ...
     @overload
-    def hardswish(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def hardswish(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Piecewise-linear approximation of swish, x * relu6(x + 3) / 6.
 
         Elementwise piecewise-linear approximation of `swish = x * sigmoid(x)`:
@@ -1683,7 +1833,7 @@ parameters and behaves identically in train and eval mode.
         """
         ...
     @overload
-    def hardswish(self, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def hardswish(self, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Piecewise-linear approximation of swish, x * relu6(x + 3) / 6.
 
         Elementwise piecewise-linear approximation of `swish = x * sigmoid(x)`:
@@ -1707,7 +1857,7 @@ parameters and behaves identically in train and eval mode.
         """
         ...
     @overload
-    def hopfield(self, x: Symbol, patterns: int, *, beta: float = 1.0, steps: int = 1, normalize: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def hopfield(self, x: Symbol, patterns: int, *, beta: float = 1.0, steps: int = 1, normalize: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Retrieve learned patterns by iterating the modern Hopfield update on the last axis.
 
         A modern (continuous) Hopfield layer, following Ramsauer et al.,
@@ -1766,7 +1916,7 @@ float32 for float16 and bfloat16 inputs.
         """
         ...
     @overload
-    def hopfield(self, patterns: int, *, beta: float = 1.0, steps: int = 1, normalize: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def hopfield(self, patterns: int, *, beta: float = 1.0, steps: int = 1, normalize: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Retrieve learned patterns by iterating the modern Hopfield update on the last axis.
 
         A modern (continuous) Hopfield layer, following Ramsauer et al.,
@@ -1825,7 +1975,7 @@ float32 for float16 and bfloat16 inputs.
         """
         ...
     @overload
-    def identity(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def identity(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Pass the tensor through unchanged, as a named node.
 
         Returns `x` unchanged: `out = x`, the same tensor object, with no copy,
@@ -1844,7 +1994,7 @@ mode.
         """
         ...
     @overload
-    def identity(self, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def identity(self, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Pass the tensor through unchanged, as a named node.
 
         Returns `x` unchanged: `out = x`, the same tensor object, with no copy,
@@ -1863,7 +2013,7 @@ mode.
         """
         ...
     @overload
-    def instance_norm(self, x: Symbol, *, eps: float = 1e-05, affine: bool = False, num_features: int | None = None, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def instance_norm(self, x: Symbol, *, eps: float = 1e-05, affine: bool = False, num_features: int | None = None, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Normalize every channel of every example over its own spatial positions.
 
         Normalizes each channel of each example independently over its spatial
@@ -1890,7 +2040,7 @@ normalizes to zero, up to `eps`.
         """
         ...
     @overload
-    def instance_norm(self, *, eps: float = 1e-05, affine: bool = False, num_features: int | None = None, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def instance_norm(self, *, eps: float = 1e-05, affine: bool = False, num_features: int | None = None, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Normalize every channel of every example over its own spatial positions.
 
         Normalizes each channel of each example independently over its spatial
@@ -1916,14 +2066,14 @@ Statistics are computed in the plan's compute dtype. A constant channel
 normalizes to zero, up to `eps`.
         """
         ...
-    def joint_attention(self, x: Symbol, context: Symbol, heads: int, *, head_dim: int = 0, qk_norm: str = "none", bias: bool = True, dropout: float = 0.0, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> tuple[Symbol, ...]:
+    def joint_attention(self, x: Symbol, context: Symbol, heads: int, *, head_dim: int = 0, qk_norm: str = "none", bias: bool = True, dropout: float = 0.0, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
         """Dual-stream MMDiT joint self-attention across image and context streams.
 
         Dual-stream Joint Attention (MMDiT / Flux) operator.
         """
         ...
     @overload
-    def l2_norm(self, x: Symbol, dim: int = -1, *, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def l2_norm(self, x: Symbol, dim: int = -1, *, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Parameter-free L2 normalization along a specified axis.
 
         Normalize vectors along a specified dimension to unit L2 norm.
@@ -1933,7 +2083,7 @@ Applies parameter-free L2 normalization:
         """
         ...
     @overload
-    def l2_norm(self, dim: int = -1, *, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def l2_norm(self, dim: int = -1, *, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Parameter-free L2 normalization along a specified axis.
 
         Normalize vectors along a specified dimension to unit L2 norm.
@@ -1943,7 +2093,7 @@ Applies parameter-free L2 normalization:
         """
         ...
     @overload
-    def latent_attention(self, x: Symbol, heads: int, kv_lora_rank: int, *, q_lora_rank: int = 0, qk_nope_head_dim: int = 0, qk_rope_head_dim: int = 0, v_head_dim: int = 0, causal: bool = True, rope_theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, spatial_shape: int | tuple[int, int] = (0, 0), bias: bool = False, softmax_scale: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def latent_attention(self, x: Symbol, heads: int, kv_lora_rank: int, *, q_lora_rank: int = 0, qk_nope_head_dim: int = 0, qk_rope_head_dim: int = 0, v_head_dim: int = 0, causal: bool = True, rope_theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, spatial_shape: int | tuple[int, int] = (0, 0), bias: bool = False, softmax_scale: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Multi-Head Latent Attention (MLA) with compressed KV cache and decoupled RoPE.
 
         Multi-Head Latent Attention (MLA) with low-rank KV compression and decoupled RoPE.
@@ -1957,7 +2107,7 @@ across all query heads when ``qk_rope_head_dim > 0``, while setting
         """
         ...
     @overload
-    def latent_attention(self, heads: int, kv_lora_rank: int, *, q_lora_rank: int = 0, qk_nope_head_dim: int = 0, qk_rope_head_dim: int = 0, v_head_dim: int = 0, causal: bool = True, rope_theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, spatial_shape: int | tuple[int, int] = (0, 0), bias: bool = False, softmax_scale: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def latent_attention(self, heads: int, kv_lora_rank: int, *, q_lora_rank: int = 0, qk_nope_head_dim: int = 0, qk_rope_head_dim: int = 0, v_head_dim: int = 0, causal: bool = True, rope_theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, spatial_shape: int | tuple[int, int] = (0, 0), bias: bool = False, softmax_scale: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Multi-Head Latent Attention (MLA) with compressed KV cache and decoupled RoPE.
 
         Multi-Head Latent Attention (MLA) with low-rank KV compression and decoupled RoPE.
@@ -1971,7 +2121,7 @@ across all query heads when ``qk_rope_head_dim > 0``, while setting
         """
         ...
     @overload
-    def layer_norm(self, x: Symbol, *, eps: float = 1e-05, affine: bool = True, bias: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def layer_norm(self, x: Symbol, *, eps: float = 1e-05, affine: bool = True, bias: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Normalize the last axis of every position with a learned scale and bias.
 
         Normalizes each row of the last axis ``D`` to zero mean and unit
@@ -1998,7 +2148,7 @@ dtype.
         """
         ...
     @overload
-    def layer_norm(self, *, eps: float = 1e-05, affine: bool = True, bias: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def layer_norm(self, *, eps: float = 1e-05, affine: bool = True, bias: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Normalize the last axis of every position with a learned scale and bias.
 
         Normalizes each row of the last axis ``D`` to zero mean and unit
@@ -2025,21 +2175,21 @@ dtype.
         """
         ...
     @overload
-    def leaky_relu(self, x: Symbol, negative_slope: float = 0.01, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def leaky_relu(self, x: Symbol, negative_slope: float = 0.01, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """ReLU with a small slope for negative inputs.
 
         ``out = x if x >= 0 else negative_slope * x``, computed out of place.
         """
         ...
     @overload
-    def leaky_relu(self, negative_slope: float = 0.01, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def leaky_relu(self, negative_slope: float = 0.01, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """ReLU with a small slope for negative inputs.
 
         ``out = x if x >= 0 else negative_slope * x``, computed out of place.
         """
         ...
     @overload
-    def learned_scale(self, x: Symbol, *, per_channel: bool = False, init_value: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def learned_scale(self, x: Symbol, *, per_channel: bool = False, init_value: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Multiply a tensor by a learned scalar or per-channel gain.
 
         ``out = gamma * x`` where ``gamma`` is a single learned scalar shared by
@@ -2074,7 +2224,7 @@ not learned.
         """
         ...
     @overload
-    def learned_scale(self, *, per_channel: bool = False, init_value: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def learned_scale(self, *, per_channel: bool = False, init_value: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Multiply a tensor by a learned scalar or per-channel gain.
 
         ``out = gamma * x`` where ``gamma`` is a single learned scalar shared by
@@ -2109,7 +2259,7 @@ not learned.
         """
         ...
     @overload
-    def linear(self, x: Symbol, out_features: int | None = None, *, in_features: int | None = None, bias: bool = True, spectral_norm: bool = False, equalized: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def linear(self, x: Symbol, out_features: int | None = None, *, in_features: int | None = None, bias: bool = True, spectral_norm: bool = False, equalized: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Fully connected layer: a learned affine map on the last axis.
 
         Computes ``out = x @ weight.T + bias`` with ``weight`` of shape
@@ -2146,7 +2296,7 @@ function of the stored state.
         """
         ...
     @overload
-    def linear(self, out_features: int | None = None, *, in_features: int | None = None, bias: bool = True, spectral_norm: bool = False, equalized: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def linear(self, out_features: int | None = None, *, in_features: int | None = None, bias: bool = True, spectral_norm: bool = False, equalized: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Fully connected layer: a learned affine map on the last axis.
 
         Computes ``out = x @ weight.T + bias`` with ``weight`` of shape
@@ -2183,20 +2333,53 @@ function of the stored state.
         """
         ...
     @overload
-    def mamba2(self, x: Symbol, d_model: int | None = None, *, d_state: int = 64, d_conv: int = 4, expand: int = 2, heads: int = 8, head_dim: int = 64, chunk_size: int = 64, bias: bool = False, conv_bias: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def mamba2(self, x: Symbol, d_model: int | None = None, *, d_state: int = 64, d_conv: int = 4, expand: int = 2, heads: int = 8, head_dim: int = 64, chunk_size: int = 64, bias: bool = False, conv_bias: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """State Space Duality (SSD) block from Mamba-2.
 
         Mamba-2 State Space Duality (SSD) layer.
         """
         ...
     @overload
-    def mamba2(self, d_model: int | None = None, *, d_state: int = 64, d_conv: int = 4, expand: int = 2, heads: int = 8, head_dim: int = 64, chunk_size: int = 64, bias: bool = False, conv_bias: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def mamba2(self, d_model: int | None = None, *, d_state: int = 64, d_conv: int = 4, expand: int = 2, heads: int = 8, head_dim: int = 64, chunk_size: int = 64, bias: bool = False, conv_bias: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """State Space Duality (SSD) block from Mamba-2.
 
         Mamba-2 State Space Duality (SSD) layer.
         """
         ...
-    def matmul(self, a: Symbol, b: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def masked_attention(self, x: Symbol, mask: Symbol, heads: int, *, kv_heads: int = 0, head_dim: int = 0, causal: bool = False, dropout: float = 0.0, bias: bool = True, qk_norm: str = "none", eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Multi-head self-attention with an explicit per-example [B, T] or pairwise [B, T, T] boolean mask.
+
+        Multi-head self-attention on a ``[B, T, D]`` sequence controlled by an
+explicit boolean attention mask ``mask`` where ``True`` marks allowed
+positions and ``False`` masks them out.
+
+Two boolean mask layouts are accepted:
+
+- **Per-example key mask** ``mask[B, T]``: expanded to ``[B, 1, 1, T]`` so
+  every query attends only to keys ``j`` where ``mask[b, j]`` is ``True``.
+- **Pairwise mask** ``mask[B, T, T]``: expanded to ``[B, 1, T, T]`` so
+  query ``i`` attends to key ``j`` when ``mask[b, i, j]`` is ``True``.
+
+When ``causal=True``, the expanded mask is combined via logical AND with a
+lower-triangular ``[T, T]`` causal mask.
+
+**All-False row safety.** If every key for a given query row is masked out
+(all ``False``), standard masked softmax produces ``NaN`` in both forward
+and backward passes. ``MaskedAttention`` guards against this by feeding a
+non-empty ``safe_mask = attn_mask | ~has_valid`` into
+``F.scaled_dot_product_attention`` and multiplying the attended output by
+``has_valid`` afterwards, ensuring finite outputs and finite zero gradients
+for fully masked rows.
+
+**Submodules.** ``q_proj``, ``k_proj``, ``v_proj``, and ``o_proj`` are
+``nn.Linear`` layers (supporting packed QKV projection via HNDL's packing
+runtime), with optional ``q_norm`` and ``k_norm`` submodules when
+``qk_norm`` is ``"layer_norm"`` or ``"rms_norm"``. ``dropout`` is active in
+training mode only; at ``dropout=0`` forward is deterministic in both train
+and eval modes.
+        """
+        ...
+    def matmul(self, a: Symbol, b: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Batched matrix product of tensors with arbitrary leading batch dimensions.
 
         ``out[i] = a[i] @ b[i]`` for every batch element ``i``: the operation
@@ -2227,7 +2410,7 @@ done in full precision.
         """
         ...
     @overload
-    def max_pool(self, x: Symbol, kernel_size: int | tuple[int, int], *, stride: int | tuple[int, int] = (0, 0), padding: int | tuple[int, int] = (0, 0), name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def max_pool(self, x: Symbol, kernel_size: int | tuple[int, int], *, stride: int | tuple[int, int] = (0, 0), padding: int | tuple[int, int] = (0, 0), name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Two-dimensional max pooling over [B, C, H, W] images.
 
         Takes the maximum over each ``kernel_size`` window of the spatial axes
@@ -2247,7 +2430,7 @@ window, so ties send it to a single position.
         """
         ...
     @overload
-    def max_pool(self, kernel_size: int | tuple[int, int], *, stride: int | tuple[int, int] = (0, 0), padding: int | tuple[int, int] = (0, 0), name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def max_pool(self, kernel_size: int | tuple[int, int], *, stride: int | tuple[int, int] = (0, 0), padding: int | tuple[int, int] = (0, 0), name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Two-dimensional max pooling over [B, C, H, W] images.
 
         Takes the maximum over each ``kernel_size`` window of the spatial axes
@@ -2267,7 +2450,7 @@ window, so ties send it to a single position.
         """
         ...
     @overload
-    def mean(self, x: Symbol, dim: int, *, keepdim: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def mean(self, x: Symbol, dim: int, *, keepdim: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Average one non-batch axis away.
 
         Arithmetic mean over exactly one non-batch axis:
@@ -2297,7 +2480,7 @@ information backward and must come from the input side.
         """
         ...
     @overload
-    def mean(self, dim: int, *, keepdim: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def mean(self, dim: int, *, keepdim: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Average one non-batch axis away.
 
         Arithmetic mean over exactly one non-batch axis:
@@ -2327,7 +2510,7 @@ information backward and must come from the input side.
         """
         ...
     @overload
-    def mish(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def mish(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Self-gated smooth activation, x * tanh(softplus(x)).
 
         Elementwise self-gated activation:
@@ -2351,7 +2534,7 @@ train and eval mode.
         """
         ...
     @overload
-    def mish(self, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def mish(self, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Self-gated smooth activation, x * tanh(softplus(x)).
 
         Elementwise self-gated activation:
@@ -2375,7 +2558,7 @@ train and eval mode.
         """
         ...
     @overload
-    def moe(self, x: Symbol, experts: int, hidden: int, top_k: int = 2, *, activation: str = "gelu", expert_kind: str = "mlp", bias: bool = True, scoring: str = "softmax", routed_scaling_factor: float = 1.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def moe(self, x: Symbol, experts: int, hidden: int, top_k: int = 2, *, activation: str = "gelu", expert_kind: str = "mlp", bias: bool = True, scoring: str = "softmax", routed_scaling_factor: float = 1.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Sparse mixture of experts: route every token to its top-k feed-forward experts.
 
         A sparsely gated mixture of experts over the last axis of ``[B, D]`` or
@@ -2396,7 +2579,7 @@ The experts live in an ``nn.ModuleList`` named ``experts``; the router is
         """
         ...
     @overload
-    def moe(self, experts: int, hidden: int, top_k: int = 2, *, activation: str = "gelu", expert_kind: str = "mlp", bias: bool = True, scoring: str = "softmax", routed_scaling_factor: float = 1.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def moe(self, experts: int, hidden: int, top_k: int = 2, *, activation: str = "gelu", expert_kind: str = "mlp", bias: bool = True, scoring: str = "softmax", routed_scaling_factor: float = 1.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Sparse mixture of experts: route every token to its top-k feed-forward experts.
 
         A sparsely gated mixture of experts over the last axis of ``[B, D]`` or
@@ -2416,7 +2599,7 @@ The experts live in an ``nn.ModuleList`` named ``experts``; the router is
 ``router.weight``.
         """
         ...
-    def mul(self, a: Symbol, b: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def mul(self, a: Symbol, b: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Elementwise product of two tensors with identical shapes.
 
         ``out = a * b`` (the Hadamard product) with no broadcasting; the two
@@ -2426,7 +2609,7 @@ explicitly. Use ``scale`` instead to multiply by a constant.
         """
         ...
     @overload
-    def pad(self, x: Symbol, padding: int | Sequence[int] = (), *, value: float = 0.0, mode: str = "constant", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def pad(self, x: Symbol, padding: int | Sequence[int] = (), *, value: float = 0.0, mode: str = "constant", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Enlarge trailing axes with constant, reflected, or replicated borders.
 
         ``torch.nn.functional.pad(x, padding, mode=mode, value=value)``.
@@ -2463,7 +2646,7 @@ source positions (``reflect``, ``replicate``).
         """
         ...
     @overload
-    def pad(self, padding: int | Sequence[int] = (), *, value: float = 0.0, mode: str = "constant", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def pad(self, padding: int | Sequence[int] = (), *, value: float = 0.0, mode: str = "constant", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Enlarge trailing axes with constant, reflected, or replicated borders.
 
         ``torch.nn.functional.pad(x, padding, mode=mode, value=value)``.
@@ -2500,7 +2683,7 @@ source positions (``reflect``, ``replicate``).
         """
         ...
     @overload
-    def patch_embed(self, x: Symbol, dim: int | None = None, patch_size: int = ..., *, in_channels: int | None = None, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def patch_embed(self, x: Symbol, dim: int | None = None, patch_size: int = ..., *, in_channels: int | None = None, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Cut an image into non-overlapping patches and embed each one as a token.
 
         The patch-embedding stem of a vision transformer.
@@ -2537,7 +2720,7 @@ projection runs entirely in the plan compute dtype.
         """
         ...
     @overload
-    def patch_embed(self, dim: int | None = None, patch_size: int = ..., *, in_channels: int | None = None, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def patch_embed(self, dim: int | None = None, patch_size: int = ..., *, in_channels: int | None = None, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Cut an image into non-overlapping patches and embed each one as a token.
 
         The patch-embedding stem of a vision transformer.
@@ -2574,7 +2757,7 @@ projection runs entirely in the plan compute dtype.
         """
         ...
     @overload
-    def permute(self, x: Symbol, dims: int | Sequence[int] = (), *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def permute(self, x: Symbol, dims: int | Sequence[int] = (), *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Reorder the non-batch axes, keeping the batch axis first.
 
         Returns ``x.permute(0, *dims)``. ``dims`` lists the non-batch axes of
@@ -2599,7 +2782,7 @@ permutation is exact in every compute dtype.
         """
         ...
     @overload
-    def permute(self, dims: int | Sequence[int] = (), *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def permute(self, dims: int | Sequence[int] = (), *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Reorder the non-batch axes, keeping the batch axis first.
 
         Returns ``x.permute(0, *dims)``. ``dims`` lists the non-batch axes of
@@ -2624,7 +2807,7 @@ permutation is exact in every compute dtype.
         """
         ...
     @overload
-    def pixel_shuffle(self, x: Symbol, upscale_factor: int, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def pixel_shuffle(self, x: Symbol, upscale_factor: int, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Trade channels for resolution: rearrange C*r^2 channels into an r-times larger image.
 
         Rearranges a ``[B, C*r^2, H, W]`` tensor into ``[B, C, H*r, W*r]``,
@@ -2650,7 +2833,7 @@ channel width of the producing layer can be left to the solver.
         """
         ...
     @overload
-    def pixel_shuffle(self, upscale_factor: int, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def pixel_shuffle(self, upscale_factor: int, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Trade channels for resolution: rearrange C*r^2 channels into an r-times larger image.
 
         Rearranges a ``[B, C*r^2, H, W]`` tensor into ``[B, C, H*r, W*r]``,
@@ -2676,7 +2859,7 @@ channel width of the producing layer can be left to the solver.
         """
         ...
     @overload
-    def pool_tokens(self, x: Symbol, mode: str = "mean", *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def pool_tokens(self, x: Symbol, mode: str = "mean", *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Reduce a [B, T, D] sequence to one [B, D] vector per example.
 
         Collapses the token axis of a rank-3 sequence ``[B, T, D]`` into a
@@ -2706,7 +2889,7 @@ inherent to computing in the plan's compute dtype.
         """
         ...
     @overload
-    def pool_tokens(self, mode: str = "mean", *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def pool_tokens(self, mode: str = "mean", *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Reduce a [B, T, D] sequence to one [B, D] vector per example.
 
         Collapses the token axis of a rank-3 sequence ``[B, T, D]`` into a
@@ -2736,7 +2919,7 @@ inherent to computing in the plan's compute dtype.
         """
         ...
     @overload
-    def pos_embed(self, x: Symbol, max_len: int, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def pos_embed(self, x: Symbol, max_len: int, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Add a learned position vector to every position of a sequence.
 
         A learned absolute position encoding, added to the sequence:
@@ -2761,7 +2944,7 @@ is performed in the input dtype.
         """
         ...
     @overload
-    def pos_embed(self, max_len: int, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def pos_embed(self, max_len: int, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Add a learned position vector to every position of a sequence.
 
         A learned absolute position encoding, added to the sequence:
@@ -2786,7 +2969,7 @@ is performed in the input dtype.
         """
         ...
     @overload
-    def pretrained(self, x: Symbol, source: str, *, output: str = "features", component: str = "", config: str = "", provider: str = "", sha256: str = "", layer: str = "", layers: str | Sequence[str] = (), readout: str = "", revision: str | None = None, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> tuple[Symbol, ...]:
+    def pretrained(self, x: Symbol, source: str, *, output: str = "features", component: str = "", config: str = "", provider: str = "", sha256: str = "", layer: str = "", layers: str | Sequence[str] = (), readout: str = "", revision: str | None = None, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
         """Load a pretrained network from disk or the Hugging Face Hub as one frozen node.
 
         Wraps a checkpoint whose architecture is defined by its own configuration.
@@ -2880,7 +3063,7 @@ transformers or timm checkpoints, which select ``output=``.
         """
         ...
     @overload
-    def pretrained(self, source: str, *, output: str = "features", component: str = "", config: str = "", provider: str = "", sha256: str = "", layer: str = "", layers: str | Sequence[str] = (), readout: str = "", revision: str | None = None, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> tuple[Symbol, ...]:
+    def pretrained(self, source: str, *, output: str = "features", component: str = "", config: str = "", provider: str = "", sha256: str = "", layer: str = "", layers: str | Sequence[str] = (), readout: str = "", revision: str | None = None, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
         """Load a pretrained network from disk or the Hugging Face Hub as one frozen node.
 
         Wraps a checkpoint whose architecture is defined by its own configuration.
@@ -2974,7 +3157,7 @@ transformers or timm checkpoints, which select ``output=``.
         """
         ...
     @overload
-    def quick_gelu(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def quick_gelu(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """CLIP's fast GELU approximation, x * sigmoid(1.702 * x).
 
         Elementwise ``out = x * sigmoid(1.702 * x)``.
@@ -2994,7 +3177,7 @@ float16 and bfloat16 activations are never silently upcast.
         """
         ...
     @overload
-    def quick_gelu(self, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def quick_gelu(self, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """CLIP's fast GELU approximation, x * sigmoid(1.702 * x).
 
         Elementwise ``out = x * sigmoid(1.702 * x)``.
@@ -3014,21 +3197,21 @@ float16 and bfloat16 activations are never silently upcast.
         """
         ...
     @overload
-    def relu(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def relu(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Rectified linear unit, max(x, 0).
 
         Out-of-place ReLU; shared branches are never mutated.
         """
         ...
     @overload
-    def relu(self, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def relu(self, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Rectified linear unit, max(x, 0).
 
         Out-of-place ReLU; shared branches are never mutated.
         """
         ...
     @overload
-    def resblock(self, x: Symbol, out_channels: int | None = None, *, in_channels: int | None = None, stride: int = 1, norm: str = "batch_norm", groups: int = 8, kind: str = "basic", bottleneck_ratio: int = 4, activation: str = "relu", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def resblock(self, x: Symbol, out_channels: int | None = None, *, in_channels: int | None = None, stride: int = 1, norm: str = "batch_norm", groups: int = 8, kind: str = "basic", bottleneck_ratio: int = 4, activation: str = "relu", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Residual basic block: two 3x3 convolutions with a normalized shortcut.
 
         The ResNet *basic block* on ``[B, C, H, W]`` images:
@@ -3068,7 +3251,7 @@ does, so ``float16`` plans inherit the usual reduced-precision behavior.
         """
         ...
     @overload
-    def resblock(self, out_channels: int | None = None, *, in_channels: int | None = None, stride: int = 1, norm: str = "batch_norm", groups: int = 8, kind: str = "basic", bottleneck_ratio: int = 4, activation: str = "relu", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def resblock(self, out_channels: int | None = None, *, in_channels: int | None = None, stride: int = 1, norm: str = "batch_norm", groups: int = 8, kind: str = "basic", bottleneck_ratio: int = 4, activation: str = "relu", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Residual basic block: two 3x3 convolutions with a normalized shortcut.
 
         The ResNet *basic block* on ``[B, C, H, W]`` images:
@@ -3108,7 +3291,7 @@ does, so ``float16`` plans inherit the usual reduced-precision behavior.
         """
         ...
     @overload
-    def reshape(self, x: Symbol, shape: int | Sequence[int] = (), *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def reshape(self, x: Symbol, shape: int | Sequence[int] = (), *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """View the tensor with new non-batch dimensions, preserving the element count.
 
         Returns ``x.reshape(batch, *shape)``. The batch axis is never reshaped.
@@ -3120,7 +3303,7 @@ plan records the full resolved shape.
         """
         ...
     @overload
-    def reshape(self, shape: int | Sequence[int] = (), *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def reshape(self, shape: int | Sequence[int] = (), *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """View the tensor with new non-batch dimensions, preserving the element count.
 
         Returns ``x.reshape(batch, *shape)``. The batch axis is never reshaped.
@@ -3132,7 +3315,7 @@ plan records the full resolved shape.
         """
         ...
     @overload
-    def rms_norm(self, x: Symbol, *, eps: float = 1e-06, affine: bool = True, zero_centered: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def rms_norm(self, x: Symbol, *, eps: float = 1e-06, affine: bool = True, zero_centered: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Scale the last axis by its root-mean-square, with a learned per-feature gain.
 
         Root-mean-square normalization of the last axis ``D``: the cheaper
@@ -3162,7 +3345,7 @@ true. There are no running statistics, so train and eval behave identically.
         """
         ...
     @overload
-    def rms_norm(self, *, eps: float = 1e-06, affine: bool = True, zero_centered: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def rms_norm(self, *, eps: float = 1e-06, affine: bool = True, zero_centered: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Scale the last axis by its root-mean-square, with a learned per-feature gain.
 
         Root-mean-square normalization of the last axis ``D``: the cheaper
@@ -3192,7 +3375,7 @@ true. There are no running statistics, so train and eval behave identically.
         """
         ...
     @overload
-    def rope(self, x: Symbol, heads: int = 1, *, theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, spatial_shape: int | tuple[int, int] = (0, 0), name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def rope(self, x: Symbol, heads: int = 1, *, theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, spatial_shape: int | tuple[int, int] = (0, 0), name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Standalone rotary position embedding over a [B, T, D] or [B, H, T, D_h] sequence.
 
         Standalone rotary position embedding (RoPE) for [B, T, D] or [B, H, T, D_h] sequences.
@@ -3203,7 +3386,7 @@ Applies rotary position embeddings independently to each head of dimension
         """
         ...
     @overload
-    def rope(self, heads: int = 1, *, theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, spatial_shape: int | tuple[int, int] = (0, 0), name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def rope(self, heads: int = 1, *, theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, spatial_shape: int | tuple[int, int] = (0, 0), name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Standalone rotary position embedding over a [B, T, D] or [B, H, T, D_h] sequence.
 
         Standalone rotary position embedding (RoPE) for [B, T, D] or [B, H, T, D_h] sequences.
@@ -3214,7 +3397,7 @@ Applies rotary position embeddings independently to each head of dimension
         """
         ...
     @overload
-    def scale(self, x: Symbol, factor: float, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def scale(self, x: Symbol, factor: float, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Multiply a tensor by a fixed scalar.
 
         ``out = factor * x``: a shape-, rank-, and dtype-preserving constant
@@ -3226,7 +3409,7 @@ inside the representable range for the plan's compute dtype.
         """
         ...
     @overload
-    def scale(self, factor: float, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def scale(self, factor: float, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Multiply a tensor by a fixed scalar.
 
         ``out = factor * x``: a shape-, rank-, and dtype-preserving constant
@@ -3238,7 +3421,7 @@ inside the representable range for the plan's compute dtype.
         """
         ...
     @overload
-    def sigmoid(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def sigmoid(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Logistic sigmoid, squashing values into (0, 1).
 
         Elementwise ``out = 1 / (1 + exp(-x))``.
@@ -3257,7 +3440,7 @@ plan's compute dtype.
         """
         ...
     @overload
-    def sigmoid(self, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def sigmoid(self, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Logistic sigmoid, squashing values into (0, 1).
 
         Elementwise ``out = 1 / (1 + exp(-x))``.
@@ -3276,7 +3459,7 @@ plan's compute dtype.
         """
         ...
     @overload
-    def silu(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def silu(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Sigmoid linear unit (swish), x * sigmoid(x).
 
         Elementwise ``out = x * sigmoid(x)``, also known as swish.
@@ -3293,7 +3476,7 @@ plan's compute dtype.
         """
         ...
     @overload
-    def silu(self, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def silu(self, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Sigmoid linear unit (swish), x * sigmoid(x).
 
         Elementwise ``out = x * sigmoid(x)``, also known as swish.
@@ -3310,7 +3493,7 @@ plan's compute dtype.
         """
         ...
     @overload
-    def sinusoidal_embed(self, x: Symbol, features: int | None = None, *, dim: int = 0, max_period: float = 10000.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def sinusoidal_embed(self, x: Symbol, features: int | None = None, *, dim: int = 0, max_period: float = 10000.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Deterministic log-spaced sinusoidal timestep embeddings.
 
         Deterministic log-spaced sinusoidal timestep and coordinate embedding.
@@ -3322,7 +3505,7 @@ mapping inputs into interleaved or concatenated sine and cosine components:
         """
         ...
     @overload
-    def sinusoidal_embed(self, features: int | None = None, *, dim: int = 0, max_period: float = 10000.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def sinusoidal_embed(self, features: int | None = None, *, dim: int = 0, max_period: float = 10000.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Deterministic log-spaced sinusoidal timestep embeddings.
 
         Deterministic log-spaced sinusoidal timestep and coordinate embedding.
@@ -3334,21 +3517,21 @@ mapping inputs into interleaved or concatenated sine and cosine components:
         """
         ...
     @overload
-    def snake(self, x: Symbol, channels: int = 0, *, dim: int = 0, alpha: float = 1.0, eps: float = 1e-09, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def snake(self, x: Symbol, channels: int = 0, *, dim: int = 0, alpha: float = 1.0, eps: float = 1e-09, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Periodic activation: x + (1 / (alpha + eps)) * sin^2(alpha * x).
 
         Periodic activation function for neural audio and inductive bias.
         """
         ...
     @overload
-    def snake(self, channels: int = 0, *, dim: int = 0, alpha: float = 1.0, eps: float = 1e-09, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def snake(self, channels: int = 0, *, dim: int = 0, alpha: float = 1.0, eps: float = 1e-09, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Periodic activation: x + (1 / (alpha + eps)) * sin^2(alpha * x).
 
         Periodic activation function for neural audio and inductive bias.
         """
         ...
     @overload
-    def softmax(self, x: Symbol, dim: int = -1, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def softmax(self, x: Symbol, dim: int = -1, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Normalize one non-batch axis into a probability distribution.
 
         Softmax along one axis:
@@ -3376,7 +3559,7 @@ has no parameters.
         """
         ...
     @overload
-    def softmax(self, dim: int = -1, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def softmax(self, dim: int = -1, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Normalize one non-batch axis into a probability distribution.
 
         Softmax along one axis:
@@ -3404,7 +3587,7 @@ has no parameters.
         """
         ...
     @overload
-    def softplus(self, x: Symbol, beta: float = 1.0, *, threshold: float = 20.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def softplus(self, x: Symbol, beta: float = 1.0, *, threshold: float = 20.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Smooth positive activation, log(1 + exp(beta*x)) / beta.
 
         Elementwise smooth approximation of ReLU:
@@ -3428,7 +3611,7 @@ parameters and no train/eval difference.
         """
         ...
     @overload
-    def softplus(self, beta: float = 1.0, *, threshold: float = 20.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def softplus(self, beta: float = 1.0, *, threshold: float = 20.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Smooth positive activation, log(1 + exp(beta*x)) / beta.
 
         Elementwise smooth approximation of ReLU:
@@ -3452,7 +3635,7 @@ parameters and no train/eval difference.
         """
         ...
     @overload
-    def spatial_attention(self, x: Symbol, reduction: int = 8, *, scaled: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def spatial_attention(self, x: Symbol, reduction: int = 8, *, scaled: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """SAGAN self-attention over every position of a [B, C, H, W] feature map.
 
         The Self-Attention GAN block on a ``[B, C, H, W]`` feature map: every one
@@ -3504,7 +3687,7 @@ Networks" (ICML 2019, arXiv 2018), section 3: f and g project to
         """
         ...
     @overload
-    def spatial_attention(self, reduction: int = 8, *, scaled: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def spatial_attention(self, reduction: int = 8, *, scaled: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """SAGAN self-attention over every position of a [B, C, H, W] feature map.
 
         The Self-Attention GAN block on a ``[B, C, H, W]`` feature map: every one
@@ -3556,7 +3739,7 @@ Networks" (ICML 2019, arXiv 2018), section 3: f and g project to
         """
         ...
     @overload
-    def split(self, x: Symbol, size: int | None = None, *, dim: int = 1, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> tuple[Symbol, ...]:
+    def split(self, x: Symbol, size: int | None = None, *, dim: int = 1, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
         """Cut one axis into a first section and the remainder.
 
         Returns ``(x[:size], x[size:])`` along ``dim`` as views sharing autograd
@@ -3566,7 +3749,7 @@ the next operation must name its input.
         """
         ...
     @overload
-    def split(self, size: int | None = None, *, dim: int = 1, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> tuple[Symbol, ...]:
+    def split(self, size: int | None = None, *, dim: int = 1, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
         """Cut one axis into a first section and the remainder.
 
         Returns ``(x[:size], x[size:])`` along ``dim`` as views sharing autograd
@@ -3575,7 +3758,49 @@ a repeated chunking. After ``split`` there is no single current tensor, so
 the next operation must name its input.
         """
         ...
-    def sub(self, a: Symbol, b: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    @overload
+    def stop_grad(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Pass values through unchanged while stopping gradient flow (explicit detach for truncated BPTT).
+
+        Returns ``x.detach()``: identical values, shape, dtype, and device as
+``x``, severed from the autograd graph so no gradient flows backward
+through this node.
+
+```text
+forward:  out = x
+backward: dL/dx = 0
+```
+
+Use ``stop_grad`` to express truncated backpropagation through time (BPTT)
+across recurrent or looped transformer iterations, target-network stops,
+or straight-through estimators. Shape, dtype, and device are preserved for
+every supported rank (2, 3, 4, or 5), and shape inference is bidirectional.
+The operator holds no parameters and no buffers, and behaves identically in
+train and eval mode.
+        """
+        ...
+    @overload
+    def stop_grad(self, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Pass values through unchanged while stopping gradient flow (explicit detach for truncated BPTT).
+
+        Returns ``x.detach()``: identical values, shape, dtype, and device as
+``x``, severed from the autograd graph so no gradient flows backward
+through this node.
+
+```text
+forward:  out = x
+backward: dL/dx = 0
+```
+
+Use ``stop_grad`` to express truncated backpropagation through time (BPTT)
+across recurrent or looped transformer iterations, target-network stops,
+or straight-through estimators. Shape, dtype, and device are preserved for
+every supported rank (2, 3, 4, or 5), and shape inference is bidirectional.
+The operator holds no parameters and no buffers, and behaves identically in
+train and eval mode.
+        """
+        ...
+    def sub(self, a: Symbol, b: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Elementwise difference of two tensors with identical shapes.
 
         ``out = a - b`` with no broadcasting; the two operands must agree on
@@ -3585,7 +3810,7 @@ explicitly: ``sub(h, saved)`` is ``h - saved``.
         """
         ...
     @overload
-    def sum(self, x: Symbol, dim: int, *, keepdim: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def sum(self, x: Symbol, dim: int, *, keepdim: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Add up one non-batch axis.
 
         Sum over exactly one non-batch axis:
@@ -3617,7 +3842,7 @@ information backward and must come from the input side.
         """
         ...
     @overload
-    def sum(self, dim: int, *, keepdim: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def sum(self, dim: int, *, keepdim: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Add up one non-batch axis.
 
         Sum over exactly one non-batch axis:
@@ -3649,7 +3874,7 @@ information backward and must come from the input side.
         """
         ...
     @overload
-    def swiglu(self, x: Symbol, hidden: int, *, bias: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def swiglu(self, x: Symbol, hidden: int, *, bias: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """SwiGLU feed-forward block: a SiLU-gated projection folded back to the input width.
 
         The gated feed-forward block used by PaLM- and LLaMA-style transformers.
@@ -3680,7 +3905,7 @@ incoming dtype, with no upcasting.
         """
         ...
     @overload
-    def swiglu(self, hidden: int, *, bias: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def swiglu(self, hidden: int, *, bias: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """SwiGLU feed-forward block: a SiLU-gated projection folded back to the input width.
 
         The gated feed-forward block used by PaLM- and LLaMA-style transformers.
@@ -3711,21 +3936,21 @@ incoming dtype, with no upcasting.
         """
         ...
     @overload
-    def tanh(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def tanh(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Hyperbolic tangent, squashing values into (-1, 1).
 
         Elementwise ``tanh(x)``.
         """
         ...
     @overload
-    def tanh(self, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def tanh(self, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Hyperbolic tangent, squashing values into (-1, 1).
 
         Elementwise ``tanh(x)``.
         """
         ...
     @overload
-    def transformer_block(self, x: Symbol, heads: int, *, mlp_ratio: int = 4, activation: str = "gelu", norm: str = "layer_norm", causal: bool = False, dropout: float = 0.0, layer_scale: bool = False, layer_scale_init: float = 1e-05, eps: float = 1e-05, ffn_kind: str = "mlp", hidden: int = 0, rope: bool = False, rope_theta: float = 10000.0, kv_heads: int = 0, qk_norm: str = "none", bias: bool = True, head_dim: int = 0, window_size: int = 0, logit_softcap: float = 0.0, qkv_bias: bool = True, out_bias: bool = True, zero_centered: bool = False, post_norm: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def transformer_block(self, x: Symbol, heads: int, *, mlp_ratio: int = 4, activation: str = "gelu", norm: str = "layer_norm", causal: bool = False, dropout: float = 0.0, layer_scale: bool = False, layer_scale_init: float = 1e-05, eps: float = 1e-05, ffn_kind: str = "mlp", hidden: int = 0, rope: bool = False, rope_theta: float = 10000.0, kv_heads: int = 0, qk_norm: str = "none", bias: bool = True, head_dim: int = 0, window_size: int = 0, logit_softcap: float = 0.0, qkv_bias: bool = True, out_bias: bool = True, zero_centered: bool = False, post_norm: bool = False, sandwich_norm: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Pre-norm transformer block: residual self-attention followed by a residual feed-forward.
 
         One pre-norm transformer block on a ``[B, T, D]`` sequence: ``B``
@@ -3751,6 +3976,7 @@ directions of the resolver.
 | `attn.{q,k,v,o}_proj.weight` | `[D, D]` |
 | `attn.{q,k,v,o}_proj.bias` | `[D]` |
 | `norm2.weight`, `norm2.bias` | `[D]` (no `bias` with `rms_norm`) |
+| `norm1_post.*`, `norm2_post.*` | `[D]`, only when `sandwich_norm=True` |
 | `ffn.up.weight`, `ffn.up.bias` | `[hidden, D]`, `[hidden]` |
 | `ffn.down.weight`, `ffn.down.bias` | `[D, hidden]`, `[D]` |
 | `gamma1`, `gamma2` | `[D]`, only when `layer_scale` |
@@ -3773,7 +3999,11 @@ default ``mlp_ratio=4`` gives the classic ``4 * D`` transformer MLP.
 **Normalization.** ``norm="layer_norm"`` re-centers and rescales each
 position; ``norm="rms_norm"`` only rescales and has no bias. Both use
 ``eps`` and both are affine. ``rms_norm`` accumulates its mean square in
-float32 before casting back, as that operator documents.
+float32 before casting back, as that operator documents. With
+``sandwich_norm=True`` (mutually exclusive with ``post_norm=True``), an
+additional normalization submodule (``norm1_post`` and ``norm2_post``) of
+the same kind is applied after the attention and feed-forward sublayers
+before layer scaling and residual addition (Huginn / Gemma-2 style).
 
 **Layer scale.** With ``layer_scale=True`` each branch is multiplied by a
 learned vector of width ``D`` — ``gamma1`` for attention and ``gamma2``
@@ -3803,7 +4033,7 @@ in the plan's compute dtype, apart from the float32 accumulation inside
         """
         ...
     @overload
-    def transformer_block(self, heads: int, *, mlp_ratio: int = 4, activation: str = "gelu", norm: str = "layer_norm", causal: bool = False, dropout: float = 0.0, layer_scale: bool = False, layer_scale_init: float = 1e-05, eps: float = 1e-05, ffn_kind: str = "mlp", hidden: int = 0, rope: bool = False, rope_theta: float = 10000.0, kv_heads: int = 0, qk_norm: str = "none", bias: bool = True, head_dim: int = 0, window_size: int = 0, logit_softcap: float = 0.0, qkv_bias: bool = True, out_bias: bool = True, zero_centered: bool = False, post_norm: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def transformer_block(self, heads: int, *, mlp_ratio: int = 4, activation: str = "gelu", norm: str = "layer_norm", causal: bool = False, dropout: float = 0.0, layer_scale: bool = False, layer_scale_init: float = 1e-05, eps: float = 1e-05, ffn_kind: str = "mlp", hidden: int = 0, rope: bool = False, rope_theta: float = 10000.0, kv_heads: int = 0, qk_norm: str = "none", bias: bool = True, head_dim: int = 0, window_size: int = 0, logit_softcap: float = 0.0, qkv_bias: bool = True, out_bias: bool = True, zero_centered: bool = False, post_norm: bool = False, sandwich_norm: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Pre-norm transformer block: residual self-attention followed by a residual feed-forward.
 
         One pre-norm transformer block on a ``[B, T, D]`` sequence: ``B``
@@ -3829,6 +4059,7 @@ directions of the resolver.
 | `attn.{q,k,v,o}_proj.weight` | `[D, D]` |
 | `attn.{q,k,v,o}_proj.bias` | `[D]` |
 | `norm2.weight`, `norm2.bias` | `[D]` (no `bias` with `rms_norm`) |
+| `norm1_post.*`, `norm2_post.*` | `[D]`, only when `sandwich_norm=True` |
 | `ffn.up.weight`, `ffn.up.bias` | `[hidden, D]`, `[hidden]` |
 | `ffn.down.weight`, `ffn.down.bias` | `[D, hidden]`, `[D]` |
 | `gamma1`, `gamma2` | `[D]`, only when `layer_scale` |
@@ -3851,7 +4082,11 @@ default ``mlp_ratio=4`` gives the classic ``4 * D`` transformer MLP.
 **Normalization.** ``norm="layer_norm"`` re-centers and rescales each
 position; ``norm="rms_norm"`` only rescales and has no bias. Both use
 ``eps`` and both are affine. ``rms_norm`` accumulates its mean square in
-float32 before casting back, as that operator documents.
+float32 before casting back, as that operator documents. With
+``sandwich_norm=True`` (mutually exclusive with ``post_norm=True``), an
+additional normalization submodule (``norm1_post`` and ``norm2_post``) of
+the same kind is applied after the attention and feed-forward sublayers
+before layer scaling and residual addition (Huginn / Gemma-2 style).
 
 **Layer scale.** With ``layer_scale=True`` each branch is multiplied by a
 learned vector of width ``D`` — ``gamma1`` for attention and ``gamma2``
@@ -3881,7 +4116,7 @@ in the plan's compute dtype, apart from the float32 accumulation inside
         """
         ...
     @overload
-    def transpose(self, x: Symbol, dim0: int, dim1: int, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def transpose(self, x: Symbol, dim0: int, dim1: int, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Swap two non-batch axes of the tensor.
 
         Returns ``x.transpose(dim0, dim1)``: the extents at ``dim0`` and
@@ -3908,7 +4143,7 @@ every compute dtype.
         """
         ...
     @overload
-    def transpose(self, dim0: int, dim1: int, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def transpose(self, dim0: int, dim1: int, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Swap two non-batch axes of the tensor.
 
         Returns ``x.transpose(dim0, dim1)``: the extents at ``dim0`` and
@@ -3935,7 +4170,7 @@ every compute dtype.
         """
         ...
     @overload
-    def upsample(self, x: Symbol, scale_factor: int = 2, *, mode: str = "nearest", align_corners: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def upsample(self, x: Symbol, scale_factor: int = 2, *, mode: str = "nearest", align_corners: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Enlarge height and width by an integer factor with a fixed interpolation kernel.
 
         Resamples the spatial axes of a ``[B, C, H, W]`` image by an exact
@@ -3965,7 +4200,7 @@ otherwise ``E_CONSTRAINT`` is reported.
         """
         ...
     @overload
-    def upsample(self, scale_factor: int = 2, *, mode: str = "nearest", align_corners: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def upsample(self, scale_factor: int = 2, *, mode: str = "nearest", align_corners: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Enlarge height and width by an integer factor with a fixed interpolation kernel.
 
         Resamples the spatial axes of a ``[B, C, H, W]`` image by an exact
@@ -3994,10 +4229,66 @@ known output extent fixes the input when it divides by ``scale_factor``,
 otherwise ``E_CONSTRAINT`` is reported.
         """
         ...
-    def where(self, cond: Symbol, a: Symbol, b: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | None = None) -> Symbol:
+    def where(self, cond: Symbol, a: Symbol, b: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Ternary conditional selection: out = where(cond, a, b).
 
         Ternary element-wise selection: out = torch.where(cond, a, b).
+        """
+        ...
+    @overload
+    def zeros_like(self, x: Symbol, *, value: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Emit a tensor of the same shape as the input filled with zeros (or a constant value).
+
+        ``out = full_like(x, value, dtype=compute_dtype)``: emit a constant tensor
+matching the runtime shape and device of ``x``, with no parameters and no
+buffers.
+
+```text
+out.shape == x.shape
+out[...]  =  value
+```
+
+``value`` defaults to ``0.0``, making ``zeros_like(x)`` a zero-initialized
+recurrent state or scratchpad that adapts to any rank (2, 3, 4, or 5) and
+any dynamic sequence length ``T`` at runtime.
+
+The input port accepts any dtype, including integer token ids or boolean
+masks, while the output always carries the plan's compute dtype
+(``float32``, ``float16``, or ``bfloat16``). The emitted tensor is created
+fresh on every call and detached from the autograd graph: it requires no
+gradient and passes no gradient back to ``x``. Behavior is deterministic
+and identical in train and eval mode.
+
+Because the shape relation preserves all axes identically, shapes propagate
+bidirectionally through ``zeros_like`` during resolution.
+        """
+        ...
+    @overload
+    def zeros_like(self, *, value: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Emit a tensor of the same shape as the input filled with zeros (or a constant value).
+
+        ``out = full_like(x, value, dtype=compute_dtype)``: emit a constant tensor
+matching the runtime shape and device of ``x``, with no parameters and no
+buffers.
+
+```text
+out.shape == x.shape
+out[...]  =  value
+```
+
+``value`` defaults to ``0.0``, making ``zeros_like(x)`` a zero-initialized
+recurrent state or scratchpad that adapts to any rank (2, 3, 4, or 5) and
+any dynamic sequence length ``T`` at runtime.
+
+The input port accepts any dtype, including integer token ids or boolean
+masks, while the output always carries the plan's compute dtype
+(``float32``, ``float16``, or ``bfloat16``). The emitted tensor is created
+fresh on every call and detached from the autograd graph: it requires no
+gradient and passes no gradient back to ``x``. Behavior is deterministic
+and identical in train and eval mode.
+
+Because the shape relation preserves all axes identically, shapes propagate
+bidirectionally through ``zeros_like`` during resolution.
         """
         ...
 

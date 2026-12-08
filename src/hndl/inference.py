@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from itertools import chain
 import operator
@@ -13,6 +15,13 @@ import torch
 from torch.nn import functional as F
 
 from .errors import HNDLError
+
+
+_KV_REUSE_CTX = ContextVar("hndl_kv_reuse", default=None)
+
+
+def _kv_reuse_ctx():
+    return _KV_REUSE_CTX
 
 
 _MISSING = object()
@@ -207,6 +216,16 @@ class InferenceCache:
         self._active_autocast = None
         self._session_lock = threading.Lock()
         self._invalid = False
+        self._scope_stack: list[str] = []
+        self._loop_steps_binding: tuple[tuple[str, int], ...] | None = None
+
+    @contextmanager
+    def _scope(self, prefix: str):
+        self._scope_stack.append(prefix)
+        try:
+            yield
+        finally:
+            self._scope_stack.pop()
 
     @property
     def max_seq_len(self) -> int:
@@ -238,6 +257,8 @@ class InferenceCache:
                 self._active_device = None
                 self._active_stream = None
                 self._active_autocast = None
+                self._scope_stack.clear()
+                self._loop_steps_binding = None
             else:
                 self._states.pop(node_id, None)
                 # A composite operator uses hierarchical child keys.
@@ -300,6 +321,7 @@ class InferenceCache:
             self._active_device = None
             self._active_stream = None
             self._active_autocast = None
+            self._scope_stack.clear()
             self._session_lock.release()
             raise
 
@@ -342,9 +364,12 @@ class InferenceCache:
             active_stream = streams[0]
             active_autocast = (signature[0][3], signature[0][4])
         epoch = getattr(model, "_preparation_epoch", None)
+        loop_key = model._active_loop_steps_key() if hasattr(model, "_active_loop_steps_key") else ()
         if self._model is not None:
             if self._model() is not model or signature != self._input_signature or epoch != self._model_epoch:
                 raise HNDLError("E_RUNTIME", "cache model, parameters/buffers, batch, features, dtype or device changed; reset() first")
+            if loop_key != self._loop_steps_binding:
+                raise HNDLError("E_RUNTIME", "cache loop_steps changed mid-session; reset() before changing loop_steps")
             if self._graph_guard is not None and _parameter_signature is _DEFAULT_PARAMETER_SIGNATURE:
                 if not _check_graph_guard(model, self._graph_guard):
                     raise HNDLError("E_RUNTIME", "cache model, parameters/buffers, batch, features, dtype or device changed; reset() first")
@@ -367,6 +392,7 @@ class InferenceCache:
             self._input_signature = signature
             self._model_parameters = parameters
             self._model_epoch = epoch
+            self._loop_steps_binding = loop_key
             from .torch import GraphModule
             if isinstance(model, GraphModule) and _parameter_signature is _DEFAULT_PARAMETER_SIGNATURE:
                 self._graph_guard = _snapshot_graph_guard(model)
@@ -401,6 +427,7 @@ class InferenceCache:
             self._active_device = None
             self._active_stream = None
             self._active_autocast = None
+            self._scope_stack.clear()
             self._session_lock.release()
 
     def _finish_call(self, success):
@@ -429,6 +456,8 @@ class InferenceCache:
             raise HNDLError("E_UNSUPPORTED", "incremental cache mutation is not supported under torch.compile")
         if not isinstance(node_id, str) or not node_id:
             raise HNDLError("E_RUNTIME", "cached operator calls require a nonempty node_id")
+        if self._scope_stack:
+            node_id = "/".join((*self._scope_stack, node_id))
         if x.ndim not in (3, 4) or x.shape[0] < 1 or x.shape[sequence_axis] < 1:
             raise HNDLError("E_RUNTIME", "incremental decoding expects a nonempty sequence tensor")
         if self._active and x.device == self._active_device:
