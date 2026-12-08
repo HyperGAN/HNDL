@@ -1,0 +1,9 @@
+{
+  "title": "Tiny Attention Routing Kernels (Ark) decoder",
+  "description": "Four homogeneous Ark mixer blocks with GQA (4 query heads, 2 KV groups), linear-branch QK LoRA (rank 16), per-branch QK-RMSNorm, shared scalar temporal decay, Swish output gating, and SwiGLU feed-forward blocks. Each token and KV group is causally routed between the exponential KV-cache kernel and the log-space recurrent kernel under a unified single-denominator readout.",
+  "input_shape": ["B", 64],
+  "input_dtype": "int64",
+  "output_shape": ["B", 64, 256],
+  "parameters": 950024,
+  "reference": "Bick et al., \"Not Every Token Deserves Softmax\" (arXiv:2612.06276, 2026); 4-layer 128-wide Ark decoder (950,024 parameters)."
+}
