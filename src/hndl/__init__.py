@@ -6,6 +6,7 @@ from .config import resolve, resolve_file
 from .errors import HNDLError
 from .initializers import (kaiming_normal, kaiming_uniform, normal, orthogonal,
                            truncated_normal, uniform, xavier_normal, xavier_uniform)
+from .matching import NodeMatch, PlanAlignment, align_plans
 from .operator import Arg, Example, NodeView, Policy, operator
 from .profile import PlanProfile
 from .registry import Registry
@@ -13,9 +14,12 @@ from .types import PlanDiff, ResolvedPlan
 
 __all__ = [
     "Arg",
+    "ArkBudgetController",
     "Example",
     "HNDLError",
+    "NodeMatch",
     "NodeView",
+    "PlanAlignment",
     "PlanDiff",
     "PlanProfile",
     "Policy",
@@ -23,6 +27,8 @@ __all__ = [
     "ResolvedPlan",
     "Symbol",
     "__version__",
+    "align_plans",
+    "ark_router_supervision",
     "kaiming_normal",
     "kaiming_uniform",
     "normal",
@@ -45,6 +51,9 @@ def __getattr__(name: str) -> Any:
     if name == "parameter_roles":
         from .torch import parameter_roles
         return parameter_roles
+    if name in ("ArkBudgetController", "ark_router_supervision"):
+        from . import ark
+        return getattr(ark, name)
     if name == "torch":
         import hndl.torch as torch_module
 

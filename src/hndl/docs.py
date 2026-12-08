@@ -249,6 +249,22 @@ def generate_pyi(registry=None):
         "    def __dir__(self) -> list[str]: ...",
         "    @staticmethod",
         "    def scope(prefix: str): ...",
+        "    def loop(",
+        "        self,",
+        "        body: Callable[..., Any],",
+        "        state: Symbol | Mapping[str, Symbol],",
+        "        *,",
+        "        const: Mapping[str, Symbol] | None = None,",
+        "        steps: int = 1,",
+        "        step_input: str | None = None,",
+        "        step_dtype: str = 'int64',",
+        "        backprop_steps: int | None = None,",
+        "        halt_port: str | None = None,",
+        "        halt_mode: str = 'ponder',",
+        "        halt_threshold: float = 0.99,",
+        "        kv_mode: str = 'per_iteration',",
+        "        name: str | None = None,",
+        "    ) -> Symbol | tuple[Symbol, ...]: ...",
     ]
 
     for alias, op in sorted(registry._aliases.items()):
@@ -293,7 +309,7 @@ def generate_pyi(registry=None):
             "policy: str | None = None",
             "init: Mapping[str, Any] | None = None",
             "trainable: Mapping[str, bool] | bool | None = None",
-            "tie: Mapping[str, str] | None = None",
+            "tie: Mapping[str, str] | str | None = None",
         ]
 
         is_unary = len(op.inputs) == 1 and not op.inputs[0].variadic and op.inputs[0].name == "x"

@@ -110,22 +110,42 @@ class Registry:
         outputs_str = ", ".join(f"{name}[{', '.join(str(d) for d in entry['shape'])}]" for name, entry in plan.outputs.items())
         shape_str = f"{inputs_str} -> {outputs_str}"
 
+        import torch
         from torch import nn
 
         class _SubgraphModule(nn.Module):
             _subgraph_plan = plan
+            _supports_inference_cache = True
 
             def __init__(self):
                 super().__init__()
-                from .torch import build
-                self.submodel = build(plan, device="cpu")
+                from .torch import _build
+                target_device = torch.empty(0).device
+                self.submodel = _build(
+                    plan,
+                    device=target_device,
+                    _allow_meta=(target_device.type == "meta"),
+                )
 
-            def forward(self, *args, **kwargs):
+            def forward(self, *args, cache=None, node_id=None, **kwargs):
                 if args and not kwargs and len(plan.inputs) == 1:
                     input_name = next(iter(plan.inputs))
                     kwargs = {input_name: args[0]}
                     args = ()
-                out = self.submodel(*args, **kwargs)
+                if cache is not None:
+                    if not isinstance(node_id, str) or not node_id:
+                        raise HNDLError("E_RUNTIME", "cached operator calls require a nonempty node_id")
+                    from .streaming import execute_nested
+                    with cache._scope(node_id):
+                        out = execute_nested(
+                            self.submodel,
+                            self.submodel._bind(args, kwargs),
+                            cache,
+                            single=False,
+                            input_axes=getattr(self, "_hndl_stream_input_axes", None),
+                        )
+                else:
+                    out = self.submodel(*args, **kwargs)
                 if len(plan.outputs) == 1 and isinstance(out, Mapping):
                     return next(iter(out.values()))
                 if isinstance(out, Mapping):

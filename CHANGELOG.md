@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.16.0 (2026-12-07)
+
+- Add `ark_attention` operator implementing Attention Routing Kernels (Ark, arXiv:2612.06276) with per-KV-group causal token routing, linear-branch QK LoRA adapters, separate per-branch QK-RMSNorm, shared scalar temporal decay (plus `policy="nope"`), log-space chunkwise linear recurrence, packed/static exponential branch, exact single-denominator merge, per-head output RMSNorm + Swish gating, runtime routing interventions (`configure_routing`), dual recurrent + soft-budget ragged KV `InferenceCache` decoding, and router supervision helpers (`hndl.ark_router_supervision`, `hndl.ArkBudgetController`).
+- Add first-class structured `loop(...)` recurrent subgraph IR (`loop@1`, schema 2 for looped plans with schema 1 kept byte-identical for non-looped plans) in both `.hndl` declarative configs and `ops.loop(...)`, supporting runtime test-time compute scaling (`loop_steps`), intermediate state capture (`loop_trace`), loop-step conditioning (`step_input`), Huginn-style truncated BPTT (`backprop_steps`), ACT/Ouro adaptive halting (`halt_port`, `halt_mode="ponder"|"early_exit"`), per-iteration and reuse-first `InferenceCache` decoding (`kv_mode`), `PreparedNetwork` CUDA graph keying, static profiling (`plan.profile(loop_steps=...)`, `applied_parameters`), and standalone PyTorch codegen.
+- Add whole-node and prefix wildcard parameter tying (`tie="core0"`, `tie={"attn.*": "core0.attn.*"}`), fix macro-scoped `tie` resolution, detect cross-node `init`/`trainable` conflicts on tied parameters, enable group-aware packed GEMM fusion for identically tied projection blocks, and harden `Registry.subgraph` for `meta`-device construction, profiling, and `InferenceCache` streaming.
+- Add `masked_attention` (`[B, T]` key mask and `[B, T, T]` pairwise boolean mask with all-False row NaN guards), `zeros_like`, `stop_grad`, and `transformer_block(..., sandwich_norm=True)` (`since="0.16.0"`), plus bundled `ark_tiny`, `looped_transformer_tiny`, and `looped_chains_tiny` example network recipes.
+- Add deterministic, torch-free name-then-structure IR weight matching (`hndl.align_plans`, `ResolvedPlan.align()`, `NodeMatch`, `PlanAlignment`) with 4-tier alignment (semantic-digest fast path, explicit node IDs, canonical macro/loop/scope keys, and structural DAG similarity with exact Hungarian bipartite matching and an ambiguity guard).
+- Add in-place matched weight loading (`hndl.torch.match_state_dict`, `hndl.torch.load_matched_state_dict`, `KeyMatch`, `WeightMatchReceipt`) preserving live parameter object identities, honoring parameter ties and shape/dtype compatibility gates, supporting buffer transfer and `GraphModule` cache invalidation, and providing a state-dict-only Tier 4 fallback when no source plan is available.
+- Record digest-neutral capture hints (`explicit_name`, `local_name`, `macro_body_index`) in `node.source` during macro, loop, and scoped capture without changing `semantic_digest` or saved 0.6.0 plan bytes.
+
 ## 0.15.0 (2026-12-04)
 
 - Support orthogonal initialization of float16 and bfloat16 weights with a float32 QR decomposition.

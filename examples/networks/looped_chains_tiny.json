@@ -1,0 +1,9 @@
+{
+  "title": "Tiny LoopNet (Masked Looped Transformer for Chains)",
+  "description": "David Louapre's LoopNet architecture from the looped-transformers interactive study: 1-block prelude, 2-block weight-shared core looped 6 times via loop() with zero-initialized carried state and additive prelude injection, 1-block coda, LayerNorm, last-token query pooling, and linear classification head. Uses masked_attention with a per-example boolean key mask.",
+  "input_shape": {"x": ["B", 16, 128], "mask": ["B", 16]},
+  "input_dtype": {"x": "float32", "mask": "bool"},
+  "output_shape": ["B", 32],
+  "parameters": 797472,
+  "reference": "Louapre, \"Looped Transformers\" (huggingface.co/spaces/dlouapre/looped-transformers, 2026); LoopNet width 128, 4 heads, 1 prelude + 2 shared core blocks (6 default passes) + 1 coda + 32-way head (797,472 stored parameters, 2,780,192 applied parameters at 6 passes)."
+}

@@ -1,0 +1,18 @@
+# Tiny Attention Routing Kernels (Ark, arXiv:2612.06276) causal decoder:
+# homogeneous Ark mixer blocks with per-KV-group token routing, linear-branch
+# QK LoRA, per-branch QK-RMSNorm, shared scalar temporal decay, Swish output
+# gate, and SwiGLU FFNs.
+
+h = embedding(256, 128, name="tok_emb")
+
+for _ in range(4):
+    h = add(h, ark_attention(
+        rms_norm(h, name="ark_norm"),
+        4, kv_heads=2, lora_rank=16, feature_map="elu",
+        qk_norm=True, use_decay=True, target_kv_ratio=0.1,
+        chunk_size=16, bias=False, name="ark",
+    ))
+    h = add(h, swiglu(rms_norm(h, name="ffn_norm"), 384, bias=False, name="ffn"))
+
+rms_norm(h, name="final_norm")
+linear(bias=False, name="lm_head")

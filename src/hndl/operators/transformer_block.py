@@ -16,6 +16,8 @@ NORMS = ("layer_norm", "rms_norm")
 def _validate(args):
     if not args.get("rope") and args.get("rope_theta") != 10000.0:
         raise HNDLError("E_ARGUMENT", "rope_theta is only valid when rope=True")
+    if args.get("sandwich_norm") and args.get("post_norm"):
+        raise HNDLError("E_ARGUMENT", "sandwich_norm cannot be combined with post_norm=True")
 
 
 def _relation(s):
@@ -52,6 +54,9 @@ def _reference(module):
         ffn_ref = _feed_forward_reference(module.ffn)
 
     post_norm = getattr(module, "post_norm", False)
+    sandwich_norm = getattr(module, "sandwich_norm", False)
+    norm1_post_ref = norm_ref(module.norm1_post) if sandwich_norm else None
+    norm2_post_ref = norm_ref(module.norm2_post) if sandwich_norm else None
 
     def run(x):
         if post_norm:
@@ -60,8 +65,12 @@ def _reference(module):
             branch = ffn_ref(x)
             return norm2_ref(x + (branch if module.gamma2 is None else branch * module.gamma2))
         branch = attn_ref(norm1_ref(x))
+        if norm1_post_ref is not None:
+            branch = norm1_post_ref(branch)
         x = x + (branch if module.gamma1 is None else branch * module.gamma1)
         branch = ffn_ref(norm2_ref(x))
+        if norm2_post_ref is not None:
+            branch = norm2_post_ref(branch)
         return x + (branch if module.gamma2 is None else branch * module.gamma2)
 
     return run
@@ -121,6 +130,14 @@ def _reference(module):
                              help="Initialize RMSNorm weight to 0.0 and evaluate as (1 + weight) * rms_norm(x)."),
         "post_norm": Arg(bool, False, positional=False, since="0.10.0",
                          help="Post-LN transformer architecture instead of pre-LN."),
+        "sandwich_norm": Arg(
+            bool,
+            False,
+            positional=False,
+            since="0.16.0",
+            help="Apply an additional normalization after each attention and FFN sublayer "
+                 "before the residual addition (Huginn / Gemma-2 style).",
+        ),
     },
     examples=[
         Example("transformer_block(4)", ("B", 8, 32), ("B", 8, 32),
@@ -131,6 +148,8 @@ def _reference(module):
         Example("linear(16)\ntransformer_block(2, mlp_ratio=2, layer_scale=True)\nlinear()",
                 ("B", 6, 8), ("B", 6, 8),
                 "The model width 16 comes from the projection; layer scale starts the block near the identity."),
+        Example('transformer_block(2, norm="rms_norm", sandwich_norm=True)', ("B", 6, 16), ("B", 6, 16),
+                "Sandwich-norm block: extra RMS normalization after each sublayer before residual addition."),
     ],
     category="sequence",
 )
@@ -158,6 +177,7 @@ class TransformerBlock(nn.Module):
     | `attn.{q,k,v,o}_proj.weight` | `[D, D]` |
     | `attn.{q,k,v,o}_proj.bias` | `[D]` |
     | `norm2.weight`, `norm2.bias` | `[D]` (no `bias` with `rms_norm`) |
+    | `norm1_post.*`, `norm2_post.*` | `[D]`, only when `sandwich_norm=True` |
     | `ffn.up.weight`, `ffn.up.bias` | `[hidden, D]`, `[hidden]` |
     | `ffn.down.weight`, `ffn.down.bias` | `[D, hidden]`, `[D]` |
     | `gamma1`, `gamma2` | `[D]`, only when `layer_scale` |
@@ -180,7 +200,11 @@ class TransformerBlock(nn.Module):
     **Normalization.** ``norm="layer_norm"`` re-centers and rescales each
     position; ``norm="rms_norm"`` only rescales and has no bias. Both use
     ``eps`` and both are affine. ``rms_norm`` accumulates its mean square in
-    float32 before casting back, as that operator documents.
+    float32 before casting back, as that operator documents. With
+    ``sandwich_norm=True`` (mutually exclusive with ``post_norm=True``), an
+    additional normalization submodule (``norm1_post`` and ``norm2_post``) of
+    the same kind is applied after the attention and feed-forward sublayers
+    before layer scaling and residual addition (Huginn / Gemma-2 style).
 
     **Layer scale.** With ``layer_scale=True`` each branch is multiplied by a
     learned vector of width ``D`` — ``gamma1`` for attention and ``gamma2``
@@ -214,19 +238,28 @@ class TransformerBlock(nn.Module):
                  ffn_kind="mlp", hidden=0, rope=False, rope_theta=10000.0,
                  kv_heads=0, qk_norm="none", bias=True,
                  head_dim=0, window_size=0, logit_softcap=0.0,
-                 qkv_bias=True, out_bias=True, zero_centered=False, post_norm=False):
+                 qkv_bias=True, out_bias=True, zero_centered=False, post_norm=False,
+                 sandwich_norm=False):
         super().__init__()
         self.norm_kind = norm
         self.ffn_kind = ffn_kind
         self.bias = bool(bias)
         self.zero_centered = bool(zero_centered)
         self.post_norm = bool(post_norm)
-        if norm == "rms_norm":
-            self.norm1 = RMSNorm(eps=eps, affine=True, D=D, zero_centered=zero_centered)
-            self.norm2 = RMSNorm(eps=eps, affine=True, D=D, zero_centered=zero_centered)
-        else:
-            self.norm1 = LayerNorm(eps=eps, affine=True, bias=self.bias, D=D)
-            self.norm2 = LayerNorm(eps=eps, affine=True, bias=self.bias, D=D)
+        self.sandwich_norm = bool(sandwich_norm)
+        if self.sandwich_norm and self.post_norm:
+            raise HNDLError("E_ARGUMENT", "sandwich_norm cannot be combined with post_norm=True")
+
+        def _make_norm():
+            if norm == "rms_norm":
+                return RMSNorm(eps=eps, affine=True, D=D, zero_centered=zero_centered)
+            return LayerNorm(eps=eps, affine=True, bias=self.bias, D=D)
+
+        self.norm1 = _make_norm()
+        self.norm2 = _make_norm()
+        if self.sandwich_norm:
+            self.norm1_post = _make_norm()
+            self.norm2_post = _make_norm()
 
         self.attn = Attention(
             heads=heads, causal=causal, dropout=dropout, bias=self.bias, rope=rope, D=D,
@@ -265,8 +298,12 @@ class TransformerBlock(nn.Module):
             branch = self.ffn(x)
             return self.norm2(x + branch if self.gamma2 is None else torch.addcmul(x, branch, self.gamma2))
         branch = self.attn(self.norm1(x), **attention_kwargs)
+        if self.sandwich_norm:
+            branch = self.norm1_post(branch)
         x = x + branch if self.gamma1 is None else torch.addcmul(x, branch, self.gamma1)
         branch = self.ffn(self.norm2(x))
+        if self.sandwich_norm:
+            branch = self.norm2_post(branch)
         return x + branch if self.gamma2 is None else torch.addcmul(x, branch, self.gamma2)
 
     def extra_repr(self):
@@ -277,4 +314,6 @@ class TransformerBlock(nn.Module):
             opts += ", zero_centered=True"
         if getattr(self, "post_norm", False):
             opts += ", post_norm=True"
+        if getattr(self, "sandwich_norm", False):
+            opts += ", sandwich_norm=True"
         return f"norm={self.norm_kind!r}, layer_scale={self.gamma1 is not None}{opts}"

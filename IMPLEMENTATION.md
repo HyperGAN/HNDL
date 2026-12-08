@@ -1,4 +1,4 @@
-# Implementation notes: 0.15.0
+# Implementation notes: 0.16.0
 
 This release implements the contract in [SPEC.md](SPEC.md). [README.md](README.md)
 introduces the APIs with examples; the [operator catalog](docs/operators/index.md)
@@ -33,7 +33,7 @@ and the [authored networks](docs/networks.md) are generated from the code.
   policies, validation, and finalization. Built-ins are discovered from
   `hndl.operators`; custom operators use the same decorator on a `Registry`.
   See [docs/ADDING_OPERATORS.md](docs/ADDING_OPERATORS.md).
-- Eighty-four (84) operators across activation, arithmetic, convolution, core, memory,
+- Eighty-eight (88) operators across activation, arithmetic, convolution, core, memory,
   normalization, pretrained, regularization, sequence, shape, spatial, and vision
   categories, each with tests against PyTorch references.
 - `pretrained(source)`: a generic loader for transformers and timm checkpoints

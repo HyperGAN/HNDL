@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
+import contextvars
 from dataclasses import dataclass
 import errno
 import functools
@@ -128,6 +129,8 @@ def _semantic(value, seen=None):
         return [_semantic(v, seen) for v in value]
     if isinstance(value, (set, frozenset)):
         return sorted((_semantic(v, seen) for v in value), key=_json)
+    if isinstance(value, contextvars.ContextVar):
+        return {"contextvar": value.name, "value": _semantic(value.get(None), seen)}
     if isinstance(value, types.CodeType):
         return {"code": value.co_code.hex(), "constants": _semantic(value.co_consts, seen),
                 "names": value.co_names, "freevars": value.co_freevars}
