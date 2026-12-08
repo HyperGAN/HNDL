@@ -158,10 +158,10 @@ def _emit_loop_forward(node, output_lines, loop_count, bundle):
         output_lines.append("        _accum = None")
         output_lines.append("        _cum_halt = None")
         output_lines.append("        _halted = None")
-    kv_ctx_name = None
+    kv_scope_name = None
     if kv_mode == "reuse_first":
-        from .inference import _kv_reuse_ctx
-        kv_ctx_name = f"{bundle.include(_kv_reuse_ctx)}()"
+        from .inference import _kv_reuse_scope
+        kv_scope_name = bundle.include(_kv_reuse_scope)
         output_lines.append("        _kv_store = {}")
 
     body_in_names = list(node.body.inputs.keys())
@@ -197,19 +197,13 @@ def _emit_loop_forward(node, output_lines, loop_count, bundle):
     body_call = f"self.nodes['n_{nid}']({', '.join(call_parts)})"
 
     indent = "            "
-    if kv_ctx_name is not None:
-        output_lines.append(f"{indent}_kv_tok = {kv_ctx_name}.set(('record' if _step == 0 else 'reuse', _kv_store, {{}}))")
-        output_lines.append(f"{indent}try:")
+    if kv_scope_name is not None:
+        output_lines.append(f"{indent}with {kv_scope_name}(('record' if _step == 0 else 'reuse', _kv_store, {{}})):")
         indent += "    "
     if backprop_steps is not None:
         output_lines.append(f"{indent}with torch.set_grad_enabled(_grad_was_enabled and _step >= _ng_until):")
         indent += "    "
     output_lines.append(f"{indent}_body_out = {body_call}")
-    if kv_ctx_name is not None:
-        # Unwind try block back to loop body indent
-        try_indent = "            "
-        output_lines.append(f"{try_indent}finally:")
-        output_lines.append(f"{try_indent}    {kv_ctx_name}.reset(_kv_tok)")
 
     if len(body_out_names) == 1:
         output_lines.append("            _next_states = [_body_out]")

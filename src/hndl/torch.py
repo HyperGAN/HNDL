@@ -4,8 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import contextmanager
-from contextvars import ContextVar
+from contextlib import contextmanager, nullcontext
 import copy
 from dataclasses import dataclass
 import heapq
@@ -14,6 +13,7 @@ import operator
 import os
 from pathlib import Path
 import re
+import threading
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 import weakref
@@ -24,7 +24,7 @@ from torch import nn
 from torch.nn.modules import module as _torch_module
 
 from .errors import HNDLError, describe_iterations
-from .inference import InferenceCache, _KV_REUSE_CTX
+from .inference import InferenceCache, _kv_reuse_scope
 from .matching import _json_plain, align_plans
 from .operator import COMPUTE_DTYPES
 from .settings import MATRIX_SCHEMES, normalize_initialization
@@ -62,7 +62,33 @@ SHARED_METADATA = frozenset({"plan", "build_receipt", "_port_orders", "_port_dty
                              "_symbolic_compute_ports", "_output_is_compute", "checkpoint_nodes",
                              "_loop_nodes", "_has_early_exit"})
 
-_LOOP_RUNTIME: ContextVar[dict[str, Any] | None] = ContextVar("hndl_loop_runtime", default=None)
+_LOOP_RUNTIME_DEPTH = 0
+_LOOP_RUNTIME_STACKS = {}
+
+
+def _get_loop_runtime() -> dict[str, Any] | None:
+    if not _LOOP_RUNTIME_DEPTH:
+        return None
+    stack = _LOOP_RUNTIME_STACKS.get(threading.get_ident())
+    return stack[-1] if stack else None
+
+
+def _push_loop_runtime(state: dict[str, Any]) -> int:
+    global _LOOP_RUNTIME_DEPTH
+    tid = threading.get_ident()
+    _LOOP_RUNTIME_STACKS.setdefault(tid, []).append(state)
+    _LOOP_RUNTIME_DEPTH += 1
+    return tid
+
+
+def _pop_loop_runtime(tid: int) -> None:
+    global _LOOP_RUNTIME_DEPTH
+    _LOOP_RUNTIME_DEPTH -= 1
+    stack = _LOOP_RUNTIME_STACKS.get(tid)
+    if stack:
+        stack.pop()
+        if not stack:
+            _LOOP_RUNTIME_STACKS.pop(tid, None)
 
 DTYPES = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16,
           "float64": torch.float64, "int64": torch.int64, "int32": torch.int32, "bool": torch.bool}
@@ -342,7 +368,7 @@ class LoopModule(nn.Module):
         batch = state_vals[0].shape[0]
         device = state_vals[0].device
 
-        rt = _LOOP_RUNTIME.get()
+        rt = _get_loop_runtime()
         steps = rt["steps"].get(self.node_id, self.default_steps) if rt is not None else self.default_steps
         trace = rt["trace"] if rt is not None else None
         effective_node_id = node_id if isinstance(node_id, str) and node_id else self.node_id
@@ -386,22 +412,20 @@ class LoopModule(nn.Module):
             )
             body_inputs = self._assemble_inputs(state_vals, const_vals, step_tensor)
 
-            reuse_tok = None
             if use_reuse:
                 if cache is not None:
                     mode = "record_cached" if step_idx == 0 else "reuse_cached"
                 else:
                     mode = "record" if step_idx == 0 else "reuse"
-                reuse_tok = _KV_REUSE_CTX.set((mode, reuse_store, {}))
-            try:
+                reuse_cm = _kv_reuse_scope((mode, reuse_store, {}))
+            else:
+                reuse_cm = nullcontext()
+            with reuse_cm:
                 if step_idx < no_grad_until:
                     with torch.no_grad():
                         raw = self._run_body_once(body_inputs, cache, effective_node_id, step_idx)
                 else:
                     raw = self._run_body_once(body_inputs, cache, effective_node_id, step_idx)
-            finally:
-                if reuse_tok is not None:
-                    _KV_REUSE_CTX.reset(reuse_tok)
 
             if self._single_body_out:
                 next_states = [raw]
@@ -1421,7 +1445,7 @@ class GraphModule(nn.Module):
     def _active_loop_steps_key(self) -> tuple[tuple[str, int], ...]:
         if not self._loop_nodes:
             return ()
-        rt = _LOOP_RUNTIME.get()
+        rt = _get_loop_runtime()
         steps = rt["steps"] if rt is not None else self._loop_nodes
         return tuple((nid, steps.get(nid, default)) for nid, default in sorted(self._loop_nodes.items()))
 
@@ -1474,11 +1498,11 @@ class GraphModule(nn.Module):
         bound = self._bind(inputs, named)
         if loop_steps is not None or loop_trace is not None:
             resolved_steps = self._resolve_loop_steps(loop_steps)
-            token = _LOOP_RUNTIME.set({"steps": resolved_steps, "trace": loop_trace})
+            token = _push_loop_runtime({"steps": resolved_steps, "trace": loop_trace})
             try:
                 return self._execute(bound, single=single, cache=cache)
             finally:
-                _LOOP_RUNTIME.reset(token)
+                _pop_loop_runtime(token)
         return self._execute(bound, single=single, cache=cache)
 
     def named_parameter_roles(self):
@@ -1687,11 +1711,11 @@ class Network(GraphModule):
         bound = self._bind(inputs, named)
         if loop_steps is not None or loop_trace is not None:
             resolved_steps = self._resolve_loop_steps(loop_steps)
-            token = _LOOP_RUNTIME.set({"steps": resolved_steps, "trace": loop_trace})
+            token = _push_loop_runtime({"steps": resolved_steps, "trace": loop_trace})
             try:
                 return self._execute(bound, single=self._single_output, cache=cache)
             finally:
-                _LOOP_RUNTIME.reset(token)
+                _pop_loop_runtime(token)
         return self._execute(bound, single=self._single_output, cache=cache)
 
 

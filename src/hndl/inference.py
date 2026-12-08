@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from itertools import chain
 import operator
@@ -17,11 +16,31 @@ from torch.nn import functional as F
 from .errors import HNDLError
 
 
-_KV_REUSE_CTX = ContextVar("hndl_kv_reuse", default=None)
+_KV_REUSE_DEPTH = 0
+_KV_REUSE_STACKS = {}
 
 
-def _kv_reuse_ctx():
-    return _KV_REUSE_CTX
+def _get_kv_reuse():
+    if not _KV_REUSE_DEPTH:
+        return None
+    stack = _KV_REUSE_STACKS.get(threading.get_ident())
+    return stack[-1] if stack else None
+
+
+@contextmanager
+def _kv_reuse_scope(ctx):
+    global _KV_REUSE_DEPTH
+    tid = threading.get_ident()
+    stack = _KV_REUSE_STACKS.setdefault(tid, [])
+    stack.append(ctx)
+    _KV_REUSE_DEPTH += 1
+    try:
+        yield
+    finally:
+        _KV_REUSE_DEPTH -= 1
+        stack.pop()
+        if not stack:
+            _KV_REUSE_STACKS.pop(tid, None)
 
 
 _MISSING = object()

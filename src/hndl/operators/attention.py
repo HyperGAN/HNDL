@@ -4,7 +4,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from ..inference import _KV_REUSE_CTX, _decode_mask, _kv_append
+from ..inference import _decode_mask, _get_kv_reuse, _kv_append
 from ._attention_backend import clear_attention_cache, specialized_attention
 from ._packing import clear_packed_cache, project
 from ..errors import HNDLError
@@ -481,7 +481,7 @@ class Attention(nn.Module):
             raise HNDLError("E_UNSUPPORTED", "spatial attention cannot use an incremental sequence cache")
         if self.rope and self.rope_scaling == "yarn":
             raise HNDLError("E_UNSUPPORTED", "incremental YaRN requires a fixed frequency context; use a length-independent RoPE scaling")
-        reuse_ctx = _KV_REUSE_CTX.get()
+        reuse_ctx = _get_kv_reuse()
         batch, count, _ = x.shape
         if reuse_ctx is not None and reuse_ctx[0] == "reuse_cached":
             _, store, call_counts = reuse_ctx
@@ -582,7 +582,7 @@ class Attention(nn.Module):
                                 f"spatial_shape={self.spatial_shape} covers {expected_tokens} tokens, "
                                 f"but the input carries T={positions}")
 
-        reuse_ctx = _KV_REUSE_CTX.get()
+        reuse_ctx = _get_kv_reuse()
         if reuse_ctx is not None and reuse_ctx[0] == "reuse":
             _, store, call_counts = reuse_ctx
             cidx = call_counts.get(id(self), 0)

@@ -613,7 +613,7 @@ class PreparedNetwork(nn.Module):
         resolved_steps = self.source._resolve_loop_steps(loop_steps) if (has_loop_override or self.source._loop_nodes) else {}
         frozen_loop_steps = tuple(sorted(resolved_steps.items())) if resolved_steps else ()
         skip_cuda_graph = (loop_trace is not None) or self.source._has_early_exit
-        loop_tok = _runtime._LOOP_RUNTIME.set({"steps": resolved_steps, "trace": loop_trace}) if has_loop_override else None
+        loop_tok = _runtime._push_loop_runtime({"steps": resolved_steps, "trace": loop_trace}) if has_loop_override else None
         try:
             if _runtime._is_compiling():
                 if cache is not None or self.backend == "cuda_graph":
@@ -691,7 +691,7 @@ class PreparedNetwork(nn.Module):
                 return self._format(result, args, named)
         finally:
             if loop_tok is not None:
-                _runtime._LOOP_RUNTIME.reset(loop_tok)
+                _runtime._pop_loop_runtime(loop_tok)
 
     def _format(self, result, args, named, compiling=False):
         if self.source._single_output:
