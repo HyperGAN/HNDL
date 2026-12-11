@@ -28,7 +28,7 @@ x[B, T, D] -> out[B, T, D]
 | `out_bias` | bool | `True` | — | Narrow bias for the output projection; it carries a bias only when both bias and out_bias are true. |
 | `rope` | bool | `False` | — | Apply rotary position embeddings to the queries and keys before attending. |
 | `relative_position_bias` | bool | `False` | — | Learn a per-head 2D relative-position bias added to the attention logits; requires spatial_shape. |
-| `spatial_shape` | pair | `(0, 0)` | >= 0 | Token grid (H, W) behind the sequence, row-major, with H*W == T. Only meaningful with relative_position_bias=True; an int applies to both axes. |
+| `spatial_shape` | pair | `(0, 0)` | >= 0 | Token grid (H, W) behind the sequence, row-major, with H*W == T. Used by relative_position_bias=True, 2D axial rope=True, and window_mode='2d'; an int applies to both axes. |
 | `kv_heads` | int | `0` | >= 0 | Number of key/value heads for GQA/MQA; 0 means kv_heads == heads. Must divide heads. |
 | `head_dim` | int | `0` | >= 0 | Per-head dimension override; 0 means D // heads. |
 | `qk_norm` | str | `"none"` | one of `none`, `rms_norm`, `l2_norm` | Per-head query/key normalization before RoPE. |
@@ -36,6 +36,7 @@ x[B, T, D] -> out[B, T, D]
 | `rope_scaling` | str | `"none"` | one of `none`, `linear`, `ntk`, `yarn`, `llama3` | Frequency scaling algorithm for RoPE context extension. |
 | `rope_scale` | float | `1.0` | > 0.0 | Frequency scale factor for context extension. |
 | `window_size` | int | `0` | >= 0 | Sliding-window attention window size; 0 means full context. |
+| `window_mode` | str | `"1d"` | one of `1d`, `2d` | Sliding-window geometry when window_size > 0: '1d' raster distance abs(i - j) < window_size, or '2d' Chebyshev spatial neighborhood max(abs(dr), abs(dc)) < window_size over spatial_shape=(H, W). |
 | `logit_softcap` | float | `0.0` | >= 0.0 | Logit soft-capping value C; 0.0 means disabled. |
 | `eps` | float | `1e-06` | > 0 | Epsilon for QK normalization. |
 
@@ -85,6 +86,17 @@ built without a bias has no ``bias`` parameter at all.
 ``-inf`` before the softmax. With ``causal=False`` every position attends
 to every other; there is no padding mask, so pad positions are attended to
 like any other position.
+
+**Sliding windows.** With ``window_size > 0`` attention is restricted to a
+local neighborhood around each query. Under the default ``window_mode="1d"``
+each token ``i`` attends to tokens ``j`` with ``|i - j| < window_size`` (or
+``0 <= i - j < window_size`` when ``causal=True``). Under
+``window_mode="2d"`` (requires ``window_size > 0``, positive
+``spatial_shape=(H, W)`` with ``H * W == T``, and ``causal=False``), tokens
+are indexed on the row-major ``H x W`` grid at ``(r, c) = (t // W, t % W)``
+and each token attends to its symmetric ``(2*w - 1) x (2*w - 1)`` Chebyshev
+neighborhood ``max(|r_i - r_j|, |c_i - c_j|) < window_size``, clipped at
+grid borders without horizontal scanline wraparound.
 
 **Dropout.** ``dropout`` is applied to the attention weights and only in
 training mode (``module.train()``); in eval mode the layer is
@@ -258,3 +270,21 @@ index  name  operation  input shape  output shape
 ```
 
 Parameters: 5,028
+
+### Example 7
+
+2D local spatial attention: each token on the 4x4 grid attends to its 3x3 Chebyshev neighborhood.
+
+```python
+attention(4, spatial_shape=(4, 4), window_size=2, window_mode="2d")
+```
+
+Input `['B', 16, 16]` → output `['B', 16, 16]`.
+
+```text
+Network: [B, 16, 16] -> [B, 16, 16]  dtype=float32
+index  name  operation  input shape  output shape
+0      n0    attention  [B, 16, 16]  [B, 16, 16]
+```
+
+Parameters: 1,088

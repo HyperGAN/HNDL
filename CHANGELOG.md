@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.18.0 (2026-12-11)
+
+- Add first-class Aitken et al. (2017) ICNR initializer scheme (`icnr(scale=2, base="kaiming_normal", a=0.0, mode="fan_in", nonlinearity="leaky_relu", gain=1.0)`) exported from `hndl` and `hndl.initializers` and accepted in `.hndl` declarative `init={...}` overrides, supporting `kaiming_normal`, `kaiming_uniform`, `xavier_normal`, `xavier_uniform`, and float32-QR `orthogonal` bases for exact zero-checkerboard step-0 `pixel_shuffle` upsampling.
+- Add opt-in `blur: bool = False` (`since="0.18.0"`) to `pixel_shuffle`, applying Sugawara et al. (2018) replicate-padded 2x2 average blur after sub-pixel shuffling with zero learned parameters, full `torch.autograd.forward_ad` (`fwAD`) support, and standalone PyTorch codegen parity while keeping `blur=False` plans and digests byte-identical.
+- Add opt-in `window_mode: str = "1d"` (`"1d"` or `"2d"`, `since="0.18.0"`) to `attention` for 2D spatial Chebyshev sliding-window attention (`max(|r_i - r_j|, |c_i - c_j|) < window_size`) over `spatial_shape=(H, W)` across eager SDPA, reference oracle, `PreparedNetwork` (including FlexAttention block masks), and standalone PyTorch codegen while keeping default `"1d"` plans and digests byte-identical.
+
 ## 0.17.0 (2026-12-10)
 
 - Add first-class higher-order block-level Mixture of Experts (`moe(expert_macro, x, ...)` in `.hndl` declarative configs, `ops.moe(expert_fn, x, ...)` / `ops.moe_block(...)` / `Capture.emit_moe(...)` in Python, represented as structured `moe_block@1` IR under schema 2) supporting arbitrary `def` macro expert subgraphs, full composition with `loop()` in both directions (`moe` inside `loop` and `loop` inside `moe`), `"sample"` and `"token"` routing granularities, `"softmax"` and `"sigmoid"` scoring, `routed_scaling_factor`, `router_bias`, optional `const` conditioning ports, sparse skipping of unselected experts, smooth $C^\infty$ `torch.autograd.forward_ad` (`fwAD` + R1 backward) dense routing when `top_k == experts`, wildcard `tie` / `init` / `trainable`, static profiling (`plan.profile()`), IR alignment (`align_plans`), and standalone PyTorch codegen.

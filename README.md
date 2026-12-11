@@ -4,7 +4,7 @@
 
 Write your network in Python syntax, as a declarative config or a Python function. Give HNDL its input and output shapes, and it works out the connecting dimensions. Inspect what it built, access individual layers, and use the model in your PyTorch training code.
 
-**Status: 0.17.0.** Config strings with bounded `for` loops, named inputs and outputs, native Python functions, bidirectional shape inference, branches, a catalog of 88 documented operators from `linear` to `transformer_block`, a generic `pretrained(...)` loader for Hugging Face and timm checkpoints, and a PyTorch backend with float32/float16/bfloat16 plans. See the [operator catalog](https://hypergan.github.io/HNDL/operators/), the [authored networks](https://hypergan.github.io/HNDL/networks/), and the [implementation notes](https://hypergan.github.io/HNDL/IMPLEMENTATION/). Diagnostics below are illustrative.
+**Status: 0.18.0.** Config strings with bounded `for` loops, named inputs and outputs, native Python functions, bidirectional shape inference, branches, a catalog of 88 documented operators from `linear` to `transformer_block`, a generic `pretrained(...)` loader for Hugging Face and timm checkpoints, and a PyTorch backend with float32/float16/bfloat16 plans. See the [operator catalog](https://hypergan.github.io/HNDL/operators/), the [authored networks](https://hypergan.github.io/HNDL/networks/), and the [implementation notes](https://hypergan.github.io/HNDL/IMPLEMENTATION/). Diagnostics below are illustrative.
 
 Install on Linux with Python 3.11–3.14:
 
@@ -427,7 +427,7 @@ model = network(
 )
 ```
 
-The schemes are `xavier_uniform`, `xavier_normal`, `kaiming_uniform`, `kaiming_normal`, `truncated_normal`, `normal`, `uniform`, and `orthogonal`. Each one calls the `torch.nn.init` function of the same name, with the same keyword names and the same defaults, so `truncated_normal(std=0.02)` is `torch.nn.init.trunc_normal_(parameter, mean=0.0, std=0.02, a=-2.0, b=2.0)`. Draws happen inside the construction RNG scope, so the same plan and the same `initialization_seed` give the same values every time. Xavier, Kaiming, and orthogonal need a parameter with at least two dimensions, as they do in PyTorch.
+The schemes are `xavier_uniform`, `xavier_normal`, `kaiming_uniform`, `kaiming_normal`, `truncated_normal`, `normal`, `uniform`, `orthogonal`, and `icnr`. The first eight call the `torch.nn.init` function of the same name with the same keyword names and defaults, so `truncated_normal(std=0.02)` is `torch.nn.init.trunc_normal_(parameter, mean=0.0, std=0.02, a=-2.0, b=2.0)`, while `icnr(scale=2)` initializes a sub-kernel of size `shape[0] // scale**2` and repeats each slice `scale**2` times along dim 0 for checkerboard-free `pixel_shuffle` upsampling. Draws happen inside the construction RNG scope, so the same plan and the same `initialization_seed` give the same values every time. Xavier, Kaiming, orthogonal, and ICNR need a parameter with at least two dimensions (and ICNR requires `shape[0] % scale**2 == 0`).
 
 A built network exposes the initialization role of every named parameter. Apply a weight and bias policy to projections across all stages with one call:
 

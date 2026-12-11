@@ -1,6 +1,6 @@
 # HNDL v1 technical specification
 
-**Status: the implemented 0.17.0 contract.** This document defines the technical contract for **HNDL — Human-readable Network Definition Language**, pronounced “handle.” [IMPLEMENTATION.md](IMPLEMENTATION.md) records what 0.17.0 ships and what remains for v1. [README.md](README.md) introduces the APIs with examples.
+**Status: the implemented 0.18.0 contract.** This document defines the technical contract for **HNDL — Human-readable Network Definition Language**, pronounced “handle.” [IMPLEMENTATION.md](IMPLEMENTATION.md) records what 0.18.0 ships and what remains for v1. [README.md](README.md) introduces the APIs with examples.
 
 “Must” denotes a requirement of this contract. The public frontends are a declarative subset of Python syntax and a separately invoked trusted Python callable. Both share an implicit current tensor for single-input operations, accept explicit tensors for branches, and use one graph/resolver. Every operation — built-in or custom — is an `nn.Module` carrying one `@operator(...)` declaration that the resolver, the backend, the example harness, and the generated documentation all read. Omitted inferable dimensions replace explicit unknown markers; `name=` alone pins module identity; printing a module shows its resolved shapes. JSON is an internal graph/persistence format, not a third authoring frontend. PyTorch is an ordinary hard dependency of the package. Open interface decisions are listed at the end; implementation must settle those before dependent features or serialized formats ship.
 
@@ -788,20 +788,21 @@ linear(init={"weight": xavier_uniform(gain=1.0), "bias": 0}, trainable={"bias": 
 
 `init` is a mapping from exact relative parameter names to either a constant number or one initializer scheme call. Omission or an empty mapping retains ordinary constructor initialization, identified in the plan as `torch_default@1`. Overrides apply after the module is materialized on the selected device, under `torch.no_grad`, within the construction RNG scope, in the module's own parameter order and then node order. Constructors still execute their normal initialization and consume their normal RNG draws. A constant override draws no randomness; a scheme override draws from the same construction RNG scope, so `initialization_seed` reproduces it exactly. Neither affects forward-time execution.
 
-Initializer schemes are a fixed, closed set of keyword-only calls, each naming one `torch.nn.init` routine with that routine's keyword names and defaults:
+Initializer schemes are a fixed, closed set of keyword-only calls. Eight mirror one `torch.nn.init` routine with that routine's keyword names and defaults, and `icnr` implements Aitken et al. (2017) sub-pixel convolution initialization over one of the matrix bases:
 
-| Call | `torch.nn.init` | Keywords (defaults) |
+| Call | Routine | Keywords (defaults) |
 | --- | --- | --- |
-| `xavier_uniform` | `xavier_uniform_` | `gain=1.0` |
-| `xavier_normal` | `xavier_normal_` | `gain=1.0` |
-| `kaiming_uniform` | `kaiming_uniform_` | `a=0.0`, `mode="fan_in"`, `nonlinearity="leaky_relu"` |
-| `kaiming_normal` | `kaiming_normal_` | `a=0.0`, `mode="fan_in"`, `nonlinearity="leaky_relu"` |
-| `truncated_normal` | `trunc_normal_` | `mean=0.0`, `std=1.0`, `a=-2.0`, `b=2.0` |
-| `normal` | `normal_` | `mean=0.0`, `std=1.0` |
-| `uniform` | `uniform_` | `a=0.0`, `b=1.0` |
-| `orthogonal` | `orthogonal_` | `gain=1.0` |
+| `xavier_uniform` | `torch.nn.init.xavier_uniform_` | `gain=1.0` |
+| `xavier_normal` | `torch.nn.init.xavier_normal_` | `gain=1.0` |
+| `kaiming_uniform` | `torch.nn.init.kaiming_uniform_` | `a=0.0`, `mode="fan_in"`, `nonlinearity="leaky_relu"` |
+| `kaiming_normal` | `torch.nn.init.kaiming_normal_` | `a=0.0`, `mode="fan_in"`, `nonlinearity="leaky_relu"` |
+| `truncated_normal` | `torch.nn.init.trunc_normal_` | `mean=0.0`, `std=1.0`, `a=-2.0`, `b=2.0` |
+| `normal` | `torch.nn.init.normal_` | `mean=0.0`, `std=1.0` |
+| `uniform` | `torch.nn.init.uniform_` | `a=0.0`, `b=1.0` |
+| `orthogonal` | `torch.nn.init.orthogonal_` | `gain=1.0` |
+| `icnr` | ICNR sub-kernel + `repeat_interleave(scale**2, dim=0)` | `scale=2`, `base="kaiming_normal"`, `a=0.0`, `mode="fan_in"`, `nonlinearity="leaky_relu"`, `gain=1.0` |
 
-`mode` is one of `fan_in` or `fan_out`; `nonlinearity` is one of the names `torch.nn.init.calculate_gain` accepts (`linear`, `conv1d`, `conv2d`, `conv3d`, `conv_transpose1d`, `conv_transpose2d`, `conv_transpose3d`, `sigmoid`, `tanh`, `relu`, `leaky_relu`, `selu`). Every other keyword is a number normalized exactly like a constant override. The eight names are reserved: an operator alias may not shadow one, in a registry (`E_REGISTRY`) or in a parse request (`E_NAME`).
+`mode` is one of `fan_in` or `fan_out`; `nonlinearity` is one of the names `torch.nn.init.calculate_gain` accepts (`linear`, `conv1d`, `conv2d`, `conv3d`, `conv_transpose1d`, `conv_transpose2d`, `conv_transpose3d`, `sigmoid`, `tanh`, `relu`, `leaky_relu`, `selu`); `base` is one of `kaiming_normal`, `kaiming_uniform`, `xavier_normal`, `xavier_uniform`, or `orthogonal`; `scale` is a positive integer `>= 1`. Every other keyword is a number normalized exactly like a constant override. The nine names are reserved: an operator alias may not shadow one, in a registry (`E_REGISTRY`) or in a parse request (`E_NAME`).
 
 Scheme calls are legal only as direct values of an `init` mapping. A bare `init=xavier_uniform()`, a scheme inside a list, a scheme nested in another call's arguments, and a scheme in any other keyword's dictionary are all `E_SYNTAX` in declarative source; the general rule that literal containers cannot contain calls is otherwise unchanged. In trusted Python the same names are ordinary functions, `hndl.xavier_uniform(gain=1.0)`, returning the record the parser builds, so both frontends produce identical plans.
 
@@ -809,7 +810,7 @@ Scheme calls are legal only as direct values of an `init` mapping. A bare `init=
 
 Each mapping has at most 256 entries. Paths have at most 256 ASCII characters, with dot-separated nonempty identifier or numeric segments, supporting names such as `projection.weight` and `layers.0.weight`. They are lookup keys into registered parameters, never Python attribute expressions to evaluate. Wildcards, indexing expressions, and buffer targets are unsupported. Constant values for `init` must have exact type `int` or `float`, be finite, and round to finite IEEE binary32 values; booleans are rejected. The plan stores the rounded float32 value, including underflow to zero, preserving the sign of zero, and the backend fills it into the parameter's compute dtype. Numeric scheme keywords follow the same rule. Trainability values have exact type `bool`.
 
-Capture and resolution validate these bounded declarations but cannot confirm a module's parameter inventory. The backend verifies every target after construction and before applying any overrides; missing parameters (including disabled `bias` or `affine`), buffer targets, and conflicting aliases fail. Multiple names of the same parameter must not receive conflicting explicit values or flags; two names of one parameter may carry the same scheme with the same arguments. Initialization requires a materialized parameter in the plan's compute dtype and rejects storage shared with any distinct parameter or registered buffer. `xavier_uniform`, `xavier_normal`, `kaiming_uniform`, `kaiming_normal`, and `orthogonal` require a parameter of at least two dimensions, which the backend checks before initializing any node rather than surfacing a `torch` exception; a shape a scheme cannot handle is `E_INITIALIZATION` naming the parameter and its shape. When trainability settings touch shared storage, all distinct parameters using that storage must have the same effective flag; untouched constructor defaults remain valid. A request to enable gradients on an integer parameter fails. Module/state ownership checks remain in force across nodes.
+Capture and resolution validate these bounded declarations but cannot confirm a module's parameter inventory. The backend verifies every target after construction and before applying any overrides; missing parameters (including disabled `bias` or `affine`), buffer targets, and conflicting aliases fail. Multiple names of the same parameter must not receive conflicting explicit values or flags; two names of one parameter may carry the same scheme with the same arguments. Initialization requires a materialized parameter in the plan's compute dtype and rejects storage shared with any distinct parameter or registered buffer. `xavier_uniform`, `xavier_normal`, `kaiming_uniform`, `kaiming_normal`, `orthogonal`, and `icnr` require a parameter of at least two dimensions, and `icnr` additionally requires `shape[0] % scale**2 == 0`, which the backend checks before initializing any node rather than surfacing a `torch` exception; a shape a scheme cannot handle is `E_INITIALIZATION` naming the parameter and its shape. When trainability settings touch shared storage, all distinct parameters using that storage must have the same effective flag; untouched constructor defaults remain valid. A request to enable gradients on an integer parameter fails. Module/state ownership checks remain in force across nodes.
 
 The immutable node records persist canonical construction fields separately from operator arguments:
 

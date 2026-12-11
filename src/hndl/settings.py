@@ -19,6 +19,7 @@ from .errors import HNDLError
 UNSET = object()
 MAX_OVERRIDES = 256
 MAX_PARAMETER_PATH = 256
+MAX_SCHEME_INT = 2**31 - 1
 INITIALIZER = "torch_default@1"
 INITIALIZER_SCHEMES = "torch_default@2"
 INITIALIZER_VERSIONS = (INITIALIZER, INITIALIZER_SCHEMES)
@@ -34,7 +35,9 @@ MODES = ("fan_in", "fan_out")
 NONLINEARITIES = ("linear", "conv1d", "conv2d", "conv3d", "conv_transpose1d",
                   "conv_transpose2d", "conv_transpose3d", "sigmoid", "tanh",
                   "relu", "leaky_relu", "selu")
-_CHOICES = {"mode": MODES, "nonlinearity": NONLINEARITIES}
+ICNR_BASES = ("kaiming_normal", "kaiming_uniform", "xavier_normal", "xavier_uniform", "orthogonal")
+_CHOICES = {"mode": MODES, "nonlinearity": NONLINEARITIES, "base": ICNR_BASES}
+_INT_MINS = {"scale": 1}
 SCHEMES = {
     "xavier_uniform": (("gain", 1.0),),
     "xavier_normal": (("gain", 1.0),),
@@ -44,10 +47,18 @@ SCHEMES = {
     "normal": (("mean", 0.0), ("std", 1.0)),
     "uniform": (("a", 0.0), ("b", 1.0)),
     "orthogonal": (("gain", 1.0),),
+    "icnr": (
+        ("scale", 2),
+        ("base", "kaiming_normal"),
+        ("a", 0.0),
+        ("mode", "fan_in"),
+        ("nonlinearity", "leaky_relu"),
+        ("gain", 1.0),
+    ),
 }
-# Schemes that ``torch.nn.init`` can only apply to a parameter of rank >= 2.
+# Schemes that require a parameter of rank >= 2.
 MATRIX_SCHEMES = frozenset({"xavier_uniform", "xavier_normal", "kaiming_uniform",
-                            "kaiming_normal", "orthogonal"})
+                            "kaiming_normal", "orthogonal", "icnr"})
 SCHEME_NAMES = frozenset(SCHEMES)
 
 
@@ -110,6 +121,13 @@ def initializer(kind, arguments=None, *, path=None):
                                 f"{label}: {kind} {name} must be one of {', '.join(_CHOICES[name])}")
             record[name] = value
             continue
+        if name in _INT_MINS:
+            minimum = _INT_MINS[name]
+            if type(value) is not int or value < minimum or value > MAX_SCHEME_INT:
+                raise HNDLError("E_INITIALIZATION",
+                                f"{label}: {kind} {name} must be an integer >= {minimum}")
+            record[name] = value
+            continue
         record[name] = _float32(value, path=f"{kind} {name}" if path is None else f"{path} ({kind} {name})")
     return record
 
@@ -130,6 +148,12 @@ def _validate_scheme(value, *, path):
             if type(item) is not str or item not in _CHOICES[name]:
                 raise HNDLError("E_INITIALIZATION",
                                 f"Saved {kind} initializer for {path!r} has an unsupported {name}")
+            continue
+        if name in _INT_MINS:
+            minimum = _INT_MINS[name]
+            if type(item) is not int or item < minimum or item > MAX_SCHEME_INT:
+                raise HNDLError("E_INITIALIZATION",
+                                f"Saved {kind} initializer for {path!r} must store an integer {name} >= {minimum}")
             continue
         rounded = _float32(item, path=f"{path} ({kind} {name})")
         if type(item) is not float or rounded != item:

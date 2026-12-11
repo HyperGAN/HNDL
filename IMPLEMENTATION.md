@@ -1,4 +1,4 @@
-# Implementation notes: 0.17.0
+# Implementation notes: 0.18.0
 
 This release implements the contract in [SPEC.md](SPEC.md). [README.md](README.md)
 introduces the APIs with examples; the [operator catalog](docs/operators/index.md)
@@ -47,7 +47,7 @@ and the [authored networks](docs/networks.md) are generated from the code.
   slices, ordinary autograd, state dictionaries, and CPU/CUDA construction in
   float32, float16, or bfloat16.
 - Persisted constant and random initializer schemes (xavier_uniform, xavier_normal,
-  kaiming_uniform, kaiming_normal, truncated_normal, normal, uniform, orthogonal under
+  kaiming_uniform, kaiming_normal, truncated_normal, normal, uniform, orthogonal, icnr under
   torch_default@2) and trainability overrides, shared by both frontends and applied when building or rebuilding a plan.
 - Immutable resolved graph data, canonical JSON plan persistence, digests,
   exact operator-version checks, and `build(plan)` without recapturing an
@@ -269,15 +269,18 @@ cannot receive conflicting declarations. Initialization targets cannot share
 storage with a distinct parameter or a registered buffer.
 
 The scheme calls are `xavier_uniform`, `xavier_normal`, `kaiming_uniform`,
-`kaiming_normal`, `truncated_normal`, `normal`, `uniform`, and `orthogonal`,
-each mapping onto the `torch.nn.init` function of the same name with torch's
-keyword names and defaults. They are keyword-only, take numeric literals plus
-the `mode`/`nonlinearity` choice strings, and are accepted only as a direct
-value of an `init` mapping; declarative source rejects them anywhere else.
-Trusted Python imports the same names from `hndl` (or `hndl.initializers`),
-and both frontends build the same canonical record, so equivalent declarations
-share a semantic digest. The eight names are reserved operator aliases.
-A node with at least one scheme override records
+`kaiming_normal`, `truncated_normal`, `normal`, `uniform`, `orthogonal`, and
+`icnr`. The first eight map onto the `torch.nn.init` function of the same name
+with torch's keyword names and defaults, while `icnr` initializes a sub-kernel
+of dim-0 size `shape[0] // scale**2` using a matrix `base` scheme and repeats
+each slice `scale**2` times along dim 0 to match `nn.PixelShuffle(scale)`. They
+are keyword-only, take numeric literals plus the `mode`/`nonlinearity`/`base`
+choice strings (and integer `scale >= 1` for `icnr`), and are accepted only as
+a direct value of an `init` mapping; declarative source rejects them anywhere
+else. Trusted Python imports the same names from `hndl` (or
+`hndl.initializers`), and both frontends build the same canonical record, so
+equivalent declarations share a semantic digest. The nine names are reserved
+operator aliases. A node with at least one scheme override records
 `initialization.kind = "torch_default@2"`; constant-only nodes keep
 `"torch_default@1"` byte for byte.
 
@@ -286,8 +289,9 @@ inside the construction RNG scope and in a fixed order, so a scheme fill is
 reproducible from `initialization_seed`. `initialization_seed=None` uses the
 caller's RNG; an explicit seed isolates construction and restores the caller's
 RNG afterward. A scheme that cannot apply to a parameter's shape — Xavier,
-Kaiming, or orthogonal on a parameter of fewer than two dimensions — fails
-with `E_INITIALIZATION` before any node is initialized. Freezing affects
+Kaiming, orthogonal, or ICNR on a parameter of fewer than two dimensions, or
+ICNR when `shape[0]` is not divisible by `scale**2` — fails with
+`E_INITIALIZATION` before any node is initialized. Freezing affects
 parameter gradients, not input gradients or train/eval mode.
 
 ## Limits of this release

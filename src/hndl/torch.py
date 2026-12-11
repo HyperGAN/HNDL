@@ -2161,6 +2161,51 @@ def _check_initialization_storage(module, assignments):
                 written_end = end
 
 
+def _init_icnr(
+    parameter,
+    *,
+    scale=2,
+    base="kaiming_normal",
+    a=0.0,
+    mode="fan_in",
+    nonlinearity="leaky_relu",
+    gain=1.0,
+):
+    if parameter.dim() < 2:
+        raise ValueError(
+            f"icnr requires a parameter of at least two dimensions; got shape {tuple(parameter.shape)}"
+        )
+    factor = scale * scale
+    if parameter.shape[0] % factor != 0:
+        raise ValueError(
+            f"icnr(scale={scale}) requires dim 0 ({parameter.shape[0]}) to be divisible by scale**2 = {factor}"
+        )
+    sub = parameter.shape[0] // factor
+    work_dtype = (
+        torch.float32
+        if base == "orthogonal" and parameter.dtype in (torch.float16, torch.bfloat16)
+        else parameter.dtype
+    )
+    with torch.no_grad():
+        kernel = torch.empty((sub, *parameter.shape[1:]), device=parameter.device, dtype=work_dtype)
+        if base == "kaiming_normal":
+            nn.init.kaiming_normal_(kernel, a=a, mode=mode, nonlinearity=nonlinearity)
+        elif base == "kaiming_uniform":
+            nn.init.kaiming_uniform_(kernel, a=a, mode=mode, nonlinearity=nonlinearity)
+        elif base == "xavier_normal":
+            nn.init.xavier_normal_(kernel, gain=gain)
+        elif base == "xavier_uniform":
+            nn.init.xavier_uniform_(kernel, gain=gain)
+        elif base == "orthogonal":
+            nn.init.orthogonal_(kernel, gain=gain)
+        else:
+            raise ValueError(f"Unsupported icnr base initializer {base!r}")
+        expanded = kernel.repeat_interleave(factor, dim=0)
+        if expanded.dtype != parameter.dtype:
+            expanded = expanded.to(parameter.dtype)
+        return parameter.copy_(expanded)
+
+
 INITIALIZERS = {
     "xavier_uniform": nn.init.xavier_uniform_,
     "xavier_normal": nn.init.xavier_normal_,
@@ -2170,6 +2215,7 @@ INITIALIZERS = {
     "normal": nn.init.normal_,
     "uniform": nn.init.uniform_,
     "orthogonal": nn.init.orthogonal_,
+    "icnr": _init_icnr,
 }
 
 
@@ -2279,6 +2325,15 @@ def _prepare_parameter_settings(layer, node, dtype):
         # leaves an earlier node's parameters half initialized.
         if isinstance(constant, Mapping) and constant["kind"] in MATRIX_SCHEMES and parameter.dim() < 2:
             raise HNDLError("E_INITIALIZATION", f"Initializer {constant['kind']} requires a parameter of at least two dimensions; {target!r} has shape {tuple(parameter.shape)}", node=node.id)
+        if isinstance(constant, Mapping) and constant["kind"] == "icnr":
+            factor = constant["scale"] * constant["scale"]
+            if parameter.shape[0] % factor != 0:
+                raise HNDLError(
+                    "E_INITIALIZATION",
+                    f"Initializer icnr(scale={constant['scale']}) requires dim 0 of {target!r} to be divisible by "
+                    f"scale**2 = {factor}; got shape {tuple(parameter.shape)}",
+                    node=node.id,
+                )
         if flag is True and not (parameter.is_floating_point() or parameter.is_complex()):
             raise HNDLError("E_TRAINABILITY", f"Parameter {target!r} with dtype {parameter.dtype} cannot require gradients", node=node.id)
         result.append((parameter, target, constant, flag))

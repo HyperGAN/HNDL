@@ -4,7 +4,7 @@ from ._version import __version__
 from .capture import Symbol, ops, resolve_callable
 from .config import resolve, resolve_file
 from .errors import HNDLError
-from .initializers import (kaiming_normal, kaiming_uniform, normal, orthogonal,
+from .initializers import (icnr, kaiming_normal, kaiming_uniform, normal, orthogonal,
                            truncated_normal, uniform, xavier_normal, xavier_uniform)
 from .matching import NodeMatch, PlanAlignment, align_plans
 from .operator import Arg, Example, NodeView, Policy, operator
@@ -29,6 +29,7 @@ __all__ = [
     "__version__",
     "align_plans",
     "ark_router_supervision",
+    "icnr",
     "kaiming_normal",
     "kaiming_uniform",
     "normal",
