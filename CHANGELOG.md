@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add [Astra audit 63](reports/astra-audit-63-2026-12-11.md) with 13 reproducible findings, CPU and CUDA verification results, and workarounds for HNDL 0.18.0.
+
 ## 0.18.0 (2026-12-11)
 
 - Add first-class Aitken et al. (2017) ICNR initializer scheme (`icnr(scale=2, base="kaiming_normal", a=0.0, mode="fan_in", nonlinearity="leaky_relu", gain=1.0)`) exported from `hndl` and `hndl.initializers` and accepted in `.hndl` declarative `init={...}` overrides, supporting `kaiming_normal`, `kaiming_uniform`, `xavier_normal`, `xavier_uniform`, and float32-QR `orthogonal` bases for exact zero-checkerboard step-0 `pixel_shuffle` upsampling.
