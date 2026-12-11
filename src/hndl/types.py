@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 EXTERNAL_INPUT = "x"
 EXTERNAL_OUTPUT = "output"
 LOOP_OP = "loop@1"
+MOE_BLOCK_OP = "moe_block@1"
+STRUCTURED_OPS = frozenset({LOOP_OP, MOE_BLOCK_OP})
 MAX_EXTERNAL_PORTS = 32
 BATCH = "B"
 MAX_BATCH_MULTIPLE = 1024
@@ -248,6 +250,15 @@ def _frozen_ports(mapping):
     return MappingProxyType({name: MappingProxyType(dict(entry)) for name, entry in mapping.items()})
 
 
+def moe_block_router_dim(x_shape: tuple[Any, ...], granularity: str) -> int:
+    """Router linear input width derived from x's shape and routing granularity."""
+    if granularity == "token":
+        return int(x_shape[-1])
+    if len(x_shape) == 4:
+        return int(x_shape[1])
+    return int(x_shape[-1])
+
+
 def _has_loop(nodes: Collection[Any]) -> bool:
     for node in nodes:
         if node.op == LOOP_OP:
@@ -270,6 +281,28 @@ def _has_loop_serialized(nodes: Any) -> bool:
     return False
 
 
+def _has_structured_node(nodes: Collection[Any]) -> bool:
+    for node in nodes:
+        if node.op in STRUCTURED_OPS:
+            return True
+        if node.body is not None and _has_structured_node(node.body.nodes):
+            return True
+    return False
+
+
+def _has_structured_node_serialized(nodes: Any) -> bool:
+    if not isinstance(nodes, list):
+        return False
+    for item in nodes:
+        if isinstance(item, dict):
+            if item.get("op") in STRUCTURED_OPS:
+                return True
+            body = item.get("body")
+            if isinstance(body, dict) and _has_structured_node_serialized(body.get("nodes")):
+                return True
+    return False
+
+
 def _is_chain(plan: ResolvedPlan | Graph) -> bool:
     """A chain has one external input feeding one unary node after another."""
     if len(plan.inputs) != 1 or len(plan.outputs) != 1:
@@ -278,7 +311,7 @@ def _is_chain(plan: ResolvedPlan | Graph) -> bool:
     previous = f"input:{next(iter(plan.inputs))}"
     for node in plan.nodes:
         variadic = False
-        if node.op != LOOP_OP and registry is not None:
+        if node.op not in STRUCTURED_OPS and registry is not None:
             try:
                 variadic = tuple(node.outputs) != registry.by_identity(node.op).output_ports
             except HNDLError:
@@ -471,13 +504,16 @@ class ResolvedPlan(Immutable):
         serialized_nodes = data["nodes"]
         if not isinstance(serialized_nodes, list):
             raise HNDLError("E_SCHEMA", "Saved nodes must be a list")
-        has_loop = _has_loop_serialized(serialized_nodes)
-        expected_schema = 2 if has_loop else 1
+        has_structured = _has_structured_node_serialized(serialized_nodes)
+        expected_schema = 2 if has_structured else 1
         if (type(data["schema_version"]) is not int or data["schema_version"] != expected_schema
                 or type(data["resolution_version"]) is not int or data["resolution_version"] != 1):
             if expected_schema == 1:
                 raise HNDLError("E_STATE_VERSION", "Expected plan schema 1 and resolution version 1")
-            raise HNDLError("E_STATE_VERSION", "Expected plan schema 2 for plans containing loop nodes and resolution version 1")
+            raise HNDLError(
+                "E_STATE_VERSION",
+                "Expected plan schema 2 for plans containing structured (loop/moe_block) nodes and resolution version 1",
+            )
         data = dict(data)
         serialized_nodes = data.pop("nodes")
         required_node_fields = {"id", "op", "args", "inputs", "outputs", "input_shapes", "output_shapes",
@@ -486,14 +522,14 @@ class ResolvedPlan(Immutable):
         for item in serialized_nodes:
             if type(item) is not dict:
                 raise HNDLError("E_SCHEMA", "Saved schema 1 nodes require all canonical fields, including initialization and trainability")
-            is_loop_node = item.get("op") == LOOP_OP
-            if is_loop_node:
+            is_structured_node = item.get("op") in STRUCTURED_OPS
+            if is_structured_node:
                 if data["schema_version"] != 2 or set(item) != (required_node_fields | {"body"}):
-                    raise HNDLError("E_SCHEMA", "Saved loop nodes require all canonical fields plus body")
+                    raise HNDLError("E_SCHEMA", "Saved structured nodes require all canonical fields plus body")
                 item_copy = dict(item)
                 body_data = item_copy.pop("body")
                 if type(body_data) is not dict:
-                    raise HNDLError("E_SCHEMA", "Saved loop body must be a plan object")
+                    raise HNDLError("E_SCHEMA", "Saved structured node body must be a plan object")
                 item_copy["body"] = cls._from_data(body_data, effective_registry, is_body=True)
                 restored_nodes.append(ResolvedNode(**item_copy))
             else:
@@ -531,13 +567,16 @@ class ResolvedPlan(Immutable):
                         "output_ref", "dtype", "input_dtype", "frontend", "semantic_digest", "artifact_digest"}
             if set(data) - {"inputs", "outputs"} != expected:
                 raise ValueError("unexpected or missing plan fields")
-            has_loop = _has_loop_serialized(data.get("nodes"))
-            expected_schema = 2 if has_loop else 1
+            has_structured = _has_structured_node_serialized(data.get("nodes"))
+            expected_schema = 2 if has_structured else 1
             if (type(data["schema_version"]) is not int or data["schema_version"] != expected_schema
                     or type(data["resolution_version"]) is not int or data["resolution_version"] != 1):
                 if expected_schema == 1:
                     raise HNDLError("E_STATE_VERSION", "Expected plan schema 1 and resolution version 1")
-                raise HNDLError("E_STATE_VERSION", "Expected plan schema 2 for plans containing loop nodes and resolution version 1")
+                raise HNDLError(
+                    "E_STATE_VERSION",
+                    "Expected plan schema 2 for plans containing structured (loop/moe_block) nodes and resolution version 1",
+                )
             # The digests detect corruption and hand edits; they are not a
             # signature. Consistency with the operators is checked below.
             artifact = data.pop("artifact_digest")
@@ -567,6 +606,8 @@ class ResolvedPlan(Immutable):
     def _operation_name(self, op: str) -> str:
         if op == LOOP_OP:
             return "loop"
+        if op == MOE_BLOCK_OP:
+            return "moe_block"
         if self.registry is not None:
             try:
                 return self.registry.by_identity(op).alias
@@ -589,7 +630,13 @@ class ResolvedPlan(Immutable):
                     lines.append("  " + describe_iterations(node.source["iterations"]))
             lines.append(f"  initialization={plain(node.initialization)}, trainability={plain(node.trainability)}")
             if node.body is not None:
-                lines.append(f"  loop body (steps={node.args.get('steps')}):")
+                if node.op == MOE_BLOCK_OP:
+                    lines.append(
+                        f"  moe_block body (experts={node.args.get('experts')}, "
+                        f"top_k={node.args.get('top_k')}, granularity={node.args.get('granularity')!r}):"
+                    )
+                else:
+                    lines.append(f"  loop body (steps={node.args.get('steps')}):")
                 for sub_line in node.body.describe().splitlines():
                     lines.append("    " + sub_line)
         return "\n".join(lines)
@@ -626,6 +673,8 @@ class ResolvedPlan(Immutable):
             op_name = self._operation_name(node.op)
             if node.op == LOOP_OP:
                 op_name = f"loop(x{node.args.get('steps', '?')})"
+            elif node.op == MOE_BLOCK_OP:
+                op_name = f"moe_block({node.args.get('experts', '?')}x, top_k={node.args.get('top_k', '?')})"
             sanitized = node.id.replace("-", "_").replace(".", "_")
             in_s = ", ".join(f"{p}:{format_shape(s)}" for p, s in node.input_shapes.items()) if len(node.input_shapes) > 1 else (format_shape(next(iter(node.input_shapes.values()))) if node.input_shapes else "")
             out_s = ", ".join(f"{p}:{format_shape(s)}" for p, s in node.output_shapes.items()) if len(node.output_shapes) > 1 else (format_shape(next(iter(node.output_shapes.values()))) if node.output_shapes else "")
@@ -783,6 +832,15 @@ def diff_plans(plan1: ResolvedPlan, plan2: ResolvedPlan) -> PlanDiff:
                     bp, bf = _safe_profile(node.body)
                     params += bp
                     flops += bf * int(node.args.get("steps", 1))
+                elif node.op == MOE_BLOCK_OP and node.body is not None:
+                    bp, bf = _safe_profile(node.body)
+                    num_experts = int(node.args.get("experts", 1))
+                    top_k = int(node.args.get("top_k", 1))
+                    x_s = node.input_shapes.get("x")
+                    rdim = moe_block_router_dim(x_s, str(node.args.get("granularity", "sample"))) if x_s else 0
+                    r_params = rdim * num_experts + (num_experts if node.args.get("router_bias") else 0)
+                    params += r_params + num_experts * bp
+                    flops += 2 * rdim * num_experts + top_k * bf
             return params, flops
 
     p1, f1 = _safe_profile(plan1)
@@ -811,6 +869,8 @@ def format_plan_table(plan: ResolvedPlan, label: str) -> str:
         )
         if node.op == LOOP_OP:
             op_name = f"loop(x{node.args.get('steps', '?')})"
+        elif node.op == MOE_BLOCK_OP:
+            op_name = f"moe_block({node.args.get('experts', '?')}x, top_k={node.args.get('top_k', '?')})"
         if chain:
             rows.append((str(index), node.id, op_name,
                          format_shape(next(iter(node.input_shapes.values()))),

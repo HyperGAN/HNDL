@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add first-class higher-order block-level Mixture of Experts (`moe(expert_macro, x, ...)` in `.hndl` declarative configs, `ops.moe(expert_fn, x, ...)` / `ops.moe_block(...)` / `Capture.emit_moe(...)` in Python, represented as structured `moe_block@1` IR under schema 2) supporting arbitrary `def` macro expert subgraphs, full composition with `loop()` in both directions (`moe` inside `loop` and `loop` inside `moe`), `"sample"` and `"token"` routing granularities, `"softmax"` and `"sigmoid"` scoring, `routed_scaling_factor`, `router_bias`, optional `const` conditioning ports, sparse skipping of unselected experts, smooth $C^\infty$ `torch.autograd.forward_ad` (`fwAD` + R1 backward) dense routing when `top_k == experts`, wildcard `tie` / `init` / `trainable`, static profiling (`plan.profile()`), IR alignment (`align_plans`), and standalone PyTorch codegen.
+
 ## 0.16.0 (2026-12-07)
 
 - Add `ark_attention` operator implementing Attention Routing Kernels (Ark, arXiv:2612.06276) with per-KV-group causal token routing, linear-branch QK LoRA adapters, separate per-branch QK-RMSNorm, shared scalar temporal decay (plus `policy="nope"`), log-space chunkwise linear recurrence, packed/static exponential branch, exact single-denominator merge, per-head output RMSNorm + Swish gating, runtime routing interventions (`configure_routing`), dual recurrent + soft-budget ragged KV `InferenceCache` decoding, and router supervision helpers (`hndl.ark_router_supervision`, `hndl.ArkBudgetController`).

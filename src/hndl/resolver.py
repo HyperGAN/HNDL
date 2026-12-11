@@ -12,14 +12,14 @@ import re
 import warnings
 
 from .errors import HNDLError, source_location
-from .operator import (COMPUTE_DTYPES, ELLIPSIS, INDEX_DTYPES, MAX_INTEGER_ARGUMENT,
-                       NodeView, SUPPORTED_RANKS, Sym)
+from .operator import (COMPUTE_DTYPES, ELLIPSIS, INDEX_DTYPES, MAX_DIMENSION_LITERAL,
+                       MAX_INTEGER_ARGUMENT, NodeView, SUPPORTED_RANKS, Sym)
 from .registry import Registry, normalize_arguments
 from .settings import (DEFAULT_INITIALIZATION, DEFAULT_TRAINABILITY, SCHEME_NAMES,
                       validate_initialization, validate_trainability)
-from .types import (BATCH, EXTERNAL_INPUT, EXTERNAL_OUTPUT, LOOP_OP, Graph, Node,
-                    ResolvedNode, ResolvedPlan, _has_loop, _validate_port_name,
-                    batch_multiple, format_shape)
+from .types import (BATCH, EXTERNAL_INPUT, EXTERNAL_OUTPUT, LOOP_OP, MOE_BLOCK_OP,
+                    STRUCTURED_OPS, Graph, Node, ResolvedNode, ResolvedPlan,
+                    _has_structured_node, _validate_port_name, batch_multiple, format_shape)
 
 
 # Each default stops a real failure: an unbounded graph or port count, a typo
@@ -44,6 +44,15 @@ _LOOP_ARG_DEFAULTS = {
     "kv_mode": "per_iteration",
 }
 _LOOP_ARG_KEYS = frozenset({"steps", "state_ports", *_LOOP_ARG_DEFAULTS})
+_MOE_BLOCK_ARG_DEFAULTS = {
+    "top_k": 2,
+    "granularity": "sample",
+    "scoring": "softmax",
+    "routed_scaling_factor": 1.0,
+    "router_bias": False,
+    "const_ports": (),
+}
+_MOE_BLOCK_ARG_KEYS = frozenset({"experts", *_MOE_BLOCK_ARG_DEFAULTS})
 
 
 def _limits(overrides):
@@ -133,6 +142,150 @@ def _validate_tie_pair(target_p: str, source_ref: str, node_id: str) -> tuple[st
         if not sp_pfx or "*" in sp_pfx or sp_pfx.startswith(".") or sp_pfx.endswith(".") or ".." in sp_pfx:
             raise HNDLError("E_SCHEMA", f"Invalid wildcard tie source prefix {param!r}", node=node_id)
     return source_node_id, param
+
+
+def _resolve_node_ties(source, node_id, tie_scope, nodes_by_id, nodes_by_binding, binding_entries):
+    tie = source["tie"]
+    if isinstance(tie, str):
+        if not tie or not tie.isidentifier() or tie.startswith("__"):
+            raise HNDLError("E_SCHEMA", f"Invalid tie reference {tie!r}", node=node_id)
+        tie = {"*": f"{tie}.*"}
+    if not isinstance(tie, Mapping):
+        raise HNDLError("E_SCHEMA", "tie must be a mapping", node=node_id)
+    normalized_tie = {}
+    for target_p, source_ref in tie.items():
+        source_node_id, param = _validate_tie_pair(target_p, source_ref, node_id)
+        matching = None
+        if isinstance(tie_scope, str) and tie_scope:
+            for pfx in _scope_prefixes(tie_scope):
+                matching = nodes_by_id.get(f"{pfx}_{source_node_id}")
+                if matching is not None:
+                    break
+        if matching is None:
+            matching = nodes_by_id.get(source_node_id)
+        if matching is None and isinstance(tie_scope, str) and tie_scope:
+            candidates = binding_entries.get(source_node_id, ())
+            for pfx in _scope_prefixes(tie_scope):
+                exact = [n for _, n, ms in candidates if ms == pfx]
+                if exact:
+                    matching = exact[0]
+                    break
+                prefixed = [n for _, n, _ in candidates if n.id.startswith(f"{pfx}_")]
+                if prefixed:
+                    matching = prefixed[0]
+                    break
+        if matching is None:
+            matching = nodes_by_binding.get(source_node_id)
+        if matching is None:
+            raise HNDLError("E_BINDING", f"Tied source node {source_node_id!r} not found", node=node_id)
+        normalized_tie[target_p] = f"{matching.id}.{param}"
+    source["tie"] = normalized_tie
+
+
+def _normalize_moe_block_node(
+    node: Node,
+    graph: Graph,
+    registry: Registry,
+    limits: dict[str, int],
+    depth: int,
+    nodes_by_id,
+    nodes_by_binding,
+    binding_entries,
+):
+    if depth >= _MAX_LOOP_DEPTH:
+        raise HNDLError("E_RESOURCE", f"Nested structured block depth exceeds limit ({_MAX_LOOP_DEPTH})", node=node.id)
+    if not isinstance(node.body, Graph):
+        raise HNDLError("E_SCHEMA", "MoE block node requires a Graph body", node=node.id)
+    if not node.body.nodes:
+        raise HNDLError("E_SCHEMA", "MoE expert body must contain at least one node", node=node.id)
+    if node.body.dtype != graph.dtype:
+        raise HNDLError(
+            "E_DTYPE",
+            f"MoE expert body dtype {node.body.dtype!r} must match plan dtype {graph.dtype!r}",
+            node=node.id,
+        )
+    raw_args = dict(node.args)
+    unknown = sorted(set(raw_args) - _MOE_BLOCK_ARG_KEYS)
+    if unknown:
+        raise HNDLError("E_ARGUMENT", f"Unknown moe_block arguments: {', '.join(unknown)}", node=node.id)
+    if "experts" not in raw_args:
+        raise HNDLError("E_ARGUMENT", "MoE block node requires experts", node=node.id)
+    args = {**_MOE_BLOCK_ARG_DEFAULTS, **raw_args}
+    experts = args["experts"]
+    if type(experts) is not int or experts < 1 or experts > MAX_DIMENSION_LITERAL:
+        raise HNDLError("E_ARGUMENT", f"MoE experts must be a positive integer, got {experts!r}", node=node.id)
+    if experts > limits["max_dimension"]:
+        raise HNDLError("E_RESOURCE", f"MoE experts={experts} exceeds max_dimension", node=node.id)
+    top_k = args["top_k"]
+    if type(top_k) is not int or top_k < 1 or top_k > experts:
+        raise HNDLError("E_ARGUMENT", f"top_k={top_k!r} must be an integer in [1, {experts}]", node=node.id)
+    granularity = args["granularity"]
+    if granularity not in ("sample", "token"):
+        raise HNDLError("E_ARGUMENT", f"MoE granularity must be 'sample' or 'token', got {granularity!r}", node=node.id)
+    scoring = args["scoring"]
+    if scoring not in ("softmax", "sigmoid"):
+        raise HNDLError("E_ARGUMENT", f"MoE scoring must be 'softmax' or 'sigmoid', got {scoring!r}", node=node.id)
+    routed_scaling_factor = args["routed_scaling_factor"]
+    if (type(routed_scaling_factor) not in (int, float) or isinstance(routed_scaling_factor, bool)
+            or not math.isfinite(routed_scaling_factor) or float(routed_scaling_factor) <= 0.0):
+        raise HNDLError(
+            "E_ARGUMENT",
+            f"MoE routed_scaling_factor must be a positive finite number, got {routed_scaling_factor!r}",
+            node=node.id,
+        )
+    routed_scaling_factor = float(routed_scaling_factor)
+    router_bias = args["router_bias"]
+    if type(router_bias) is not bool:
+        raise HNDLError("E_ARGUMENT", f"MoE router_bias must be a bool, got {router_bias!r}", node=node.id)
+    raw_const = args["const_ports"]
+    if isinstance(raw_const, str) or not isinstance(raw_const, (tuple, list)):
+        raise HNDLError("E_SCHEMA", "MoE const_ports must be a sequence of port names", node=node.id)
+    const_ports = tuple(raw_const)
+    for port in const_ports:
+        _validate_port_name(port, "moe_block const port")
+        if port == EXTERNAL_INPUT:
+            raise HNDLError("E_BINDING", "MoE const_ports cannot contain 'x'", node=node.id)
+    if len(set(const_ports)) != len(const_ports):
+        raise HNDLError("E_SCHEMA", "MoE const_ports must be distinct", node=node.id)
+    if const_ports:
+        _validate_port_reservations(set(const_ports), registry)
+
+    expected_inputs = (EXTERNAL_INPUT, *const_ports)
+    if set(node.inputs) != set(expected_inputs):
+        raise HNDLError(
+            "E_BINDING",
+            f"MoE block {node.id!r} inputs must be {expected_inputs}, got {tuple(node.inputs)}",
+            node=node.id,
+        )
+    if tuple(node.outputs) != ("out",):
+        raise HNDLError(
+            "E_BINDING",
+            f"MoE block {node.id!r} outputs must be ('out',), got {tuple(node.outputs)}",
+            node=node.id,
+        )
+    if set(node.body.inputs) != set(expected_inputs):
+        raise HNDLError(
+            "E_BINDING",
+            f"MoE block {node.id!r} body inputs must be {expected_inputs}, got {tuple(node.body.inputs)}",
+            node=node.id,
+        )
+    if tuple(node.body.outputs) != (EXTERNAL_OUTPUT,):
+        raise HNDLError(
+            "E_BINDING",
+            f"MoE block {node.id!r} body outputs must be ({EXTERNAL_OUTPUT!r},), got {tuple(node.body.outputs)}",
+            node=node.id,
+        )
+
+    args["const_ports"] = const_ports
+    args["routed_scaling_factor"] = routed_scaling_factor
+    source = dict(node.source or {})
+    tie_scope = source.pop("tie_scope", None)
+    if "tie" in source:
+        _resolve_node_ties(source, node.id, tie_scope, nodes_by_id, nodes_by_binding, binding_entries)
+    origins = {key: "explicit" if key in raw_args else "operator default" for key in args}
+    origins.update(source.get("argument_origins", {}))
+    source["argument_origins"] = origins
+    return replace(node, args=args, source=source)
 
 
 def _normalize_loop_node(node: Node, graph: Graph, registry: Registry, limits: dict[str, int], depth: int):
@@ -273,6 +426,14 @@ def _normalize_graph_nodes(graph, registry, limits, *, depth=0, node_budget=None
             specs[node.id] = None
             declarations[node.id] = index
             continue
+        if node.op == MOE_BLOCK_OP:
+            normalized_node = _normalize_moe_block_node(
+                node, graph, registry, limits, depth, nodes_by_id, nodes_by_binding, binding_entries,
+            )
+            lookup[node.id] = normalized_node
+            specs[node.id] = None
+            declarations[node.id] = index
+            continue
         spec = registry.by_identity(node.op)
         args = normalize_arguments(spec, (), node.args)
         # A variadic output operator derives its ports from its own arguments.
@@ -296,41 +457,7 @@ def _normalize_graph_nodes(graph, registry, limits, *, depth=0, node_budget=None
         if set(node.inputs) != set(ports):
             raise HNDLError("E_BINDING", f"Required input ports are {ports}, got {tuple(node.inputs)}", node=node.id)
         if "tie" in source:
-            tie = source["tie"]
-            if isinstance(tie, str):
-                if not tie or not tie.isidentifier() or tie.startswith("__"):
-                    raise HNDLError("E_SCHEMA", f"Invalid tie reference {tie!r}", node=node.id)
-                tie = {"*": f"{tie}.*"}
-            if not isinstance(tie, Mapping):
-                raise HNDLError("E_SCHEMA", "tie must be a mapping", node=node.id)
-            normalized_tie = {}
-            for target_p, source_ref in tie.items():
-                source_node_id, param = _validate_tie_pair(target_p, source_ref, node.id)
-                matching = None
-                if isinstance(tie_scope, str) and tie_scope:
-                    for pfx in _scope_prefixes(tie_scope):
-                        matching = nodes_by_id.get(f"{pfx}_{source_node_id}")
-                        if matching is not None:
-                            break
-                if matching is None:
-                    matching = nodes_by_id.get(source_node_id)
-                if matching is None and isinstance(tie_scope, str) and tie_scope:
-                    candidates = binding_entries.get(source_node_id, ())
-                    for pfx in _scope_prefixes(tie_scope):
-                        exact = [n for _, n, ms in candidates if ms == pfx]
-                        if exact:
-                            matching = exact[0]
-                            break
-                        prefixed = [n for _, n, _ in candidates if n.id.startswith(f"{pfx}_")]
-                        if prefixed:
-                            matching = prefixed[0]
-                            break
-                if matching is None:
-                    matching = nodes_by_binding.get(source_node_id)
-                if matching is None:
-                    raise HNDLError("E_BINDING", f"Tied source node {source_node_id!r} not found", node=node.id)
-                normalized_tie[target_p] = f"{matching.id}.{param}"
-            source["tie"] = normalized_tie
+            _resolve_node_ties(source, node.id, tie_scope, nodes_by_id, nodes_by_binding, binding_entries)
         lookup[node.id] = replace(node, args=args, source=source)
         specs[node.id] = spec
         declarations[node.id] = index
@@ -457,6 +584,38 @@ def _propagate_dtypes(
             for s in state_ports:
                 dtypes[f"node:{node.id}/{s}"] = body_in_dtypes[s]
             continue
+        if node.op == MOE_BLOCK_OP:
+            x_dt = dtypes[node.inputs[EXTERNAL_INPUT]]
+            if x_dt != graph.dtype:
+                raise HNDLError(
+                    "E_DTYPE",
+                    f"MoE block input 'x' expects compute dtype {graph.dtype} but {node.inputs[EXTERNAL_INPUT]} carries {x_dt}",
+                    node=node.id,
+                    **source_location(node.source),
+                )
+            const_ports = node.args["const_ports"]
+            body_in_dtypes = {port: dtypes[node.inputs[port]] for port in (EXTERNAL_INPUT, *const_ports)}
+            if registry is not None and limits is not None:
+                body_ordered, body_specs, body_dtypes, body_sub_loops = _ordered_nodes(
+                    node.body,
+                    registry,
+                    limits,
+                    input_dtypes=body_in_dtypes,
+                    depth=depth + 1,
+                    node_budget=node_budget,
+                )
+                if loop_bodies is not None:
+                    loop_bodies[node.id] = (node.body, body_ordered, body_specs, body_dtypes, body_in_dtypes, body_sub_loops)
+                out_dt = body_dtypes[node.body.outputs[EXTERNAL_OUTPUT]["ref"]]
+                if out_dt != graph.dtype:
+                    raise HNDLError(
+                        "E_DTYPE",
+                        f"MoE block expert output must carry compute dtype {graph.dtype}, got {out_dt}",
+                        node=node.id,
+                        **source_location(node.source),
+                    )
+            dtypes[f"node:{node.id}/out"] = graph.dtype
+            continue
         spec = specs[node.id]
         for port, ref in node.inputs.items():
             expected = spec.port_dtype(port, graph.dtype)
@@ -511,7 +670,9 @@ def _canonical_arguments(spec, args, source):
     return args, source
 
 
-def _node_alias(specs, node_id):
+def _node_alias(specs, node_id, aliases=None):
+    if aliases is not None and node_id in aliases:
+        return aliases[node_id]
     spec = specs.get(node_id)
     return spec.alias if spec is not None else "loop"
 
@@ -556,18 +717,27 @@ class _Solver:
                 self.origins[(entry["ref"], axis)] = f"external output contract '{name}'"
             self.set_shape(entry["ref"], entry["shape"])
         self.views = {
-            node.id: (None if node.op == LOOP_OP else NodeView(self, node, specs[node.id]))
+            node.id: (None if node.op in STRUCTURED_OPS else NodeView(self, node, specs[node.id]))
+            for node in nodes
+        }
+        self.node_aliases = {
+            node.id: (
+                "loop" if node.op == LOOP_OP
+                else "moe_block" if node.op == MOE_BLOCK_OP
+                else specs[node.id].alias
+            )
             for node in nodes
         }
         self.node_refs = {
             node.id: (
                 self.port_refs(node)
-                if node.op == LOOP_OP
+                if node.op in STRUCTURED_OPS
                 else (None if specs[node.id].batch == "relation" else self.port_refs(node))
             )
             for node in nodes
         }
         self.loop_solvers = {}
+        self.moe_solvers = {}
         loop_bodies = loop_bodies or {}
         for node in nodes:
             if node.op == LOOP_OP:
@@ -587,6 +757,22 @@ class _Solver:
                 if step_input is not None:
                     inner.set_shape(f"input:{step_input}", [self.batch, 1])
                 self.loop_solvers[node.id] = (inner, body_graph, body_in_dtypes)
+            elif node.op == MOE_BLOCK_OP:
+                body_graph, body_ordered, body_specs, body_dtypes, body_in_dtypes, body_sub_loops = loop_bodies[node.id]
+                # Expert subgraphs always receive variable routed batch sizes N_e <= B (or N_e <= B*T),
+                # so the expert body contract always carries symbolic batch 'B'.
+                inner = _Solver(
+                    body_graph,
+                    body_ordered,
+                    body_specs,
+                    limits,
+                    body_dtypes,
+                    loop_bodies=body_sub_loops,
+                    registry=registry,
+                    batch_override=BATCH,
+                    allow_open_contracts=True,
+                )
+                self.moe_solvers[node.id] = (inner, body_graph, body_in_dtypes)
 
     def error(self, code, message):
         source = self.node.source if self.node and self.node.source else {}
@@ -613,7 +799,7 @@ class _Solver:
         old = self.shapes.get(ref)
         if old is None:
             self.shapes[ref] = values
-            origin = f"node '{self.node.id}' ({_node_alias(self.specs, self.node.id)})" if self.node else "contract"
+            origin = f"node '{self.node.id}' ({_node_alias(self.specs, self.node.id, self.node_aliases)})" if self.node else "contract"
             for axis, val in enumerate(values):
                 if val is not None and (ref, axis) not in self.origins:
                     self.origins[(ref, axis)] = origin
@@ -621,7 +807,7 @@ class _Solver:
             return
         if len(old) != len(values):
             old_orig = self.origins.get((ref, 0), "existing contract")
-            new_orig = f"node '{self.node.id}' ({_node_alias(self.specs, self.node.id)})" if self.node else "incoming contract"
+            new_orig = f"node '{self.node.id}' ({_node_alias(self.specs, self.node.id, self.node_aliases)})" if self.node else "incoming contract"
             self.error(code, f"Rank conflict for {ref}: {len(old)} (established by {old_orig}) versus {len(values)} (required by {new_orig}); full shapes: {format_shape(old)} vs {format_shape(values)}")
         for index, value in enumerate(values):
             if value is None:
@@ -629,12 +815,12 @@ class _Solver:
             if old[index] is None:
                 old[index] = value
                 self.origins[(ref, index)] = (
-                    f"node '{self.node.id}' ({_node_alias(self.specs, self.node.id)})" if self.node else "contract"
+                    f"node '{self.node.id}' ({_node_alias(self.specs, self.node.id, self.node_aliases)})" if self.node else "contract"
                 )
                 self.changed = True
             elif old[index] != value:
                 old_orig = self.origins.get((ref, index), "existing contract")
-                new_orig = f"node '{self.node.id}' ({_node_alias(self.specs, self.node.id)})" if self.node else "incoming contract"
+                new_orig = f"node '{self.node.id}' ({_node_alias(self.specs, self.node.id, self.node_aliases)})" if self.node else "incoming contract"
                 if index == 0:
                     self.error(code, f"Batch {old[index]!r} (established by {old_orig}) at {ref} conflicts with required {value!r} (required by {new_orig}); full shapes: {format_shape(old)} vs {format_shape(values)}")
                 else:
@@ -811,9 +997,151 @@ class _Solver:
                 self.set_shape(node.inputs[c], shape)
         self.share_batch(refs)
 
+    def _apply_moe_block(self, node):
+        self.node = node
+        inner, body_graph, _ = self.moe_solvers[node.id]
+        granularity = node.args["granularity"]
+        const_ports = node.args["const_ports"]
+        refs = self.node_refs[node.id]
+        x_ref = node.inputs[EXTERNAL_INPUT]
+        out_ref = f"node:{node.id}/out"
+        body_out_ref = body_graph.outputs[EXTERNAL_OUTPUT]["ref"]
+
+        self.node_batch = None
+        self.share_batch(refs)
+        effective_batch = self.node_batch if self.node_batch is not None else self.batch
+
+        if granularity == "sample":
+            x_shape = self.shapes.get(x_ref)
+            if x_shape is not None:
+                inner.set_shape(f"input:{EXTERNAL_INPUT}", [BATCH, *x_shape[1:]])
+            out_shape = self.shapes.get(out_ref)
+            if out_shape is not None:
+                inner.set_shape(body_out_ref, [BATCH, *out_shape[1:]])
+            for c in const_ports:
+                c_shape = self.shapes.get(node.inputs[c])
+                if c_shape is not None:
+                    inner.set_shape(f"input:{c}", [BATCH, *c_shape[1:]])
+        else:
+            x_shape = self.shapes.get(x_ref)
+            out_shape = self.shapes.get(out_ref)
+            if x_shape is not None and len(x_shape) not in (2, 3):
+                self.error(
+                    "E_CONSTRAINT",
+                    f"MoE granularity='token' requires rank-2 [B, D] or rank-3 [B, T, D] input, got rank {len(x_shape)}",
+                )
+            if out_shape is not None and len(out_shape) not in (2, 3):
+                self.error(
+                    "E_CONSTRAINT",
+                    f"MoE granularity='token' requires rank-2 [B, D] or rank-3 [B, T, D] output, got rank {len(out_shape)}",
+                )
+            if x_shape is not None:
+                self.rank(out_ref, len(x_shape))
+                if len(x_shape) == 3 and x_shape[1] is not None:
+                    self.axis(out_ref, 1, x_shape[1])
+            out_shape = self.shapes.get(out_ref)
+            if out_shape is not None:
+                self.rank(x_ref, len(out_shape))
+                if len(out_shape) == 3 and out_shape[1] is not None:
+                    self.axis(x_ref, 1, out_shape[1])
+            x_shape = self.shapes.get(x_ref)
+            out_shape = self.shapes.get(out_ref)
+            if x_shape is not None:
+                inner.set_shape(f"input:{EXTERNAL_INPUT}", [BATCH, x_shape[-1]])
+            if out_shape is not None:
+                inner.set_shape(body_out_ref, [BATCH, out_shape[-1]])
+            for c in const_ports:
+                c_shape = self.shapes.get(node.inputs[c])
+                if c_shape is None:
+                    continue
+                if x_shape is not None and len(x_shape) == 3:
+                    if len(c_shape) == 2:
+                        inner.set_shape(f"input:{c}", [BATCH, c_shape[1]])
+                    elif len(c_shape) == 3:
+                        if x_shape[1] is not None:
+                            self.axis(node.inputs[c], 1, x_shape[1])
+                        elif c_shape[1] is not None:
+                            self.axis(x_ref, 1, c_shape[1])
+                            self.axis(out_ref, 1, c_shape[1])
+                        inner.set_shape(f"input:{c}", [BATCH, c_shape[2]])
+                    else:
+                        self.error(
+                            "E_CONSTRAINT",
+                            f"MoE granularity='token' const port {c!r} must be rank 2 or 3 for rank-3 input, got rank {len(c_shape)}",
+                        )
+                elif x_shape is not None and len(x_shape) == 2:
+                    inner.set_shape(f"input:{c}", [BATCH, *c_shape[1:]])
+
+        for inner_iter in range(self.limits["max_iterations"]):
+            inner.changed = False
+            for sub_node in inner.nodes:
+                inner.apply(sub_node)
+            if inner_iter > 0 and not inner.changed:
+                break
+            inner.changed = False
+            for sub_node in reversed(inner.nodes):
+                inner.apply(sub_node)
+            if not inner.changed:
+                break
+        else:
+            self.error("E_RESOURCE", "Shape rules inside MoE expert body exceeded max_iterations")
+
+        self.share_batch(refs)
+        effective_batch = self.node_batch if self.node_batch is not None else self.batch
+        if granularity == "sample":
+            bx = inner.shapes.get(f"input:{EXTERNAL_INPUT}")
+            if bx is not None:
+                self.set_shape(x_ref, [effective_batch, *bx[1:]])
+            bo = inner.shapes.get(body_out_ref)
+            if bo is not None:
+                self.set_shape(out_ref, [effective_batch, *bo[1:]])
+            for c in const_ports:
+                bc = inner.shapes.get(f"input:{c}")
+                if bc is not None:
+                    self.set_shape(node.inputs[c], [effective_batch, *bc[1:]])
+        else:
+            x_shape = self.shapes.get(x_ref)
+            out_shape = self.shapes.get(out_ref)
+            bx = inner.shapes.get(f"input:{EXTERNAL_INPUT}")
+            if bx is not None:
+                if len(bx) != 2:
+                    self.error(
+                        "E_CONSTRAINT",
+                        f"MoE granularity='token' expert body input must be rank 2 [B, D], got rank {len(bx)}",
+                    )
+                if x_shape is not None and bx[1] is not None:
+                    self.axis(x_ref, len(x_shape) - 1, bx[1])
+            bo = inner.shapes.get(body_out_ref)
+            if bo is not None:
+                if len(bo) != 2:
+                    self.error(
+                        "E_CONSTRAINT",
+                        f"MoE granularity='token' expert body output must be rank 2 [B, D], got rank {len(bo)}",
+                    )
+                if out_shape is not None and bo[1] is not None:
+                    self.axis(out_ref, len(out_shape) - 1, bo[1])
+            for c in const_ports:
+                c_shape = self.shapes.get(node.inputs[c])
+                bc = inner.shapes.get(f"input:{c}")
+                if c_shape is not None and bc is not None:
+                    if x_shape is not None and len(x_shape) == 3:
+                        if len(bc) != 2:
+                            self.error(
+                                "E_CONSTRAINT",
+                                f"MoE granularity='token' const port {c!r} body shape must be rank 2, got rank {len(bc)}",
+                            )
+                        if bc[1] is not None:
+                            self.axis(node.inputs[c], len(c_shape) - 1, bc[1])
+                    elif x_shape is not None and len(x_shape) == 2:
+                        self.set_shape(node.inputs[c], [effective_batch, *bc[1:]])
+        self.share_batch(refs)
+
     def apply(self, node):
         if node.op == LOOP_OP:
             self._apply_loop(node)
+            return
+        if node.op == MOE_BLOCK_OP:
+            self._apply_moe_block(node)
             return
         self.node = node
         spec = self.specs[node.id]
@@ -886,7 +1214,7 @@ class _Solver:
                 if origin is None:
                     if ref.startswith("node:"):
                         node_id = ref.split("/")[0].split(":")[1]
-                        origin = f"node '{node_id}' ({_node_alias(self.specs, node_id)})" if node_id in self.specs else f"node '{node_id}'"
+                        origin = f"node '{node_id}' ({_node_alias(self.specs, node_id, self.node_aliases)})" if node_id in self.specs else f"node '{node_id}'"
                     elif ref.startswith("input:"):
                         origin = f"external input contract '{ref.split(':', 1)[1]}'"
                     elif ref.startswith("output:"):
@@ -979,10 +1307,113 @@ class _Solver:
                     body_graph.dtype,
                     body_graph.frontend,
                     self.registry,
-                    schema_version=2 if _has_loop(body_resolved) else 1,
+                    schema_version=2 if _has_structured_node(body_resolved) else 1,
                     input_dtype=leading_in["dtype"],
                     named_inputs=body_inputs,
                     named_outputs=body_outputs,
+                )
+                object.__setattr__(body_plan, "_validated_stamp", (id(self.registry), tuple(sorted(self.limits.items()))))
+                source = node.source
+                source_origins = source.get("argument_origins", {}) if source else {}
+                origins = {name: source_origins.get(name, "explicit" if name in node.args else "operator default") for name in args}
+                resolved.append(ResolvedNode(
+                    id=node.id, op=node.op, args=args, inputs=node.inputs, outputs=node.outputs, source=source,
+                    input_shapes=input_shapes, output_shapes=output_shapes, provenance=origins,
+                    initialization=node.initialization, trainability=node.trainability,
+                    body=body_plan,
+                ))
+                continue
+            if node.op == MOE_BLOCK_OP:
+                inner, body_graph, body_in_dtypes = self.moe_solvers[node.id]
+                body_resolved = inner._finalize_nodes()
+                granularity = args["granularity"]
+                const_ports = args["const_ports"]
+                body_inputs = {}
+                for port in body_graph.inputs:
+                    b_shape = inner.shapes.get(f"input:{port}")
+                    if b_shape is None or any(v is None for v in b_shape):
+                        self.error("E_AMBIGUOUS", f"MoE expert body input {port!r} shape remains ambiguous")
+                    body_inputs[port] = {
+                        "shape": _contract(tuple(b_shape), f"{node.id} body input[{port}]", self.limits, multiples=True),
+                        "dtype": body_in_dtypes[port],
+                    }
+                body_outputs = {}
+                for port, entry in body_graph.outputs.items():
+                    b_shape = inner.shapes.get(entry["ref"])
+                    if b_shape is None or any(v is None for v in b_shape):
+                        self.error("E_AMBIGUOUS", f"MoE expert body output {port!r} shape remains ambiguous")
+                    body_outputs[port] = {
+                        "ref": entry["ref"],
+                        "shape": _contract(tuple(b_shape), f"{node.id} body output[{port}]", self.limits, multiples=True),
+                    }
+                x_s = input_shapes[EXTERNAL_INPUT]
+                out_s = output_shapes["out"]
+                bx_s = body_inputs[EXTERNAL_INPUT]["shape"]
+                bo_s = body_outputs[EXTERNAL_OUTPUT]["shape"]
+                if granularity == "sample":
+                    if bx_s != (BATCH, *x_s[1:]):
+                        self.error(
+                            "E_CONSTRAINT",
+                            f"MoE body input 'x' shape {format_shape(bx_s)} conflicts with outer {format_shape(x_s)}",
+                        )
+                    if bo_s != (BATCH, *out_s[1:]):
+                        self.error(
+                            "E_CONSTRAINT",
+                            f"MoE body output shape {format_shape(bo_s)} conflicts with outer {format_shape(out_s)}",
+                        )
+                    for c in const_ports:
+                        if body_inputs[c]["shape"] != (BATCH, *input_shapes[c][1:]):
+                            self.error(
+                                "E_CONSTRAINT",
+                                f"MoE const port {c!r} body shape must match outer input shape",
+                            )
+                else:
+                    if len(x_s) not in (2, 3) or len(out_s) != len(x_s):
+                        self.error(
+                            "E_CONSTRAINT",
+                            f"MoE granularity='token' requires matching rank-2 or rank-3 shapes, got {format_shape(x_s)} -> {format_shape(out_s)}",
+                        )
+                    if len(x_s) == 3 and out_s[1] != x_s[1]:
+                        self.error(
+                            "E_CONSTRAINT",
+                            f"MoE granularity='token' must preserve sequence length {x_s[1]}, got {out_s[1]}",
+                        )
+                    if bx_s != (BATCH, x_s[-1]) or bo_s != (BATCH, out_s[-1]):
+                        self.error(
+                            "E_CONSTRAINT",
+                            f"MoE granularity='token' body shapes {format_shape(bx_s)} -> {format_shape(bo_s)} conflict with outer {format_shape(x_s)} -> {format_shape(out_s)}",
+                        )
+                    for c in const_ports:
+                        cs = input_shapes[c]
+                        bcs = body_inputs[c]["shape"]
+                        if len(x_s) == 3:
+                            ok = (len(cs) == 2 and bcs == (BATCH, cs[1])) or (
+                                len(cs) == 3 and cs[1] == x_s[1] and bcs == (BATCH, cs[2])
+                            )
+                            if not ok:
+                                self.error(
+                                    "E_CONSTRAINT",
+                                    f"MoE granularity='token' const port {c!r} shape {format_shape(cs)} conflicts with body {format_shape(bcs)}",
+                                )
+                        elif bcs != (BATCH, *cs[1:]):
+                            self.error(
+                                "E_CONSTRAINT",
+                                f"MoE const port {c!r} body shape must match outer input shape",
+                            )
+                leading_in = next(iter(body_inputs.values()))
+                leading_out = next(iter(body_outputs.values()))
+                body_plan = ResolvedPlan(
+                    body_resolved,
+                    leading_in["shape"],
+                    leading_out["shape"],
+                    leading_out["ref"],
+                    body_graph.dtype,
+                    body_graph.frontend,
+                    self.registry,
+                    schema_version=2 if _has_structured_node(body_resolved) else 1,
+                    input_dtype=leading_in["dtype"],
+                    named_inputs=body_inputs if const_ports else None,
+                    named_outputs=None,
                 )
                 object.__setattr__(body_plan, "_validated_stamp", (id(self.registry), tuple(sorted(self.limits.items()))))
                 source = node.source
@@ -1074,7 +1505,7 @@ def resolve_graph(
     leading_output = next(iter(outputs.values()))
     plan = ResolvedPlan(resolved, leading_input["shape"], leading_output["shape"], leading_output["ref"],
                         graph.dtype, graph.frontend, registry,
-                        schema_version=2 if _has_loop(resolved) else 1,
+                        schema_version=2 if _has_structured_node(resolved) else 1,
                         input_dtype=leading_input["dtype"],
                         named_inputs=inputs, named_outputs=outputs)
     object.__setattr__(plan, "_validated_stamp", (id(registry), tuple(sorted(limits.items()))))
@@ -1122,7 +1553,7 @@ def _plan_differences(plan, verified, registry):
                 if tuple(ports[port]) != tuple(shape):
                     conflicts.append(f"node {saved.id}: {kind} {port} is saved as {_shape_text(shape)} "
                                      f"but the equations give {_shape_text(ports[port])}")
-        if saved.op == LOOP_OP:
+        if saved.op in STRUCTURED_OPS:
             for name in sorted(set(saved.args) | set(node.args)):
                 if saved.args.get(name) != node.args.get(name):
                     conflicts.append(f"node {saved.id}: {name} is saved as {saved.args.get(name)!r} "
@@ -1169,7 +1600,7 @@ def _completed(plan, verified, registry):
     nodes = []
     for saved in plan.nodes:
         node = resolved[saved.id]
-        if saved.op == LOOP_OP:
+        if saved.op in STRUCTURED_OPS:
             body = _completed(saved.body, node.body, registry) if saved.body is not None and node.body is not None else saved.body
             nodes.append(replace(saved, body=body))
             continue
@@ -1206,16 +1637,19 @@ def validate_concrete_plan(
     registry = registry or plan.registry or Registry.builtins()
     bounds = _limits(limits)
     stamp = (id(registry), tuple(sorted(bounds.items())))
-    expected_schema = 2 if _has_loop(plan.nodes) else 1
+    expected_schema = 2 if _has_structured_node(plan.nodes) else 1
     if (type(plan.schema_version) is not int or plan.schema_version != expected_schema
             or type(plan.resolution_version) is not int or plan.resolution_version != 1):
         if expected_schema == 1:
             raise HNDLError("E_STATE_VERSION", "Expected plan schema 1 and resolution version 1")
-        raise HNDLError("E_STATE_VERSION", "Expected plan schema 2 for plans containing loop nodes and resolution version 1")
+        raise HNDLError(
+            "E_STATE_VERSION",
+            "Expected plan schema 2 for plans containing structured (loop/moe_block) nodes and resolution version 1",
+        )
     for node in plan.nodes:
-        if node.op == LOOP_OP:
+        if node.op in STRUCTURED_OPS:
             if not isinstance(node.body, ResolvedPlan):
-                raise HNDLError("E_SCHEMA", "Loop node requires a resolved body plan", node=node.id)
+                raise HNDLError("E_SCHEMA", "Structured node requires a resolved body plan", node=node.id)
             validate_concrete_plan(node.body, registry=registry, limits=bounds)
         else:
             registry.by_identity(node.op)

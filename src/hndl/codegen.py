@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from .errors import HNDLError
 from ._source_bundle import SourceBundle
-from .types import LOOP_OP, _has_loop, plain
+from .types import LOOP_OP, MOE_BLOCK_OP, STRUCTURED_OPS, _has_loop, moe_block_router_dim, plain
 from ._version import __version__
 
 if TYPE_CHECKING:
@@ -106,6 +106,144 @@ def _loop_cell_source() -> str:
         "",
         "    def forward(self, *args, **kwargs):",
         "        return self.body(*args, **kwargs)",
+        "",
+    ])
+
+
+def _moe_block_source() -> str:
+    return "\n".join([
+        "class _MoEBlock(torch.nn.Module):",
+        "    def __init__(",
+        "        self,",
+        "        expert_cls,",
+        "        num_experts: int,",
+        "        top_k: int,",
+        "        router_dim: int,",
+        "        granularity: str,",
+        "        scoring: str,",
+        "        routed_scaling_factor: float,",
+        "        router_bias: bool,",
+        "        const_per_token: tuple[bool, ...],",
+        "        has_nested_loop: bool = False,",
+        "    ):",
+        "        super().__init__()",
+        "        self.num_experts = num_experts",
+        "        self.top_k = top_k",
+        "        self.granularity = granularity",
+        "        self.scoring = scoring",
+        "        self.routed_scaling_factor = routed_scaling_factor",
+        "        self.const_per_token = const_per_token",
+        "        self.has_nested_loop = has_nested_loop",
+        "        self.router = nn.Linear(router_dim, num_experts, bias=router_bias)",
+        "        self.experts = nn.ModuleList([expert_cls() for _ in range(num_experts)])",
+        "",
+        "    def forward(self, *inputs, loop_steps=None):",
+        "        x = inputs[0]",
+        "        const_vals = inputs[1:]",
+        "        if self.granularity == 'token':",
+        "            if x.ndim == 3:",
+        "                B, T, D = x.shape",
+        "                N = B * T",
+        "                flat_x = x.reshape(N, D)",
+        "            else:",
+        "                B = x.shape[0]",
+        "                T = None",
+        "                N = B",
+        "                flat_x = x",
+        "            router_feat = flat_x",
+        "        else:",
+        "            N = x.shape[0]",
+        "            T = None",
+        "            flat_x = x",
+        "            if x.ndim == 2:",
+        "                router_feat = x",
+        "            elif x.ndim == 3:",
+        "                router_feat = x.mean(dim=1)",
+        "            elif x.ndim == 4:",
+        "                router_feat = x.mean(dim=(2, 3))",
+        "            else:",
+        "                router_feat = x.mean(dim=tuple(range(2, x.ndim)))",
+        "        logits = self.router(router_feat)",
+        "        if self.top_k == self.num_experts:",
+        "            if self.scoring == 'sigmoid':",
+        "                scores = torch.sigmoid(logits)",
+        "                weights = scores / scores.sum(dim=-1, keepdim=True).clamp_min(1e-6)",
+        "            else:",
+        "                shifted = logits - logits.detach().max(dim=-1, keepdim=True).values",
+        "                ex = torch.exp(shifted)",
+        "                weights = ex / ex.sum(dim=-1, keepdim=True)",
+        "            if self.routed_scaling_factor != 1.0:",
+        "                weights = weights * self.routed_scaling_factor",
+        "            if self.granularity == 'token' and T is not None:",
+        "                dense_consts = tuple(",
+        "                    c.reshape(N, c.shape[-1])",
+        "                    if per_tok",
+        "                    else c.unsqueeze(1).expand(B, T, c.shape[-1]).reshape(N, c.shape[-1])",
+        "                    for c, per_tok in zip(const_vals, self.const_per_token)",
+        "                )",
+        "            else:",
+        "                dense_consts = const_vals",
+        "            out = None",
+        "            for e, expert in enumerate(self.experts):",
+        "                if self.has_nested_loop:",
+        "                    y_e = expert(flat_x, *dense_consts, loop_steps=loop_steps)",
+        "                else:",
+        "                    y_e = expert(flat_x, *dense_consts)",
+        "                w_e = weights[:, e].reshape((N,) + (1,) * (y_e.ndim - 1)).to(y_e.dtype)",
+        "                term = y_e * w_e",
+        "                out = term if out is None else out + term",
+        "        else:",
+        "            top_vals, top_idx = torch.topk(logits, self.top_k, dim=-1)",
+        "            if self.scoring == 'sigmoid':",
+        "                scores = torch.sigmoid(top_vals)",
+        "                weights = scores / scores.sum(dim=-1, keepdim=True).clamp_min(1e-6)",
+        "            else:",
+        "                weights = torch.softmax(top_vals, dim=-1)",
+        "            if self.routed_scaling_factor != 1.0:",
+        "                weights = weights * self.routed_scaling_factor",
+        "            if self.granularity == 'token' and T is not None:",
+        "                flat_consts = tuple(",
+        "                    c.reshape(N, c.shape[-1]) if per_tok else c",
+        "                    for c, per_tok in zip(const_vals, self.const_per_token)",
+        "                )",
+        "            else:",
+        "                flat_consts = const_vals",
+        "            out = None",
+        "            for e, expert in enumerate(self.experts):",
+        "                item_idx, k_pos = torch.where(top_idx == e)",
+        "                if item_idx.numel() == 0:",
+        "                    continue",
+        "                x_e = flat_x[item_idx]",
+        "                if flat_consts:",
+        "                    if self.granularity == 'token' and T is not None:",
+        "                        sample_idx = None",
+        "                        c_list = []",
+        "                        for c, per_tok in zip(flat_consts, self.const_per_token):",
+        "                            if per_tok:",
+        "                                c_list.append(c[item_idx])",
+        "                            else:",
+        "                                if sample_idx is None:",
+        "                                    sample_idx = torch.div(item_idx, T, rounding_mode='floor')",
+        "                                c_list.append(c[sample_idx])",
+        "                        expert_inputs = (x_e, *c_list)",
+        "                    else:",
+        "                        expert_inputs = (x_e, *(c[item_idx] for c in flat_consts))",
+        "                else:",
+        "                    expert_inputs = (x_e,)",
+        "                if self.has_nested_loop:",
+        "                    y_e = expert(*expert_inputs, loop_steps=loop_steps)",
+        "                else:",
+        "                    y_e = expert(*expert_inputs)",
+        "                w_e = weights[item_idx, k_pos].reshape((item_idx.shape[0],) + (1,) * (y_e.ndim - 1)).to(y_e.dtype)",
+        "                contrib = y_e * w_e",
+        "                if out is None:",
+        "                    out = contrib.new_zeros((N, *y_e.shape[1:]))",
+        "                elif contrib.dtype != out.dtype:",
+        "                    contrib = contrib.to(out.dtype)",
+        "                out = out.index_add(0, item_idx, contrib)",
+        "        if T is not None:",
+        "            out = out.reshape(B, T, *out.shape[1:])",
+        "        return out",
         "",
     ])
 
@@ -274,9 +412,10 @@ def _model_source(plan, class_name, bundle, submodels, is_submodule):
     from .torch import _symbol_values
 
     registry = plan.registry or Registry.builtins()
-    specs = {node.id: None if node.op == LOOP_OP else registry.by_identity(node.op) for node in plan.nodes}
+    specs = {node.id: None if node.op in STRUCTURED_OPS else registry.by_identity(node.op) for node in plan.nodes}
     plan_has_loop = _has_loop(plan.nodes)
     direct_loop_count = sum(1 for node in plan.nodes if node.op == LOOP_OP)
+    moe_with_loop_count = sum(1 for node in plan.nodes if node.op == MOE_BLOCK_OP and _has_loop(node.body.nodes))
     node_calls = {}
     for node in plan.nodes:
         if node.op == LOOP_OP:
@@ -285,8 +424,39 @@ def _model_source(plan, class_name, bundle, submodels, is_submodule):
             sub_cls_name = f"Submodel_{node.id}"
             if sub_cls_name in submodels:
                 sub_cls_name = f"Submodel_{class_name}_{node.id}"
+            idx = 1
+            while sub_cls_name in submodels:
+                sub_cls_name = f"Submodel_{class_name}_{node.id}_{idx}"
+                idx += 1
             submodels[sub_cls_name] = _model_source(node.body, sub_cls_name, bundle, submodels, True)
             node_calls[node.id] = f"_LoopCell({sub_cls_name}())"
+            continue
+        if node.op == MOE_BLOCK_OP:
+            if "_MoEBlock" not in submodels:
+                submodels["_MoEBlock"] = _moe_block_source()
+            sub_cls_name = f"Submodel_{node.id}"
+            if sub_cls_name in submodels:
+                sub_cls_name = f"Submodel_{class_name}_{node.id}"
+            idx = 1
+            while sub_cls_name in submodels:
+                sub_cls_name = f"Submodel_{class_name}_{node.id}_{idx}"
+                idx += 1
+            submodels[sub_cls_name] = _model_source(node.body, sub_cls_name, bundle, submodels, True)
+            gran = str(node.args["granularity"])
+            x_s = tuple(node.input_shapes["x"])
+            rdim = moe_block_router_dim(x_s, gran)
+            const_ports = tuple(node.args["const_ports"])
+            const_per_token = tuple(
+                (gran == "token" and len(x_s) == 3 and len(node.input_shapes[c]) == 3)
+                for c in const_ports
+            )
+            nested_loop = _has_loop(node.body.nodes)
+            node_calls[node.id] = (
+                f"_MoEBlock({sub_cls_name}, {int(node.args['experts'])}, {int(node.args['top_k'])}, "
+                f"{rdim}, {gran!r}, {str(node.args['scoring'])!r}, "
+                f"{float(node.args['routed_scaling_factor'])!r}, {bool(node.args['router_bias'])!r}, "
+                f"{const_per_token!r}, {nested_loop!r})"
+            )
             continue
         spec = specs[node.id]
         kwargs = {name: arg.default for name, arg in spec.args.items() if arg.since is not None}
@@ -380,6 +550,20 @@ def _model_source(plan, class_name, bundle, submodels, is_submodule):
     for node in plan.nodes:
         if node.op == LOOP_OP:
             _emit_loop_forward(node, output_lines, direct_loop_count, bundle)
+            continue
+        if node.op == MOE_BLOCK_OP:
+            const_ports = tuple(node.args["const_ports"])
+            call_parts = [_ref_expr(node.inputs["x"]), *(_ref_expr(node.inputs[c]) for c in const_ports)]
+            if _has_loop(node.body.nodes):
+                if direct_loop_count == 0 and moe_with_loop_count == 1:
+                    call_parts.append("loop_steps=loop_steps")
+                else:
+                    call_parts.append("loop_steps=loop_steps if isinstance(loop_steps, dict) else None")
+            out_shapes = [str(list(s)) for s in node.output_shapes.values()]
+            output_lines.append(
+                f"        # [{node.id}] moe_block({node.args['experts']}x, top_k={node.args['top_k']}) -> shape {', '.join(out_shapes)}"
+            )
+            output_lines.append(f"        t_{node.id}_out = self.nodes['n_{node.id}']({', '.join(call_parts)})")
             continue
         spec = specs[node.id]
         port_order = spec.input_ports_for(node.args)
