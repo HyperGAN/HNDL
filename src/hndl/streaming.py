@@ -22,8 +22,8 @@ _TOKENWISE = frozenset({
 
 
 def _axes_info(model, *, input_axes=None):
-    from .torch import LoopModule
-    from .types import LOOP_OP
+    from .torch import LoopModule, MoEBlockModule
+    from .types import LOOP_OP, MOE_BLOCK_OP
 
     if input_axes is None:
         axes = {}
@@ -52,6 +52,29 @@ def _axes_info(model, *, input_axes=None):
                     if len(shape) != 3:
                         raise HNDLError("E_UNSUPPORTED", f"loop {node.id!r} must preserve the sequence axis")
                     axes[f"node:{node.id}/{port}"] = body_axes[body_out_ref]
+            continue
+        if node.op == MOE_BLOCK_OP and isinstance(layer, MoEBlockModule):
+            streaming = [port for port, ref in node.inputs.items() if ref in axes]
+            if not streaming:
+                continue
+            if layer.granularity != "token":
+                raise HNDLError(
+                    "E_UNSUPPORTED",
+                    f"moe_block {node.id!r} with granularity={layer.granularity!r} has no verified incremental sequence contract",
+                )
+            # Tokenwise moe_block flattens [B, T, D] -> [B*T, D] so experts must be stateless tokenwise ops.
+            for sub in layer.experts[0].plan.nodes:
+                sub_layer = layer.experts[0].nodes["n_" + sub.id]
+                if getattr(sub_layer, "_supports_inference_cache", False) or sub.op == LOOP_OP:
+                    raise HNDLError(
+                        "E_UNSUPPORTED",
+                        f"moe_block {node.id!r} containing stateful or looped expert ops has no incremental sequence contract",
+                    )
+            input_shape = node.input_shapes[streaming[0]]
+            out_shape = node.output_shapes["out"]
+            if len(out_shape) != 3 or out_shape[1] != input_shape[1]:
+                raise HNDLError("E_UNSUPPORTED", f"moe_block {node.id!r} must preserve the sequence axis")
+            axes[f"node:{node.id}/out"] = 1
             continue
         if getattr(layer, "_subgraph_plan", None) is not None and hasattr(layer, "submodel"):
             streaming = [port for port, ref in node.inputs.items() if ref in axes]

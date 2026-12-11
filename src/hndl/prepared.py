@@ -478,7 +478,7 @@ class PreparedNetwork(nn.Module):
         return entry
 
     def _capture_supported(self, inputs):
-        from .types import LOOP_OP
+        from .types import LOOP_OP, MOE_BLOCK_OP
 
         def _check_graph(graph_mod):
             for node in graph_mod.plan.nodes:
@@ -487,6 +487,15 @@ class PreparedNetwork(nn.Module):
                     if node.args.get("halt_port") is not None and node.args.get("halt_mode") == "early_exit":
                         raise HNDLError("E_UNSUPPORTED", f"CUDA capture does not support early_exit loop {node.id!r}")
                     _check_graph(layer.body)
+                    continue
+                if node.op == MOE_BLOCK_OP:
+                    if int(node.args["top_k"]) < int(node.args["experts"]):
+                        raise HNDLError(
+                            "E_UNSUPPORTED",
+                            f"CUDA capture does not support sparse moe_block {node.id!r} (top_k < experts)",
+                        )
+                    for expert in layer.experts:
+                        _check_graph(expert)
                     continue
                 builtin = type(layer).__module__.startswith(("hndl.operators.", "torch.nn."))
                 pretrained = graph_mod.plan.registry.by_identity(node.op).alias == "pretrained"

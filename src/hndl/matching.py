@@ -263,6 +263,21 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
             body_sig,
         )
 
+    if op == "moe_block@1":
+        x_s = in_s["x"]
+        gran = str(args.get("granularity", "sample"))
+        router_dim = int(x_s[1]) if (gran == "sample" and len(x_s) == 4) else int(x_s[-1])
+        experts = int(args["experts"])
+        body_sig = tuple((n.op, _param_shape_signature(n)) for n in node.body.nodes) if node.body is not None else ()
+        return (
+            op,
+            router_dim,
+            experts,
+            gran,
+            tuple(args.get("const_ports", ())),
+            body_sig,
+        )
+
     if op == "cross_attention@1":
         d = int(in_s["x"][-1])
         d_ctx = int(in_s["context"][-1])

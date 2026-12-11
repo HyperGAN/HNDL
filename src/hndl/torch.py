@@ -28,7 +28,8 @@ from .inference import InferenceCache, _kv_reuse_scope
 from .matching import _json_plain, align_plans
 from .operator import COMPUTE_DTYPES
 from .settings import MATRIX_SCHEMES, normalize_initialization
-from .types import LOOP_OP, _is_chain, batch_multiple, contract_header
+from .types import (LOOP_OP, MOE_BLOCK_OP, STRUCTURED_OPS, _is_chain,
+                    batch_multiple, contract_header, moe_block_router_dim)
 
 if TYPE_CHECKING:
     from .registry import Registry
@@ -39,6 +40,7 @@ __all__ = [
     "InferenceCache",
     "KeyMatch",
     "LoopModule",
+    "MoEBlockModule",
     "Network",
     "WeightMatchReceipt",
     "build",
@@ -500,6 +502,195 @@ class LoopModule(nn.Module):
         return ", ".join(parts)
 
 
+class MoEBlockModule(nn.Module):
+    """Block-level Mixture of Experts routing inputs across independent expert subgraphs."""
+
+    def __init__(
+        self,
+        node,
+        *,
+        device,
+        registry=None,
+        limits=None,
+        checkpoint=False,
+        init_policy="default",
+        _allow_meta=False,
+        _inherit_seed_mode=False,
+        _meta_single_expert=False,
+    ):
+        super().__init__()
+        self.node_id = node.id
+        self.num_experts = int(node.args["experts"])
+        self.top_k = int(node.args["top_k"])
+        self.granularity = str(node.args["granularity"])
+        self.scoring = str(node.args["scoring"])
+        self.routed_scaling_factor = float(node.args["routed_scaling_factor"])
+        self.router_bias = bool(node.args["router_bias"])
+        self.const_ports = tuple(node.args["const_ports"])
+        x_shape = tuple(node.input_shapes["x"])
+        self.router_dim = moe_block_router_dim(x_shape, self.granularity)
+        self._x_ndim = len(x_shape)
+        self._const_per_token = tuple(
+            (self.granularity == "token" and self._x_ndim == 3 and len(node.input_shapes[c]) == 3)
+            for c in self.const_ports
+        )
+        dtype = DTYPES[node.body.dtype]
+        device_obj = device if isinstance(device, torch.device) else torch.device(device)
+        prev_dtype = torch.get_default_dtype()
+        set_default = (
+            not _inherit_seed_mode
+            and dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+        )
+        if set_default and dtype != prev_dtype:
+            torch.set_default_dtype(dtype)
+        try:
+            if device_obj.type == "cpu" and getattr(torch._C, "_len_torch_function_stack", lambda: 1)() == 0:
+                self.router = nn.Linear(self.router_dim, self.num_experts, bias=self.router_bias)
+            else:
+                with torch.device(device_obj):
+                    self.router = nn.Linear(self.router_dim, self.num_experts, bias=self.router_bias)
+        finally:
+            if set_default and dtype != prev_dtype:
+                torch.set_default_dtype(prev_dtype)
+        if device_obj.type != "meta":
+            self.router = self.router.to(device=device_obj, dtype=dtype)
+        n_build = 1 if _meta_single_expert else self.num_experts
+        self.experts = nn.ModuleList(
+            _build(
+                node.body,
+                device=device_obj,
+                initialization_seed=None,
+                registry=registry,
+                facade=False,
+                limits=limits,
+                checkpoint=checkpoint,
+                init_policy=init_policy,
+                _allow_meta=_allow_meta,
+                _inherit_seed_mode=_inherit_seed_mode,
+            )
+            for _ in range(n_build)
+        )
+
+    def forward(self, *inputs):
+        x = inputs[0]
+        const_vals = inputs[1:]
+        if self.granularity == "token":
+            if x.ndim == 3:
+                B, T, D = x.shape
+                N = B * T
+                flat_x = x.reshape(N, D)
+            else:
+                B = x.shape[0]
+                T = None
+                N = B
+                flat_x = x
+            router_feat = flat_x
+        else:
+            N = x.shape[0]
+            T = None
+            flat_x = x
+            if x.ndim == 2:
+                router_feat = x
+            elif x.ndim == 3:
+                router_feat = x.mean(dim=1)
+            elif x.ndim == 4:
+                router_feat = x.mean(dim=(2, 3))
+            else:
+                router_feat = x.mean(dim=tuple(range(2, x.ndim)))
+
+        logits = self.router(router_feat)
+        if self.top_k == self.num_experts:
+            # Dense/soft routing without topk sorting kinks: smooth (C^inf) and fwAD (+ R1 backward) compatible.
+            if self.scoring == "sigmoid":
+                scores = torch.sigmoid(logits)
+                weights = scores / scores.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+            else:
+                shifted = logits - logits.detach().max(dim=-1, keepdim=True).values
+                ex = torch.exp(shifted)
+                weights = ex / ex.sum(dim=-1, keepdim=True)
+            if self.routed_scaling_factor != 1.0:
+                weights = weights * self.routed_scaling_factor
+            if self.granularity == "token" and T is not None:
+                dense_consts = tuple(
+                    c.reshape(N, c.shape[-1])
+                    if per_tok
+                    else c.unsqueeze(1).expand(B, T, c.shape[-1]).reshape(N, c.shape[-1])
+                    for c, per_tok in zip(const_vals, self._const_per_token)
+                )
+            else:
+                dense_consts = const_vals
+            full_inputs = (flat_x, *dense_consts)
+            out = None
+            for e, expert in enumerate(self.experts):
+                y_e = expert._execute(full_inputs, single=True)
+                w_e = weights[:, e].reshape((N,) + (1,) * (y_e.ndim - 1)).to(y_e.dtype)
+                term = y_e * w_e
+                out = term if out is None else out + term
+        else:
+            top_vals, top_idx = torch.topk(logits, self.top_k, dim=-1)
+            if self.scoring == "sigmoid":
+                scores = torch.sigmoid(top_vals)
+                weights = scores / scores.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+            else:
+                weights = torch.softmax(top_vals, dim=-1)
+            if self.routed_scaling_factor != 1.0:
+                weights = weights * self.routed_scaling_factor
+            if self.granularity == "token" and T is not None:
+                flat_consts = tuple(
+                    c.reshape(N, c.shape[-1]) if per_tok else c
+                    for c, per_tok in zip(const_vals, self._const_per_token)
+                )
+            else:
+                flat_consts = const_vals
+            out = None
+            for e, expert in enumerate(self.experts):
+                item_idx, k_pos = torch.where(top_idx == e)
+                if item_idx.numel() == 0:
+                    continue
+                x_e = flat_x[item_idx]
+                if flat_consts:
+                    if self.granularity == "token" and T is not None:
+                        sample_idx = None
+                        c_list = []
+                        for c, per_tok in zip(flat_consts, self._const_per_token):
+                            if per_tok:
+                                c_list.append(c[item_idx])
+                            else:
+                                if sample_idx is None:
+                                    sample_idx = torch.div(item_idx, T, rounding_mode="floor")
+                                c_list.append(c[sample_idx])
+                        expert_inputs = (x_e, *c_list)
+                    else:
+                        expert_inputs = (x_e, *(c[item_idx] for c in flat_consts))
+                else:
+                    expert_inputs = (x_e,)
+                y_e = expert._execute(expert_inputs, single=True)
+                w_e = weights[item_idx, k_pos].reshape((item_idx.shape[0],) + (1,) * (y_e.ndim - 1)).to(y_e.dtype)
+                contrib = y_e * w_e
+                if out is None:
+                    out = contrib.new_zeros((N, *y_e.shape[1:]))
+                elif contrib.dtype != out.dtype:
+                    contrib = contrib.to(out.dtype)
+                out = out.index_add(0, item_idx, contrib)
+
+        if T is not None:
+            out = out.reshape(B, T, *out.shape[1:])
+        return out
+
+    def extra_repr(self):
+        parts = [
+            f"experts={self.num_experts}",
+            f"top_k={self.top_k}",
+            f"granularity={self.granularity!r}",
+            f"scoring={self.scoring!r}",
+        ]
+        if self.routed_scaling_factor != 1.0:
+            parts.append(f"routed_scaling_factor={self.routed_scaling_factor}")
+        if self.router_bias:
+            parts.append("router_bias=True")
+        return ", ".join(parts)
+
+
 class GraphModule(nn.Module):
     """Execute a frozen graph once per node and return named output tensors.
 
@@ -575,6 +766,20 @@ class GraphModule(nn.Module):
                     produced[ref] = plan.dtype if declared[port] == "any" else declared[port]
                     produced_is_compute[ref] = (node.id, port) in self._symbolic_compute_ports
                 continue
+            if node.op == MOE_BLOCK_OP:
+                declared = {}
+                for port, producer_ref in node.inputs.items():
+                    d = produced[producer_ref]
+                    declared[port] = d
+                    if produced_is_compute.get(producer_ref, False):
+                        self._symbolic_compute_ports.add((node.id, port))
+                declared["out"] = plan.dtype
+                self._symbolic_compute_ports.add((node.id, "out"))
+                self._port_dtypes[node.id] = {port: None if name == "any" else DTYPES[name] for port, name in declared.items()}
+                ref = f"node:{node.id}/out"
+                produced[ref] = plan.dtype
+                produced_is_compute[ref] = True
+                continue
             spec = plan.registry.by_identity(node.op)
             declared = {}
             for port in (*node.inputs, *node.outputs):
@@ -616,8 +821,8 @@ class GraphModule(nn.Module):
                     loop_nodes[n.id] = int(n.args["steps"])
                     if n.args.get("halt_port") is not None and n.args.get("halt_mode") == "early_exit":
                         has_early_exit = True
-                    if n.body is not None:
-                        _collect_loops(n.body)
+                if n.body is not None:
+                    _collect_loops(n.body)
 
         _collect_loops(plan)
         self._loop_nodes = MappingProxyType(loop_nodes)
@@ -1661,6 +1866,8 @@ class GraphModule(nn.Module):
     def _alias(self, op: str) -> str:
         if op == LOOP_OP:
             return "loop"
+        if op == MOE_BLOCK_OP:
+            return "moe_block"
         registry = self.plan.registry
         try:
             return registry.by_identity(op).alias if registry is not None else op.split("@")[0]
@@ -1846,6 +2053,27 @@ def parameter_counts(
             if node.op == LOOP_OP:
                 inner_counts = parameter_counts(node.body, registry=registry, unique=unique)
                 counts[node.id] = None if any(v is None for v in inner_counts.values()) else sum(inner_counts.values())
+                continue
+            if node.op == MOE_BLOCK_OP:
+                if node.parameter_ties or node.id in sources:
+                    try:
+                        layer = MoEBlockModule(node, device="meta", registry=registry, _allow_meta=True)
+                        tied = _tie_parameters(layer, node, layers, compute_dtype=DTYPES[plan.dtype])
+                    except Exception:
+                        counts[node.id] = None
+                        continue
+                    if node.id in sources:
+                        layers[f"n_{node.id}"] = layer
+                    counts[node.id] = sum(p.numel() for p in layer.parameters() if not unique or p not in tied)
+                    continue
+                inner_counts = parameter_counts(node.body, registry=registry, unique=unique)
+                if any(v is None for v in inner_counts.values()):
+                    counts[node.id] = None
+                    continue
+                rdim = moe_block_router_dim(node.input_shapes["x"], str(node.args["granularity"]))
+                num_experts = int(node.args["experts"])
+                router_params = rdim * num_experts + (num_experts if node.args.get("router_bias") else 0)
+                counts[node.id] = router_params + num_experts * sum(inner_counts.values())
                 continue
             spec = registry.by_identity(node.op)
             try:
@@ -2185,6 +2413,17 @@ def _depth_scaled_exit_weights(layer: nn.Module) -> list[torch.Tensor]:
             weights.append(down.weight)
         if weights:
             return weights
+    if isinstance(layer, MoEBlockModule):
+        weights = []
+        for expert in layer.experts:
+            for sub_node in reversed(expert.plan.nodes):
+                sub_mod = expert.nodes[f"n_{sub_node.id}"]
+                sub_w = _depth_scaled_exit_weights(sub_mod)
+                if sub_w:
+                    weights.extend(sub_w)
+                    break
+        if weights:
+            return weights
     if hasattr(layer, "experts") and isinstance(layer.experts, nn.ModuleList):
         weights = []
         for expert in layer.experts:
@@ -2367,11 +2606,13 @@ def _build(
     stamp = getattr(plan, "_validated_stamp", None)
     if stamp != (id(registry), limits_items) and stamp != (id(registry), bounds_items):
         plan = validate_concrete_plan(plan, registry=registry, limits=limits)
-    specs = {node.id: (None if node.op == LOOP_OP else registry.by_identity(node.op)) for node in plan.nodes}
+    specs = {node.id: (None if node.op in STRUCTURED_OPS else registry.by_identity(node.op)) for node in plan.nodes}
     port_orders = {
         node.id: (
             (tuple(node.args["state_ports"]) + tuple(node.args["const_ports"]))
             if node.op == LOOP_OP
+            else ("x", *tuple(node.args["const_ports"]))
+            if node.op == MOE_BLOCK_OP
             else specs[node.id].input_ports_for(node.args)
         )
         for node in plan.nodes
@@ -2418,13 +2659,26 @@ def _build(
                         probe = LoopModule(
                             node, device="meta", registry=registry, limits=bounds, _allow_meta=True,
                         )
+                    elif node.op == MOE_BLOCK_OP:
+                        use_single = not node.parameter_ties and node.id not in tie_sources
+                        probe = MoEBlockModule(
+                            node,
+                            device="meta",
+                            registry=registry,
+                            limits=bounds,
+                            _allow_meta=True,
+                            _meta_single_expert=use_single,
+                        )
                     else:
                         probe = construct(specs[node.id], node, "meta", dtype)
                 except Exception:
                     unbounded.add(node.id)
                     continue
                 tied = _tie_parameters(probe, node, probes, compute_dtype=dtype) if node.parameter_ties else ()
-                total += _state_bytes(probe, dtype, tied_tensors=tied)
+                if node.op == MOE_BLOCK_OP and not node.parameter_ties and node.id not in tie_sources:
+                    total += _state_bytes(probe.router, dtype) + int(node.args["experts"]) * _state_bytes(probe.experts[0], dtype)
+                else:
+                    total += _state_bytes(probe, dtype, tied_tensors=tied)
                 if total > bounds["max_state_bytes"]:
                     raise HNDLError("E_RESOURCE", "Plan exceeds max_state_bytes before allocation", node=node.id)
                 if node.id in tie_sources:
@@ -2455,6 +2709,17 @@ def _build(
         for node in plan.nodes:
             if node.op == LOOP_OP:
                 layer = LoopModule(
+                    node,
+                    device=device,
+                    registry=registry,
+                    limits=bounds,
+                    checkpoint=checkpoint if isinstance(checkpoint, bool) else False,
+                    init_policy=init_policy,
+                    _allow_meta=(device.type == "meta"),
+                    _inherit_seed_mode=seed_mode,
+                )
+            elif node.op == MOE_BLOCK_OP:
+                layer = MoEBlockModule(
                     node,
                     device=device,
                     registry=registry,
