@@ -4,7 +4,7 @@
 
 Write your network in Python syntax, as a declarative config or a Python function. Give HNDL its input and output shapes, and it works out the connecting dimensions. Inspect what it built, access individual layers, and use the model in your PyTorch training code.
 
-**Status: 0.16.0.** Config strings with bounded `for` loops, named inputs and outputs, native Python functions, bidirectional shape inference, branches, a catalog of 88 documented operators from `linear` to `transformer_block`, a generic `pretrained(...)` loader for Hugging Face and timm checkpoints, and a PyTorch backend with float32/float16/bfloat16 plans. See the [operator catalog](https://hypergan.github.io/HNDL/operators/), the [authored networks](https://hypergan.github.io/HNDL/networks/), and the [implementation notes](https://hypergan.github.io/HNDL/IMPLEMENTATION/). Diagnostics below are illustrative.
+**Status: 0.17.0.** Config strings with bounded `for` loops, named inputs and outputs, native Python functions, bidirectional shape inference, branches, a catalog of 88 documented operators from `linear` to `transformer_block`, a generic `pretrained(...)` loader for Hugging Face and timm checkpoints, and a PyTorch backend with float32/float16/bfloat16 plans. See the [operator catalog](https://hypergan.github.io/HNDL/operators/), the [authored networks](https://hypergan.github.io/HNDL/networks/), and the [implementation notes](https://hypergan.github.io/HNDL/IMPLEMENTATION/). Diagnostics below are illustrative.
 
 Install on Linux with Python 3.11–3.14:
 
@@ -443,6 +443,32 @@ model.initialize_weights(weight=hndl.orthogonal(gain=1.0), bias=0.0, seed=42)
 The same names are plain functions in native Python: `from hndl import xavier_uniform` and then `ops.linear(64, init={"weight": xavier_uniform(gain=1.0), "bias": 0})` produces an identical plan.
 
 Both settings are saved in the resolved plan and applied whenever you build it. They do not change the inferred shapes. Gradients still flow through frozen layers to their inputs, and `model.train()` and `model.eval()` work normally. A state dictionary saves parameter values, so keep the plan alongside it to reconstruct the architecture and trainability settings.
+
+## Structured loops and block-level MoE
+
+Define reusable blocks with `def`, run them recurrently with `loop(...)`, or route any block macro across independent experts with `moe(expert_macro, ...)`:
+
+```python
+from hndl.torch import network
+
+model = network(
+    """
+    def attn_expert(h):
+        return attention(h, 6, rope=True, spatial_shape=(8, 8), name="attn")
+
+    def step_block(h):
+        b = moe(attn_expert, h, experts=8, top_k=2, granularity="sample", scoring="sigmoid", name="moe_attn")
+        return add(h, b)
+
+    out = loop(step_block, x, steps=5, name="g_s8")
+    """,
+    input_shape=("B", 64, 384),
+    output_shape=("B", 64, 384),
+    device="cpu",
+)
+```
+
+Passing a declared `def` macro as the first argument to `moe(...)` (or a callable to `ops.moe(...)` / `ops.moe_block(...)`) instantiates `experts` independent copies of that subgraph with a learned linear router. Existing `moe(x, experts=..., hidden=...)` feed-forward MoE calls remain unchanged. `granularity="sample"` routes whole examples (`[B, D]`, `[B, T, D]`, or `[B, C, H, W]`), while `granularity="token"` routes individual `[B, T, D]` positions. Sparse routing (`top_k < experts`) skips unselected experts; dense routing (`top_k == experts`) uses smooth weights compatible with `torch.autograd.forward_ad`.
 
 ## Load a config file
 

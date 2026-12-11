@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from .registry import Registry
 from .resolver import _propagate_dtypes
-from .types import LOOP_OP, batch_multiple
+from .types import LOOP_OP, MOE_BLOCK_OP, STRUCTURED_OPS, _has_loop, batch_multiple, moe_block_router_dim
 
 if TYPE_CHECKING:
     from .types import ResolvedPlan
@@ -1030,7 +1030,7 @@ def _tied_parameter_counts(plan, registry, specs):
     if not involved:
         return {}, 0, 0
 
-    from .torch import DTYPES, construct, _tie_parameters
+    from .torch import DTYPES, MoEBlockModule, construct, _tie_parameters
 
     counts = {}
     layers = {}
@@ -1041,7 +1041,10 @@ def _tied_parameter_counts(plan, registry, specs):
             if node.id not in involved or node.op == LOOP_OP:
                 continue
             spec = specs[node.id]
-            layer = construct(spec, node, "meta", DTYPES[plan.dtype])
+            if node.op == MOE_BLOCK_OP:
+                layer = MoEBlockModule(node, device="meta", registry=registry, _allow_meta=True)
+            else:
+                layer = construct(spec, node, "meta", DTYPES[plan.dtype])
             _tie_parameters(layer, node, layers, compute_dtype=DTYPES[plan.dtype])
             layers["n_" + node.id] = layer
             parameters = dict(layer.named_parameters())
@@ -1052,7 +1055,11 @@ def _tied_parameter_counts(plan, registry, specs):
                 seen.add(p)
                 # A routed expert can be inactive at one site and active at
                 # another. Only subtract duplicates guaranteed to participate.
-                if spec.alias == "moe" and name.startswith("experts.") and node.args["top_k"] < node.args["experts"]:
+                if (
+                    (node.op == MOE_BLOCK_OP or (spec is not None and spec.alias == "moe"))
+                    and name.startswith("experts.")
+                    and node.args["top_k"] < node.args["experts"]
+                ):
                     continue
                 if p in always_active:
                     shared_active += p.numel()
@@ -1060,9 +1067,23 @@ def _tied_parameter_counts(plan, registry, specs):
     return counts, shared, shared_active
 
 
+def _collect_loop_defaults(plan: ResolvedPlan) -> dict[str, int]:
+    resolved: dict[str, int] = {}
+
+    def _walk(p: ResolvedPlan) -> None:
+        for node in p.nodes:
+            if node.op == LOOP_OP:
+                resolved[node.id] = int(node.args["steps"])
+            if node.body is not None:
+                _walk(node.body)
+
+    _walk(plan)
+    return resolved
+
+
 def _resolve_loop_steps(plan: ResolvedPlan, loop_steps: int | Mapping[str, int] | None) -> dict[str, int]:
-    loop_ids = [node.id for node in plan.nodes if node.op == LOOP_OP]
-    resolved = {node.id: int(node.args["steps"]) for node in plan.nodes if node.op == LOOP_OP}
+    resolved = _collect_loop_defaults(plan)
+    loop_ids = list(resolved.keys())
     if loop_steps is None:
         return resolved
     if isinstance(loop_steps, bool):
@@ -1095,6 +1116,7 @@ def profile_plan(
     cache_capacity: int | None = None,
     absorbed_mla: bool | Collection[str] = False,
     loop_steps: int | Mapping[str, int] | None = None,
+    _resolved_loop_steps: Mapping[str, int] | None = None,
 ) -> PlanProfile:
     """Profile a plan at a given inference cache capacity, MLA mode, and loop steps."""
     if type(batch_size) is not int or batch_size <= 0:
@@ -1103,7 +1125,7 @@ def profile_plan(
         raise ValueError("cache_capacity must be a positive integer")
     seq_lens = sequence_lengths or {}
     registry = plan.registry or Registry.builtins()
-    specs = {node.id: (None if node.op == LOOP_OP else registry.by_identity(node.op)) for node in plan.nodes}
+    specs = {node.id: (None if node.op in STRUCTURED_OPS else registry.by_identity(node.op)) for node in plan.nodes}
     dtypes = _propagate_dtypes(plan, plan.nodes, specs)
     mla = {node.id for node in plan.nodes if specs[node.id] is not None and specs[node.id].alias == "latent_attention"}
     if isinstance(absorbed_mla, bool):
@@ -1114,7 +1136,9 @@ def profile_plan(
             raise ValueError("absorbed_mla must name latent_attention nodes in the plan")
     else:
         raise ValueError("absorbed_mla must be a boolean or a collection of latent_attention node IDs")
-    loop_step_map = _resolve_loop_steps(plan, loop_steps)
+    loop_step_map = (
+        dict(_resolved_loop_steps) if _resolved_loop_steps is not None else _resolve_loop_steps(plan, loop_steps)
+    )
 
     counts, shared, shared_active = _tied_parameter_counts(plan, registry, specs)
     public = {entry["ref"] for entry in plan.outputs.values()}
@@ -1131,13 +1155,14 @@ def profile_plan(
         outs = {p: _resolve_shape(s, batch_size, seq_lens) for p, s in node.output_shapes.items()}
         if node.op == LOOP_OP:
             alias = "loop"
-            steps = loop_step_map[node.id]
+            steps = loop_step_map.get(node.id, int(node.args["steps"]))
             body_prof = profile_plan(
                 node.body,
                 batch_size=batch_size,
                 sequence_lengths=seq_lens,
                 cache_capacity=cache_capacity,
                 absorbed_mla=absorbed_mla if isinstance(absorbed_mla, bool) else False,
+                _resolved_loop_steps=loop_step_map,
             )
             total = body_prof.total_parameters
             active = body_prof.active_parameters
@@ -1145,6 +1170,36 @@ def profile_plan(
             flops = steps * body_prof.forward_flops
             kv_mode = node.args.get("kv_mode", "per_iteration")
             state = body_prof.kv_cache_bytes if kv_mode == "reuse_first" else steps * body_prof.kv_cache_bytes
+            peak = max(peak, live + body_prof.peak_activation_bytes)
+        elif node.op == MOE_BLOCK_OP:
+            alias = "moe_block"
+            num_experts = int(node.args["experts"])
+            top_k = int(node.args["top_k"])
+            granularity = str(node.args["granularity"])
+            router_bias = bool(node.args.get("router_bias", False))
+            x_shape = ins["x"]
+            rdim = moe_block_router_dim(x_shape, granularity)
+            router_params = rdim * num_experts + (num_experts if router_bias else 0)
+            routed_items = math.prod(x_shape[:-1]) if granularity == "token" else x_shape[0]
+            body_prof = profile_plan(
+                node.body,
+                batch_size=routed_items,
+                sequence_lengths=seq_lens,
+                cache_capacity=cache_capacity,
+                absorbed_mla=absorbed_mla if isinstance(absorbed_mla, bool) else False,
+                _resolved_loop_steps=loop_step_map,
+            )
+            total = router_params + num_experts * body_prof.total_parameters
+            active = router_params + top_k * body_prof.active_parameters
+            if node.id in counts:
+                inactive = total - active
+                total = counts[node.id]
+                active = max(0, total - inactive)
+            body_applied = body_prof.applied_parameters if body_prof.applied_parameters is not None else body_prof.active_parameters
+            applied_total += router_params + top_k * body_applied
+            router_flops = 2 * routed_items * rdim * num_experts
+            flops = router_flops + top_k * body_prof.forward_flops
+            state = num_experts * body_prof.kv_cache_bytes
             peak = max(peak, live + body_prof.peak_activation_bytes)
         else:
             spec = specs[node.id]
@@ -1197,7 +1252,7 @@ def profile_plan(
 
     total = sum(p.total_parameters for p in profiles) - shared
     active = min(total, sum(p.active_parameters for p in profiles) - shared_active)
-    has_loops = any(node.op == LOOP_OP for node in plan.nodes)
+    has_loops = _has_loop(plan.nodes)
     applied = max(active, applied_total) if (has_loops or shared > 0) else active
     return PlanProfile(
         total_parameters=total,

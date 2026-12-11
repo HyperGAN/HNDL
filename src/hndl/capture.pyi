@@ -64,6 +64,23 @@ class OperatorNamespace:
         kv_mode: str = 'per_iteration',
         name: str | None = None,
     ) -> Symbol | tuple[Symbol, ...]: ...
+    def moe_block(
+        self,
+        body: Callable[..., Any],
+        x: Symbol | None = None,
+        *,
+        experts: int = ...,
+        top_k: int = 2,
+        granularity: str = 'sample',
+        scoring: str = 'softmax',
+        routed_scaling_factor: float = 1.0,
+        router_bias: bool = False,
+        const: Mapping[str, Symbol] | None = None,
+        name: str | None = None,
+        init: Mapping[str, Any] | None = None,
+        trainable: Mapping[str, bool] | bool | None = None,
+        tie: Mapping[str, str] | str | None = None,
+    ) -> Symbol: ...
     def adaln_zero(self, x: Symbol, cond: Symbol, *, eps: float = 1e-06, gate: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
         """Rank-3 adaptive LayerNorm-Zero conditioning modulation for Diffusion Transformers.
 
@@ -2556,6 +2573,10 @@ it preserves any supported shape — rank 2 `[B, F]`, rank 3 `[B, T, D]`, or
 rank 4 `[B, C, H, W]` — has no parameters, and behaves identically in
 train and eval mode.
         """
+        ...
+    @overload
+    def moe(self, body: Callable[..., Any], x: Symbol | None = None, *, experts: int = ..., top_k: int = 2, granularity: str = 'sample', scoring: str = 'softmax', routed_scaling_factor: float = 1.0, router_bias: bool = False, const: Mapping[str, Symbol] | None = None, name: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Block-level Mixture of Experts routing inputs across independent copies of an expert subgraph."""
         ...
     @overload
     def moe(self, x: Symbol, experts: int, hidden: int, top_k: int = 2, *, activation: str = "gelu", expert_kind: str = "mlp", bias: bool = True, scoring: str = "softmax", routed_scaling_factor: float = 1.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:

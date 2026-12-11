@@ -12,11 +12,11 @@ import sys
 from typing import TYPE_CHECKING, Any
 
 from .errors import HNDLError, source_location
-from .operator import MAX_INTEGER_ARGUMENT
+from .operator import MAX_DIMENSION_LITERAL, MAX_INTEGER_ARGUMENT
 from .registry import Registry, normalize_arguments
 from .resolver import _limits, _validate_port_reservations
 from .settings import normalize_settings
-from .types import (EXTERNAL_INPUT, EXTERNAL_OUTPUT, LOOP_OP, Graph, Node,
+from .types import (EXTERNAL_INPUT, EXTERNAL_OUTPUT, LOOP_OP, MOE_BLOCK_OP, Graph, Node,
                     _validate_port_name, named_contracts, named_dtypes)
 
 if TYPE_CHECKING:
@@ -618,6 +618,249 @@ class Capture:
         except TypeError as exc:
             raise _error("E_ARGUMENT", f"Failed to invoke loop body callable: {exc}", source, node=node_name) from None
 
+    def emit_moe(
+        self,
+        body_fn: Callable[..., Any] | None,
+        x: Any = _DEFAULT,
+        *,
+        experts: Any = _DEFAULT,
+        top_k: Any = 2,
+        granularity: str = "sample",
+        scoring: str = "softmax",
+        routed_scaling_factor: Any = 1.0,
+        router_bias: Any = False,
+        const: Mapping[str, Symbol] | None = None,
+        name: Any = _DEFAULT,
+        init: Any = _DEFAULT,
+        trainable: Any = _DEFAULT,
+        tie: Any = _DEFAULT,
+        source: Mapping[str, Any] | None = None,
+        _body_builder: Callable[..., Any] | None = None,
+    ) -> Symbol:
+        curr_scope = _SCOPE_PREFIX.get()
+        raw_name = _DEFAULT if name is None else name
+        node_context = (
+            f"{curr_scope}_{raw_name}" if curr_scope else raw_name
+        ) if (raw_name is not _DEFAULT and isinstance(raw_name, str) and _NODE_ID.fullmatch(raw_name)) else None
+
+        if _body_builder is None and not callable(body_fn):
+            raise _error("E_ARGUMENT", "moe() expert body must be a callable", source, node=node_context)
+        normalized_tie = _normalize_tie(tie, source=source, node=node_context) if tie is not _DEFAULT else None
+        construction = {}
+        if init is not _DEFAULT:
+            construction["init"] = init
+        if trainable is not _DEFAULT:
+            construction["trainable"] = trainable
+        try:
+            initialization, trainability = normalize_settings(**construction)
+        except HNDLError as exc:
+            _rethrow_with_source(exc, source, node_context)
+
+        if x is _DEFAULT or x is None:
+            if self.current is None:
+                raise _error(
+                    "E_CURRENT",
+                    "No current tensor; supply an explicit input after a multi-output operation",
+                    source,
+                    node=node_context,
+                )
+            x_sym = self.current
+        else:
+            x_sym = self._symbol(x, source, node=node_context)
+
+        if experts is _DEFAULT:
+            raise _error("E_ARGUMENT", "moe() requires experts (positive integer)", source, node=node_context)
+        if type(experts) is not int or experts < 1 or experts > MAX_DIMENSION_LITERAL:
+            raise _error("E_ARGUMENT", f"moe() experts must be a positive integer, got {experts!r}", source, node=node_context)
+        if type(top_k) is not int or top_k < 1 or top_k > experts:
+            raise _error("E_ARGUMENT", f"top_k={top_k!r} must be an integer in [1, {experts}]", source, node=node_context)
+        if granularity not in ("sample", "token"):
+            raise _error("E_ARGUMENT", f"moe() granularity must be 'sample' or 'token', got {granularity!r}", source, node=node_context)
+        if scoring not in ("softmax", "sigmoid"):
+            raise _error("E_ARGUMENT", f"moe() scoring must be 'softmax' or 'sigmoid', got {scoring!r}", source, node=node_context)
+        if (type(routed_scaling_factor) not in (int, float) or isinstance(routed_scaling_factor, bool)
+                or not math.isfinite(routed_scaling_factor) or float(routed_scaling_factor) <= 0.0):
+            raise _error(
+                "E_ARGUMENT",
+                f"moe() routed_scaling_factor must be a positive finite number, got {routed_scaling_factor!r}",
+                source,
+                node=node_context,
+            )
+        routed_scaling_factor = float(routed_scaling_factor)
+        if type(router_bias) is not bool:
+            raise _error("E_ARGUMENT", f"moe() router_bias must be a bool, got {router_bias!r}", source, node=node_context)
+
+        const_map: dict[str, Symbol] = {}
+        if const is not None:
+            if not isinstance(const, Mapping):
+                raise _error("E_ARGUMENT", "moe() const must be a mapping of port name to symbolic tensor", source, node=node_context)
+            for key, val in const.items():
+                try:
+                    _validate_port_name(key, "const port")
+                except HNDLError as exc:
+                    _rethrow_with_source(exc, source, node_context)
+                if key == EXTERNAL_INPUT:
+                    raise _error("E_BINDING", "moe() const port cannot be named 'x'", source, node=node_context)
+                const_map[key] = self._symbol(val, source, node=node_context)
+        const_ports = tuple(const_map.keys())
+        if const_ports:
+            try:
+                _validate_port_reservations(set(const_ports), self.registry)
+            except HNDLError as exc:
+                _rethrow_with_source(exc, source, node_context)
+
+        if raw_name is _DEFAULT:
+            node_name = f"{curr_scope}_n{len(self.nodes)}" if curr_scope else f"n{len(self.nodes)}"
+        else:
+            if type(raw_name) is not str or _NODE_ID.fullmatch(raw_name) is None:
+                raise _error("E_NAME", "Node names must match [a-z][a-z0-9_]*", source)
+            node_name = f"{curr_scope}_{raw_name}" if curr_scope else raw_name
+        if node_name in self._ids:
+            raise _error("E_NAME", f"Duplicate node name {node_name!r}", source, node=node_name)
+        if len(self.nodes) >= self.max_nodes:
+            raise _error("E_RESOURCE", "Graph exceeds max_nodes", source, node=node_name)
+
+        body_in_ports = (EXTERNAL_INPUT, *const_ports)
+        body_input_shapes: tuple[Any, ...] | dict[str, tuple[Any, ...]] = (
+            {p: () for p in body_in_ports} if const_ports else ()
+        )
+        body_input_dtypes: str | dict[str, str] = (
+            {p: self.dtype for p in body_in_ports} if const_ports else self.dtype
+        )
+        body_capture = Capture(
+            input_shape=body_input_shapes,
+            output_shape=(),
+            dtype=self.dtype,
+            registry=self.registry,
+            frontend=self.frontend,
+            limits={"max_nodes": self.max_nodes},
+            input_dtype=body_input_dtypes,
+        )
+        scope_token = _SCOPE_PREFIX.set("")
+        try:
+            with body_capture:
+                if _body_builder is not None:
+                    raw_out = _body_builder(body_capture, const_ports)
+                else:
+                    raw_out = self._invoke_moe_callable(body_fn, body_capture, const_ports, source, node_name)
+                if raw_out is None:
+                    if body_capture.current is not None:
+                        selected = body_capture.current
+                    else:
+                        raise _error("E_OUTPUT", "MoE expert body must return a symbolic tensor", source, node=node_name)
+                elif isinstance(raw_out, Symbol):
+                    selected = raw_out
+                else:
+                    raise _error("E_OUTPUT", "MoE expert body must return a single symbolic tensor", source, node=node_name)
+                if not body_capture.nodes:
+                    raise _error("E_SCHEMA", "MoE expert body must contain at least one operation", source, node=node_name)
+                body_graph = body_capture.finish(selected)
+        finally:
+            _SCOPE_PREFIX.reset(scope_token)
+
+        moe_args = {
+            "experts": experts,
+            "top_k": top_k,
+            "granularity": granularity,
+            "scoring": scoring,
+            "routed_scaling_factor": routed_scaling_factor,
+            "router_bias": router_bias,
+            "const_ports": const_ports,
+        }
+        metadata = dict(source or {})
+        metadata["argument_origins"] = {
+            "experts": "explicit",
+            "top_k": "explicit" if top_k != 2 else "operator default",
+            "granularity": "explicit" if granularity != "sample" else "operator default",
+            "scoring": "explicit" if scoring != "softmax" else "operator default",
+            "routed_scaling_factor": "explicit" if routed_scaling_factor != 1.0 else "operator default",
+            "router_bias": "explicit" if router_bias is not False else "operator default",
+            "const_ports": "explicit" if const_ports else "operator default",
+        }
+        if normalized_tie is not None:
+            metadata["tie"] = normalized_tie
+            if curr_scope:
+                metadata["tie_scope"] = curr_scope
+        if "explicit_name" not in metadata:
+            if curr_scope:
+                metadata["explicit_name"] = raw_name is not _DEFAULT
+                metadata["local_name"] = raw_name if isinstance(raw_name, str) else None
+            elif isinstance(raw_name, str) and (
+                _AUTO_NODE_ID.fullmatch(raw_name) is not None
+                or _SCOPED_AUTO_ID.fullmatch(raw_name) is not None
+            ):
+                metadata["explicit_name"] = True
+                metadata["local_name"] = raw_name
+
+        outer_inputs = {EXTERNAL_INPUT: x_sym.ref, **{port: sym.ref for port, sym in const_map.items()}}
+        node = Node(
+            id=node_name,
+            op=MOE_BLOCK_OP,
+            args=moe_args,
+            inputs=outer_inputs,
+            outputs=("out",),
+            source=metadata,
+            initialization=initialization,
+            trainability=trainability,
+            body=body_graph,
+        )
+        self.nodes.append(node)
+        self._ids.add(node_name)
+        out_sym = Symbol(self, f"node:{node_name}/out")
+        self.current = out_sym
+        return out_sym
+
+    @staticmethod
+    def _invoke_moe_callable(body_fn, body_capture, const_ports, source, node_name):
+        x_sym = body_capture.inputs[EXTERNAL_INPUT]
+        const_kwargs = {c: body_capture.inputs[c] for c in const_ports}
+        try:
+            sig = inspect.signature(body_fn)
+        except (TypeError, ValueError):
+            sig = None
+        if not const_ports:
+            if sig is not None:
+                params = list(sig.parameters.values())
+                positional = [
+                    p for p in params
+                    if p.kind in (
+                        inspect.Parameter.POSITIONAL_ONLY,
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        inspect.Parameter.VAR_POSITIONAL,
+                    )
+                ]
+                if not positional:
+                    return body_fn()
+            try:
+                return body_fn(x_sym)
+            except TypeError as exc:
+                raise _error("E_ARGUMENT", f"Failed to invoke MoE expert callable: {exc}", source, node=node_name) from None
+        if sig is not None:
+            params = list(sig.parameters.values())
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+            kw_names = {
+                p.name for p in params
+                if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            }
+            if has_varkw or set(body_capture.inputs) <= kw_names:
+                return body_fn(**body_capture.inputs)
+            pos_params = [
+                p for p in params
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            if pos_params and pos_params[0].name in const_kwargs:
+                non_const = [p.name for p in params if p.name not in const_kwargs and p.name in kw_names]
+                if non_const:
+                    return body_fn(**{non_const[0]: x_sym, **const_kwargs})
+            try:
+                return body_fn(x_sym, **const_kwargs)
+            except TypeError as exc:
+                raise _error("E_ARGUMENT", f"Failed to invoke MoE expert callable: {exc}", source, node=node_name) from None
+        try:
+            return body_fn(x_sym, **const_kwargs)
+        except TypeError as exc:
+            raise _error("E_ARGUMENT", f"Failed to invoke MoE expert callable: {exc}", source, node=node_name) from None
+
     def finish(self, selected: Any = _DEFAULT) -> Graph:
         if self.named_outputs:
             if not isinstance(selected, Mapping):
@@ -791,6 +1034,77 @@ class OperatorNamespace:
             source={"line": lineno},
         )
 
+    @staticmethod
+    def moe_block(
+        body: Callable[..., Any],
+        x: Symbol | None = None,
+        *,
+        experts: Any = _DEFAULT,
+        top_k: int = 2,
+        granularity: str = "sample",
+        scoring: str = "softmax",
+        routed_scaling_factor: float = 1.0,
+        router_bias: bool = False,
+        const: Mapping[str, Symbol] | None = None,
+        name: str | None = None,
+        init: Any = _DEFAULT,
+        trainable: Any = _DEFAULT,
+        tie: Any = _DEFAULT,
+    ) -> Symbol:
+        capture = _ACTIVE.get()
+        if capture is None:
+            raise HNDLError("E_CAPTURE", "Symbolic operations require an active authoring capture")
+        lineno = sys._getframe(1).f_lineno
+        return capture.emit_moe(
+            body,
+            _DEFAULT if x is None else x,
+            experts=experts,
+            top_k=top_k,
+            granularity=granularity,
+            scoring=scoring,
+            routed_scaling_factor=routed_scaling_factor,
+            router_bias=router_bias,
+            const=const,
+            name=_DEFAULT if name is None else name,
+            init=init,
+            trainable=trainable,
+            tie=tie,
+            source={"line": lineno},
+        )
+
+    @staticmethod
+    def _dispatch_moe_callable(capture: Capture, args: tuple[Any, ...], kwargs: Mapping[str, Any], lineno: int) -> Symbol:
+        allowed = {
+            "x", "const", "experts", "top_k", "granularity", "scoring",
+            "routed_scaling_factor", "router_bias", "name", "init", "trainable", "tie",
+        }
+        unknown = sorted(set(kwargs) - allowed)
+        if unknown:
+            raise HNDLError("E_ARGUMENT", f"Unknown moe(expert, ...) argument(s): {', '.join(unknown)}", line=lineno)
+        body_fn = args[0]
+        rest = list(args[1:])
+        kw = dict(kwargs)
+        x_val: Any = _DEFAULT
+        if rest and isinstance(rest[0], Symbol):
+            x_val = rest.pop(0)
+        if "x" in kw:
+            if x_val is not _DEFAULT:
+                raise HNDLError("E_BINDING", "Duplicate input binding x", line=lineno)
+            x_val = kw.pop("x")
+        if len(rest) >= 1:
+            if "experts" in kw:
+                raise HNDLError("E_ARGUMENT", "moe() experts supplied positionally and by keyword", line=lineno)
+            kw["experts"] = rest.pop(0)
+        if len(rest) >= 1:
+            if "top_k" in kw:
+                raise HNDLError("E_ARGUMENT", "moe() top_k supplied positionally and by keyword", line=lineno)
+            kw["top_k"] = rest.pop(0)
+        if rest:
+            raise HNDLError("E_ARGUMENT", "Too many positional arguments for moe(expert, ...)", line=lineno)
+        if "name" in kw and kw["name"] is None:
+            kw["name"] = _DEFAULT
+        return capture.emit_moe(body_fn, x_val, source={"line": lineno}, **kw)
+
     def __repr__(self) -> str:
         return "hndl.ops" if self._registry is None else f"<operators of {self._registry!r}>"
 
@@ -818,6 +1132,8 @@ class OperatorNamespace:
             if capture is None:
                 raise HNDLError("E_CAPTURE", "Symbolic operations require an active authoring capture")
             lineno = sys._getframe(1).f_lineno
+            if alias == "moe" and args and callable(args[0]) and not isinstance(args[0], Symbol):
+                return OperatorNamespace._dispatch_moe_callable(capture, args, kwargs, lineno)
             return capture.emit(op, args, kwargs, source={"line": lineno})
 
         operation.__name__ = alias
@@ -831,8 +1147,10 @@ class OperatorNamespace:
             capture = _ACTIVE.get()
             if capture is None:
                 raise HNDLError("E_CAPTURE", "Symbolic operations require an active authoring capture")
-            op = capture.registry.get(alias)
             lineno = sys._getframe(1).f_lineno
+            if alias == "moe" and args and callable(args[0]) and not isinstance(args[0], Symbol):
+                return OperatorNamespace._dispatch_moe_callable(capture, args, kwargs, lineno)
+            op = capture.registry.get(alias)
             return capture.emit(op, args, kwargs, source={"line": lineno})
 
         operation.__name__ = alias

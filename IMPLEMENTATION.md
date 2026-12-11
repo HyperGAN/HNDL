@@ -1,4 +1,4 @@
-# Implementation notes: 0.16.0
+# Implementation notes: 0.17.0
 
 This release implements the contract in [SPEC.md](SPEC.md). [README.md](README.md)
 introduces the APIs with examples; the [operator catalog](docs/operators/index.md)
@@ -19,7 +19,12 @@ and the [authored networks](docs/networks.md) are generated from the code.
 - Trusted Python authoring: `ops`, `resolve_callable`, and
   `network_from_callable`, with one capture per construction.
 - Implicit current tensor, explicit tensor arguments, assignments, comments,
-  names, split/remainder, branches, and explicit joins.
+  names, split/remainder, branches, explicit joins, structured recurrent
+  `loop(...)` subgraphs (`loop@1`), and structured higher-order block-level
+  Mixture of Experts `moe(expert_macro, ...)` / `ops.moe_block(...)`
+  (`moe_block@1`, composing freely with `loop()` and supporting sample/token
+  routing, sparse expert skipping, and smooth `fwAD`-compatible dense routing
+  when `top_k == experts`).
 - Bidirectional inference for widths, reshape products, convolution and pooling
   arithmetic, split/concat extents, sequence lengths, and the exact `up2` and
   `down2` policies. Contradictions fail; the resolver does not choose arbitrary

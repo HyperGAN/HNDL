@@ -54,10 +54,15 @@ _SEPARATORS = frozenset({",", ";", "=", ":"})
 _ACCEPTED_KEYWORDS = frozenset({"True", "False", "None", "for", "in", "def", "return"})
 # The loop placeholder, iterator and structured loop construct: never values, never operator aliases.
 LOOP_TARGET, LOOP_ITERATOR, LOOP_CONSTRUCT = "_", "range", "loop"
+MOE_CONSTRUCT = "moe"
 _LOOP_KWARGS = frozenset({
     "state", "const", "steps", "step_input", "step_dtype",
     "backprop_steps", "halt_port", "halt_mode", "halt_threshold",
     "kv_mode", "name",
+})
+_MOE_BLOCK_KWARGS = frozenset({
+    "x", "const", "experts", "top_k", "granularity", "scoring",
+    "routed_scaling_factor", "router_bias", "name", "init", "trainable", "tie",
 })
 _LOOP_FORM = "`for _ in range(N):`"
 _ESCAPE_HATCH = "use network_from_callable (native Python) for index-dependent logic"
@@ -358,6 +363,9 @@ class Validator:
                 if (n.func.id == LOOP_CONSTRUCT and n.args
                         and isinstance(n.args[0], ast.Name) and n.args[0].id == name):
                     self.reject(f"Recursion is forbidden; macro {name!r} cannot loop over itself", node)
+                if (n.func.id == MOE_CONSTRUCT and n.args
+                        and isinstance(n.args[0], ast.Name) and n.args[0].id == name):
+                    self.reject(f"Recursion is forbidden; macro {name!r} cannot route over itself", node)
 
         defaults = {}
         for param, value in zip(reversed(params), reversed(node.args.defaults)):
@@ -587,6 +595,43 @@ class Validator:
             "source": self.location(node),
         }
 
+    def _moe_block_call(self, node, depth=1):
+        self._check_depth(node, depth)
+        if any(isinstance(arg, ast.Starred) for arg in node.args):
+            self.reject("Star argument expansion is not permitted", node)
+        kw_names = self.keywords(node)
+        unknown = sorted(set(kw_names) - _MOE_BLOCK_KWARGS)
+        if unknown:
+            self.reject(f"Unknown moe(macro, ...) argument(s): {', '.join(unknown)}", node, code="E_ARGUMENT")
+        if len(node.args) > 4:
+            self.reject(
+                "moe(macro, ...) accepts at most 4 positional arguments (macro, x, experts, top_k)",
+                node,
+                code="E_ARGUMENT",
+            )
+        body_arg = node.args[0]
+        parsed_args = [self.expression(arg, depth=depth + 1) for arg in node.args[1:]]
+        parsed_kwargs = []
+        for kw in node.keywords:
+            if kw.arg == "const":
+                if isinstance(kw.value, ast.Constant) and kw.value.value is None:
+                    parsed_kwargs.append(["const", {"kind": "literal", "value": None}])
+                else:
+                    parsed_kwargs.append(["const", self._tensor_dict(kw.value, depth=depth + 1)])
+            elif kw.arg == "x":
+                parsed_kwargs.append(["x", self.expression(kw.value, assignment=True, depth=depth + 1)])
+            elif kw.arg == "init":
+                parsed_kwargs.append(["init", self.literal(kw.value, initializers=True, depth=depth + 1)])
+            else:
+                parsed_kwargs.append([kw.arg, self.literal(kw.value, depth=depth + 1)])
+        return {
+            "kind": "moe_block_call",
+            "macro": body_arg.id,
+            "args": parsed_args,
+            "kwargs": parsed_kwargs,
+            "source": self.location(node),
+        }
+
     def expression(self, node, *, assignment=False, initializers=False, depth=1):
         self._check_depth(node, depth)
         self.reserved(node)
@@ -606,6 +651,11 @@ class Validator:
             alias = node.func.id
             if alias == LOOP_CONSTRUCT:
                 return self._loop_call(node, depth=depth + 1)
+            if (alias == MOE_CONSTRUCT and node.args
+                    and isinstance(node.args[0], ast.Name)
+                    and node.args[0].id in self.macros
+                    and node.args[0].id not in self.bound_values):
+                return self._moe_block_call(node, depth=depth + 1)
             if alias in self.macros:
                 if any(isinstance(arg, ast.Starred) for arg in node.args):
                     self.reject("Star argument expansion is not permitted", node)
@@ -708,6 +758,8 @@ def _node_count(record):
         return 1 + sum(map(_node_count, record["args"])) + sum(_node_count(value) for _, value in record["kwargs"])
     if kind == "loop_call":
         return 1 + _node_count(record["state"]) + sum(_node_count(value) for _, value in record["kwargs"])
+    if kind == "moe_block_call":
+        return 1 + sum(map(_node_count, record["args"])) + sum(_node_count(value) for _, value in record["kwargs"])
     if kind == "tensor_dict":
         return sum(_node_count(value) for _, value in record["items"])
     if kind in ("tuple", "list", "tensor_tuple"):

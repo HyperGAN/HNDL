@@ -265,6 +265,23 @@ def generate_pyi(registry=None):
         "        kv_mode: str = 'per_iteration',",
         "        name: str | None = None,",
         "    ) -> Symbol | tuple[Symbol, ...]: ...",
+        "    def moe_block(",
+        "        self,",
+        "        body: Callable[..., Any],",
+        "        x: Symbol | None = None,",
+        "        *,",
+        "        experts: int = ...,",
+        "        top_k: int = 2,",
+        "        granularity: str = 'sample',",
+        "        scoring: str = 'softmax',",
+        "        routed_scaling_factor: float = 1.0,",
+        "        router_bias: bool = False,",
+        "        const: Mapping[str, Symbol] | None = None,",
+        "        name: str | None = None,",
+        "        init: Mapping[str, Any] | None = None,",
+        "        trainable: Mapping[str, bool] | bool | None = None,",
+        "        tie: Mapping[str, str] | str | None = None,",
+        "    ) -> Symbol: ...",
     ]
 
     for alias, op in sorted(registry._aliases.items()):
@@ -318,6 +335,30 @@ def generate_pyi(registry=None):
         all_kw = kw_args + common_kw
 
         if is_unary:
+            if alias == "moe":
+                moe_block_kw = [
+                    "experts: int = ...",
+                    "top_k: int = 2",
+                    "granularity: str = 'sample'",
+                    "scoring: str = 'softmax'",
+                    "routed_scaling_factor: float = 1.0",
+                    "router_bias: bool = False",
+                    "const: Mapping[str, Symbol] | None = None",
+                    "name: str | None = None",
+                    "init: Mapping[str, Any] | None = None",
+                    "trainable: Mapping[str, bool] | bool | None = None",
+                    "tie: Mapping[str, str] | str | None = None",
+                ]
+                lines.append("    @overload")
+                lines.append(
+                    "    def moe(self, body: Callable[..., Any], x: Symbol | None = None, *, "
+                    + ", ".join(moe_block_kw)
+                    + ") -> Symbol:"
+                )
+                lines.append(
+                    '        """Block-level Mixture of Experts routing inputs across independent copies of an expert subgraph."""'
+                )
+                lines.append("        ...")
             p1 = ["self", "x: Symbol", *pos_args]
             if all_kw:
                 p1 += ["*", *all_kw]
