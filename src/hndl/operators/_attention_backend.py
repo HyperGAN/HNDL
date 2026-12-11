@@ -125,7 +125,8 @@ def _failed(owner, failures, key, error):
 
 def specialized_attention(q, k, v, *, causal=False, window_size=0,
                           softcap=0.0, dropout_p=0.0, mask=None,
-                          query_offset=0, owner=None):
+                          query_offset=0, owner=None,
+                          window_mode="1d", spatial_shape=(0, 0)):
     """Try fused attention; return None when the existing implementation is needed.
 
     Call before constructing a dense window mask. A supplied dense mask (for
@@ -156,21 +157,34 @@ def specialized_attention(q, k, v, *, causal=False, window_size=0,
     except ImportError:
         return _fallback(owner, "PyTorch has no FlexAttention")
 
+    window_grid = spatial_shape if window_mode == "2d" else (0, 0)
     failure_key = (q.shape, k.shape, v.shape, q.dtype, q.device, causal, window_size,
-                   softcap, query_offset, torch.is_grad_enabled(), q.requires_grad, k.requires_grad, v.requires_grad)
+                   window_mode, window_grid, softcap, query_offset, torch.is_grad_enabled(),
+                   q.requires_grad, k.requires_grad, v.requires_grad)
     failures = None if owner is None else owner.__dict__.setdefault("_hndl_attention_failures", OrderedDict())
     if failures is not None and failure_key in failures:
         return _fallback(owner, failures[failure_key])
 
     block_mask = None
     if causal or window_size > 0:
-        def allowed(batch, head, query, key):
-            delta = query + query_offset - key
-            if causal:
-                return (delta >= 0) & (delta < window_size) if window_size > 0 else delta >= 0
-            return delta.abs() < window_size
+        if window_mode == "2d":
+            grid_width = window_grid[1]
 
-        key = (q.shape[-2], k.shape[-2], str(q.device), bool(causal), window_size, query_offset)
+            def allowed(batch, head, query, key):
+                q_row = query // grid_width
+                q_col = query % grid_width
+                k_row = key // grid_width
+                k_col = key % grid_width
+                return ((q_row - k_row).abs() < window_size) & ((q_col - k_col).abs() < window_size)
+        else:
+            def allowed(batch, head, query, key):
+                delta = query + query_offset - key
+                if causal:
+                    return (delta >= 0) & (delta < window_size) if window_size > 0 else delta >= 0
+                return delta.abs() < window_size
+
+        key = (q.shape[-2], k.shape[-2], str(q.device), bool(causal), window_size, query_offset,
+               window_mode, window_grid)
         cache = None if owner is None else owner.__dict__.setdefault("_hndl_attention_masks", OrderedDict())
         if cache is not None and key in cache:
             block_mask = cache[key]
@@ -190,7 +204,7 @@ def specialized_attention(q, k, v, *, causal=False, window_size=0,
     score_mod = _capped_score(owner, softcap, q.device) if softcap > 0.0 else None
 
     try:
-        fixed_mask = () if _ISOLATED_FLEX else (causal, window_size, query_offset)
+        fixed_mask = () if _ISOLATED_FLEX else (causal, window_size, query_offset, window_mode, window_grid)
         result = _compiled_flex(q, k, v, score_mod=score_mod, block_mask=block_mask,
                                 enable_gqa=q.shape[1] != k.shape[1], fixed_mask=fixed_mask)
     except Exception as error:

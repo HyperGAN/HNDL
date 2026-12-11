@@ -66,6 +66,10 @@ def _constructor(spec, node, kwargs, bundle, submodels) -> str:
         elementwise_affine = kwargs.get("affine", kwargs.get("elementwise_affine", True))
         return f"nn.RMSNorm({norm_shape}, eps={eps}, elementwise_affine={elementwise_affine})"
 
+    if alias == "pixel_shuffle" and not kwargs.get("blur"):
+        upscale_factor = kwargs["upscale_factor"]
+        return f"nn.PixelShuffle({upscale_factor})"
+
     inner_plan = getattr(spec.module, "_subgraph_plan", None)
     if inner_plan is not None:
         sub_cls_name = f"Submodel_{spec.alias}"

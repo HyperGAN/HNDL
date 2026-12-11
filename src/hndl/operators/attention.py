@@ -18,15 +18,25 @@ ROPE_BASE = 10000.0
 
 def _validate(args):
     height, width = args["spatial_shape"]
+    window_mode = args.get("window_mode", "1d")
+    window_size = args.get("window_size", 0)
+    if window_mode == "2d":
+        if args.get("causal"):
+            raise HNDLError("E_ARGUMENT", "window_mode='2d' cannot be combined with causal=True")
+        if window_size <= 0:
+            raise HNDLError("E_ARGUMENT", "window_mode='2d' requires window_size > 0")
+        if height < 1 or width < 1:
+            raise HNDLError("E_ARGUMENT",
+                            "window_mode='2d' requires spatial_shape=(H, W) with positive H and W")
     if args["relative_position_bias"]:
         if height < 1 or width < 1:
             raise HNDLError("E_ARGUMENT",
                             "relative_position_bias=True needs spatial_shape=(H, W) with positive H and W")
     elif height or width:
-        if not args.get("rope"):
+        if not args.get("rope") and window_mode != "2d":
             raise HNDLError("E_ARGUMENT",
-                            "spatial_shape describes the token grid of relative_position_bias=True or rope=True; "
-                            "set relative_position_bias=True, rope=True or drop spatial_shape")
+                            "spatial_shape describes the token grid of relative_position_bias=True, rope=True, "
+                            "or window_mode='2d'; set one of them or drop spatial_shape")
         if height < 1 or width < 1:
             raise HNDLError("E_ARGUMENT", "spatial_shape must have positive height and width")
     if not args.get("rope"):
@@ -61,7 +71,8 @@ def _relation(s):
         and not bool(s.args.get("relative_position_bias"))
         and (grid_height > 0 or grid_width > 0)
     )
-    if s.args.get("relative_position_bias") or axial_2d_rope:
+    spatial_2d_window = s.args.get("window_mode", "1d") == "2d"
+    if s.args.get("relative_position_bias") or axial_2d_rope or spatial_2d_window:
         if grid_height > 0 and grid_width > 0:
             tokens = grid_height * grid_width
             if positions is not None and positions != tokens:
@@ -126,6 +137,17 @@ def _window_bias(positions, device, dtype, window_size, causal):
     return torch.zeros((positions, positions), device=device, dtype=dtype).masked_fill_(blocked, float("-inf"))
 
 
+def _window_bias_2d(height, width, device, dtype, window_size):
+    positions = height * width
+    tokens = torch.arange(positions, device=device)
+    rows = tokens // width
+    cols = tokens % width
+    blocked = ((rows[:, None] - rows[None, :]).abs() >= window_size) | (
+        (cols[:, None] - cols[None, :]).abs() >= window_size
+    )
+    return torch.zeros((positions, positions), device=device, dtype=dtype).masked_fill_(blocked, float("-inf"))
+
+
 def _causal_bias(positions, device, dtype):
     return torch.full((positions, positions), float("-inf"), device=device, dtype=dtype).triu(1)
 
@@ -167,15 +189,25 @@ def _reference(module):
         if module.relative_position_bias:
             scores = scores + module.position_bias()
         window_size = getattr(module, "window_size", 0)
+        window_mode = getattr(module, "window_mode", "1d")
         if module.causal or window_size > 0:
-            i = torch.arange(positions, device=x.device)[:, None]
-            j = torch.arange(positions, device=x.device)[None, :]
-            diff = i - j
-            blocked = torch.zeros(positions, positions, dtype=torch.bool, device=x.device)
-            if module.causal:
-                blocked = blocked | (diff < 0)
-            if window_size > 0:
-                blocked = blocked | (diff >= window_size if module.causal else diff.abs() >= window_size)
+            if window_size > 0 and window_mode == "2d":
+                _, grid_width = module.spatial_shape
+                tokens = torch.arange(positions, device=x.device)
+                rows = tokens // grid_width
+                cols = tokens % grid_width
+                blocked = ((rows[:, None] - rows[None, :]).abs() >= window_size) | (
+                    (cols[:, None] - cols[None, :]).abs() >= window_size
+                )
+            else:
+                i = torch.arange(positions, device=x.device)[:, None]
+                j = torch.arange(positions, device=x.device)[None, :]
+                diff = i - j
+                blocked = torch.zeros(positions, positions, dtype=torch.bool, device=x.device)
+                if module.causal:
+                    blocked = blocked | (diff < 0)
+                if window_size > 0:
+                    blocked = blocked | (diff >= window_size if module.causal else diff.abs() >= window_size)
             scores = scores.masked_fill(blocked, float("-inf"))
         weights = scores.softmax(dim=-1)
         merged = (weights @ v).transpose(1, 2).reshape(batch, positions, heads * head_dim)
@@ -211,8 +243,9 @@ def _reference(module):
                                       help="Learn a per-head 2D relative-position bias added to the attention "
                                            "logits; requires spatial_shape."),
         "spatial_shape": Arg(PAIR, 0, min=0, positional=False,
-                             help="Token grid (H, W) behind the sequence, row-major, with H*W == T. Only "
-                                  "meaningful with relative_position_bias=True; an int applies to both axes."),
+                             help="Token grid (H, W) behind the sequence, row-major, with H*W == T. Used by "
+                                  "relative_position_bias=True, 2D axial rope=True, and window_mode='2d'; "
+                                  "an int applies to both axes."),
         "kv_heads": Arg(int, 0, min=0, positional=False, since="0.9.0",
                         help="Number of key/value heads for GQA/MQA; 0 means kv_heads == heads. Must divide heads."),
         "head_dim": Arg(int, 0, min=0, positional=False, since="0.9.0",
@@ -240,6 +273,15 @@ def _reference(module):
         ),
         "window_size": Arg(int, 0, min=0, positional=False, since="0.9.0",
                            help="Sliding-window attention window size; 0 means full context."),
+        "window_mode": Arg(
+            str,
+            "1d",
+            choices=("1d", "2d"),
+            positional=False,
+            since="0.18.0",
+            help="Sliding-window geometry when window_size > 0: '1d' raster distance abs(i - j) < window_size, "
+                 "or '2d' Chebyshev spatial neighborhood max(abs(dr), abs(dc)) < window_size over spatial_shape=(H, W).",
+        ),
         "logit_softcap": Arg(float, 0.0, min=0.0, positional=False, since="0.9.0",
                              help="Logit soft-capping value C; 0.0 means disabled."),
         "eps": Arg(float, 1e-6, min=0, exclusive_min=True, positional=False, since="0.9.0",
@@ -261,6 +303,9 @@ def _reference(module):
                 ("B", 64, 32), ("B", 64, 32),
                 "TransGAN's generator block: no bias on q/k/v, a bias on the output projection, and a "
                 "relative-position bias over the 8x8 token grid."),
+        Example('attention(4, spatial_shape=(4, 4), window_size=2, window_mode="2d")',
+                ("B", 16, 16), ("B", 16, 16),
+                "2D local spatial attention: each token on the 4x4 grid attends to its 3x3 Chebyshev neighborhood."),
     ],
     category="sequence",
 )
@@ -303,6 +348,17 @@ class Attention(nn.Module):
     ``-inf`` before the softmax. With ``causal=False`` every position attends
     to every other; there is no padding mask, so pad positions are attended to
     like any other position.
+
+    **Sliding windows.** With ``window_size > 0`` attention is restricted to a
+    local neighborhood around each query. Under the default ``window_mode="1d"``
+    each token ``i`` attends to tokens ``j`` with ``|i - j| < window_size`` (or
+    ``0 <= i - j < window_size`` when ``causal=True``). Under
+    ``window_mode="2d"`` (requires ``window_size > 0``, positive
+    ``spatial_shape=(H, W)`` with ``H * W == T``, and ``causal=False``), tokens
+    are indexed on the row-major ``H x W`` grid at ``(r, c) = (t // W, t % W)``
+    and each token attends to its symmetric ``(2*w - 1) x (2*w - 1)`` Chebyshev
+    neighborhood ``max(|r_i - r_j|, |c_i - c_j|) < window_size``, clipped at
+    grid borders without horizontal scanline wraparound.
 
     **Dropout.** ``dropout`` is applied to the attention weights and only in
     training mode (``module.train()``); in eval mode the layer is
@@ -368,7 +424,7 @@ class Attention(nn.Module):
                  qkv_bias=True, out_bias=True, relative_position_bias=False, spatial_shape=(0, 0),
                  equalized=False, kv_heads=0, head_dim=0, qk_norm="none",
                  rope_theta=10000.0, rope_scaling="none", rope_scale=1.0,
-                 window_size=0, logit_softcap=0.0, eps=1e-6):
+                 window_size=0, window_mode="1d", logit_softcap=0.0, eps=1e-6):
         super().__init__()
         self.heads = heads
         self.kv_heads = kv_heads if kv_heads > 0 else heads
@@ -398,11 +454,24 @@ class Attention(nn.Module):
         self.equalized = bool(equalized)
         self.qk_norm = qk_norm
         self.window_size = int(window_size)
+        if window_mode not in ("1d", "2d"):
+            raise HNDLError("E_ARGUMENT", f"window_mode must be '1d' or '2d', got {window_mode!r}")
+        self.window_mode = str(window_mode)
         self.logit_softcap = float(logit_softcap)
         self.eps = float(eps)
 
         height, width = (spatial_shape, spatial_shape) if type(spatial_shape) is int else tuple(spatial_shape)
         self.spatial_shape = (int(height), int(width))
+        if self.window_mode == "2d":
+            if self.causal:
+                raise HNDLError("E_ARGUMENT", "window_mode='2d' cannot be combined with causal=True")
+            if self.window_size <= 0:
+                raise HNDLError("E_ARGUMENT", "window_mode='2d' requires window_size > 0")
+            if self.spatial_shape[0] < 1 or self.spatial_shape[1] < 1:
+                raise HNDLError(
+                    "E_ARGUMENT",
+                    f"window_mode='2d' requires spatial_shape=(H, W) with positive H and W, got {self.spatial_shape}",
+                )
         if self.rope and not self.relative_position_bias and self.spatial_shape != (0, 0):
             if self.spatial_shape[0] < 1 or self.spatial_shape[1] < 1:
                 raise HNDLError("E_ARGUMENT",
@@ -575,7 +644,7 @@ class Attention(nn.Module):
                 raise HNDLError("E_CONSTRAINT",
                                 f"spatial_shape={self.spatial_shape} covers {self.positions} tokens, "
                                 f"but the input carries T={positions}")
-        elif self.rope and self.spatial_shape != (0, 0):
+        elif (self.rope or self.window_mode == "2d") and self.spatial_shape != (0, 0):
             expected_tokens = self.spatial_shape[0] * self.spatial_shape[1]
             if positions != expected_tokens:
                 raise HNDLError("E_CONSTRAINT",
@@ -640,21 +709,35 @@ class Attention(nn.Module):
                 q, k, v, causal=self.causal, window_size=self.window_size,
                 softcap=self.logit_softcap, dropout_p=self.dropout if self.training else 0.0,
                 mask=mask, owner=self,
+                window_mode=self.window_mode, spatial_shape=self.spatial_shape,
             )
             if fused is not None:
                 return self.o_proj(fused.transpose(1, 2).reshape(batch, positions, self.heads * self.head_dim))
 
         if self.window_size > 0:
-            if torch.compiler.is_compiling():
-                w_mask = _window_bias(positions, x.device, q.dtype, self.window_size, self.causal)
+            if self.window_mode == "2d":
+                height, width = self.spatial_shape
+                if torch.compiler.is_compiling():
+                    w_mask = _window_bias_2d(height, width, x.device, q.dtype, self.window_size)
+                else:
+                    mask_key = ("2d", height, width, self.window_size, str(x.device), q.dtype)
+                    cached = self._mask_cache.get(mask_key)
+                    if cached is None:
+                        with torch.inference_mode(False), torch.no_grad():
+                            cached = _window_bias_2d(height, width, x.device, q.dtype, self.window_size)
+                        self._mask_cache[mask_key] = cached
+                    w_mask = cached
             else:
-                mask_key = (self.window_size, self.causal, str(x.device), q.dtype)
-                cached = self._mask_cache.get(mask_key)
-                if cached is None or cached.shape[0] < positions:
-                    with torch.inference_mode(False), torch.no_grad():
-                        cached = _window_bias(positions, x.device, q.dtype, self.window_size, self.causal)
-                    self._mask_cache[mask_key] = cached
-                w_mask = cached if cached.shape[0] == positions else cached[:positions, :positions]
+                if torch.compiler.is_compiling():
+                    w_mask = _window_bias(positions, x.device, q.dtype, self.window_size, self.causal)
+                else:
+                    mask_key = (self.window_size, self.causal, str(x.device), q.dtype)
+                    cached = self._mask_cache.get(mask_key)
+                    if cached is None or cached.shape[0] < positions:
+                        with torch.inference_mode(False), torch.no_grad():
+                            cached = _window_bias(positions, x.device, q.dtype, self.window_size, self.causal)
+                        self._mask_cache[mask_key] = cached
+                    w_mask = cached if cached.shape[0] == positions else cached[:positions, :positions]
             mask = w_mask if mask is None else mask + w_mask
 
         if self.logit_softcap > 0.0:
@@ -697,7 +780,9 @@ class Attention(nn.Module):
         return self.o_proj(merged)
 
     def extra_repr(self):
-        grid = f", spatial_shape={self.spatial_shape}" if self.relative_position_bias else ""
+        grid = f", spatial_shape={self.spatial_shape}" if (
+            self.relative_position_bias or self.window_mode == "2d"
+        ) else ""
         opts = ""
         if self.kv_heads != self.heads:
             opts += f", kv_heads={self.kv_heads}"
@@ -711,6 +796,8 @@ class Attention(nn.Module):
             opts += f", rope_scale={self.rope_scale}"
         if self.window_size > 0:
             opts += f", window_size={self.window_size}"
+            if self.window_mode != "1d":
+                opts += f", window_mode={self.window_mode!r}"
         if self.logit_softcap > 0.0:
             opts += f", logit_softcap={self.logit_softcap}"
         return (f"heads={self.heads}, head_dim={self.head_dim}, causal={self.causal}, "
