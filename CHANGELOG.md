@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.18.0 (2026-12-11)
 
 - Add first-class Aitken et al. (2017) ICNR initializer scheme (`icnr(scale=2, base="kaiming_normal", a=0.0, mode="fan_in", nonlinearity="leaky_relu", gain=1.0)`) exported from `hndl` and `hndl.initializers` and accepted in `.hndl` declarative `init={...}` overrides, supporting `kaiming_normal`, `kaiming_uniform`, `xavier_normal`, `xavier_uniform`, and float32-QR `orthogonal` bases for exact zero-checkerboard step-0 `pixel_shuffle` upsampling.
 - Add opt-in `blur: bool = False` (`since="0.18.0"`) to `pixel_shuffle`, applying Sugawara et al. (2018) replicate-padded 2x2 average blur after sub-pixel shuffling with zero learned parameters, full `torch.autograd.forward_ad` (`fwAD`) support, and standalone PyTorch codegen parity while keeping `blur=False` plans and digests byte-identical.
