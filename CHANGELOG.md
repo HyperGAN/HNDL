@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.17.0 (2026-12-10)
 
 - Add first-class higher-order block-level Mixture of Experts (`moe(expert_macro, x, ...)` in `.hndl` declarative configs, `ops.moe(expert_fn, x, ...)` / `ops.moe_block(...)` / `Capture.emit_moe(...)` in Python, represented as structured `moe_block@1` IR under schema 2) supporting arbitrary `def` macro expert subgraphs, full composition with `loop()` in both directions (`moe` inside `loop` and `loop` inside `moe`), `"sample"` and `"token"` routing granularities, `"softmax"` and `"sigmoid"` scoring, `routed_scaling_factor`, `router_bias`, optional `const` conditioning ports, sparse skipping of unselected experts, smooth $C^\infty$ `torch.autograd.forward_ad` (`fwAD` + R1 backward) dense routing when `top_k == experts`, wildcard `tie` / `init` / `trainable`, static profiling (`plan.profile()`), IR alignment (`align_plans`), and standalone PyTorch codegen.
 
