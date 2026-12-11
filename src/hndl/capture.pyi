@@ -369,7 +369,7 @@ layers: ``q_proj``, ``k_proj``, ``v_proj``, optional ``lin_q_down``,
         """
         ...
     @overload
-    def attention(self, x: Symbol, heads: int, *, causal: bool = False, dropout: float = 0.0, bias: bool = True, equalized: bool = False, qkv_bias: bool = True, out_bias: bool = True, rope: bool = False, relative_position_bias: bool = False, spatial_shape: int | tuple[int, int] = (0, 0), kv_heads: int = 0, head_dim: int = 0, qk_norm: str = "none", rope_theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, window_size: int = 0, logit_softcap: float = 0.0, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def attention(self, x: Symbol, heads: int, *, causal: bool = False, dropout: float = 0.0, bias: bool = True, equalized: bool = False, qkv_bias: bool = True, out_bias: bool = True, rope: bool = False, relative_position_bias: bool = False, spatial_shape: int | tuple[int, int] = (0, 0), kv_heads: int = 0, head_dim: int = 0, qk_norm: str = "none", rope_theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, window_size: int = 0, window_mode: str = "1d", logit_softcap: float = 0.0, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Multi-head self-attention over a [B, T, D] sequence.
 
         Multi-head self-attention on a ``[B, T, D]`` sequence: ``B`` examples of
@@ -410,6 +410,17 @@ built without a bias has no ``bias`` parameter at all.
 ``-inf`` before the softmax. With ``causal=False`` every position attends
 to every other; there is no padding mask, so pad positions are attended to
 like any other position.
+
+**Sliding windows.** With ``window_size > 0`` attention is restricted to a
+local neighborhood around each query. Under the default ``window_mode="1d"``
+each token ``i`` attends to tokens ``j`` with ``|i - j| < window_size`` (or
+``0 <= i - j < window_size`` when ``causal=True``). Under
+``window_mode="2d"`` (requires ``window_size > 0``, positive
+``spatial_shape=(H, W)`` with ``H * W == T``, and ``causal=False``), tokens
+are indexed on the row-major ``H x W`` grid at ``(r, c) = (t // W, t % W)``
+and each token attends to its symmetric ``(2*w - 1) x (2*w - 1)`` Chebyshev
+neighborhood ``max(|r_i - r_j|, |c_i - c_j|) < window_size``, clipped at
+grid borders without horizontal scanline wraparound.
 
 **Dropout.** ``dropout`` is applied to the attention weights and only in
 training mode (``module.train()``); in eval mode the layer is
@@ -472,7 +483,7 @@ Everything else stays in the plan compute dtype.
         """
         ...
     @overload
-    def attention(self, heads: int, *, causal: bool = False, dropout: float = 0.0, bias: bool = True, equalized: bool = False, qkv_bias: bool = True, out_bias: bool = True, rope: bool = False, relative_position_bias: bool = False, spatial_shape: int | tuple[int, int] = (0, 0), kv_heads: int = 0, head_dim: int = 0, qk_norm: str = "none", rope_theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, window_size: int = 0, logit_softcap: float = 0.0, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def attention(self, heads: int, *, causal: bool = False, dropout: float = 0.0, bias: bool = True, equalized: bool = False, qkv_bias: bool = True, out_bias: bool = True, rope: bool = False, relative_position_bias: bool = False, spatial_shape: int | tuple[int, int] = (0, 0), kv_heads: int = 0, head_dim: int = 0, qk_norm: str = "none", rope_theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, window_size: int = 0, window_mode: str = "1d", logit_softcap: float = 0.0, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Multi-head self-attention over a [B, T, D] sequence.
 
         Multi-head self-attention on a ``[B, T, D]`` sequence: ``B`` examples of
@@ -513,6 +524,17 @@ built without a bias has no ``bias`` parameter at all.
 ``-inf`` before the softmax. With ``causal=False`` every position attends
 to every other; there is no padding mask, so pad positions are attended to
 like any other position.
+
+**Sliding windows.** With ``window_size > 0`` attention is restricted to a
+local neighborhood around each query. Under the default ``window_mode="1d"``
+each token ``i`` attends to tokens ``j`` with ``|i - j| < window_size`` (or
+``0 <= i - j < window_size`` when ``causal=True``). Under
+``window_mode="2d"`` (requires ``window_size > 0``, positive
+``spatial_shape=(H, W)`` with ``H * W == T``, and ``causal=False``), tokens
+are indexed on the row-major ``H x W`` grid at ``(r, c) = (t // W, t % W)``
+and each token attends to its symmetric ``(2*w - 1) x (2*w - 1)`` Chebyshev
+neighborhood ``max(|r_i - r_j|, |c_i - c_j|) < window_size``, clipped at
+grid borders without horizontal scanline wraparound.
 
 **Dropout.** ``dropout`` is applied to the attention weights and only in
 training mode (``module.train()``); in eval mode the layer is
@@ -2828,7 +2850,7 @@ permutation is exact in every compute dtype.
         """
         ...
     @overload
-    def pixel_shuffle(self, x: Symbol, upscale_factor: int, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def pixel_shuffle(self, x: Symbol, upscale_factor: int, *, blur: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Trade channels for resolution: rearrange C*r^2 channels into an r-times larger image.
 
         Rearranges a ``[B, C*r^2, H, W]`` tensor into ``[B, C, H*r, W*r]``,
@@ -2842,10 +2864,21 @@ out[b, c, h*r + i, w*r + j] == x[b, c*r^2 + i*r + j, h, w]
 
 This is the standard sub-pixel convolution upsampler: a preceding
 ``conv`` produces ``r^2`` values per output pixel and the shuffle lays
-them out spatially, which avoids the checkerboard artifacts of a strided
-transposed convolution. It is a pure permutation and reshape, with no
-parameters, no arithmetic, and identical train and eval behavior; the
-output dtype is the input dtype.
+them out spatially. With ``blur=False`` (the default), it is a pure
+permutation and reshape with no parameters and no arithmetic.
+
+With ``blur=True``, a parameter-free Sugawara et al. (2018) anti-checkerboard
+filter is applied immediately after shuffling:
+
+```text
+avg_pool2d(pad(shuffled, (1, 0, 1, 0), mode="replicate"), kernel_size=2, stride=1)
+```
+
+This preserves the exact ``[B, C, H*r, W*r]`` shape, smooths ``2x2``
+sub-pixel tile boundaries in both forward and backward passes, pairs with
+``init={"weight": icnr(scale=r)}`` on the preceding projection, and is
+fully compatible with forward-mode AD (``torch.autograd.forward_ad``).
+Train and eval behavior are identical and the output dtype is the input dtype.
 
 Input channels must be divisible by ``upscale_factor**2`` and a known
 output extent must be divisible by ``upscale_factor``; otherwise
@@ -2854,7 +2887,7 @@ channel width of the producing layer can be left to the solver.
         """
         ...
     @overload
-    def pixel_shuffle(self, upscale_factor: int, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def pixel_shuffle(self, upscale_factor: int, *, blur: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Trade channels for resolution: rearrange C*r^2 channels into an r-times larger image.
 
         Rearranges a ``[B, C*r^2, H, W]`` tensor into ``[B, C, H*r, W*r]``,
@@ -2868,10 +2901,21 @@ out[b, c, h*r + i, w*r + j] == x[b, c*r^2 + i*r + j, h, w]
 
 This is the standard sub-pixel convolution upsampler: a preceding
 ``conv`` produces ``r^2`` values per output pixel and the shuffle lays
-them out spatially, which avoids the checkerboard artifacts of a strided
-transposed convolution. It is a pure permutation and reshape, with no
-parameters, no arithmetic, and identical train and eval behavior; the
-output dtype is the input dtype.
+them out spatially. With ``blur=False`` (the default), it is a pure
+permutation and reshape with no parameters and no arithmetic.
+
+With ``blur=True``, a parameter-free Sugawara et al. (2018) anti-checkerboard
+filter is applied immediately after shuffling:
+
+```text
+avg_pool2d(pad(shuffled, (1, 0, 1, 0), mode="replicate"), kernel_size=2, stride=1)
+```
+
+This preserves the exact ``[B, C, H*r, W*r]`` shape, smooths ``2x2``
+sub-pixel tile boundaries in both forward and backward passes, pairs with
+``init={"weight": icnr(scale=r)}`` on the preceding projection, and is
+fully compatible with forward-mode AD (``torch.autograd.forward_ad``).
+Train and eval behavior are identical and the output dtype is the input dtype.
 
 Input channels must be divisible by ``upscale_factor**2`` and a known
 output extent must be divisible by ``upscale_factor``; otherwise

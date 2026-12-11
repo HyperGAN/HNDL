@@ -64,5 +64,39 @@ def orthogonal(*, gain: float = 1.0) -> Mapping[str, Any]:
     return initializer("orthogonal", {"gain": gain})
 
 
-__all__ = ["kaiming_normal", "kaiming_uniform", "normal", "orthogonal", "truncated_normal",
+def icnr(
+    *,
+    scale: int = 2,
+    base: str = "kaiming_normal",
+    a: float = 0.0,
+    mode: str = "fan_in",
+    nonlinearity: str = "leaky_relu",
+    gain: float = 1.0,
+) -> Mapping[str, Any]:
+    """Aitken et al. (2017) ICNR initializer for sub-pixel convolution upsampling.
+
+    Draws a sub-kernel of shape ``[C_out, *rest]`` with ``C_out = shape[0] // scale**2``
+    using ``base`` (``kaiming_normal``, ``kaiming_uniform``, ``xavier_normal``,
+    ``xavier_uniform``, or ``orthogonal``), then repeats each output slice ``scale**2``
+    times along dim 0 to match ``nn.PixelShuffle(scale)`` channel ordering so step-0
+    upsampling is exact nearest-neighbor with zero checkerboard artifacts.
+
+    ``a``, ``mode``, and ``nonlinearity`` apply to ``kaiming_*`` bases; ``gain``
+    applies to ``xavier_*`` and ``orthogonal`` bases. Requires rank >= 2 and
+    ``shape[0] % scale**2 == 0``. Half-precision ``base="orthogonal"`` uses float32 QR.
+    """
+    return initializer(
+        "icnr",
+        {
+            "scale": scale,
+            "base": base,
+            "a": a,
+            "mode": mode,
+            "nonlinearity": nonlinearity,
+            "gain": gain,
+        },
+    )
+
+
+__all__ = ["icnr", "kaiming_normal", "kaiming_uniform", "normal", "orthogonal", "truncated_normal",
            "uniform", "xavier_normal", "xavier_uniform"]

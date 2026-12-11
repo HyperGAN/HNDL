@@ -917,6 +917,9 @@ def _compute_node_flops(
         ffn = mult * 2 * b * t * d * hidden_dim
         return attn_total + norms + ffn
 
+    if alias == "pixel_shuffle" and args.get("blur", False):
+        return 4 * out_elements
+
     if alias == "stop_grad":
         return 0
 

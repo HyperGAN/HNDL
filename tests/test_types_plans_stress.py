@@ -471,8 +471,9 @@ class TestPEP561TypingStress:
         assert not missing_report, f"Core public API functions missing type annotations: {missing_report}"
 
     def test_pep561_public_initializer_functions_type_annotations(self):
-        """Empirically audit the 8 random initializer functions in hndl.__all__ for type annotations."""
+        """Empirically audit the public random initializer functions in hndl.__all__ for type annotations."""
         initializers = [
+            hndl.icnr,
             hndl.kaiming_normal,
             hndl.kaiming_uniform,
             hndl.normal,
