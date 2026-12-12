@@ -368,6 +368,26 @@ class LatentAttention(nn.Module):
         return res
 
     def _tables(self, end, dim, device, dtype, *, start=0, capacity=None):
+        frozen_cos = self._buffers.get("_frozen_rope_cos")
+        frozen_sin = self._buffers.get("_frozen_rope_sin")
+        if (
+            frozen_cos is not None
+            and frozen_sin is not None
+            and frozen_cos.device == device
+            and frozen_cos.shape[-1] == dim
+            and (
+                frozen_cos.shape[-2] == end
+                if self.rope_scaling == "yarn"
+                else frozen_cos.shape[-2] >= end
+            )
+        ):
+            cos = frozen_cos[0, 0] if frozen_cos.ndim == 4 else frozen_cos
+            sin = frozen_sin[0, 0] if frozen_sin.ndim == 4 else frozen_sin
+            if start != 0 or cos.shape[0] != end:
+                cos, sin = cos[start:end], sin[start:end]
+            if cos.dtype != dtype:
+                cos, sin = cos.to(dtype), sin.to(dtype)
+            return cos, sin
         cos, sin = _cached_rope_tables(self._cache, end, dim, device, dtype, self.rope_theta,
                                        self.rope_scaling, self.rope_scale, self.spatial_shape,
                                        start=start, capacity=capacity)

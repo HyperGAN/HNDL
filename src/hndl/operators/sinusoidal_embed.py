@@ -110,13 +110,24 @@ class SinusoidalEmbed(nn.Module):
         self._freq_cache = {}
 
     def _apply(self, fn, recurse=True):
+        frozen = self._buffers.get("_frozen_freqs")
+        saved_frozen = frozen.detach() if frozen is not None else None
         result = super()._apply(fn, recurse=recurse)
+        if saved_frozen is not None:
+            current = self._buffers.get("_frozen_freqs")
+            if current is not None and current.dtype in (torch.float16, torch.bfloat16):
+                self._buffers["_frozen_freqs"] = saved_frozen.to(
+                    device=current.device, dtype=saved_frozen.dtype
+                )
         self._freq_cache.clear()
         return result
 
     def forward(self, x):
         calc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
-        if self.freqs.dtype == calc_dtype and self.freqs.device == x.device:
+        frozen = self._buffers.get("_frozen_freqs")
+        if frozen is not None and frozen.dtype == calc_dtype and frozen.device == x.device:
+            freqs = frozen
+        elif self.freqs.dtype == calc_dtype and self.freqs.device == x.device:
             freqs = self.freqs
         else:
             key = (x.device, calc_dtype)
