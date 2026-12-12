@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Support rank-five constant round trips, channel-first sample routing and 3D normalization representations.
+- Return the affine bias or zero for single-position instance and adaptive instance normalization, preserving gradients.
+- Accumulate the pixel shuffle blur reference in float32 for float16 and bfloat16 inputs.
 - Preserve target-derived nonpersistent buffers during matched weight transfers, including relative position indices.
 - Keep tied buffers and parameters shared through dtype and device conversions in HNDL and standalone modules.
 - Rebuild decoder guards and executors lazily when deep-copying a model after cached inference.

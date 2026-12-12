@@ -34,10 +34,9 @@ axis:
 out = weight * (x - mean) / sqrt(var + eps) + bias
 ```
 
-Supported ranks are 2 `[B, C]`, 3 `[B, C, L]` and 4 `[B, C, H, W]`; the
-rank is fixed at build time from the resolved input shape, so the module
-is exactly `nn.BatchNorm1d` for ranks 2 and 3 and `nn.BatchNorm2d` for
-rank 4, including its state-dict layout.
+The resolved rank selects the PyTorch equivalent and its state layout.
+Ranks 2 and 3 use `nn.BatchNorm1d`, rank 4 uses `nn.BatchNorm2d` and
+rank 5 `[B, C, D, H, W]` uses `nn.BatchNorm3d`. Channels are on axis 1.
 
 In train mode the statistics come from the current batch, and the
 `running_mean` / `running_var` buffers are updated once per forward as

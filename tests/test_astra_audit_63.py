@@ -207,3 +207,73 @@ def test_deepcopy_after_cached_inference_uses_independent_state():
     torch.testing.assert_close(model(x, cache=cache), expected)
     torch.testing.assert_close(clone(x, cache=new_cache), model(x, cache=cache))
     assert clone._stream_executor is not model._stream_executor
+
+
+@pytest.mark.parametrize("source", [
+    "constant()", "constant(2, 3, 4, 5)", "batch_norm()", "instance_norm()",
+    "def expert(h):\n    return relu(h)\nmoe(expert, x, experts=2, top_k=2)",
+])
+def test_rank_five_plan_round_trip_and_execution(source):
+    shape = ("B", 2, 3, 4, 5)
+    x = torch.randn(2, *shape[1:])
+    model = net(source, shape).eval()
+    restored = ResolvedPlan.from_json(model.plan.to_json())
+    assert restored.to_json() == model.plan.to_json()
+    assert restored.profile().total_parameters == sum(p.numel() for p in model.parameters())
+    if "norm" in source:
+        assert "Norm3d" in repr(model[0])
+    expected = model(x)
+    assert expected.shape == x.shape
+    if "moe" in source:
+        torch.testing.assert_close(expected, x.relu())
+    torch.testing.assert_close(standalone(model)(x), expected)
+
+
+@pytest.mark.parametrize("spatial", [(1,), (1, 1), (1, 1, 1)])
+@pytest.mark.parametrize("training", [True, False])
+@pytest.mark.parametrize("affine", [True, False])
+def test_single_position_instance_norm(spatial, training, affine):
+    model = net(f"instance_norm(affine={affine})", ("B", 2, *spatial)).train(training)
+    if affine:
+        with torch.no_grad():
+            model[0].bias.fill_(3)
+    for run in (model, standalone(model)):
+        x = torch.randn(2, 2, *spatial, requires_grad=True)
+        y = run(x)
+        torch.testing.assert_close(y, torch.full_like(x, 3 if affine else 0))
+        y.sum().backward()
+        torch.testing.assert_close(x.grad, torch.zeros_like(x))
+        if affine:
+            norm = next(iter(run.nodes.values()))
+            torch.testing.assert_close(norm.weight.grad, torch.zeros(2))
+            torch.testing.assert_close(norm.bias.grad, torch.full((2,), 2.))
+
+
+@pytest.mark.parametrize("training", [True, False])
+def test_single_position_adaptive_norm(training):
+    shape = ("B", 2, 1, 1)
+    model = network("adaptive_norm(x, p)", input_shape={"x": shape, "p": ("B", 4)},
+                    output_shape=shape, device="cpu").train(training)
+    for run in (model, standalone(model)):
+        x = torch.randn(2, 2, 1, 1, requires_grad=True)
+        p = torch.randn(2, 4, requires_grad=True)
+        y = run(x, p)
+        torch.testing.assert_close(y, p[:, 2:, None, None])
+        y.sum().backward()
+        torch.testing.assert_close(x.grad, torch.zeros_like(x))
+        torch.testing.assert_close(p.grad, torch.tensor([[0., 0., 1., 1.]]).expand(2, 4))
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=[
+    pytest.mark.cuda, pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+])])
+def test_blur_reference_does_not_overflow(device):
+    from hndl.operators.pixel_shuffle import _reference
+
+    model = network("pixel_shuffle(2, blur=True)", input_shape=("B", 4, 2, 2),
+                    output_shape=("B", 1, 4, 4), device=device, dtype="float16")
+    for tile in ([20000.] * 4, [65504., 65504., -65504., -65504.]):
+        x = torch.tensor(tile, device=device, dtype=torch.float16).reshape(1, 4, 1, 1).expand(1, 4, 2, 2)
+        expected = _reference(model[0])(x.float()).half()
+        torch.testing.assert_close(_reference(model[0])(x), expected)
+        torch.testing.assert_close(model(x), expected)

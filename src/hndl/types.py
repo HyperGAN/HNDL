@@ -254,7 +254,7 @@ def moe_block_router_dim(x_shape: tuple[Any, ...], granularity: str) -> int:
     """Router linear input width derived from x's shape and routing granularity."""
     if granularity == "token":
         return int(x_shape[-1])
-    if len(x_shape) == 4:
+    if len(x_shape) >= 4:
         return int(x_shape[1])
     return int(x_shape[-1])
 
