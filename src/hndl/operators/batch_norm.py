@@ -4,9 +4,7 @@ from torch import nn
 from ..errors import HNDLError
 from ..operator import Arg, Example, MAX_DIMENSION_LITERAL, operator
 
-# The torch module each supported input rank corresponds to: rank 2 [B, C] and
-# rank 3 [B, C, L] are BatchNorm1d, rank 4 [B, C, H, W] is BatchNorm2d.
-EQUIVALENT = {2: "BatchNorm1d", 3: "BatchNorm1d", 4: "BatchNorm2d"}
+EQUIVALENT = {2: "BatchNorm1d", 3: "BatchNorm1d", 4: "BatchNorm2d", 5: "BatchNorm3d"}
 
 
 def _reference(module):
@@ -54,10 +52,9 @@ class BatchNorm(nn.modules.batchnorm._BatchNorm):
     out = weight * (x - mean) / sqrt(var + eps) + bias
     ```
 
-    Supported ranks are 2 `[B, C]`, 3 `[B, C, L]` and 4 `[B, C, H, W]`; the
-    rank is fixed at build time from the resolved input shape, so the module
-    is exactly `nn.BatchNorm1d` for ranks 2 and 3 and `nn.BatchNorm2d` for
-    rank 4, including its state-dict layout.
+    The resolved rank selects the PyTorch equivalent and its state layout.
+    Ranks 2 and 3 use `nn.BatchNorm1d`, rank 4 uses `nn.BatchNorm2d` and
+    rank 5 `[B, C, D, H, W]` uses `nn.BatchNorm3d`. Channels are on axis 1.
 
     In train mode the statistics come from the current batch, and the
     `running_mean` / `running_var` buffers are updated once per forward as

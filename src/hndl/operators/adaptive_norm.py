@@ -102,7 +102,7 @@ class AdaptiveNorm(nn.Module):
     def forward(self, x, params):
         if x.ndim == 4:
             c = x.shape[1]
-            normalized = F.instance_norm(x, eps=self.eps)
+            normalized = x * 0.0 if x.shape[2:] == (1, 1) else F.instance_norm(x, eps=self.eps)
             delta_gamma, beta = params[:, :c], params[:, c:]
             return torch.addcmul(beta[:, :, None, None], normalized, 1 + delta_gamma[:, :, None, None])
         if x.ndim == 3:

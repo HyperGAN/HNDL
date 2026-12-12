@@ -4,21 +4,25 @@ from torch import nn
 from ..errors import HNDLError
 from ..operator import Arg, Example, MAX_DIMENSION_LITERAL, operator
 
-# The torch module each supported input rank corresponds to: rank 3 [B, C, L]
-# is InstanceNorm1d, rank 4 [B, C, H, W] is InstanceNorm2d.
-EQUIVALENT = {3: "InstanceNorm1d", 4: "InstanceNorm2d"}
+EQUIVALENT = {3: "InstanceNorm1d", 4: "InstanceNorm2d", 5: "InstanceNorm3d"}
 
 
 def _relation(s):
     for port in ("x", "out"):
         shape = s.shape(port)
         if shape is not None and len(shape) < 3:
-            s.error("E_CONSTRAINT", "instance_norm needs positions to average over; "
-                                    "use [B, C, L] or [B, C, H, W], not a rank-2 tensor")
+            s.error("E_CONSTRAINT", "instance_norm received a rank-2 tensor. "
+                                    "expected rank 3, 4 or 5 with channels on axis 1")
 
 
 def _reference(module):
     def run(x):
+        if all(n == 1 for n in x.shape[2:]):
+            centered = x - x.mean(dim=tuple(range(2, x.ndim)), keepdim=True)
+            if module.affine:
+                shape = (1, -1) + (1,) * (x.ndim - 2)
+                return centered * module.weight.view(shape) + module.bias.view(shape)
+            return centered
         return F.instance_norm(x, None, None, module.weight, module.bias, True, module.momentum, module.eps)
     return run
 
@@ -28,7 +32,7 @@ def _reference(module):
     summary="Normalize every channel of every example over its own spatial positions.",
     shape="x[B, C, ...] -> out[B, C, ...]",
     relation=_relation,
-    shape_text="x and out share the shape; rank 3 [B, C, L] or rank 4 [B, C, H, W]",
+    shape_text="x and out share a channel-first shape of rank 3, 4 or 5",
     args={
         "eps": Arg(float, 1e-5, min=0, exclusive_min=True, positional=False, help="Added to the variance before the square root."),
         "affine": Arg(bool, False, positional=False, help="Learn a per-channel scale and bias."),
@@ -55,11 +59,10 @@ class InstanceNorm(nn.modules.instancenorm._InstanceNorm):
     out[b, c] = weight[c] * (x[b, c] - mean(x[b, c])) / sqrt(var(x[b, c]) + eps) + bias[c]
     ```
 
-    Supported ranks are 3 `[B, C, L]` and 4 `[B, C, H, W]`; the rank is fixed
-    at build time from the resolved input shape, so the module is exactly
-    `nn.InstanceNorm1d` for rank 3 and `nn.InstanceNorm2d` for rank 4. A
-    rank-2 `[B, C]` input is rejected during resolution, because a single
-    value per channel has no variance to normalize.
+    Supported shapes are `[B, C, L]`, `[B, C, H, W]` and `[B, C, D, H, W]`.
+    The resolved rank selects the equivalent of `nn.InstanceNorm1d`,
+    `nn.InstanceNorm2d` or `nn.InstanceNorm3d`. When there is only one
+    spatial position, the normalized value is zero before the affine step.
 
     There are no running statistics (`track_running_stats` is always false),
     so train and eval mode behave identically and the layer is deterministic
@@ -78,6 +81,16 @@ class InstanceNorm(nn.modules.instancenorm._InstanceNorm):
     def _check_input_dim(self, input):
         if input.dim() != self.rank:
             raise HNDLError("E_RUNTIME", f"instance_norm was built for rank {self.rank}, got rank {input.dim()}")
+
+    def _apply_instance_norm(self, input):
+        if all(n == 1 for n in input.shape[2:]):
+            # Population variance is zero. Keep input and scale in autograd.
+            normalized = input * 0.0
+            if self.affine:
+                shape = (1, -1) + (1,) * (self.rank - 2)
+                return normalized * self.weight.view(shape) + self.bias.view(shape)
+            return normalized
+        return super()._apply_instance_norm(input)
 
     def _get_no_batch_dim(self):
         return self.rank - 1

@@ -16,8 +16,8 @@ def _relation(s):
 
 
 def _validate(args):
-    if len(args["shape"]) > 3:
-        raise HNDLError("E_ARGUMENT", "constant shape must have at most three non-batch dimensions")
+    if len(args["shape"]) > 4:
+        raise HNDLError("E_ARGUMENT", "constant shape must have at most four non-batch dimensions")
 
 
 def _finalize(args, input_shapes, output_shapes):

@@ -10,7 +10,7 @@ Normalize every channel of every example over its own spatial positions.
 x[B, C, ...] -> out[B, C, ...]
 ```
 
-Relation: `x and out share the shape; rank 3 [B, C, L] or rank 4 [B, C, H, W]`
+Relation: `x and out share a channel-first shape of rank 3, 4 or 5`
 
 | Port | Direction | Pattern | dtype |
 | --- | --- | --- | --- |
@@ -34,11 +34,10 @@ positions, with no interaction between examples:
 out[b, c] = weight[c] * (x[b, c] - mean(x[b, c])) / sqrt(var(x[b, c]) + eps) + bias[c]
 ```
 
-Supported ranks are 3 `[B, C, L]` and 4 `[B, C, H, W]`; the rank is fixed
-at build time from the resolved input shape, so the module is exactly
-`nn.InstanceNorm1d` for rank 3 and `nn.InstanceNorm2d` for rank 4. A
-rank-2 `[B, C]` input is rejected during resolution, because a single
-value per channel has no variance to normalize.
+Supported shapes are `[B, C, L]`, `[B, C, H, W]` and `[B, C, D, H, W]`.
+The resolved rank selects the equivalent of `nn.InstanceNorm1d`,
+`nn.InstanceNorm2d` or `nn.InstanceNorm3d`. When there is only one
+spatial position, the normalized value is zero before the affine step.
 
 There are no running statistics (`track_running_stats` is always false),
 so train and eval mode behave identically and the layer is deterministic

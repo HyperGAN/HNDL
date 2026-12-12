@@ -24,11 +24,12 @@ from torch import nn
 from torch.nn.modules import module as _torch_module
 
 from .errors import HNDLError, describe_iterations
-from .inference import InferenceCache, _kv_reuse_scope
+from .inference import InferenceCache, _get_kv_reuse, _kv_reuse_scope, _suspend_kv_reuse
 from .matching import _json_plain, align_plans
 from .operator import COMPUTE_DTYPES
 from .settings import MATRIX_SCHEMES, normalize_initialization
-from .types import (LOOP_OP, MOE_BLOCK_OP, STRUCTURED_OPS, _is_chain,
+from .types import (LOOP_OP, MOE_BLOCK_OP, STRUCTURED_OPS, _collect_loop_defaults,
+                    _is_chain, _loop_aliases, _resolve_loop_steps,
                     batch_multiple, contract_header, moe_block_router_dim)
 
 if TYPE_CHECKING:
@@ -371,7 +372,10 @@ class LoopModule(nn.Module):
         device = state_vals[0].device
 
         rt = _get_loop_runtime()
-        steps = rt["steps"].get(self.node_id, self.default_steps) if rt is not None else self.default_steps
+        steps = self.default_steps
+        if rt is not None:
+            path, trace_key = rt["paths"].get(self, (self.node_id, self.node_id))
+            steps = rt["steps"].get(path, steps)
         trace = rt["trace"] if rt is not None else None
         effective_node_id = node_id if isinstance(node_id, str) and node_id else self.node_id
 
@@ -484,9 +488,9 @@ class LoopModule(nn.Module):
                     break
 
         if trace is not None:
-            trace[self.node_id] = trace_states
+            trace[trace_key] = trace_states
             if trace_halts is not None:
-                trace[f"{self.node_id}:halt"] = trace_halts
+                trace[f"{trace_key}:halt"] = trace_halts
 
         final_states = accum if (use_halt and not use_early_exit) else state_vals
         return final_states[0] if n_state == 1 else tuple(final_states)
@@ -664,7 +668,8 @@ class MoEBlockModule(nn.Module):
                         expert_inputs = (x_e, *(c[item_idx] for c in flat_consts))
                 else:
                     expert_inputs = (x_e,)
-                y_e = expert._execute(expert_inputs, single=True)
+                with _suspend_kv_reuse():
+                    y_e = expert._execute(expert_inputs, single=True)
                 w_e = weights[item_idx, k_pos].reshape((item_idx.shape[0],) + (1,) * (y_e.ndim - 1)).to(y_e.dtype)
                 contrib = y_e * w_e
                 if out is None:
@@ -689,6 +694,45 @@ class MoEBlockModule(nn.Module):
         if self.router_bias:
             parts.append("router_bias=True")
         return ", ".join(parts)
+
+
+def _checkpoint_node(module, *args):
+    # Replaying only one participant cannot reconstruct a shared first-pass KV store.
+    if _get_kv_reuse() is not None:
+        return module(*args)
+    runtime = _get_loop_runtime()
+    if runtime is None or not isinstance(module, (LoopModule, MoEBlockModule)):
+        return _checkpoint(module, *args, use_reentrant=False)
+
+    replay = dict(runtime, trace=None)
+
+    def run(*inputs):
+        if _get_loop_runtime() is runtime:
+            return module(*inputs)
+        token = _push_loop_runtime(replay)
+        try:
+            return module(*inputs)
+        finally:
+            _pop_loop_runtime(token)
+
+    return _checkpoint(run, *args, use_reentrant=False)
+
+
+def _tied_slots(model):
+    """Remember registered aliases before PyTorch replaces buffers or parameters."""
+    first = {}
+    aliases = []
+    for module in model.modules():
+        for store in (module._parameters, module._buffers):
+            for name, tensor in store.items():
+                if tensor is None:
+                    continue
+                key = id(tensor)
+                if key in first:
+                    aliases.append((store, name, *first[key]))
+                else:
+                    first[key] = (store, name)
+    return aliases
 
 
 class GraphModule(nn.Module):
@@ -811,22 +855,26 @@ class GraphModule(nn.Module):
                 produced[ref] = plan.dtype if declared[port] == "any" else declared[port]
                 produced_is_compute[ref] = (node.id, port) in self._symbolic_compute_ports
 
-        loop_nodes: dict[str, int] = {}
-        has_early_exit = False
-
-        def _collect_loops(p):
-            nonlocal has_early_exit
-            for n in p.nodes:
-                if n.op == LOOP_OP:
-                    loop_nodes[n.id] = int(n.args["steps"])
-                    if n.args.get("halt_port") is not None and n.args.get("halt_mode") == "early_exit":
-                        has_early_exit = True
-                if n.body is not None:
-                    _collect_loops(n.body)
-
-        _collect_loops(plan)
-        self._loop_nodes = MappingProxyType(loop_nodes)
-        self._has_early_exit = has_early_exit
+        defaults = _collect_loop_defaults(plan)
+        self._loop_nodes = MappingProxyType(defaults)
+        # Expert copies share a logical path, while nested local IDs may repeat.
+        short = {path: name for name, path in _loop_aliases(defaults).items()}
+        self._loop_paths = {}
+        for node in plan.nodes:
+            if node.body is None:
+                continue
+            layer = self.nodes[f"n_{node.id}"]
+            if node.op == LOOP_OP:
+                self._loop_paths[layer] = (node.id, node.id)
+                bodies = (layer.body,)
+            else:
+                bodies = layer.experts
+            for body in bodies:
+                for module, (suffix, _) in body._loop_paths.items():
+                    path = f"{node.id}/{suffix}"
+                    self._loop_paths[module] = (path, short.get(path, path))
+        self._has_early_exit = any(m.halt_port is not None and m.halt_mode == "early_exit"
+                                   for m in self._loop_paths)
 
         self._output_dtypes = MappingProxyType(
             {name: DTYPES[produced[entry["ref"]]] for name, entry in plan.outputs.items()})
@@ -941,8 +989,10 @@ class GraphModule(nn.Module):
         result = type(self).__new__(type(self))
         memo[id(self)] = result
         for name, value in self.__dict__.items():
-            if name in {"_stores", "_prepared_dependents", "_trace_program"}:
-                continue  # rebuilt below from the copy's own modules
+            if name in {"_stores", "_prepared_dependents", "_trace_program", "_inference_guard_plan",
+                        "_stream_executor", "_stream_axes", "_stream_validated", "_stream_token"}:
+                # Guard views and executors must bind to the clone on its first decode.
+                continue
             # The architecture lock guards attribute writes; this rebuilds the
             # instance dictionary directly, exactly as unpickling would.
             object.__setattr__(result, name, value if name in SHARED_METADATA
@@ -974,7 +1024,10 @@ class GraphModule(nn.Module):
     def _apply(self, fn, recurse=True):
         for prepared in tuple(self._prepared_dependents):
             prepared.clear_cache()
+        aliases = _tied_slots(self) if recurse else ()
         super()._apply(fn, recurse=recurse)
+        for store, name, source, key in aliases:
+            store[name] = source[key]
         # An empty tensor also tracks device moves and dtype casts for
         # parameterless graphs, which hold no state of their own to follow.
         probe = fn(torch.empty(0, device=self._runtime_device, dtype=self._runtime_dtype))
@@ -1493,7 +1546,7 @@ class GraphModule(nn.Module):
             if cache is not None and getattr(module, "_supports_inference_cache", False):
                 result = module(*bound, cache=cache, node_id=node_id)
             elif self.training and node_id in self.checkpoint_nodes and torch.is_grad_enabled():
-                result = _checkpoint(module, *bound, use_reentrant=False)
+                result = _checkpoint_node(module, *bound)
             elif compiling:
                 result = module(*bound)
             else:
@@ -1596,7 +1649,7 @@ class GraphModule(nn.Module):
                 node_id = node[4]
                 if self.training and node_id in self.checkpoint_nodes and torch.is_grad_enabled():
                     args = (values[ins],) if type(ins) is int else ins(values) if ins is not None else ()
-                    result = _checkpoint(module, *args, use_reentrant=False)
+                    result = _checkpoint_node(module, *args)
                 else:
                     result = (module(values[ins]) if type(ins) is int
                               else module(*ins(values)) if ins is not None
@@ -1626,26 +1679,13 @@ class GraphModule(nn.Module):
         return OutputDict((name, values[slot]) for name, slot in output_slots)
 
     def _resolve_loop_steps(self, loop_steps) -> dict[str, int]:
-        resolved = dict(self._loop_nodes)
-        if loop_steps is None:
-            return resolved
-        if type(loop_steps) is int:
-            if loop_steps < 1:
-                raise HNDLError("E_ARGUMENT", f"loop_steps must be a positive integer, got {loop_steps}")
-            if len(self._loop_nodes) != 1:
-                raise HNDLError("E_ARGUMENT", f"Scalar loop_steps requires exactly 1 loop node, found {len(self._loop_nodes)}")
-            only_id = next(iter(self._loop_nodes))
-            resolved[only_id] = loop_steps
-            return resolved
-        if isinstance(loop_steps, Mapping):
-            for key, value in loop_steps.items():
-                if key not in self._loop_nodes:
-                    raise HNDLError("E_ARGUMENT", f"Unknown loop node {key!r} in loop_steps; available: {sorted(self._loop_nodes)}")
-                if type(value) is not int or value < 1:
-                    raise HNDLError("E_ARGUMENT", f"loop_steps[{key!r}] must be a positive integer, got {value!r}")
-                resolved[key] = value
-            return resolved
-        raise HNDLError("E_ARGUMENT", f"loop_steps must be a positive integer or mapping of loop node ID to int, got {type(loop_steps).__name__}")
+        try:
+            return _resolve_loop_steps(self._loop_nodes, loop_steps)
+        except ValueError as exc:
+            raise HNDLError("E_ARGUMENT", str(exc)) from exc
+
+    def _loop_runtime(self, resolved_steps, trace):
+        return {"steps": resolved_steps, "trace": trace, "paths": self._loop_paths}
 
     def _active_loop_steps_key(self) -> tuple[tuple[str, int], ...]:
         if not self._loop_nodes:
@@ -1703,7 +1743,7 @@ class GraphModule(nn.Module):
         bound = self._bind(inputs, named)
         if loop_steps is not None or loop_trace is not None:
             resolved_steps = self._resolve_loop_steps(loop_steps)
-            token = _push_loop_runtime({"steps": resolved_steps, "trace": loop_trace})
+            token = _push_loop_runtime(self._loop_runtime(resolved_steps, loop_trace))
             try:
                 return self._execute(bound, single=single, cache=cache)
             finally:
@@ -1918,7 +1958,7 @@ class Network(GraphModule):
         bound = self._bind(inputs, named)
         if loop_steps is not None or loop_trace is not None:
             resolved_steps = self._resolve_loop_steps(loop_steps)
-            token = _push_loop_runtime({"steps": resolved_steps, "trace": loop_trace})
+            token = _push_loop_runtime(self._loop_runtime(resolved_steps, loop_trace))
             try:
                 return self._execute(bound, single=self._single_output, cache=cache)
             finally:
@@ -3252,6 +3292,10 @@ def _plan_state_dict_match(
     seen_buf_ids: set[int] = set()
     for b_key, b_tensor in model.named_buffers(remove_duplicate=False):
         if b_tensor is None or id(b_tensor) in seen_buf_ids:
+            continue
+        # Derived geometry and scratch buffers belong to the target architecture.
+        path, _, name = b_key.rpartition(".")
+        if name in model.get_submodule(path)._non_persistent_buffers_set:
             continue
         seen_buf_ids.add(id(b_tensor))
         b_nid, b_sub = _parse_node_subpath(b_key, target_node_ids)

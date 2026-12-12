@@ -108,7 +108,7 @@ def test_an_unconstrained_shape_is_reported_as_ambiguous():
     ("constant(0)", "E_ARGUMENT"),
     ("constant(-4)", "E_ARGUMENT"),
     ("constant(8, 0)", "E_ARGUMENT"),
-    ("constant(2, 2, 2, 2)", "E_ARGUMENT"),
+    ("constant(2, 2, 2, 2, 2)", "E_ARGUMENT"),
     ("constant(4.5)", "E_ARGUMENT"),
     ("constant('8')", "E_ARGUMENT"),
     ("constant(8, value='high')", "E_ARGUMENT"),

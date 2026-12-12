@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+- When a source plan is supplied, match relative-position attention only across identical grids so equal-sized bias tables retain their row meanings.
+- Document loop paths, reuse and checkpoint behavior, and clarify when saved plans use schema 2.
+- Support rank-five constant round trips, channel-first sample routing and 3D normalization representations.
+- Return the affine bias or zero for single-position instance and adaptive instance normalization, preserving gradients.
+- Accumulate the pixel shuffle blur reference in float32 for float16 and bfloat16 inputs.
+- Preserve target-derived nonpersistent buffers during matched weight transfers, including relative position indices.
+- Keep tied buffers and parameters shared through dtype and device conversions in HNDL and standalone modules.
+- Rebuild decoder guards and executors lazily when deep-copying a model after cached inference.
+- Bind loop bodies to their local batch after batch-axis joins, including step inputs, plan reloads and profiling.
+- Count each iteration’s latent and recurrent cache allocations separately from reusable self-attention state.
+- Resolve nested loop counts by path across tracing, overrides, inference cache signatures, profiling and standalone execution. Unique short names still work.
+- Keep generated tensor names separate from inputs and reserve nested class names before exporting their bodies.
+- Recompute attention inside sparsely routed experts on each outer loop pass so changing routes cannot mix examples. Dense experts retain first-pass reuse.
+- Key prepared CUDA graphs and automatic backend choices by the current Ark routing mode, ratio and period.
+- Preserve loop overrides during checkpoint recomputation and skip inner checkpoints that depend on a shared first-pass KV store.
+- Add [Astra audit 63](reports/astra-audit-63-2026-12-11.md) with 13 reproducible findings, CPU and CUDA verification results, and workarounds for HNDL 0.18.0.
+
 ## 0.18.0 (2026-12-11)
 
 - Add first-class Aitken et al. (2017) ICNR initializer scheme (`icnr(scale=2, base="kaiming_normal", a=0.0, mode="fan_in", nonlinearity="leaky_relu", gain=1.0)`) exported from `hndl` and `hndl.initializers` and accepted in `.hndl` declarative `init={...}` overrides, supporting `kaiming_normal`, `kaiming_uniform`, `xavier_normal`, `xavier_uniform`, and float32-QR `orthogonal` bases for exact zero-checkerboard step-0 `pixel_shuffle` upsampling.

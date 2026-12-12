@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING
 
 from .errors import HNDLError
 from ._source_bundle import SourceBundle
-from .types import LOOP_OP, MOE_BLOCK_OP, STRUCTURED_OPS, _has_loop, moe_block_router_dim, plain
+from .types import (LOOP_OP, MOE_BLOCK_OP, STRUCTURED_OPS, _collect_loop_defaults,
+                    _has_loop, _resolve_loop_steps, moe_block_router_dim, plain)
 from ._version import __version__
 
 if TYPE_CHECKING:
@@ -72,9 +73,7 @@ def _constructor(spec, node, kwargs, bundle, submodels) -> str:
 
     inner_plan = getattr(spec.module, "_subgraph_plan", None)
     if inner_plan is not None:
-        sub_cls_name = f"Submodel_{spec.alias}"
-        if sub_cls_name not in submodels:
-            submodels[sub_cls_name] = _model_source(inner_plan, sub_cls_name, bundle, submodels, True)
+        sub_cls_name = _submodel(inner_plan, spec.alias, bundle, submodels)
         return f"{sub_cls_name}()"
 
     if alias == "pretrained":
@@ -84,11 +83,17 @@ def _constructor(spec, node, kwargs, bundle, submodels) -> str:
     return f"{cls_name}({args})"
 
 
-def _ref_expr(ref):
-    if ref.startswith("input:"):
-        return ref.removeprefix("input:")
-    node, port = ref.removeprefix("node:").split("/", 1)
-    return f"t_{node}_{port}"
+def _submodel(plan, name, bundle, submodels, prefix=""):
+    base = f"Submodel_{name}"
+    cls = base
+    index = 1
+    while cls in submodels:
+        cls = f"{base}_{index}"
+        index += 1
+    # Reserve the name before descending into bodies with their own local IDs.
+    submodels[cls] = ""
+    submodels[cls] = _model_source(plan, cls, bundle, submodels, True, prefix)
+    return cls
 
 
 def _custom_outputs(result, ports):
@@ -114,7 +119,9 @@ def _loop_cell_source() -> str:
     ])
 
 
-def _moe_block_source() -> str:
+def _moe_block_source(bundle) -> str:
+    from .inference import _suspend_kv_reuse
+    suspend = bundle.include(_suspend_kv_reuse)
     return "\n".join([
         "class _MoEBlock(torch.nn.Module):",
         "    def __init__(",
@@ -234,10 +241,11 @@ def _moe_block_source() -> str:
         "                        expert_inputs = (x_e, *(c[item_idx] for c in flat_consts))",
         "                else:",
         "                    expert_inputs = (x_e,)",
-        "                if self.has_nested_loop:",
-        "                    y_e = expert(*expert_inputs, loop_steps=loop_steps)",
-        "                else:",
-        "                    y_e = expert(*expert_inputs)",
+        f"                with {suspend}():",
+        "                    if self.has_nested_loop:",
+        "                        y_e = expert(*expert_inputs, loop_steps=loop_steps)",
+        "                    else:",
+        "                        y_e = expert(*expert_inputs)",
         "                w_e = weights[item_idx, k_pos].reshape((item_idx.shape[0],) + (1,) * (y_e.ndim - 1)).to(y_e.dtype)",
         "                contrib = y_e * w_e",
         "                if out is None:",
@@ -252,7 +260,7 @@ def _moe_block_source() -> str:
     ])
 
 
-def _emit_loop_forward(node, output_lines, loop_count, bundle):
+def _emit_loop_forward(node, output_lines, path, bundle, ref_expr):
     nid = node.id
     state_ports = tuple(node.args["state_ports"])
     const_ports = tuple(node.args["const_ports"])
@@ -267,27 +275,12 @@ def _emit_loop_forward(node, output_lines, loop_count, bundle):
 
     out_shapes = [str(list(s)) for s in node.output_shapes.values()]
     output_lines.append(f"        # [{nid}] loop(x{default_steps}) -> shape {', '.join(out_shapes)}")
-    if loop_count == 1:
-        output_lines.append("        if loop_steps is None:")
-        output_lines.append(f"            _steps = {default_steps}")
-        output_lines.append("        elif isinstance(loop_steps, dict):")
-        output_lines.append(f"            _steps = int(loop_steps.get({nid!r}, {default_steps}))")
-        output_lines.append("        else:")
-        output_lines.append("            _steps = int(loop_steps)")
-    else:
-        output_lines.append("        if loop_steps is None:")
-        output_lines.append(f"            _steps = {default_steps}")
-        output_lines.append("        elif isinstance(loop_steps, dict):")
-        output_lines.append(f"            _steps = int(loop_steps.get({nid!r}, {default_steps}))")
-        output_lines.append("        else:")
-        output_lines.append("            raise ValueError('Multiple loop nodes require a dict for loop_steps')")
-    output_lines.append("        if _steps < 1:")
-    output_lines.append("            raise ValueError('loop_steps must be a positive integer')")
+    output_lines.append(f"        _steps = loop_steps[{path!r}]")
 
     for port in state_ports:
-        output_lines.append(f"        _s_{nid}_{port} = {_ref_expr(node.inputs[port])}")
+        output_lines.append(f"        _s_{nid}_{port} = {ref_expr(node.inputs[port])}")
     for port in const_ports:
-        output_lines.append(f"        _c_{nid}_{port} = {_ref_expr(node.inputs[port])}")
+        output_lines.append(f"        _c_{nid}_{port} = {ref_expr(node.inputs[port])}")
 
     if backprop_steps is not None:
         output_lines.append(
@@ -335,7 +328,7 @@ def _emit_loop_forward(node, output_lines, loop_count, bundle):
         else:
             call_parts.append("_step_t")
     if nested_loop:
-        call_parts.append("loop_steps=loop_steps if isinstance(loop_steps, dict) else None")
+        call_parts.append("loop_steps=loop_steps")
     body_call = f"self.nodes['n_{nid}']({', '.join(call_parts)})"
 
     indent = "            "
@@ -404,48 +397,32 @@ def _emit_loop_forward(node, output_lines, loop_count, bundle):
 
     if halt_port is None:
         for port in state_ports:
-            output_lines.append(f"        t_{nid}_{port} = _s_{nid}_{port}")
+            output_lines.append(f"        {ref_expr(f'node:{nid}/{port}')} = _s_{nid}_{port}")
     else:
         output_lines.append("        _final = _accum if (not _use_early) else [" + ", ".join(f"_s_{nid}_{p}" for p in state_ports) + "]")
         for idx, port in enumerate(state_ports):
-            output_lines.append(f"        t_{nid}_{port} = _final[{idx}]")
+            output_lines.append(f"        {ref_expr(f'node:{nid}/{port}')} = _final[{idx}]")
 
 
-def _model_source(plan, class_name, bundle, submodels, is_submodule):
+def _model_source(plan, class_name, bundle, submodels, is_submodule, prefix=""):
     from .registry import Registry
     from .torch import _symbol_values
 
     registry = plan.registry or Registry.builtins()
     specs = {node.id: None if node.op in STRUCTURED_OPS else registry.by_identity(node.op) for node in plan.nodes}
     plan_has_loop = _has_loop(plan.nodes)
-    direct_loop_count = sum(1 for node in plan.nodes if node.op == LOOP_OP)
-    moe_with_loop_count = sum(1 for node in plan.nodes if node.op == MOE_BLOCK_OP and _has_loop(node.body.nodes))
     node_calls = {}
     for node in plan.nodes:
         if node.op == LOOP_OP:
             if "_LoopCell" not in submodels:
                 submodels["_LoopCell"] = _loop_cell_source()
-            sub_cls_name = f"Submodel_{node.id}"
-            if sub_cls_name in submodels:
-                sub_cls_name = f"Submodel_{class_name}_{node.id}"
-            idx = 1
-            while sub_cls_name in submodels:
-                sub_cls_name = f"Submodel_{class_name}_{node.id}_{idx}"
-                idx += 1
-            submodels[sub_cls_name] = _model_source(node.body, sub_cls_name, bundle, submodels, True)
+            sub_cls_name = _submodel(node.body, node.id, bundle, submodels, prefix + node.id + "/")
             node_calls[node.id] = f"_LoopCell({sub_cls_name}())"
             continue
         if node.op == MOE_BLOCK_OP:
             if "_MoEBlock" not in submodels:
-                submodels["_MoEBlock"] = _moe_block_source()
-            sub_cls_name = f"Submodel_{node.id}"
-            if sub_cls_name in submodels:
-                sub_cls_name = f"Submodel_{class_name}_{node.id}"
-            idx = 1
-            while sub_cls_name in submodels:
-                sub_cls_name = f"Submodel_{class_name}_{node.id}_{idx}"
-                idx += 1
-            submodels[sub_cls_name] = _model_source(node.body, sub_cls_name, bundle, submodels, True)
+                submodels["_MoEBlock"] = _moe_block_source(bundle)
+            sub_cls_name = _submodel(node.body, node.id, bundle, submodels, prefix + node.id + "/")
             gran = str(node.args["granularity"])
             x_s = tuple(node.input_shapes["x"])
             rdim = moe_block_router_dim(x_s, gran)
@@ -543,42 +520,63 @@ def _model_source(plan, class_name, bundle, submodels, is_submodule):
             "                    param.requires_grad_(flag)",
         ]
 
+    if any(node.parameter_ties for node in plan.nodes):
+        from .torch import _tied_slots
+        ties = bundle.include(_tied_slots)
+        output_lines.extend([
+            "    def _apply(self, fn, recurse=True):",
+            f"        aliases = {ties}(self) if recurse else ()",
+            "        super()._apply(fn, recurse=recurse)",
+            "        for store, name, source, key in aliases:",
+            "            store[name] = source[key]",
+            "        return self",
+            "",
+        ])
+
     # Forward method
     input_names = list(plan.inputs.keys())
-    sig_inputs = ", ".join(input_names)
+    reserved = {"self", "torch", "bool", "range", "zip", "list", "tuple"}
+    if plan_has_loop:
+        reserved.add("loop_steps")
+    refs = {f"input:{name}": f"_input_{name}" if name in reserved else name for name in input_names}
+    sig_inputs = ", ".join(refs.values())
+    for i, node in enumerate(plan.nodes):
+        for j, port in enumerate(node.outputs):
+            refs[f"node:{node.id}/{port}"] = f"_v{i}_{j}"
+    ref_expr = refs.__getitem__
     if plan_has_loop:
         output_lines.append(f"    def forward(self, {sig_inputs}, *, loop_steps=None):")
+        if not prefix:
+            resolve = bundle.include(_resolve_loop_steps)
+            output_lines.append(f"        loop_steps = {resolve}({_collect_loop_defaults(plan)!r}, loop_steps)")
     else:
         output_lines.append(f"    def forward(self, {sig_inputs}):")
 
     for node in plan.nodes:
         if node.op == LOOP_OP:
-            _emit_loop_forward(node, output_lines, direct_loop_count, bundle)
+            _emit_loop_forward(node, output_lines, prefix + node.id, bundle, ref_expr)
             continue
         if node.op == MOE_BLOCK_OP:
             const_ports = tuple(node.args["const_ports"])
-            call_parts = [_ref_expr(node.inputs["x"]), *(_ref_expr(node.inputs[c]) for c in const_ports)]
+            call_parts = [ref_expr(node.inputs["x"]), *(ref_expr(node.inputs[c]) for c in const_ports)]
             if _has_loop(node.body.nodes):
-                if direct_loop_count == 0 and moe_with_loop_count == 1:
-                    call_parts.append("loop_steps=loop_steps")
-                else:
-                    call_parts.append("loop_steps=loop_steps if isinstance(loop_steps, dict) else None")
+                call_parts.append("loop_steps=loop_steps")
             out_shapes = [str(list(s)) for s in node.output_shapes.values()]
             output_lines.append(
                 f"        # [{node.id}] moe_block({node.args['experts']}x, top_k={node.args['top_k']}) -> shape {', '.join(out_shapes)}"
             )
-            output_lines.append(f"        t_{node.id}_out = self.nodes['n_{node.id}']({', '.join(call_parts)})")
+            output_lines.append(f"        {ref_expr(f'node:{node.id}/out')} = self.nodes['n_{node.id}']({', '.join(call_parts)})")
             continue
         spec = specs[node.id]
         port_order = spec.input_ports_for(node.args)
-        call_args = ", ".join(_ref_expr(node.inputs[port]) for port in port_order)
+        call_args = ", ".join(ref_expr(node.inputs[port]) for port in port_order)
         call_expr = f"self.nodes['n_{node.id}']({call_args})"
 
         out_shapes = [str(list(s)) for s in node.output_shapes.values()]
         shape_comment = f"# [{node.id}] {spec.alias} -> shape {', '.join(out_shapes)}"
         output_lines.append(f"        {shape_comment}")
 
-        out_vars = ", ".join(f"t_{node.id}_{port}" for port in node.outputs)
+        out_vars = ", ".join(ref_expr(f"node:{node.id}/{port}") for port in node.outputs)
         if spec.module.__module__.startswith("hndl.operators.") or getattr(spec.module, "_subgraph_plan", None):
             if len(node.outputs) == 1 and spec.returns_tuple(node.args):
                 out_vars += ","
@@ -587,7 +585,7 @@ def _model_source(plan, class_name, bundle, submodels, is_submodule):
             split = bundle.include(_custom_outputs)
             output_lines.append(f"        {out_vars}, = {split}({call_expr}, {tuple(node.outputs)!r})")
 
-    outputs = {name: _ref_expr(entry["ref"]) for name, entry in plan.outputs.items()}
+    outputs = {name: ref_expr(entry["ref"]) for name, entry in plan.outputs.items()}
     if len(outputs) == 1:
         result = next(iter(outputs.values()))
     elif is_submodule:
@@ -605,7 +603,7 @@ def to_python_source(plan: ResolvedPlan, class_name: str = "Model", *, is_submod
     if not class_name.isidentifier() or keyword.iskeyword(class_name):
         raise ValueError("class_name must be a Python identifier")
     bundle = SourceBundle()
-    submodels = {}
+    submodels = {class_name: ""}
     model = _model_source(plan, class_name, bundle, submodels, is_submodule)
     return "\n".join([
         f"# Generated by HNDL v{__version__}; standalone PyTorch model",
