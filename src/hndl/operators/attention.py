@@ -148,6 +148,30 @@ def _window_bias_2d(height, width, device, dtype, window_size):
     return torch.zeros((positions, positions), device=device, dtype=dtype).masked_fill_(blocked, float("-inf"))
 
 
+def _local_window_2d_tables(height, width, window_size, device):
+    """Separable 2D local-window gather indices and border validity masks."""
+    radius = window_size - 1
+    rows = torch.arange(height, device=device, dtype=torch.int64)
+    cols = torch.arange(width, device=device, dtype=torch.int64)
+    offs = torch.arange(-radius, radius + 1, device=device, dtype=torch.int64)
+    r_raw = rows[:, None] + offs[None, :]
+    c_raw = cols[:, None] + offs[None, :]
+    row_valid = (r_raw >= 0) & (r_raw < height)
+    col_valid = (c_raw >= 0) & (c_raw < width)
+    row_idx = r_raw.clamp(0, height - 1).reshape(-1)
+    col_idx = c_raw.clamp(0, width - 1).reshape(-1)
+    return row_idx, col_idx, row_valid, col_valid
+
+
+def _local_window_2d_rel_pos_index(height, width, window_size, device):
+    """Shift-invariant relative-position table indices in (col_offset, row_offset) order."""
+    radius = window_size - 1
+    offs = torch.arange(-radius, radius + 1, device=device, dtype=torch.int64)
+    dy = ((-offs) + (height - 1)).clamp(0, 2 * height - 2)
+    dx = ((-offs) + (width - 1)).clamp(0, 2 * width - 2)
+    return (dy[None, :] * (2 * width - 1) + dx[:, None]).reshape(-1)
+
+
 def _causal_bias(positions, device, dtype):
     return torch.full((positions, positions), float("-inf"), device=device, dtype=dtype).triu(1)
 
@@ -507,12 +531,22 @@ class Attention(nn.Module):
         self._rope_cache = {}
         self._mask_cache = {}
         self._causal_cache = {}
+        self._win2d_cache = {}
+        self._window_2d_mode = "auto"
+
+    def configure_window_2d(self, mode="auto"):
+        """Select automatic, dense-masked, or 2-step separable local 2D window attention."""
+        if mode not in ("auto", "dense", "local"):
+            raise ValueError("window_2d mode must be 'auto', 'dense', or 'local'")
+        self._window_2d_mode = mode
+        return self
 
     def _apply(self, fn, recurse=True):
         res = super()._apply(fn, recurse=recurse)
         self._rope_cache.clear()
         self._mask_cache.clear()
         self._causal_cache.clear()
+        self._win2d_cache.clear()
         if getattr(self, "_hndl_packing", False):
             clear_packed_cache(self)
         if getattr(self, "_hndl_flex_attention", False):
@@ -536,10 +570,124 @@ class Attention(nn.Module):
         return cached
 
     def _get_rope_tables(self, end, device, dtype, *, start=0, capacity=None):
+        frozen_cos = self._buffers.get("_frozen_rope_cos")
+        frozen_sin = self._buffers.get("_frozen_rope_sin")
+        if (
+            frozen_cos is not None
+            and frozen_sin is not None
+            and frozen_cos.device == device
+            and frozen_cos.shape[-1] == self.head_dim
+            and (
+                frozen_cos.shape[-2] == end
+                if self.rope_scaling == "yarn"
+                else frozen_cos.shape[-2] >= end
+            )
+        ):
+            if start == 0 and frozen_cos.shape[-2] == end:
+                cos, sin = frozen_cos, frozen_sin
+            else:
+                cos, sin = frozen_cos[..., start:end, :], frozen_sin[..., start:end, :]
+            if cos.dtype != dtype:
+                cos, sin = cos.to(dtype), sin.to(dtype)
+            return cos, sin
         spatial_shape = (0, 0) if self.relative_position_bias else self.spatial_shape
         return _cached_rope_tables(self._rope_cache, end, self.head_dim, device, dtype, self.rope_theta,
                                    self.rope_scaling, self.rope_scale, spatial_shape,
                                    start=start, capacity=capacity)
+
+    def _get_local_window_2d_tables(self, device):
+        height, width = self.spatial_shape
+        row_idx = self._buffers.get("_win2d_row_idx")
+        col_idx = self._buffers.get("_win2d_col_idx")
+        row_valid = self._buffers.get("_win2d_row_valid")
+        col_valid = self._buffers.get("_win2d_col_valid")
+        if (
+            row_idx is not None
+            and col_idx is not None
+            and row_valid is not None
+            and col_valid is not None
+            and row_idx.device == device
+        ):
+            return row_idx, col_idx, row_valid, col_valid
+        if torch.compiler.is_compiling():
+            return _local_window_2d_tables(height, width, self.window_size, device)
+        key = (height, width, self.window_size, str(device))
+        cached = self._win2d_cache.get(key)
+        if cached is None:
+            with torch.inference_mode(False), torch.no_grad():
+                cached = _local_window_2d_tables(height, width, self.window_size, device)
+            self._win2d_cache[key] = cached
+        return cached
+
+    def _local_window_2d_attention(self, q, k, v):
+        batch = q.shape[0]
+        heads = self.heads
+        kv_heads = self.kv_heads
+        head_dim = self.head_dim
+        height, width = self.spatial_shape
+        positions = height * width
+        k_size = 2 * self.window_size - 1
+        k2 = k_size * k_size
+        repeats = heads // kv_heads
+        bh = batch * kv_heads
+
+        row_idx, col_idx, row_valid, col_valid = self._get_local_window_2d_tables(q.device)
+
+        def _gather_windows(tensor):
+            # Rank <= 4 throughout: [BH, H, W, D] -> Gather H -> Transpose -> Gather W -> [BH*T, K*K, D]
+            g = tensor.reshape(bh, height, width, head_dim)
+            g = g.index_select(1, row_idx)
+            g = g.reshape(bh * height, k_size, width, head_dim).transpose(1, 2)
+            g = g.index_select(1, col_idx)
+            return g.reshape(bh * positions, k2, head_dim)
+
+        k_win = _gather_windows(k)
+        if repeats == 1:
+            q_3d = q.reshape(bh * positions, 1, head_dim)
+        else:
+            q_3d = q.reshape(bh, repeats, positions, head_dim).transpose(1, 2).reshape(
+                bh * positions, repeats, head_dim
+            )
+        scores = torch.bmm(q_3d, k_win.transpose(1, 2)) * (1.0 / math.sqrt(head_dim))
+        if self.logit_softcap > 0.0:
+            scores = self.logit_softcap * torch.tanh(scores / self.logit_softcap)
+
+        if repeats == 1:
+            scores = scores.reshape(batch, heads, positions, k2)
+        else:
+            scores = scores.reshape(bh, positions, repeats, k2).transpose(1, 2).reshape(
+                batch, heads, positions, k2
+            )
+
+        if self.relative_position_bias:
+            frozen_rpb = self._buffers.get("_win2d_rel_pos_bias")
+            if frozen_rpb is not None and frozen_rpb.device == scores.device:
+                rpb = frozen_rpb if frozen_rpb.dtype == scores.dtype else frozen_rpb.to(scores.dtype)
+            else:
+                rel_idx = _local_window_2d_rel_pos_index(height, width, self.window_size, scores.device)
+                rpb = self.relative_position_bias_table[rel_idx].transpose(0, 1).to(scores.dtype).reshape(
+                    1, heads, 1, k2
+                )
+            scores = scores + rpb
+
+        valid = (row_valid[:, None, None, :] & col_valid[None, :, :, None]).reshape(1, 1, positions, k2)
+        scores = scores.masked_fill(~valid, float("-inf"))
+        weights = scores.softmax(dim=-1)
+        if self.dropout > 0.0 and self.training:
+            weights = F.dropout(weights, p=self.dropout)
+
+        v_win = _gather_windows(v)
+        if repeats == 1:
+            weights_3d = weights.reshape(bh * positions, 1, k2)
+            attended = torch.bmm(weights_3d, v_win).reshape(batch, heads, positions, head_dim)
+        else:
+            weights_3d = weights.reshape(bh, repeats, positions, k2).transpose(1, 2).reshape(
+                bh * positions, repeats, k2
+            )
+            attended = torch.bmm(weights_3d, v_win).reshape(bh, positions, repeats, head_dim).transpose(
+                1, 2
+            ).reshape(batch, heads, positions, head_dim)
+        return attended
 
     _supports_inference_cache = True
 
@@ -651,6 +799,28 @@ class Attention(nn.Module):
                                 f"spatial_shape={self.spatial_shape} covers {expected_tokens} tokens, "
                                 f"but the input carries T={positions}")
 
+        is_2d_window = self.window_size > 0 and self.window_mode == "2d"
+        window_2d_full = is_2d_window and self.window_size >= max(self.spatial_shape)
+        use_local_2d = (
+            is_2d_window
+            and not window_2d_full
+            and (
+                self._window_2d_mode == "local"
+                or (self._window_2d_mode == "auto" and torch.compiler.is_compiling())
+            )
+        )
+
+        frozen_attn_mask = None
+        if not use_local_2d:
+            cand_mask = self._buffers.get("_frozen_attn_mask")
+            if (
+                cand_mask is not None
+                and cand_mask.device == x.device
+                and cand_mask.shape[-2] == positions
+                and cand_mask.shape[-1] == positions
+            ):
+                frozen_attn_mask = cand_mask
+
         reuse_ctx = _get_kv_reuse()
         if reuse_ctx is not None and reuse_ctx[0] == "reuse":
             _, store, call_counts = reuse_ctx
@@ -659,8 +829,18 @@ class Attention(nn.Module):
             k, v = store[(id(self), cidx)]
             q = _split_heads(self.q_proj(x), self.heads, self.head_dim)
             mask = None
-            if self.relative_position_bias:
-                mask = self.position_bias().to(dtype=q.dtype)
+            if frozen_attn_mask is not None:
+                mask = frozen_attn_mask if frozen_attn_mask.dtype == q.dtype else frozen_attn_mask.to(dtype=q.dtype)
+            elif self.relative_position_bias and not use_local_2d:
+                frozen_pos = self._buffers.get("_frozen_pos_bias")
+                if (
+                    frozen_pos is not None
+                    and frozen_pos.device == x.device
+                    and frozen_pos.shape == (self.heads, positions, positions)
+                ):
+                    mask = frozen_pos if frozen_pos.dtype == q.dtype else frozen_pos.to(dtype=q.dtype)
+                else:
+                    mask = self.position_bias().to(dtype=q.dtype)
                 if self.causal:
                     mask = mask + self._get_causal_bias(positions, x.device, mask.dtype)
             if self.qk_norm == "rms_norm":
@@ -682,8 +862,18 @@ class Attention(nn.Module):
                 v = _split_heads(self.v_proj(x), self.kv_heads, self.head_dim)
 
             mask = None
-            if self.relative_position_bias:
-                mask = self.position_bias().to(dtype=q.dtype)
+            if frozen_attn_mask is not None:
+                mask = frozen_attn_mask if frozen_attn_mask.dtype == q.dtype else frozen_attn_mask.to(dtype=q.dtype)
+            elif self.relative_position_bias and not use_local_2d:
+                frozen_pos = self._buffers.get("_frozen_pos_bias")
+                if (
+                    frozen_pos is not None
+                    and frozen_pos.device == x.device
+                    and frozen_pos.shape == (self.heads, positions, positions)
+                ):
+                    mask = frozen_pos if frozen_pos.dtype == q.dtype else frozen_pos.to(dtype=q.dtype)
+                else:
+                    mask = self.position_bias().to(dtype=q.dtype)
                 if self.causal:
                     mask = mask + self._get_causal_bias(positions, x.device, mask.dtype)
 
@@ -704,7 +894,7 @@ class Attention(nn.Module):
                 call_counts[id(self)] = cidx + 1
                 store[(id(self), cidx)] = (k, v)
 
-        if getattr(self, "_hndl_flex_attention", False):
+        if getattr(self, "_hndl_flex_attention", False) and not (is_2d_window and self._window_2d_mode == "local"):
             fused = specialized_attention(
                 q, k, v, causal=self.causal, window_size=self.window_size,
                 softcap=self.logit_softcap, dropout_p=self.dropout if self.training else 0.0,
@@ -714,7 +904,12 @@ class Attention(nn.Module):
             if fused is not None:
                 return self.o_proj(fused.transpose(1, 2).reshape(batch, positions, self.heads * self.head_dim))
 
-        if self.window_size > 0:
+        if use_local_2d:
+            attended = self._local_window_2d_attention(q, k, v)
+            merged = attended.transpose(1, 2).reshape(batch, positions, self.heads * self.head_dim)
+            return self.o_proj(merged)
+
+        if frozen_attn_mask is None and self.window_size > 0 and not window_2d_full:
             if self.window_mode == "2d":
                 height, width = self.spatial_shape
                 if torch.compiler.is_compiling():

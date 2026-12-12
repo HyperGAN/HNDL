@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from .types import ResolvedPlan
 
 __all__ = [
+    "ExportModule",
     "GraphModule",
     "InferenceCache",
     "KeyMatch",
@@ -54,6 +55,7 @@ __all__ = [
     "network_from_callable",
     "parameter_counts",
     "parameter_roles",
+    "prepare_for_export",
 ]
 
 # Build metadata a copied network shares with its original: immutable records
@@ -362,7 +364,9 @@ class LoopModule(nn.Module):
                     single=self._single_body_out,
                     input_axes=getattr(self, "_hndl_stream_input_axes", None),
                 )
-        return self.body._execute(body_inputs, single=self._single_body_out)
+        if hasattr(self.body, "_execute"):
+            return self.body._execute(body_inputs, single=self._single_body_out)
+        return self.body(*body_inputs)
 
     def forward(self, *inputs, cache=None, node_id=None):
         n_state = len(self.state_ports)
@@ -526,6 +530,7 @@ class MoEBlockModule(nn.Module):
         self.node_id = node.id
         self.num_experts = int(node.args["experts"])
         self.top_k = int(node.args["top_k"])
+        self._dispatch = "auto"
         self.granularity = str(node.args["granularity"])
         self.scoring = str(node.args["scoring"])
         self.routed_scaling_factor = float(node.args["routed_scaling_factor"])
@@ -574,6 +579,18 @@ class MoEBlockModule(nn.Module):
             )
             for _ in range(n_build)
         )
+
+    def configure_dispatch(self, mode: str = "auto"):
+        """Select automatic, sparse, or static dense-masked expert dispatch.
+
+        In ``"auto"`` mode, eager execution skips unselected experts while
+        compiled/exported execution (``torch.compiler.is_compiling()``) uses
+        static dense-masked routing to avoid data-dependent control flow.
+        """
+        if mode not in ("auto", "sparse", "dense"):
+            raise ValueError("MoEBlockModule dispatch must be 'auto', 'sparse', or 'dense'")
+        self._dispatch = mode
+        return self
 
     def forward(self, *inputs):
         x = inputs[0]
@@ -626,7 +643,7 @@ class MoEBlockModule(nn.Module):
             full_inputs = (flat_x, *dense_consts)
             out = None
             for e, expert in enumerate(self.experts):
-                y_e = expert._execute(full_inputs, single=True)
+                y_e = expert._execute(full_inputs, single=True) if hasattr(expert, "_execute") else expert(*full_inputs)
                 w_e = weights[:, e].reshape((N,) + (1,) * (y_e.ndim - 1)).to(y_e.dtype)
                 term = y_e * w_e
                 out = term if out is None else out + term
@@ -639,44 +656,79 @@ class MoEBlockModule(nn.Module):
                 weights = torch.softmax(top_vals, dim=-1)
             if self.routed_scaling_factor != 1.0:
                 weights = weights * self.routed_scaling_factor
-            if self.granularity == "token" and T is not None:
-                flat_consts = tuple(
-                    c.reshape(N, c.shape[-1]) if per_tok else c
-                    for c, per_tok in zip(const_vals, self._const_per_token)
-                )
-            else:
-                flat_consts = const_vals
-            out = None
-            for e, expert in enumerate(self.experts):
-                item_idx, k_pos = torch.where(top_idx == e)
-                if item_idx.numel() == 0:
-                    continue
-                x_e = flat_x[item_idx]
-                if flat_consts:
-                    if self.granularity == "token" and T is not None:
-                        sample_idx = None
-                        c_list = []
-                        for c, per_tok in zip(flat_consts, self._const_per_token):
-                            if per_tok:
-                                c_list.append(c[item_idx])
-                            else:
-                                if sample_idx is None:
-                                    sample_idx = torch.div(item_idx, T, rounding_mode="floor")
-                                c_list.append(c[sample_idx])
-                        expert_inputs = (x_e, *c_list)
-                    else:
-                        expert_inputs = (x_e, *(c[item_idx] for c in flat_consts))
+            use_dense = (self._dispatch == "dense") or (self._dispatch == "auto" and _is_compiling())
+            if use_dense:
+                expert_ids = self._buffers.get("_export_expert_ids")
+                if expert_ids is None or expert_ids.device != top_idx.device:
+                    expert_ids = torch.arange(
+                        self.num_experts, device=top_idx.device, dtype=top_idx.dtype
+                    ).view(1, 1, self.num_experts)
+                gate_mask = (top_idx.unsqueeze(-1) == expert_ids).to(weights.dtype)
+                gates = (gate_mask * weights.unsqueeze(-1)).sum(dim=1)
+                if self.granularity == "token" and T is not None:
+                    dense_consts = tuple(
+                        c.reshape(N, c.shape[-1])
+                        if per_tok
+                        else c.unsqueeze(1).expand(B, T, c.shape[-1]).reshape(N, c.shape[-1])
+                        for c, per_tok in zip(const_vals, self._const_per_token)
+                    )
                 else:
-                    expert_inputs = (x_e,)
+                    dense_consts = const_vals
+                full_inputs = (flat_x, *dense_consts)
+                out = None
                 with _suspend_kv_reuse():
-                    y_e = expert._execute(expert_inputs, single=True)
-                w_e = weights[item_idx, k_pos].reshape((item_idx.shape[0],) + (1,) * (y_e.ndim - 1)).to(y_e.dtype)
-                contrib = y_e * w_e
-                if out is None:
-                    out = contrib.new_zeros((N, *y_e.shape[1:]))
-                elif contrib.dtype != out.dtype:
-                    contrib = contrib.to(out.dtype)
-                out = out.index_add(0, item_idx, contrib)
+                    for e, expert in enumerate(self.experts):
+                        y_e = (
+                            expert._execute(full_inputs, single=True)
+                            if hasattr(expert, "_execute")
+                            else expert(*full_inputs)
+                        )
+                        w_e = gates[:, e].reshape((N,) + (1,) * (y_e.ndim - 1)).to(y_e.dtype)
+                        term = y_e * w_e
+                        out = term if out is None else out + term
+            else:
+                if self.granularity == "token" and T is not None:
+                    flat_consts = tuple(
+                        c.reshape(N, c.shape[-1]) if per_tok else c
+                        for c, per_tok in zip(const_vals, self._const_per_token)
+                    )
+                else:
+                    flat_consts = const_vals
+                out = None
+                for e, expert in enumerate(self.experts):
+                    item_idx, k_pos = torch.where(top_idx == e)
+                    if item_idx.numel() == 0:
+                        continue
+                    x_e = flat_x[item_idx]
+                    if flat_consts:
+                        if self.granularity == "token" and T is not None:
+                            sample_idx = None
+                            c_list = []
+                            for c, per_tok in zip(flat_consts, self._const_per_token):
+                                if per_tok:
+                                    c_list.append(c[item_idx])
+                                else:
+                                    if sample_idx is None:
+                                        sample_idx = torch.div(item_idx, T, rounding_mode="floor")
+                                    c_list.append(c[sample_idx])
+                            expert_inputs = (x_e, *c_list)
+                        else:
+                            expert_inputs = (x_e, *(c[item_idx] for c in flat_consts))
+                    else:
+                        expert_inputs = (x_e,)
+                    with _suspend_kv_reuse():
+                        y_e = (
+                            expert._execute(expert_inputs, single=True)
+                            if hasattr(expert, "_execute")
+                            else expert(*expert_inputs)
+                        )
+                    w_e = weights[item_idx, k_pos].reshape((item_idx.shape[0],) + (1,) * (y_e.ndim - 1)).to(y_e.dtype)
+                    contrib = y_e * w_e
+                    if out is None:
+                        out = contrib.new_zeros((N, *y_e.shape[1:]))
+                    elif contrib.dtype != out.dtype:
+                        contrib = contrib.to(out.dtype)
+                    out = out.index_add(0, item_idx, contrib)
 
         if T is not None:
             out = out.reshape(B, T, *out.shape[1:])
@@ -960,6 +1012,11 @@ class GraphModule(nn.Module):
             self, example_inputs, backend=backend, max_graphs=max_graphs,
             max_graph_bytes=max_graph_bytes, clone_outputs=clone_outputs,
             pack=pack, attention_backend=attention_backend)
+
+    def prepare_for_export(self, example_inputs=None, **options):
+        """Return a non-mutating static-export copy lowered for ``torch.export`` / ONNX."""
+        from .export import prepare_for_export
+        return prepare_for_export(self, example_inputs, **options)
 
     def export(self, directory, example_inputs, **options):
         """Compile and cache an inference deployment package (AOTInductor)."""
@@ -3733,5 +3790,8 @@ def load_matched_state_dict(
                 target_buf.copy_(src_buf.detach().to(device=target_buf.device, dtype=target_buf.dtype))
     _refresh_after_inplace_weight_load(model)
     return receipt
+
+
+from .export import ExportModule, prepare_for_export  # noqa: E402
 
 

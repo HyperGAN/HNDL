@@ -144,3 +144,117 @@ An evicted artifact must be exported again before it can be loaded. Callables
 already loaded remain usable after eviction. These limits cover retained
 deployment packages and manifests. Temporary compiler workspace and PyTorch's
 separate Inductor cache have their own lifetimes and settings.
+
+## Static export preparation (`prepare_for_export`)
+
+To export an HNDL model through `torch.export` or ONNX without dynamic routing,
+data-dependent control flow, or runtime cache recomputation, call
+`hndl.prepare_for_export` (also available as `model.prepare_for_export()` and
+from `hndl.torch` and `hndl.deployment`):
+
+```python
+import torch
+import hndl
+from hndl.torch import network
+
+model = network(
+    'linear(32)\nmoe(4, 64, top_k=2, scoring="sigmoid")\nlinear(3)',
+    input_shape=("B", 16, 32),
+    output_shape=("B", 16, 3),
+    device="cpu",
+).eval()
+x = torch.randn(2, 16, 32)
+
+export_mod = hndl.prepare_for_export(
+    model,
+    (x,),
+    moe_dispatch="dense",
+    window_2d_mode="local",
+    unroll_loops=True,
+    fold_weights=True,
+    strip_training_ops=True,
+    strip_checks=True,
+    freeze_caches=True,
+)
+```
+
+`prepare_for_export` deep-copies the model into eval mode and never mutates the
+caller's live `GraphModule`, `state_dict()`, or `PreparedNetwork` caches. It
+returns an `ExportModule` with:
+
+- **Explicit named `forward` arguments** matching `plan.inputs` (no `*inputs`
+  varargs), enabling standard `torch.export.export(..., dynamic_shapes=...)`
+  for both positional and keyword calls.
+- **Writable `nodes` and read-only `export_metadata`**: every node retains its
+  `nodes["n_<id>"]` path (and nested loop/expert paths) with metadata entries
+  `{"node_id", "binding", "op", "folded", "input_shapes", "output_shapes"}`,
+  making selective mixed-precision wrapping straightforward without triggering
+  HNDL's runtime dtype guards.
+- **Static MoE lowering (`moe_dispatch="dense"`)**: lowers both token-level
+  `MixtureOfExperts` (pre-stacking expert weights to eliminate `aten.stack`)
+  and block-level `MoEBlockModule` (`top_k < experts`) to static dense-masked
+  execution with zero `sort`, `searchsorted`, `index_put_`, `index_add`,
+  `nonzero`, or `_grouped_mm` ops. `moe_dispatch="padded"` is supported for
+  token MoE only and raises `E_UNSUPPORTED` when sparse block-MoE is present.
+- **2-step separable 2D window attention (`window_2d_mode="local"`)**: lowers
+  `attention(..., window_mode="2d")` (when `window_size < max(H, W)`) to two
+  rank-<=4 `index_select`/`Gather` passes over compact `O(H*K + W*K)` buffers
+  instead of materializing an `O((H*W)^2)` dense mask, supporting GQA,
+  `logit_softcap`, and shift-invariant `relative_position_bias`. The alias
+  `window_2d_mode="unfold"` selects the same separable gather lowering;
+  `window_2d_mode="dense"` retains an explicit frozen mask.
+- **Fixed-step loop unrolling (`unroll_loops=True`, `loop_steps=...`)**:
+  unrolls `LoopModule` bodies (sharing weights across iterations) for fixed,
+  `step_input`, `kv_mode="reuse_first"`, `ponder`, and static masked
+  `early_exit` loops.
+- **Weight & BatchNorm folding (`fold_weights=True`)**: folds `spectral_norm`
+  parametrizations, folds `EqualLinear` scale factors into plain `nn.Linear`,
+  fuses eval-mode `BatchNorm` (`track_running_stats=True`) into single-consumer
+  `Conv2d`, `Conv1d` (when channels-first), `ConvTranspose2d`,
+  `ConvTranspose1d` (including grouped transposed convolutions), rank-2
+  `Linear`, and `ResBlock` branches, and folds remaining standalone eval
+  `BatchNorm` layers into static channel-wise affine buffers. Shared/tied
+  parameters are detached into new parameters before folding so unrelated
+  consumers are never corrupted.
+- **Training-op stripping & cache freezing**: replaces eval `Dropout`,
+  `DropPath`, and `StopGrad` with `nn.Identity()`, and freezes RoPE, 2D-window,
+  attention mask/bias, and `SinusoidalEmbed` frequency tables as registered
+  buffers.
+
+Operator-level runtime controls are also available directly on live modules:
+`MixtureOfExperts.configure_dispatch("auto" | "sparse" | "padded" | "dense")`,
+`MoEBlockModule.configure_dispatch("auto" | "sparse" | "dense")`, and
+`Attention.configure_window_2d("auto" | "dense" | "local")`.
+
+## Exporting `ExportedProgram` and ONNX
+
+`hndl.deployment` remains Torch-free on import and provides lazy helpers for
+`torch.export` and Dynamo ONNX export (default Opset 20):
+
+```python
+from hndl.deployment import export_onnx, export_program
+
+program = export_program(model, (x,), dynamic_batch=True)
+
+# Requires optional ONNX extras: pip install 'hndl[onnx]'
+artifact = export_onnx(
+    model,
+    (x,),
+    "./generator.onnx",
+    opset_version=20,
+    dynamic_batch=True,
+    verify=True,
+)
+print(artifact.path, artifact.sha256, artifact.inputs, artifact.outputs)
+```
+
+When `dynamic_batch=True`, example inputs with batch size `B == 1` are
+automatically expanded to `B == 2` while tracing so PyTorch does not specialize
+dimension 0, while preserving `min_batch` (default `1`). `export_onnx` stages
+both `.onnx` and any external `.data` file in a temporary directory next to the
+destination, optionally verifies numerical parity with `onnxruntime` before
+publishing, records SHA-256 digests in the returned `OnnxArtifact`, and moves
+files into place atomically.
+
+Native AOTInductor `export(...)` also accepts an optional `prepare_options`
+mapping to run `prepare_for_export` before tracing.

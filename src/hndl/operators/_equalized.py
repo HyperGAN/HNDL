@@ -1,4 +1,5 @@
 """Shared equalized-learning-rate affine projection (unit gain and LR multiplier)."""
+import torch
 from torch import nn
 from torch.nn import functional as F
 
@@ -26,6 +27,8 @@ class EqualLinear(nn.Linear):
     def forward(self, x):
         if not self.equalized:
             return super().forward(x)
+        if torch.compiler.is_compiling():
+            return F.linear(x, self.weight * self._scale, self.bias)
         if x.numel() <= self.weight.numel():
             return F.linear(x * self._scale, self.weight, self.bias)
         return F.linear(x, self.weight * self._scale, self.bias)
