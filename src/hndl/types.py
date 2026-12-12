@@ -254,9 +254,59 @@ def moe_block_router_dim(x_shape: tuple[Any, ...], granularity: str) -> int:
     """Router linear input width derived from x's shape and routing granularity."""
     if granularity == "token":
         return int(x_shape[-1])
-    if len(x_shape) == 4:
+    if len(x_shape) >= 4:
         return int(x_shape[1])
     return int(x_shape[-1])
+
+
+def _collect_loop_defaults(plan: ResolvedPlan) -> dict[str, int]:
+    resolved: dict[str, int] = {}
+
+    def _walk(p: ResolvedPlan, prefix="") -> None:
+        for node in p.nodes:
+            if node.op == LOOP_OP:
+                resolved[prefix + node.id] = int(node.args["steps"])
+            if node.body is not None:
+                _walk(node.body, prefix + node.id + "/")
+
+    _walk(plan)
+    return resolved
+
+
+def _loop_aliases(paths):
+    """Map unambiguous local names to full paths across structured bodies."""
+    unique = {}
+    for path in paths:
+        name = path.rsplit("/", 1)[-1]
+        unique[name] = path if name not in unique else None
+    return {name: path for name, path in unique.items() if path is not None}
+
+
+def _resolve_loop_steps(defaults, loop_steps):
+    resolved = dict(defaults)
+    if loop_steps is None:
+        return resolved
+    if type(loop_steps) is int:
+        if loop_steps < 1:
+            raise ValueError(f"loop_steps must be a positive integer, got {loop_steps}")
+        if len(resolved) != 1:
+            raise ValueError(f"Scalar loop_steps requires exactly one loop node (found {len(resolved)})")
+        return {next(iter(resolved)): loop_steps}
+    if not isinstance(loop_steps, Mapping):
+        raise ValueError("loop_steps must be a positive integer or a mapping of loop paths to positive integers")
+    aliases = _loop_aliases(defaults)
+    seen = set()
+    for key, value in loop_steps.items():
+        path = aliases.get(key, key)
+        if path not in defaults:
+            raise ValueError(f"Unknown or ambiguous loop node {key!r} in loop_steps. Available paths are {sorted(defaults)}")
+        if path in seen:
+            raise ValueError(f"Duplicate loop_steps override for {path!r}")
+        if type(value) is not int or value < 1:
+            raise ValueError(f"loop_steps[{key!r}] must be a positive integer, got {value!r}")
+        resolved[path] = value
+        seen.add(path)
+    return resolved
 
 
 def _has_loop(nodes: Collection[Any]) -> bool:

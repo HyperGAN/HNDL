@@ -9,7 +9,8 @@ from typing import TYPE_CHECKING, Any
 
 from .registry import Registry
 from .resolver import _propagate_dtypes
-from .types import LOOP_OP, MOE_BLOCK_OP, STRUCTURED_OPS, _has_loop, batch_multiple, moe_block_router_dim
+from .types import (LOOP_OP, MOE_BLOCK_OP, STRUCTURED_OPS, _collect_loop_defaults,
+                    _has_loop, _resolve_loop_steps, batch_multiple, moe_block_router_dim)
 
 if TYPE_CHECKING:
     from .types import ResolvedPlan
@@ -64,6 +65,7 @@ class PlanProfile:
     cache_capacity: int | None = None
     absorbed_mla_nodes: tuple[str, ...] = ()
     applied_parameters: int | None = None
+    _reusable_kv_bytes: int = field(default=0, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.applied_parameters is None:
@@ -1070,47 +1072,6 @@ def _tied_parameter_counts(plan, registry, specs):
     return counts, shared, shared_active
 
 
-def _collect_loop_defaults(plan: ResolvedPlan) -> dict[str, int]:
-    resolved: dict[str, int] = {}
-
-    def _walk(p: ResolvedPlan) -> None:
-        for node in p.nodes:
-            if node.op == LOOP_OP:
-                resolved[node.id] = int(node.args["steps"])
-            if node.body is not None:
-                _walk(node.body)
-
-    _walk(plan)
-    return resolved
-
-
-def _resolve_loop_steps(plan: ResolvedPlan, loop_steps: int | Mapping[str, int] | None) -> dict[str, int]:
-    resolved = _collect_loop_defaults(plan)
-    loop_ids = list(resolved.keys())
-    if loop_steps is None:
-        return resolved
-    if isinstance(loop_steps, bool):
-        raise ValueError("loop_steps must be a positive integer or a mapping of loop node IDs to positive integers")
-    if isinstance(loop_steps, int):
-        if loop_steps <= 0:
-            raise ValueError(f"loop_steps must be a positive integer, got {loop_steps!r}")
-        if len(loop_ids) != 1:
-            raise ValueError(
-                f"scalar loop_steps requires a plan with exactly one loop node (found {len(loop_ids)})"
-            )
-        resolved[loop_ids[0]] = loop_steps
-        return resolved
-    if isinstance(loop_steps, Mapping):
-        for key, value in loop_steps.items():
-            if key not in resolved:
-                raise ValueError(f"loop_steps names unknown loop node {key!r}")
-            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-                raise ValueError(f"loop_steps[{key!r}] must be a positive integer, got {value!r}")
-            resolved[key] = value
-        return resolved
-    raise ValueError("loop_steps must be a positive integer or a mapping of loop node IDs to positive integers")
-
-
 def profile_plan(
     plan: ResolvedPlan,
     batch_size: int = 1,
@@ -1120,6 +1081,7 @@ def profile_plan(
     absorbed_mla: bool | Collection[str] = False,
     loop_steps: int | Mapping[str, int] | None = None,
     _resolved_loop_steps: Mapping[str, int] | None = None,
+    _prefix: str = "",
 ) -> PlanProfile:
     """Profile a plan at a given inference cache capacity, MLA mode, and loop steps."""
     if type(batch_size) is not int or batch_size <= 0:
@@ -1140,7 +1102,7 @@ def profile_plan(
     else:
         raise ValueError("absorbed_mla must be a boolean or a collection of latent_attention node IDs")
     loop_step_map = (
-        dict(_resolved_loop_steps) if _resolved_loop_steps is not None else _resolve_loop_steps(plan, loop_steps)
+        dict(_resolved_loop_steps) if _resolved_loop_steps is not None else _resolve_loop_steps(_collect_loop_defaults(plan), loop_steps)
     )
 
     counts, shared, shared_active = _tied_parameter_counts(plan, registry, specs)
@@ -1153,26 +1115,34 @@ def profile_plan(
     live = peak = sum(ref_bytes.values())
     profiles = []
     applied_total = 0
+    reusable = 0
     for i, node in enumerate(plan.nodes):
         ins = {p: _resolve_shape(s, batch_size, seq_lens) for p, s in node.input_shapes.items()}
         outs = {p: _resolve_shape(s, batch_size, seq_lens) for p, s in node.output_shapes.items()}
         if node.op == LOOP_OP:
             alias = "loop"
-            steps = loop_step_map.get(node.id, int(node.args["steps"]))
+            steps = loop_step_map[_prefix + node.id]
             body_prof = profile_plan(
                 node.body,
-                batch_size=batch_size,
+                batch_size=ins[node.args["state_ports"][0]][0],
                 sequence_lengths=seq_lens,
                 cache_capacity=cache_capacity,
                 absorbed_mla=absorbed_mla if isinstance(absorbed_mla, bool) else False,
                 _resolved_loop_steps=loop_step_map,
+                _prefix=_prefix + node.id + "/",
             )
             total = body_prof.total_parameters
             active = body_prof.active_parameters
             applied_total += steps * (body_prof.applied_parameters if body_prof.applied_parameters is not None else active)
             flops = steps * body_prof.forward_flops
             kv_mode = node.args.get("kv_mode", "per_iteration")
-            state = body_prof.kv_cache_bytes if kv_mode == "reuse_first" else steps * body_prof.kv_cache_bytes
+            state = steps * body_prof.kv_cache_bytes
+            if kv_mode == "reuse_first":
+                # Only self-attention reads the shared store. A nested reuse
+                # scope owns its state and shadows any enclosing store.
+                state -= (steps - 1) * body_prof._reusable_kv_bytes
+            else:
+                reusable += steps * body_prof._reusable_kv_bytes
             peak = max(peak, live + body_prof.peak_activation_bytes)
         elif node.op == MOE_BLOCK_OP:
             alias = "moe_block"
@@ -1191,6 +1161,7 @@ def profile_plan(
                 cache_capacity=cache_capacity,
                 absorbed_mla=absorbed_mla if isinstance(absorbed_mla, bool) else False,
                 _resolved_loop_steps=loop_step_map,
+                _prefix=_prefix + node.id + "/",
             )
             total = router_params + num_experts * body_prof.total_parameters
             active = router_params + top_k * body_prof.active_parameters
@@ -1203,6 +1174,8 @@ def profile_plan(
             router_flops = 2 * routed_items * rdim * num_experts
             flops = router_flops + top_k * body_prof.forward_flops
             state = num_experts * body_prof.kv_cache_bytes
+            if top_k == num_experts:
+                reusable += num_experts * body_prof._reusable_kv_bytes
             peak = max(peak, live + body_prof.peak_activation_bytes)
         else:
             spec = specs[node.id]
@@ -1227,6 +1200,7 @@ def profile_plan(
                 applied_total += sub_prof.applied_parameters if sub_prof.applied_parameters is not None else active
                 flops = sub_prof.forward_flops
                 state = sub_prof.kv_cache_bytes
+                reusable += sub_prof._reusable_kv_bytes
                 peak = max(peak, live + sub_prof.peak_activation_bytes)
             else:
                 total, active = _compute_node_parameters(alias, node.args, ins, outs)
@@ -1239,6 +1213,8 @@ def profile_plan(
                 flops = _compute_node_flops(alias, node.args, ins, outs)
                 state = _compute_kv_cache_bytes(alias, node.args, ins, DTYPE_SIZES[plan.dtype],
                                                 cache_capacity, node.id in absorbed)
+                if alias in ("attention", "transformer_block"):
+                    reusable += state
         outputs = {}
         for port, shape in outs.items():
             ref = f"node:{node.id}/{port}"
@@ -1268,4 +1244,5 @@ def profile_plan(
         cache_capacity=cache_capacity,
         absorbed_mla_nodes=tuple(sorted(absorbed)),
         applied_parameters=applied,
+        _reusable_kv_bytes=reusable,
     )

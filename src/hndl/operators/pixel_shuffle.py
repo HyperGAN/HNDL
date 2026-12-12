@@ -39,6 +39,8 @@ def _reference(module):
         out = grouped.permute(0, 1, 4, 2, 5, 3).reshape(
             batch, channels // (factor * factor), height * factor, width * factor)
         if blur:
+            if out.dtype in (torch.float16, torch.bfloat16):
+                out = out.float()
             top = torch.cat((out[:, :, :1, :], out), dim=2)
             padded = torch.cat((top[:, :, :, :1], top), dim=3)
             out = 0.25 * (
@@ -47,6 +49,7 @@ def _reference(module):
                 + padded[:, :, 1:, :-1]
                 + padded[:, :, 1:, 1:]
             )
+            out = out.to(x.dtype)
         return out
 
     return call

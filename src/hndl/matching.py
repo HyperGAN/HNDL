@@ -8,6 +8,8 @@ from dataclasses import dataclass
 import re
 from typing import TYPE_CHECKING, Any
 
+from .types import moe_block_router_dim
+
 if TYPE_CHECKING:
     from .types import ResolvedNode, ResolvedPlan
 
@@ -241,6 +243,10 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
         heads = int(args["heads"])
         head_dim = int(args.get("head_dim", 0) or (d // heads))
         kv_heads = int(args.get("kv_heads", 0) or heads)
+        # Even when the table sizes match, changing the grid changes the
+        # relative offset represented by each row.
+        if args.get("relative_position_bias"):
+            return (op, d, heads, head_dim, kv_heads, tuple(args["spatial_shape"]))
         return (op, d, heads, head_dim, kv_heads)
 
     if op == "ark_attention@1":
@@ -266,7 +272,7 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
     if op == "moe_block@1":
         x_s = in_s["x"]
         gran = str(args.get("granularity", "sample"))
-        router_dim = int(x_s[1]) if (gran == "sample" and len(x_s) == 4) else int(x_s[-1])
+        router_dim = moe_block_router_dim(x_s, gran)
         experts = int(args["experts"])
         body_sig = tuple((n.op, _param_shape_signature(n)) for n in node.body.nodes) if node.body is not None else ()
         return (

@@ -653,10 +653,9 @@ axis:
 out = weight * (x - mean) / sqrt(var + eps) + bias
 ```
 
-Supported ranks are 2 `[B, C]`, 3 `[B, C, L]` and 4 `[B, C, H, W]`; the
-rank is fixed at build time from the resolved input shape, so the module
-is exactly `nn.BatchNorm1d` for ranks 2 and 3 and `nn.BatchNorm2d` for
-rank 4, including its state-dict layout.
+The resolved rank selects the PyTorch equivalent and its state layout.
+Ranks 2 and 3 use `nn.BatchNorm1d`, rank 4 uses `nn.BatchNorm2d` and
+rank 5 `[B, C, D, H, W]` uses `nn.BatchNorm3d`. Channels are on axis 1.
 
 In train mode the statistics come from the current batch, and the
 `running_mean` / `running_var` buffers are updated once per forward as
@@ -682,10 +681,9 @@ axis:
 out = weight * (x - mean) / sqrt(var + eps) + bias
 ```
 
-Supported ranks are 2 `[B, C]`, 3 `[B, C, L]` and 4 `[B, C, H, W]`; the
-rank is fixed at build time from the resolved input shape, so the module
-is exactly `nn.BatchNorm1d` for ranks 2 and 3 and `nn.BatchNorm2d` for
-rank 4, including its state-dict layout.
+The resolved rank selects the PyTorch equivalent and its state layout.
+Ranks 2 and 3 use `nn.BatchNorm1d`, rank 4 uses `nn.BatchNorm2d` and
+rank 5 `[B, C, D, H, W]` uses `nn.BatchNorm3d`. Channels are on axis 1.
 
 In train mode the statistics come from the current batch, and the
 `running_mean` / `running_var` buffers are updated once per forward as
@@ -2062,11 +2060,10 @@ positions, with no interaction between examples:
 out[b, c] = weight[c] * (x[b, c] - mean(x[b, c])) / sqrt(var(x[b, c]) + eps) + bias[c]
 ```
 
-Supported ranks are 3 `[B, C, L]` and 4 `[B, C, H, W]`; the rank is fixed
-at build time from the resolved input shape, so the module is exactly
-`nn.InstanceNorm1d` for rank 3 and `nn.InstanceNorm2d` for rank 4. A
-rank-2 `[B, C]` input is rejected during resolution, because a single
-value per channel has no variance to normalize.
+Supported shapes are `[B, C, L]`, `[B, C, H, W]` and `[B, C, D, H, W]`.
+The resolved rank selects the equivalent of `nn.InstanceNorm1d`,
+`nn.InstanceNorm2d` or `nn.InstanceNorm3d`. When there is only one
+spatial position, the normalized value is zero before the affine step.
 
 There are no running statistics (`track_running_stats` is always false),
 so train and eval mode behave identically and the layer is deterministic
@@ -2089,11 +2086,10 @@ positions, with no interaction between examples:
 out[b, c] = weight[c] * (x[b, c] - mean(x[b, c])) / sqrt(var(x[b, c]) + eps) + bias[c]
 ```
 
-Supported ranks are 3 `[B, C, L]` and 4 `[B, C, H, W]`; the rank is fixed
-at build time from the resolved input shape, so the module is exactly
-`nn.InstanceNorm1d` for rank 3 and `nn.InstanceNorm2d` for rank 4. A
-rank-2 `[B, C]` input is rejected during resolution, because a single
-value per channel has no variance to normalize.
+Supported shapes are `[B, C, L]`, `[B, C, H, W]` and `[B, C, D, H, W]`.
+The resolved rank selects the equivalent of `nn.InstanceNorm1d`,
+`nn.InstanceNorm2d` or `nn.InstanceNorm3d`. When there is only one
+spatial position, the normalized value is zero before the affine step.
 
 There are no running statistics (`track_running_stats` is always false),
 so train and eval mode behave identically and the layer is deterministic
