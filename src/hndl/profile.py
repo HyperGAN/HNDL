@@ -65,6 +65,7 @@ class PlanProfile:
     cache_capacity: int | None = None
     absorbed_mla_nodes: tuple[str, ...] = ()
     applied_parameters: int | None = None
+    _reusable_kv_bytes: int = field(default=0, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.applied_parameters is None:
@@ -1114,6 +1115,7 @@ def profile_plan(
     live = peak = sum(ref_bytes.values())
     profiles = []
     applied_total = 0
+    reusable = 0
     for i, node in enumerate(plan.nodes):
         ins = {p: _resolve_shape(s, batch_size, seq_lens) for p, s in node.input_shapes.items()}
         outs = {p: _resolve_shape(s, batch_size, seq_lens) for p, s in node.output_shapes.items()}
@@ -1122,7 +1124,7 @@ def profile_plan(
             steps = loop_step_map[_prefix + node.id]
             body_prof = profile_plan(
                 node.body,
-                batch_size=batch_size,
+                batch_size=ins[node.args["state_ports"][0]][0],
                 sequence_lengths=seq_lens,
                 cache_capacity=cache_capacity,
                 absorbed_mla=absorbed_mla if isinstance(absorbed_mla, bool) else False,
@@ -1134,7 +1136,13 @@ def profile_plan(
             applied_total += steps * (body_prof.applied_parameters if body_prof.applied_parameters is not None else active)
             flops = steps * body_prof.forward_flops
             kv_mode = node.args.get("kv_mode", "per_iteration")
-            state = body_prof.kv_cache_bytes if kv_mode == "reuse_first" else steps * body_prof.kv_cache_bytes
+            state = steps * body_prof.kv_cache_bytes
+            if kv_mode == "reuse_first":
+                # Only self-attention reads the shared store. A nested reuse
+                # scope owns its state and shadows any enclosing store.
+                state -= (steps - 1) * body_prof._reusable_kv_bytes
+            else:
+                reusable += steps * body_prof._reusable_kv_bytes
             peak = max(peak, live + body_prof.peak_activation_bytes)
         elif node.op == MOE_BLOCK_OP:
             alias = "moe_block"
@@ -1166,6 +1174,8 @@ def profile_plan(
             router_flops = 2 * routed_items * rdim * num_experts
             flops = router_flops + top_k * body_prof.forward_flops
             state = num_experts * body_prof.kv_cache_bytes
+            if top_k == num_experts:
+                reusable += num_experts * body_prof._reusable_kv_bytes
             peak = max(peak, live + body_prof.peak_activation_bytes)
         else:
             spec = specs[node.id]
@@ -1190,6 +1200,7 @@ def profile_plan(
                 applied_total += sub_prof.applied_parameters if sub_prof.applied_parameters is not None else active
                 flops = sub_prof.forward_flops
                 state = sub_prof.kv_cache_bytes
+                reusable += sub_prof._reusable_kv_bytes
                 peak = max(peak, live + sub_prof.peak_activation_bytes)
             else:
                 total, active = _compute_node_parameters(alias, node.args, ins, outs)
@@ -1202,6 +1213,8 @@ def profile_plan(
                 flops = _compute_node_flops(alias, node.args, ins, outs)
                 state = _compute_kv_cache_bytes(alias, node.args, ins, DTYPE_SIZES[plan.dtype],
                                                 cache_capacity, node.id in absorbed)
+                if alias in ("attention", "transformer_block"):
+                    reusable += state
         outputs = {}
         for port, shape in outs.items():
             ref = f"node:{node.id}/{port}"
@@ -1231,4 +1244,5 @@ def profile_plan(
         cache_capacity=cache_capacity,
         absorbed_mla_nodes=tuple(sorted(absorbed)),
         applied_parameters=applied,
+        _reusable_kv_bytes=reusable,
     )

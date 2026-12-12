@@ -753,9 +753,6 @@ class _Solver:
                     batch_override=self.batch,
                     allow_open_contracts=True,
                 )
-                step_input = node.args.get("step_input")
-                if step_input is not None:
-                    inner.set_shape(f"input:{step_input}", [self.batch, 1])
                 self.loop_solvers[node.id] = (inner, body_graph, body_in_dtypes)
             elif node.op == MOE_BLOCK_OP:
                 body_graph, body_ordered, body_specs, body_dtypes, body_in_dtypes, body_sub_loops = loop_bodies[node.id]
@@ -954,18 +951,21 @@ class _Solver:
             self.equal(node.inputs[s], f"node:{node.id}/{s}")
         self.share_batch(refs)
 
-        effective_batch = self.node_batch if self.node_batch is not None else self.batch
+        # The body binds its own B to the rows received on each invocation.
+        # A multiple such as 2*B belongs only to the enclosing graph.
+        body_batch = self.node_batch if type(self.batch) is int else BATCH
         if step_input is not None:
-            inner.set_shape(f"input:{step_input}", [effective_batch, 1])
+            inner.set_shape(f"input:{step_input}", [body_batch, 1])
         for s in state_ports:
             shape = self.shapes.get(node.inputs[s])
             if shape is not None:
+                shape = [body_batch, *shape[1:]]
                 inner.set_shape(f"input:{s}", shape)
                 inner.set_shape(body_graph.outputs[s]["ref"], shape)
         for c in const_ports:
             shape = self.shapes.get(node.inputs[c])
             if shape is not None:
-                inner.set_shape(f"input:{c}", shape)
+                inner.set_shape(f"input:{c}", [body_batch, *shape[1:]])
 
         for inner_iter in range(self.limits["max_iterations"]):
             inner.changed = False
@@ -989,12 +989,13 @@ class _Solver:
             for ref_in_body in (f"input:{s}", body_graph.outputs[s]["ref"]):
                 shape = inner.shapes.get(ref_in_body)
                 if shape is not None:
+                    shape = [self.node_batch, *shape[1:]]
                     self.set_shape(node.inputs[s], shape)
                     self.set_shape(f"node:{node.id}/{s}", shape)
         for c in const_ports:
             shape = inner.shapes.get(f"input:{c}")
             if shape is not None:
-                self.set_shape(node.inputs[c], shape)
+                self.set_shape(node.inputs[c], [self.node_batch, *shape[1:]])
         self.share_batch(refs)
 
     def _apply_moe_block(self, node):
@@ -1280,12 +1281,14 @@ class _Solver:
                         "ref": entry["ref"],
                         "shape": _contract(tuple(b_shape), f"{node.id} body output[{port}]", self.limits, multiples=True),
                     }
-                effective_batch = input_shapes[state_ports[0]][0]
+                effective_batch = input_shapes[state_ports[0]][0] if type(self.batch) is int else BATCH
                 for s in state_ports:
-                    if body_inputs[s]["shape"] != input_shapes[s] or body_outputs[s]["shape"] != output_shapes[s] or input_shapes[s] != output_shapes[s]:
+                    local_shape = (effective_batch, *input_shapes[s][1:])
+                    if (body_inputs[s]["shape"] != local_shape or body_outputs[s]["shape"] != local_shape
+                            or input_shapes[s] != output_shapes[s]):
                         self.error("E_CONSTRAINT", f"Loop state port {s!r} input/output shapes must match across loop boundary")
                 for c in const_ports:
-                    if body_inputs[c]["shape"] != input_shapes[c]:
+                    if body_inputs[c]["shape"] != (effective_batch, *input_shapes[c][1:]):
                         self.error("E_CONSTRAINT", f"Loop const port {c!r} shape must match outer input shape")
                 if step_input is not None and body_inputs[step_input]["shape"] != (effective_batch, 1):
                     self.error("E_CONSTRAINT", f"Loop step_input {step_input!r} must have shape [{effective_batch}, 1], got {format_shape(body_inputs[step_input]['shape'])}")

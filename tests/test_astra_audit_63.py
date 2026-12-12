@@ -3,6 +3,8 @@
 import pytest
 import torch
 
+from hndl import ResolvedPlan
+from hndl.inference import InferenceCache
 from hndl.torch import network
 
 
@@ -109,3 +111,47 @@ def test_standalone_keeps_inputs_distinct_from_node_outputs():
                     input_shape={"a": shape, "t_n0_out": shape}, output_shape=shape, device="cpu")
     a = torch.ones(1, 4)
     torch.testing.assert_close(standalone(model)(a, 3 * a), model(a, 3 * a))
+
+
+@pytest.mark.parametrize("batch", ["B", 2])
+@pytest.mark.parametrize("use_step", [False, True])
+def test_loop_rebinds_batch_after_concat(batch, use_step):
+    signature = "h, step" if use_step else "h"
+    body = "broadcast_add(h, step)" if use_step else "add(h, h)"
+    options = ', step_input="step", step_dtype="compute"' if use_step else ""
+    model = net(f"""
+def cell({signature}):
+    return {body}
+pair = concat(x, x, axis=0)
+pair = loop(cell, pair, steps=2{options})
+a, b = chunk(pair, 2, dim=0)
+add(a, b)
+""", (batch, 4))
+    plan = ResolvedPlan.from_json(model.plan.to_json())
+    assert plan.to_json() == model.plan.to_json()
+    x = torch.ones(2, 4)
+    torch.testing.assert_close(model(x), (4 if use_step else 8) * x)
+    assert plan.profile(batch_size=2)["n1"].forward_flops == 2 * 4 * 4
+
+
+@pytest.mark.parametrize("ops", [
+    ["attention(2, causal=True)"],
+    ["latent_attention(2, kv_lora_rank=4, causal=True)"],
+    ["mamba2(8, d_state=4, heads=2, head_dim=8)"],
+    ["attention(2, causal=True)", "latent_attention(2, kv_lora_rank=4, causal=True)",
+     "mamba2(8, d_state=4, heads=2, head_dim=8)"],
+])
+@pytest.mark.parametrize("mode", ["reuse_first", "per_iteration"])
+@torch.no_grad()
+def test_loop_profile_matches_live_decoder_state(ops, mode):
+    lines = ["def cell(h):"]
+    for i, op in enumerate(ops):
+        arg = "h" if i == 0 else f"y{i-1}"
+        lines.append(f"    y{i} = {op.replace('(', '(' + arg + ', ', 1)}")
+    lines.extend([f"    return add(h, y{i})", f'loop(cell, x, steps=3, kv_mode="{mode}")'])
+    model = net("\n".join(lines), ("B", 4, 8)).eval()
+    for steps in (1, 3):
+        cache = InferenceCache(max_seq_len=8)
+        model(torch.randn(1, 1, 8), cache=cache, loop_steps=steps)
+        profile = model.plan.profile(batch_size=1, cache_capacity=8, loop_steps=steps)
+        assert profile.kv_cache_bytes == cache.allocated_bytes
