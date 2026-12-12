@@ -192,6 +192,48 @@ def test_strip_checks_false_retains_runtime_checks():
     with pytest.raises(HNDLError, match="E_RUNTIME"):
         checked(torch.randn(2, 99))
 
+    # .double() / .float() / .train() must propagate to _checked_graph so runtime dtype checks stay synchronized.
+    checked.double()
+    x64 = x.double()
+    with torch.no_grad():
+        torch.testing.assert_close(checked(x64), model.double()(x64), atol=1e-12, rtol=1e-12)
+    with pytest.raises(HNDLError, match="E_RUNTIME"):
+        checked(x.float())
+    checked.train(True)
+    assert checked._checked_graph.training is True
+    checked.eval()
+    assert checked._checked_graph.training is False
+
+
+def test_prepare_for_export_disables_flex_attention_on_clone_without_mutating_source():
+    from hndl.operators._attention_backend import prepare_attention
+
+    model = network(
+        'attention(4, window_size=3, window_mode="1d", logit_softcap=15.0, name="a")',
+        input_shape=("B", 8, 32),
+        output_shape=("B", 8, 32),
+        device="cpu",
+        initialization_seed=17,
+    ).eval()
+    prepare_attention(model, backend="flex")
+    assert getattr(model["a"], "_hndl_flex_attention", False) is True
+    assert getattr(model["a"], "_hndl_attention_requested", None) == "flex"
+
+    x = torch.randn(2, 8, 32)
+    export_mod = prepare_for_export(model, (x,))
+    assert getattr(export_mod["a"], "_hndl_flex_attention", False) is False
+    assert getattr(export_mod["a"], "_hndl_attention_requested", None) == "reference"
+    # Source model's flex setting remains untouched.
+    assert getattr(model["a"], "_hndl_flex_attention", False) is True
+    assert getattr(model["a"], "_hndl_attention_requested", None) == "flex"
+
+    ep = _export_dynamic(export_mod, x)
+    with torch.no_grad():
+        torch.testing.assert_close(ep.module()(x), export_mod(x), atol=1e-5, rtol=1e-5)
+        # Also verify parity vs reference attention on source.
+        prepare_attention(model, backend="reference")
+        torch.testing.assert_close(export_mod(x), model(x), atol=1e-5, rtol=1e-5)
+
 
 # ---------------------------------------------------------------------------
 # 2. Weight & BatchNorm folding + Tied-Parameter Safety

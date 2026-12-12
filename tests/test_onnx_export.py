@@ -73,6 +73,62 @@ def test_export_program_static_and_dynamic_b1_auto_expand():
     with torch.no_grad():
         torch.testing.assert_close(ep_from_em.module()(torch.randn(3, 8)).shape, torch.Size([3, 6]))
 
+    # B=1 with min_batch > 2 auto-expands to min_batch instead of B=2 (no ConstraintViolationError).
+    ep_min3 = export_program(model, (z1,), dynamic_batch=True, min_batch=3, max_batch=8)
+    for bs in (3, 5, 8):
+        zt = torch.randn(bs, 8)
+        with torch.no_grad():
+            torch.testing.assert_close(ep_min3.module()(zt), model(z=zt), atol=1e-5, rtol=1e-5)
+
+    # Explicit B >= 2 outside [min_batch, max_batch] raises E_ARGUMENT cleanly.
+    with pytest.raises(HNDLError, match="E_ARGUMENT"):
+        export_program(model, (torch.randn(2, 8),), dynamic_batch=True, min_batch=3)
+    with pytest.raises(HNDLError, match="E_ARGUMENT"):
+        export_program(model, (torch.randn(5, 8),), dynamic_batch=True, min_batch=1, max_batch=4)
+    with pytest.raises(HNDLError, match="E_ARGUMENT"):
+        export_program(model, (z1,), dynamic_batch=True, min_batch=1, max_batch=1)
+
+
+@pytest.mark.skipif(not HAS_ONNX, reason="optional hndl[onnx] dependencies not installed")
+def test_export_onnx_custom_io_names_and_min_batch_gt_2_with_verify(tmp_path):
+    model = network(
+        "h = linear(x, 12)\na = linear(h, 4)\nb = linear(h, 6)",
+        input_shape={"x": ("B", 8)},
+        output_shape={"a": ("B", 4), "b": ("B", 6)},
+        device="cpu",
+        initialization_seed=11,
+    ).eval()
+    x1 = torch.randn(1, 8)
+    art = export_onnx(
+        model,
+        (x1,),
+        tmp_path / "custom_io.onnx",
+        opset_version=20,
+        dynamic_batch=True,
+        min_batch=3,
+        max_batch=8,
+        verify=True,
+        input_names=["my_in"],
+        output_names=["my_a", "my_b"],
+    )
+    assert art.inputs == ("my_in",)
+    assert art.outputs == ("my_a", "my_b")
+    sess = ort.InferenceSession(str(art.path), providers=["CPUExecutionProvider"])
+    assert [i.name for i in sess.get_inputs()] == ["my_in"]
+    assert [o.name for o in sess.get_outputs()] == ["my_a", "my_b"]
+    x4 = torch.randn(4, 8)
+    with torch.no_grad():
+        ref = model(x=x4)
+    got = sess.run(None, {"my_in": x4.numpy()})
+    torch.testing.assert_close(torch.from_numpy(got[0]), ref["a"], atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(torch.from_numpy(got[1]), ref["b"], atol=1e-5, rtol=1e-5)
+
+    # Mismatched custom name counts raise E_ARGUMENT.
+    with pytest.raises(HNDLError, match="E_ARGUMENT"):
+        export_onnx(model, (x1,), tmp_path / "bad.onnx", input_names=["a", "b"])
+    with pytest.raises(HNDLError, match="E_ARGUMENT"):
+        export_onnx(model, (x1,), tmp_path / "bad.onnx", output_names=["only_one"])
+
 
 def test_export_onnx_missing_optional_deps_raises_actionable_error(tmp_path, monkeypatch):
     real_import = builtins.__import__

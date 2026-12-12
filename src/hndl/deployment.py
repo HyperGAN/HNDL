@@ -674,6 +674,7 @@ def _prepare_target_and_dynamic_shapes(
 
     trace_values = values
     dynamic_shapes = None
+    base_batch = None
     if dynamic_batch:
         plan_inputs = target.plan.inputs
         multiples = []
@@ -684,19 +685,43 @@ def _prepare_target_and_dynamic_shapes(
         if not any(m is not None for m in multiples):
             raise HNDLError("E_UNSUPPORTED", "dynamic_batch=True requires a plan with a symbolic batch dimension")
 
-        # Guard against PyTorch 0/1 specialization by auto-expanding B == 1 example inputs to B == 2.
-        base_batch = None
         for val, mult in zip(values, multiples):
             if mult is not None:
-                base_batch = val.shape[0] // mult
-                break
+                if val.shape[0] <= 0 or val.shape[0] % mult != 0:
+                    raise HNDLError(
+                        "E_ARGUMENT",
+                        f"example input batch dimension {val.shape[0]} is not a positive multiple of {mult}",
+                    )
+                cand = val.shape[0] // mult
+                if base_batch is None:
+                    base_batch = cand
+                elif cand != base_batch:
+                    raise HNDLError(
+                        "E_ARGUMENT",
+                        f"example inputs disagree on batch size ({base_batch} vs {cand})",
+                    )
+
+        # Guard against PyTorch 0/1 specialization by auto-expanding B == 1 example inputs
+        # to max(2, min_batch), while validating explicit B >= 2 against [min_batch, max_batch].
+        if max_batch is not None and max_batch < 2:
+            raise HNDLError("E_ARGUMENT", "dynamic_batch=True requires max_batch >= 2 or None")
         if base_batch == 1:
-            if max_batch is not None and max_batch < 2:
-                raise HNDLError("E_ARGUMENT", "dynamic_batch=True requires max_batch >= 2 or None")
+            target_batch = max(2, min_batch)
+            if max_batch is not None and max_batch < target_batch:
+                raise HNDLError(
+                    "E_ARGUMENT",
+                    f"dynamic_batch=True with min_batch={min_batch} requires max_batch >= {target_batch}",
+                )
             trace_values = tuple(
-                torch.cat((val, val), dim=0) if mult is not None else val
+                torch.cat((val,) * target_batch, dim=0) if mult is not None else val
                 for val, mult in zip(values, multiples)
             )
+        elif base_batch is not None:
+            if base_batch < min_batch or (max_batch is not None and base_batch > max_batch):
+                raise HNDLError(
+                    "E_ARGUMENT",
+                    f"example input batch size {base_batch} is outside dynamic range [{min_batch}, {max_batch}]",
+                )
 
         dim_kwargs = {"min": min_batch}
         if max_batch is not None:
@@ -712,7 +737,7 @@ def _prepare_target_and_dynamic_shapes(
             else:
                 dynamic_shapes[arg_name] = {0: mult * batch_dim}
 
-    return target, values, trace_values, dynamic_shapes, input_names, output_names
+    return target, values, trace_values, dynamic_shapes, input_names, output_names, base_batch
 
 
 def export_program(
@@ -734,7 +759,7 @@ def export_program(
     """
     import torch
 
-    target, _, trace_values, dynamic_shapes, _, _ = _prepare_target_and_dynamic_shapes(
+    target, _, trace_values, dynamic_shapes, _, _, _ = _prepare_target_and_dynamic_shapes(
         model,
         example_inputs,
         dynamic_batch=dynamic_batch,
@@ -752,8 +777,9 @@ def _verify_onnx_parity(
     onnx_path,
     target_module,
     test_batches,
-    input_names,
-    output_names,
+    onnx_input_names,
+    plan_output_names,
+    onnx_output_names,
     *,
     atol,
     rtol,
@@ -773,19 +799,19 @@ def _verify_onnx_parity(
         with torch.no_grad():
             ref = target_module(*batch_values)
         if isinstance(ref, Mapping):
-            ref_tensors = [ref[name].detach().cpu() for name in output_names]
+            ref_tensors = [ref[name].detach().cpu() for name in plan_output_names]
         elif isinstance(ref, (tuple, list)):
             ref_tensors = [t.detach().cpu() for t in ref]
         else:
             ref_tensors = [ref.detach().cpu()]
-        feed = {name: val.detach().cpu().numpy() for name, val in zip(input_names, batch_values)}
+        feed = {name: val.detach().cpu().numpy() for name, val in zip(onnx_input_names, batch_values)}
         ort_outs = session.run(None, feed)
         if len(ort_outs) != len(ref_tensors):
             raise HNDLError(
                 "E_DEPLOYMENT",
                 f"ONNX Runtime returned {len(ort_outs)} outputs, expected {len(ref_tensors)}",
             )
-        for out_name, got_np, expected in zip(output_names, ort_outs, ref_tensors):
+        for out_name, got_np, expected in zip(onnx_output_names, ort_outs, ref_tensors):
             got = torch.from_numpy(got_np)
             try:
                 torch.testing.assert_close(got, expected, atol=atol, rtol=rtol)
@@ -845,7 +871,7 @@ def export_onnx(
     target_path = Path(path).expanduser().resolve()
     target_path.parent.mkdir(parents=True, exist_ok=True)
 
-    target, orig_values, trace_values, dynamic_shapes, input_names, output_names = (
+    target, orig_values, trace_values, dynamic_shapes, plan_input_names, plan_output_names, base_batch = (
         _prepare_target_and_dynamic_shapes(
             model,
             example_inputs,
@@ -865,8 +891,41 @@ def export_onnx(
         use_external_data = external_data
 
     export_kwargs = dict(onnx_kwargs)
-    export_kwargs.setdefault("input_names", list(input_names))
-    export_kwargs.setdefault("output_names", list(output_names))
+    raw_in_names = export_kwargs.get("input_names")
+    if raw_in_names is None:
+        onnx_input_names = plan_input_names
+    else:
+        if (
+            isinstance(raw_in_names, (str, bytes))
+            or not hasattr(raw_in_names, "__iter__")
+            or not all(isinstance(n, str) and n for n in raw_in_names)
+        ):
+            raise HNDLError("E_ARGUMENT", "input_names must be a sequence of nonempty strings")
+        onnx_input_names = tuple(raw_in_names)
+        if len(onnx_input_names) != len(plan_input_names) or len(set(onnx_input_names)) != len(onnx_input_names):
+            raise HNDLError(
+                "E_ARGUMENT",
+                f"input_names must provide {len(plan_input_names)} unique names, got {onnx_input_names!r}",
+            )
+    raw_out_names = export_kwargs.get("output_names")
+    if raw_out_names is None:
+        onnx_output_names = plan_output_names
+    else:
+        if (
+            isinstance(raw_out_names, (str, bytes))
+            or not hasattr(raw_out_names, "__iter__")
+            or not all(isinstance(n, str) and n for n in raw_out_names)
+        ):
+            raise HNDLError("E_ARGUMENT", "output_names must be a sequence of nonempty strings")
+        onnx_output_names = tuple(raw_out_names)
+        if len(onnx_output_names) != len(plan_output_names) or len(set(onnx_output_names)) != len(onnx_output_names):
+            raise HNDLError(
+                "E_ARGUMENT",
+                f"output_names must provide {len(plan_output_names)} unique names, got {onnx_output_names!r}",
+            )
+
+    export_kwargs["input_names"] = list(onnx_input_names)
+    export_kwargs["output_names"] = list(onnx_output_names)
     export_kwargs["dynamo"] = True
     export_kwargs["opset_version"] = opset_version
     export_kwargs["external_data"] = use_external_data
@@ -883,15 +942,21 @@ def export_onnx(
         staged_data = data_files[0] if data_files else None
 
         if verify:
-            batches = [orig_values]
-            if dynamic_batch and trace_values is not orig_values:
-                batches.append(trace_values)
+            batches = [trace_values]
+            orig_in_range = (
+                not dynamic_batch
+                or base_batch is None
+                or (base_batch >= min_batch and (max_batch is None or base_batch <= max_batch))
+            )
+            if orig_values is not trace_values and orig_in_range:
+                batches.insert(0, orig_values)
             _verify_onnx_parity(
                 staged_onnx,
                 target,
                 batches,
-                input_names,
-                output_names,
+                onnx_input_names,
+                plan_output_names,
+                onnx_output_names,
                 atol=verify_atol,
                 rtol=verify_rtol,
             )
@@ -910,6 +975,6 @@ def export_onnx(
         sha256=sha256,
         data_sha256=data_sha256,
         opset_version=opset_version,
-        inputs=input_names,
-        outputs=output_names,
+        inputs=onnx_input_names,
+        outputs=onnx_output_names,
     )

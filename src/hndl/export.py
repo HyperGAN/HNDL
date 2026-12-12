@@ -16,7 +16,7 @@ from torch.nn.utils import parametrize
 
 from .errors import HNDLError
 from .inference import _kv_reuse_scope
-from .operators._attention_backend import clear_attention_cache
+from .operators._attention_backend import clear_attention_cache, prepare_attention
 from .operators._equalized import EqualLinear
 from .operators._packing import clear_packed
 from .operators.attention import (
@@ -283,6 +283,30 @@ class ExportModule(nn.Module):
         if checked_graph is not None:
             # Keep checked graph off _modules so nodes are not registered twice.
             object.__setattr__(self, "_checked_graph", checked_graph)
+
+    def _apply(self, fn, recurse=True):
+        checked = self.__dict__.get("_checked_graph")
+        if checked is not None:
+            checked._apply(fn, recurse=recurse)
+            if recurse:
+                for module in self._modules.values():
+                    if module is not None and module is not checked.nodes:
+                        module._apply(fn)
+            for key, param in self._parameters.items():
+                if param is not None:
+                    self._parameters[key] = nn.Parameter(fn(param.data), requires_grad=param.requires_grad)
+            for key, buf in self._buffers.items():
+                if buf is not None:
+                    self._buffers[key] = fn(buf)
+            return self
+        return super()._apply(fn, recurse=recurse)
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        checked = self.__dict__.get("_checked_graph")
+        if checked is not None:
+            checked.train(mode)
+        return self
 
     def __getitem__(self, key: str) -> nn.Module:
         if not isinstance(key, str):
@@ -1117,6 +1141,7 @@ def prepare_for_export(
     # Deep-copy into eval mode without touching the caller's live model.
     cloned = copy.deepcopy(source_model)
     clear_packed(cloned)
+    prepare_attention(cloned, backend="reference")
     clear_attention_cache(cloned)
     cloned.eval()
     for param in cloned.parameters():
