@@ -5,7 +5,7 @@ import copy
 import pytest
 import torch
 
-from hndl import ResolvedPlan
+from hndl import HNDLError, ResolvedPlan
 from hndl.inference import InferenceCache
 from hndl.torch import load_matched_state_dict, network
 
@@ -105,6 +105,43 @@ loop(outer, x, steps=3)
         assert {key: len(states) for key, states in trace.items()} == {"n0": 3, "n0/n0": 2}
     assert model.plan.profile().forward_flops == 24
     assert model.plan.profile(loop_steps={"n0/n0": 1}).forward_flops == 12
+
+
+@torch.no_grad()
+def test_nested_loop_cache_binds_every_step_count():
+    model = net("""
+def inner(h):
+    return attention(h, 2, causal=True)
+def outer(h):
+    return loop(inner, h, steps=2)
+loop(outer, x, steps=3)
+""", ("B", 4, 8)).eval()
+    cache = InferenceCache(max_seq_len=8)
+    x = torch.randn(1, 1, 8)
+    model(x, cache=cache)
+    model(x, cache=cache, loop_steps={"n0": 3, "n0/n0": 2})
+    assert cache.allocated_bytes == model.plan.profile(cache_capacity=8).kv_cache_bytes
+    for path in ("n0", "n0/n0"):
+        with pytest.raises(HNDLError, match="loop_steps changed"):
+            model(x, cache=cache, loop_steps={path: 1})
+
+
+def test_ambiguous_short_overrides_require_paths():
+    model = net("""
+def double_it(h):
+    return add(h, h)
+def outer(h):
+    return loop(double_it, h, steps=2, name="inner")
+a = loop(outer, x, steps=1, name="left")
+loop(outer, a, steps=1, name="right")
+""")
+    overrides = {"left/inner": 2, "right/inner": 1}
+    x = torch.ones(1, 4)
+    for run, error in [(model, HNDLError), (standalone(model), ValueError)]:
+        torch.testing.assert_close(run(x, loop_steps=overrides), x * 8)
+        with pytest.raises(error, match="ambiguous"):
+            run(x, loop_steps={"inner": 1})
+    assert model.plan.profile(loop_steps=overrides).forward_flops == 12
 
 
 def test_standalone_keeps_inputs_distinct_from_node_outputs():

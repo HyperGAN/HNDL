@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Document loop paths, reuse and checkpoint behavior, and clarify when saved plans use schema 2.
 - Support rank-five constant round trips, channel-first sample routing and 3D normalization representations.
 - Return the affine bias or zero for single-position instance and adaptive instance normalization, preserving gradients.
 - Accumulate the pixel shuffle blur reference in float32 for float16 and bfloat16 inputs.
