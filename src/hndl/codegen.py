@@ -520,6 +520,19 @@ def _model_source(plan, class_name, bundle, submodels, is_submodule, prefix=""):
             "                    param.requires_grad_(flag)",
         ]
 
+    if any(node.parameter_ties for node in plan.nodes):
+        from .torch import _tied_slots
+        ties = bundle.include(_tied_slots)
+        output_lines.extend([
+            "    def _apply(self, fn, recurse=True):",
+            f"        aliases = {ties}(self) if recurse else ()",
+            "        super()._apply(fn, recurse=recurse)",
+            "        for store, name, source, key in aliases:",
+            "            store[name] = source[key]",
+            "        return self",
+            "",
+        ])
+
     # Forward method
     input_names = list(plan.inputs.keys())
     reserved = {"self", "torch", "bool", "range", "zip", "list", "tuple"}

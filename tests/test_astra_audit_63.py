@@ -1,11 +1,13 @@
 """Regression cases from the HNDL 0.18.0 audit."""
 
+import copy
+
 import pytest
 import torch
 
 from hndl import ResolvedPlan
 from hndl.inference import InferenceCache
-from hndl.torch import network
+from hndl.torch import load_matched_state_dict, network
 
 
 def net(source, shape=("B", 4), **kwargs):
@@ -155,3 +157,53 @@ def test_loop_profile_matches_live_decoder_state(ops, mode):
         model(torch.randn(1, 1, 8), cache=cache, loop_steps=steps)
         profile = model.plan.profile(batch_size=1, cache_capacity=8, loop_steps=steps)
         assert profile.kv_cache_bytes == cache.allocated_bytes
+
+
+@pytest.mark.parametrize("target_grid", [(1, 6), (3, 2)])
+def test_position_index_is_derived_from_target_grid(target_grid):
+    def grid(shape):
+        return net(f"attention(2, relative_position_bias=True, spatial_shape={shape}, name='attn')",
+                   ("B", 6, 8)).eval()
+
+    source = grid((2, 3))
+    target = grid(target_grid)
+    expected = target[0].relative_position_index.clone()
+    receipt = load_matched_state_dict(target, source.state_dict(), source_plan=source.plan,
+                                      source_buffers=dict(source.named_buffers()))
+    assert "nodes.n_attn.relative_position_index" not in receipt.buffers_loaded
+    torch.testing.assert_close(target[0].relative_position_index, expected)
+    assert target(torch.ones(1, 6, 8)).isfinite().all()
+
+
+def test_tied_batch_norm_survives_dtype_round_trip():
+    model = net('batch_norm(name="a")\nbatch_norm(name="b", tie="a")')
+    exported = standalone(model)
+    prepared = model.prepare()
+    for dtype in (torch.float64, torch.float32):
+        x = torch.randn(3, 4, dtype=dtype)
+        for run in (model, exported):
+            run.to(dtype=dtype)
+            a, b = run.nodes.values()
+            for name in ("weight", "bias", "running_mean", "running_var", "num_batches_tracked"):
+                assert getattr(a, name) is getattr(b, name)
+        torch.testing.assert_close(prepared(x), exported(x))
+        torch.testing.assert_close(model[0].running_mean, exported.nodes["n_a"].running_mean)
+        torch.testing.assert_close(model[0].running_var, exported.nodes["n_a"].running_var)
+
+
+@torch.no_grad()
+def test_deepcopy_after_cached_inference_uses_independent_state():
+    model = net("attention(2, causal=True)", ("B", 4, 8)).eval()
+    cache = InferenceCache(max_seq_len=8)
+    x = torch.randn(2, 1, 8)
+    expected = model(x, cache=cache)
+    cache.reset()
+    rng = torch.get_rng_state()
+    clone = copy.deepcopy(model)
+    assert torch.equal(rng, torch.get_rng_state())
+    assert all(a.data_ptr() != b.data_ptr() for a, b in zip(model.parameters(), clone.parameters()))
+    new_cache = InferenceCache(max_seq_len=8)
+    torch.testing.assert_close(clone(x, cache=new_cache), expected)
+    torch.testing.assert_close(model(x, cache=cache), expected)
+    torch.testing.assert_close(clone(x, cache=new_cache), model(x, cache=cache))
+    assert clone._stream_executor is not model._stream_executor

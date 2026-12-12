@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Preserve target-derived nonpersistent buffers during matched weight transfers, including relative position indices.
+- Keep tied buffers and parameters shared through dtype and device conversions in HNDL and standalone modules.
+- Rebuild decoder guards and executors lazily when deep-copying a model after cached inference.
 - Bind loop bodies to their local batch after batch-axis joins, including step inputs, plan reloads and profiling.
 - Count each iteration’s latent and recurrent cache allocations separately from reusable self-attention state.
 - Resolve nested loop counts by path across tracing, overrides, inference cache signatures, profiling and standalone execution. Unique short names still work.

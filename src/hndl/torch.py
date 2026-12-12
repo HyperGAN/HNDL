@@ -718,6 +718,23 @@ def _checkpoint_node(module, *args):
     return _checkpoint(run, *args, use_reentrant=False)
 
 
+def _tied_slots(model):
+    """Remember registered aliases before PyTorch replaces buffers or parameters."""
+    first = {}
+    aliases = []
+    for module in model.modules():
+        for store in (module._parameters, module._buffers):
+            for name, tensor in store.items():
+                if tensor is None:
+                    continue
+                key = id(tensor)
+                if key in first:
+                    aliases.append((store, name, *first[key]))
+                else:
+                    first[key] = (store, name)
+    return aliases
+
+
 class GraphModule(nn.Module):
     """Execute a frozen graph once per node and return named output tensors.
 
@@ -972,8 +989,10 @@ class GraphModule(nn.Module):
         result = type(self).__new__(type(self))
         memo[id(self)] = result
         for name, value in self.__dict__.items():
-            if name in {"_stores", "_prepared_dependents", "_trace_program"}:
-                continue  # rebuilt below from the copy's own modules
+            if name in {"_stores", "_prepared_dependents", "_trace_program", "_inference_guard_plan",
+                        "_stream_executor", "_stream_axes", "_stream_validated", "_stream_token"}:
+                # Guard views and executors must bind to the clone on its first decode.
+                continue
             # The architecture lock guards attribute writes; this rebuilds the
             # instance dictionary directly, exactly as unpickling would.
             object.__setattr__(result, name, value if name in SHARED_METADATA
@@ -1005,7 +1024,10 @@ class GraphModule(nn.Module):
     def _apply(self, fn, recurse=True):
         for prepared in tuple(self._prepared_dependents):
             prepared.clear_cache()
+        aliases = _tied_slots(self) if recurse else ()
         super()._apply(fn, recurse=recurse)
+        for store, name, source, key in aliases:
+            store[name] = source[key]
         # An empty tensor also tracks device moves and dtype casts for
         # parameterless graphs, which hold no state of their own to follow.
         probe = fn(torch.empty(0, device=self._runtime_device, dtype=self._runtime_dtype))
@@ -3270,6 +3292,10 @@ def _plan_state_dict_match(
     seen_buf_ids: set[int] = set()
     for b_key, b_tensor in model.named_buffers(remove_duplicate=False):
         if b_tensor is None or id(b_tensor) in seen_buf_ids:
+            continue
+        # Derived geometry and scratch buffers belong to the target architecture.
+        path, _, name = b_key.rpartition(".")
+        if name in model.get_submodule(path)._non_persistent_buffers_set:
             continue
         seen_buf_ids.add(id(b_tensor))
         b_nid, b_sub = _parse_node_subpath(b_key, target_node_ids)
