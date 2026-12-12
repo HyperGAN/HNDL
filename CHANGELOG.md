@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.18.1 (2026-12-11)
 
 - When a source plan is supplied, match relative-position attention only across identical grids so equal-sized bias tables retain their row meanings.
 - Document loop paths, reuse and checkpoint behavior, and clarify when saved plans use schema 2.
