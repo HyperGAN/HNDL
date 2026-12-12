@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Resolve nested loop counts by path across tracing, overrides, inference cache signatures, profiling and standalone execution. Unique short names still work.
+- Keep generated tensor names separate from inputs and reserve nested class names before exporting their bodies.
 - Recompute attention inside sparsely routed experts on each outer loop pass so changing routes cannot mix examples. Dense experts retain first-pass reuse.
 - Key prepared CUDA graphs and automatic backend choices by the current Ark routing mode, ratio and period.
 - Preserve loop overrides during checkpoint recomputation and skip inner checkpoints that depend on a shared first-pass KV store.

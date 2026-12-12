@@ -80,3 +80,32 @@ loop(cell, x, steps=2, name="core", kv_mode="{mode}")
         grads = torch.autograd.grad(actual.square().sum(), (x, *model.parameters()))
         expected = torch.autograd.grad(y.square().sum(), (x, *reference.parameters()))
         torch.testing.assert_close(grads, expected)
+
+
+def test_nested_loop_paths_preserve_steps_and_traces():
+    model = net("""
+def double_it(h):
+    return add(h, h)
+def outer(h):
+    return loop(double_it, h, steps=2)
+loop(outer, x, steps=3)
+""")
+    x = torch.ones(1, 4)
+    for run in (model, model.prepare(), standalone(model)):
+        torch.testing.assert_close(run(x), 64 * x)
+        torch.testing.assert_close(run(x, loop_steps={}), 64 * x)
+        torch.testing.assert_close(run(x, loop_steps={"n0": 2, "n0/n0": 1}), 4 * x)
+    for run in (model, model.prepare()):
+        trace = {}
+        torch.testing.assert_close(run(x, loop_trace=trace), 64 * x)
+        assert {key: len(states) for key, states in trace.items()} == {"n0": 3, "n0/n0": 2}
+    assert model.plan.profile().forward_flops == 24
+    assert model.plan.profile(loop_steps={"n0/n0": 1}).forward_flops == 12
+
+
+def test_standalone_keeps_inputs_distinct_from_node_outputs():
+    shape = ("B", 4)
+    model = network("h = relu(a)\nadd(h, t_n0_out)",
+                    input_shape={"a": shape, "t_n0_out": shape}, output_shape=shape, device="cpu")
+    a = torch.ones(1, 4)
+    torch.testing.assert_close(standalone(model)(a, 3 * a), model(a, 3 * a))
