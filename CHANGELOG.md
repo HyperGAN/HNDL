@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- When a source plan is supplied, match relative-position attention only across identical grids so equal-sized bias tables retain their row meanings.
 - Document loop paths, reuse and checkpoint behavior, and clarify when saved plans use schema 2.
 - Support rank-five constant round trips, channel-first sample routing and 3D normalization representations.
 - Return the affine bias or zero for single-position instance and adaptive instance normalization, preserving gradients.

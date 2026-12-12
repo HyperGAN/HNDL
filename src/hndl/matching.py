@@ -243,6 +243,10 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
         heads = int(args["heads"])
         head_dim = int(args.get("head_dim", 0) or (d // heads))
         kv_heads = int(args.get("kv_heads", 0) or heads)
+        # Even when the table sizes match, changing the grid changes the
+        # relative offset represented by each row.
+        if args.get("relative_position_bias"):
+            return (op, d, heads, head_dim, kv_heads, tuple(args["spatial_shape"]))
         return (op, d, heads, head_dim, kv_heads)
 
     if op == "ark_attention@1":

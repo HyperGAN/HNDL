@@ -196,7 +196,7 @@ def test_loop_profile_matches_live_decoder_state(ops, mode):
         assert profile.kv_cache_bytes == cache.allocated_bytes
 
 
-@pytest.mark.parametrize("target_grid", [(1, 6), (3, 2)])
+@pytest.mark.parametrize("target_grid", [(1, 6), (3, 2), (2, 3)])
 def test_position_index_is_derived_from_target_grid(target_grid):
     def grid(shape):
         return net(f"attention(2, relative_position_bias=True, spatial_shape={shape}, name='attn')",
@@ -205,10 +205,19 @@ def test_position_index_is_derived_from_target_grid(target_grid):
     source = grid((2, 3))
     target = grid(target_grid)
     expected = target[0].relative_position_index.clone()
+    original_table = target[0].relative_position_bias_table.detach().clone()
+    with torch.no_grad():
+        source[0].relative_position_bias_table.fill_(2)
+        source[0].relative_position_index.zero_()
     receipt = load_matched_state_dict(target, source.state_dict(), source_plan=source.plan,
                                       source_buffers=dict(source.named_buffers()))
     assert "nodes.n_attn.relative_position_index" not in receipt.buffers_loaded
     torch.testing.assert_close(target[0].relative_position_index, expected)
+    if target_grid == (2, 3):
+        torch.testing.assert_close(target[0].relative_position_bias_table, source[0].relative_position_bias_table)
+    else:
+        assert not receipt.matched
+        torch.testing.assert_close(target[0].relative_position_bias_table, original_table)
     assert target(torch.ones(1, 6, 8)).isfinite().all()
 
 
