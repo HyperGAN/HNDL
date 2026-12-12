@@ -24,7 +24,7 @@ from torch import nn
 from torch.nn.modules import module as _torch_module
 
 from .errors import HNDLError, describe_iterations
-from .inference import InferenceCache, _kv_reuse_scope
+from .inference import InferenceCache, _get_kv_reuse, _kv_reuse_scope, _suspend_kv_reuse
 from .matching import _json_plain, align_plans
 from .operator import COMPUTE_DTYPES
 from .settings import MATRIX_SCHEMES, normalize_initialization
@@ -664,7 +664,8 @@ class MoEBlockModule(nn.Module):
                         expert_inputs = (x_e, *(c[item_idx] for c in flat_consts))
                 else:
                     expert_inputs = (x_e,)
-                y_e = expert._execute(expert_inputs, single=True)
+                with _suspend_kv_reuse():
+                    y_e = expert._execute(expert_inputs, single=True)
                 w_e = weights[item_idx, k_pos].reshape((item_idx.shape[0],) + (1,) * (y_e.ndim - 1)).to(y_e.dtype)
                 contrib = y_e * w_e
                 if out is None:
@@ -689,6 +690,28 @@ class MoEBlockModule(nn.Module):
         if self.router_bias:
             parts.append("router_bias=True")
         return ", ".join(parts)
+
+
+def _checkpoint_node(module, *args):
+    # Replaying only one participant cannot reconstruct a shared first-pass KV store.
+    if _get_kv_reuse() is not None:
+        return module(*args)
+    runtime = _get_loop_runtime()
+    if runtime is None or not isinstance(module, (LoopModule, MoEBlockModule)):
+        return _checkpoint(module, *args, use_reentrant=False)
+
+    replay = dict(runtime, trace=None)
+
+    def run(*inputs):
+        if _get_loop_runtime() is runtime:
+            return module(*inputs)
+        token = _push_loop_runtime(replay)
+        try:
+            return module(*inputs)
+        finally:
+            _pop_loop_runtime(token)
+
+    return _checkpoint(run, *args, use_reentrant=False)
 
 
 class GraphModule(nn.Module):
@@ -1493,7 +1516,7 @@ class GraphModule(nn.Module):
             if cache is not None and getattr(module, "_supports_inference_cache", False):
                 result = module(*bound, cache=cache, node_id=node_id)
             elif self.training and node_id in self.checkpoint_nodes and torch.is_grad_enabled():
-                result = _checkpoint(module, *bound, use_reentrant=False)
+                result = _checkpoint_node(module, *bound)
             elif compiling:
                 result = module(*bound)
             else:
@@ -1596,7 +1619,7 @@ class GraphModule(nn.Module):
                 node_id = node[4]
                 if self.training and node_id in self.checkpoint_nodes and torch.is_grad_enabled():
                     args = (values[ins],) if type(ins) is int else ins(values) if ins is not None else ()
-                    result = _checkpoint(module, *args, use_reentrant=False)
+                    result = _checkpoint_node(module, *args)
                 else:
                     result = (module(values[ins]) if type(ins) is int
                               else module(*ins(values)) if ins is not None

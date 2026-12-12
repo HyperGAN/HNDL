@@ -14,7 +14,6 @@ import weakref
 import torch
 from torch import nn
 from torch.nn.modules import module as _torch_module
-from torch.utils.checkpoint import checkpoint
 
 from .errors import HNDLError
 from . import torch as _runtime
@@ -98,7 +97,7 @@ class _ExecutionModule(nn.Module):
 def _executor_class(source):
     # Only compiler-owned identifiers and repr-quoted port names appear here.
     # Configuration source is never executed as Python.
-    namespace = {"_one": _one, "_many": _many, "_checkpoint": checkpoint,
+    namespace = {"_one": _one, "_many": _many, "_checkpoint": _runtime._checkpoint_node,
                  "_Tensor": _Tensor, "torch": torch}
     exec(compile(source, "<hndl prepared graph>", "exec"), namespace)
     return type("PreparedGraph", (_ExecutionModule,),
@@ -131,7 +130,7 @@ def _emit_forward(model, *, cached, fn_name, direct):
             call = f"{callee}({positional}cache=cache, node_id={node.id!r})"
         elif not cached and node.id in model.checkpoint_nodes:
             checkpoint_args = (", " + ", ".join(bound)) if bound else ""
-            call = (f"(_checkpoint({layer_var}{checkpoint_args}, use_reentrant=False) "
+            call = (f"(_checkpoint({layer_var}{checkpoint_args}) "
                     f"if self.training and torch.is_grad_enabled() else {call})")
         variables = []
         for port_index, port in enumerate(node.outputs):
@@ -302,6 +301,8 @@ class PreparedNetwork(nn.Module):
             self.clear_cache()
             self.training = self.source.training
             self.source._verify_state("build")
+            from .operators.ark_attention import ArkAttention
+            self._ark_layers = tuple(m for m in self.source.modules() if isinstance(m, ArkAttention))
             if self._packing_enabled:
                 from .operators._packing import prepare_packed
                 prepare_packed(self.source, trusted=True)
@@ -675,6 +676,10 @@ class PreparedNetwork(nn.Module):
                 key = (self.source.training, torch.is_grad_enabled(), torch.is_inference_mode_enabled(),
                        _runtime._autocast_enabled(), _signature(inputs))
                 graph_key = (key, frozen_loop_steps) if frozen_loop_steps else key
+                if self._ark_layers:
+                    routing = tuple((m._routing_mode, m._routing_ratio, m._routing_period)
+                                    for m in self._ark_layers)
+                    graph_key = (graph_key, routing)
                 checked = None
                 if graph_key not in self._validated:
                     # Execute the checked path once, retaining its rich port errors.

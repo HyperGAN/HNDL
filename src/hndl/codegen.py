@@ -114,7 +114,9 @@ def _loop_cell_source() -> str:
     ])
 
 
-def _moe_block_source() -> str:
+def _moe_block_source(bundle) -> str:
+    from .inference import _suspend_kv_reuse
+    suspend = bundle.include(_suspend_kv_reuse)
     return "\n".join([
         "class _MoEBlock(torch.nn.Module):",
         "    def __init__(",
@@ -234,10 +236,11 @@ def _moe_block_source() -> str:
         "                        expert_inputs = (x_e, *(c[item_idx] for c in flat_consts))",
         "                else:",
         "                    expert_inputs = (x_e,)",
-        "                if self.has_nested_loop:",
-        "                    y_e = expert(*expert_inputs, loop_steps=loop_steps)",
-        "                else:",
-        "                    y_e = expert(*expert_inputs)",
+        f"                with {suspend}():",
+        "                    if self.has_nested_loop:",
+        "                        y_e = expert(*expert_inputs, loop_steps=loop_steps)",
+        "                    else:",
+        "                        y_e = expert(*expert_inputs)",
         "                w_e = weights[item_idx, k_pos].reshape((item_idx.shape[0],) + (1,) * (y_e.ndim - 1)).to(y_e.dtype)",
         "                contrib = y_e * w_e",
         "                if out is None:",
@@ -437,7 +440,7 @@ def _model_source(plan, class_name, bundle, submodels, is_submodule):
             continue
         if node.op == MOE_BLOCK_OP:
             if "_MoEBlock" not in submodels:
-                submodels["_MoEBlock"] = _moe_block_source()
+                submodels["_MoEBlock"] = _moe_block_source(bundle)
             sub_cls_name = f"Submodel_{node.id}"
             if sub_cls_name in submodels:
                 sub_cls_name = f"Submodel_{class_name}_{node.id}"

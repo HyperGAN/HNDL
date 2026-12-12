@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Recompute attention inside sparsely routed experts on each outer loop pass so changing routes cannot mix examples. Dense experts retain first-pass reuse.
+- Key prepared CUDA graphs and automatic backend choices by the current Ark routing mode, ratio and period.
+- Preserve loop overrides during checkpoint recomputation and skip inner checkpoints that depend on a shared first-pass KV store.
 - Add [Astra audit 63](reports/astra-audit-63-2026-12-11.md) with 13 reproducible findings, CPU and CUDA verification results, and workarounds for HNDL 0.18.0.
 
 ## 0.18.0 (2026-12-11)

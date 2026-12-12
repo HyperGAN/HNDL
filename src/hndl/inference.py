@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from itertools import chain
 import operator
@@ -41,6 +41,11 @@ def _kv_reuse_scope(ctx):
         stack.pop()
         if not stack:
             _KV_REUSE_STACKS.pop(tid, None)
+
+
+def _suspend_kv_reuse():
+    # Sparse dispatch can reassign any row to a different expert on the next pass.
+    return _kv_reuse_scope(None) if _get_kv_reuse() is not None else nullcontext()
 
 
 _MISSING = object()
