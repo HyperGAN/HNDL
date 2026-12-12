@@ -227,19 +227,144 @@ class MixtureOfExperts(nn.Module):
             self.experts = nn.ModuleList(Expert(D, hidden, activation, bias=bias) for _ in range(experts))
 
     def configure_dispatch(self, mode="auto", *, max_padding_bytes=16 * 1024 * 1024):
-        """Select automatic, strictly sparse, or padded expert dispatch.
+        """Select automatic, strictly sparse, padded, or static dense expert dispatch.
 
         Automatic dispatch prefers supported grouped GEMM. Its portable
         fallback uses small padded batches below the estimated activation
-        budget, and bounded selected-route execution above it.
+        budget, and bounded selected-route execution above it. Dense dispatch
+        evaluates all experts with static masking (zero dynamic indexing/sort)
+        for static graph and ONNX export.
         """
-        if mode not in ("auto", "sparse", "padded"):
-            raise ValueError("expert dispatch must be 'auto', 'sparse', or 'padded'")
+        if mode not in ("auto", "sparse", "padded", "dense"):
+            raise ValueError("expert dispatch must be 'auto', 'sparse', 'padded', or 'dense'")
         if type(max_padding_bytes) is not int or max_padding_bytes < 0:
             raise ValueError("max_padding_bytes must be a nonnegative integer")
         self._dispatch = mode
         self._max_padding_bytes = max_padding_bytes
         return self
+
+    def _freeze_export_weights(self):
+        """Pre-stack expert weights for zero-stack static dense export (used on export clones)."""
+        if getattr(self, "_export_stacked", False) or not self._can_batch_experts() or not self.experts:
+            return self
+        num_experts = self.router.out_features
+        with torch.no_grad():
+            up_w = torch.stack([e.up.weight.detach() for e in self.experts], dim=0).reshape(
+                num_experts * self.hidden, self.d_model
+            ).contiguous()
+            up_b = (
+                torch.stack([e.up.bias.detach() for e in self.experts], dim=0).reshape(
+                    num_experts * self.hidden
+                ).contiguous()
+                if self.bias
+                else None
+            )
+            down_w_t = torch.stack([e.down.weight.detach() for e in self.experts], dim=0).transpose(
+                1, 2
+            ).contiguous()
+            down_b = (
+                torch.stack([e.down.bias.detach() for e in self.experts], dim=0).unsqueeze(1).contiguous()
+                if self.bias
+                else None
+            )
+            if self.expert_kind == "swiglu":
+                gate_w = torch.stack([e.gate.weight.detach() for e in self.experts], dim=0).reshape(
+                    num_experts * self.hidden, self.d_model
+                ).contiguous()
+                gate_b = (
+                    torch.stack([e.gate.bias.detach() for e in self.experts], dim=0).reshape(
+                        num_experts * self.hidden
+                    ).contiguous()
+                    if self.bias
+                    else None
+                )
+            else:
+                gate_w = gate_b = None
+            expert_ids = torch.arange(num_experts, device=up_w.device, dtype=torch.int64).view(1, 1, num_experts)
+        self.register_parameter("_export_up_w", nn.Parameter(up_w, requires_grad=False))
+        self.register_parameter("_export_up_b", None if up_b is None else nn.Parameter(up_b, requires_grad=False))
+        self.register_parameter("_export_down_w_t", nn.Parameter(down_w_t, requires_grad=False))
+        self.register_parameter(
+            "_export_down_b", None if down_b is None else nn.Parameter(down_b, requires_grad=False)
+        )
+        self.register_parameter(
+            "_export_gate_w", None if gate_w is None else nn.Parameter(gate_w, requires_grad=False)
+        )
+        self.register_parameter(
+            "_export_gate_b", None if gate_b is None else nn.Parameter(gate_b, requires_grad=False)
+        )
+        self.register_buffer("_export_expert_ids", expert_ids)
+        self._activation_fn = ACTIVATIONS[self.activation]
+        self._export_stacked = True
+        self.experts = nn.ModuleList()
+        return self
+
+    def _forward_dense(self, flat, indices, weights, compute_dtype):
+        num_experts = self.router.out_features
+        expert_ids = self._buffers.get("_export_expert_ids")
+        if expert_ids is None or expert_ids.device != indices.device:
+            expert_ids = torch.arange(num_experts, device=indices.device, dtype=indices.dtype).view(
+                1, 1, num_experts
+            )
+        gate_mask = (indices.unsqueeze(-1) == expert_ids).to(weights.dtype)
+        gates = (gate_mask * weights.unsqueeze(-1)).sum(dim=1)
+        x_c = flat.to(compute_dtype) if flat.dtype != compute_dtype else flat
+
+        if getattr(self, "_export_stacked", False):
+            up_w_c = _align_dtype(self._export_up_w, compute_dtype)
+            up_b_c = _align_dtype(self._export_up_b, compute_dtype)
+            up = F.linear(x_c, up_w_c, up_b_c).reshape(flat.shape[0], num_experts, self.hidden)
+            if self.expert_kind == "swiglu":
+                gate_w_c = _align_dtype(self._export_gate_w, compute_dtype)
+                gate_b_c = _align_dtype(self._export_gate_b, compute_dtype)
+                gate = F.linear(x_c, gate_w_c, gate_b_c).reshape(flat.shape[0], num_experts, self.hidden)
+                hidden = F.silu(gate) * up
+            else:
+                hidden = self._activation_fn(up)
+            down_w_t_c = _align_dtype(self._export_down_w_t, compute_dtype)
+            down_b_c = _align_dtype(self._export_down_b, compute_dtype)
+            down_e = torch.bmm(hidden.transpose(0, 1), down_w_t_c)
+            if down_b_c is not None:
+                down_e = down_e + down_b_c
+            expert_out = down_e.transpose(0, 1)
+        elif self._can_batch_experts():
+            up_w = expert_parameters(self, "up")
+            down_w = expert_parameters(self, "down")
+            up_b = expert_parameters(self, "up", "bias") if self.bias else None
+            down_b = expert_parameters(self, "down", "bias") if self.bias else None
+            up_w_c, up_b_c = _align_dtype(up_w, compute_dtype), _align_dtype(up_b, compute_dtype)
+            down_w_c, down_b_c = _align_dtype(down_w, compute_dtype), _align_dtype(down_b, compute_dtype)
+            up_in = guard_expert_input(self, "up", x_c, up_w)
+            up = F.linear(
+                up_in,
+                up_w_c.reshape(num_experts * self.hidden, self.d_model),
+                None if up_b_c is None else up_b_c.reshape(num_experts * self.hidden),
+            ).reshape(flat.shape[0], num_experts, self.hidden)
+            if self.expert_kind == "swiglu":
+                gate_w = expert_parameters(self, "gate")
+                gate_b = expert_parameters(self, "gate", "bias") if self.bias else None
+                gate_w_c, gate_b_c = _align_dtype(gate_w, compute_dtype), _align_dtype(gate_b, compute_dtype)
+                gate_in = guard_expert_input(self, "gate", x_c, gate_w)
+                gate = F.linear(
+                    gate_in,
+                    gate_w_c.reshape(num_experts * self.hidden, self.d_model),
+                    None if gate_b_c is None else gate_b_c.reshape(num_experts * self.hidden),
+                ).reshape(flat.shape[0], num_experts, self.hidden)
+                hidden = F.silu(gate) * up
+            else:
+                hidden = self.experts[0].activation(up)
+            down_in = guard_expert_input(self, "down", hidden.transpose(0, 1), down_w)
+            down_e = torch.bmm(down_in, down_w_c.transpose(1, 2))
+            if down_b_c is not None:
+                down_e = down_e + down_b_c.unsqueeze(1)
+            expert_out = down_e.transpose(0, 1)
+        else:
+            expert_out = torch.stack([expert(flat) for expert in self.experts], dim=1)
+
+        out = (expert_out * gates.to(expert_out.dtype).unsqueeze(-1)).sum(dim=1)
+        if self.routed_scaling_factor != 1.0:
+            out = out * self.routed_scaling_factor
+        return out
 
     def _can_batch_experts(self):
         if _global_call_hooks():
@@ -267,13 +392,16 @@ class MixtureOfExperts(nn.Module):
             weights = torch.softmax(values, dim=-1)
         autocast_enabled = torch.is_autocast_enabled(flat.device.type)
         compute_dtype = torch.get_autocast_dtype(flat.device.type) if autocast_enabled else flat.dtype
-        if flat.shape[0] == 0:
+        is_symbolic = isinstance(flat.shape[0], torch.SymInt)
+        if not is_symbolic and flat.shape[0] == 0:
             return (flat.to(compute_dtype) if flat.dtype != compute_dtype else flat).reshape(x.shape)
 
-        num_experts = len(self.experts)
+        num_experts = self.router.out_features
         element_size = compute_dtype.itemsize
         aligned = (self.d_model * element_size) % 16 == 0 and (self.hidden * element_size) % 16 == 0
         compiling = torch.compiler.is_compiling()
+        if self._dispatch == "dense" or getattr(self, "_export_stacked", False):
+            return self._forward_dense(flat, indices, weights, compute_dtype).reshape(x.shape)
         grouped = (
             self._dispatch == "auto"
             and getattr(self, "_hndl_grouped_mm", True)
@@ -282,11 +410,15 @@ class MixtureOfExperts(nn.Module):
             and compute_dtype in (torch.bfloat16, torch.float16, torch.float32)
             and (not compiling or compute_dtype == torch.bfloat16)
         )
-        estimated_padding = num_experts * flat.shape[0] * (2 * self.d_model + 3 * self.hidden) * element_size
-        padded = not grouped and (
-            self._dispatch == "padded"
-            or (self._dispatch == "auto" and estimated_padding <= self._max_padding_bytes)
-        )
+        if self._dispatch == "auto" and compiling and not grouped and is_symbolic:
+            return self._forward_dense(flat, indices, weights, compute_dtype).reshape(x.shape)
+        padded = False
+        if not grouped:
+            if self._dispatch == "padded":
+                padded = True
+            elif self._dispatch == "auto" and not is_symbolic:
+                estimated_padding = num_experts * flat.shape[0] * (2 * self.d_model + 3 * self.hidden) * element_size
+                padded = estimated_padding <= self._max_padding_bytes
 
         if not self._can_batch_experts():
             expert_ids = indices.reshape(-1)
@@ -467,5 +599,5 @@ class MixtureOfExperts(nn.Module):
             opts += f", scoring={self.scoring!r}"
         if getattr(self, "routed_scaling_factor", 1.0) != 1.0:
             opts += f", routed_scaling_factor={self.routed_scaling_factor}"
-        return (f"experts={len(self.experts)}, hidden={self.hidden}, top_k={self.top_k}, "
+        return (f"experts={self.router.out_features}, hidden={self.hidden}, top_k={self.top_k}, "
                 f"activation={self.activation!r}{opts}")

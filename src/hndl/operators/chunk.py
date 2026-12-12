@@ -150,11 +150,13 @@ class Chunk(nn.Module):
         self.dim = dim
 
     def forward(self, x):
-        size, remainder = divmod(x.shape[self.dim], self.chunks)
-        if remainder or size < 1:
-            raise HNDLError("E_RUNTIME", f"chunk: extent {x.shape[self.dim]} on dim {self.dim} does not divide "
+        extent = x.shape[self.dim]
+        size = extent // self.chunks
+        remainder = extent % self.chunks
+        if remainder != 0 or size < 1:
+            raise HNDLError("E_RUNTIME", f"chunk: extent {extent} on dim {self.dim} does not divide "
                                          f"into {self.chunks} equal sections")
-        return torch.split(x, size, dim=self.dim)
+        return tuple(x.narrow(self.dim, i * size, size) for i in range(self.chunks))
 
     def extra_repr(self):
         return f"chunks={self.chunks}, dim={self.dim}"

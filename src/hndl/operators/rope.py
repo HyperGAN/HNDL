@@ -309,10 +309,33 @@ class RoPE(nn.Module):
         self._cache.clear()
         return res
 
+    def _tables_4d(self, end, head_dim, device, dtype, *, start=0, capacity=None):
+        frozen_cos = self._buffers.get("_frozen_rope_cos")
+        frozen_sin = self._buffers.get("_frozen_rope_sin")
+        if (
+            frozen_cos is not None
+            and frozen_sin is not None
+            and frozen_cos.device == device
+            and frozen_cos.shape[-1] == head_dim
+            and (
+                frozen_cos.shape[-2] == end
+                if self.rope_scaling == "yarn"
+                else frozen_cos.shape[-2] >= end
+            )
+        ):
+            if start == 0 and frozen_cos.shape[-2] == end:
+                cos, sin = frozen_cos, frozen_sin
+            else:
+                cos, sin = frozen_cos[..., start:end, :], frozen_sin[..., start:end, :]
+            if cos.dtype != dtype:
+                cos, sin = cos.to(dtype), sin.to(dtype)
+            return cos, sin
+        return _cached_rope_tables(self._cache, end, head_dim, device, dtype,
+                                   self.theta, self.rope_scaling, self.rope_scale, self.spatial_shape,
+                                   start=start, capacity=capacity)
+
     def _tables(self, end, head_dim, device, dtype, *, start=0, capacity=None):
-        cos, sin = _cached_rope_tables(self._cache, end, head_dim, device, dtype,
-                                       self.theta, self.rope_scaling, self.rope_scale, self.spatial_shape,
-                                       start=start, capacity=capacity)
+        cos, sin = self._tables_4d(end, head_dim, device, dtype, start=start, capacity=capacity)
         return cos.transpose(1, 2), sin.transpose(1, 2)
 
     _supports_inference_cache = True
@@ -325,20 +348,18 @@ class RoPE(nn.Module):
             state = cache._node(self, node_id, x, "rope", sequence_axis=axis)
             end = state.position + x.shape[axis]
             dh = x.shape[-1] if x.ndim == 4 else x.shape[-1] // self.heads
-            cos, sin = self._tables(end, dh, x.device, x.dtype, start=state.position, capacity=cache.max_seq_len)
             if x.ndim == 4:
-                cos, sin = cos.transpose(1, 2), sin.transpose(1, 2)
+                cos, sin = self._tables_4d(end, dh, x.device, x.dtype, start=state.position, capacity=cache.max_seq_len)
                 result = x * cos + _rotate_half(x) * sin
             else:
+                cos, sin = self._tables(end, dh, x.device, x.dtype, start=state.position, capacity=cache.max_seq_len)
                 shaped = x.reshape(x.shape[0], x.shape[1], self.heads, dh)
                 result = (shaped * cos + _rotate_half(shaped) * sin).reshape(x.shape)
             state.position = end
             return result
         if x.ndim == 4:
             b, h, t, dh = x.shape
-            cos, sin = self._tables(t, dh, x.device, x.dtype)
-            cos = cos.transpose(1, 2)
-            sin = sin.transpose(1, 2)
+            cos, sin = self._tables_4d(t, dh, x.device, x.dtype)
             rotated = x * cos + _rotate_half(x) * sin
             return rotated
         b, t, d = x.shape

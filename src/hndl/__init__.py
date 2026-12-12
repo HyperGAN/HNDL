@@ -37,6 +37,7 @@ __all__ = [
     "ops",
     "orthogonal",
     "parameter_roles",
+    "prepare_for_export",
     "resolve",
     "resolve_callable",
     "resolve_file",
@@ -52,6 +53,9 @@ def __getattr__(name: str) -> Any:
     if name == "parameter_roles":
         from .torch import parameter_roles
         return parameter_roles
+    if name == "prepare_for_export":
+        from .export import prepare_for_export
+        return prepare_for_export
     if name in ("ArkBudgetController", "ark_router_supervision"):
         from . import ark
         return getattr(ark, name)
