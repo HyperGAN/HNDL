@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.19.0 (2026-12-12)
 
 - Add `hndl.prepare_for_export` (and `GraphModule.prepare_for_export` / `ExportModule`), a strictly non-mutating static-export preparation pipeline with explicit named `forward` arguments, read-only `export_metadata` per node path, static dense-masked MoE lowering, 2-step separable 2D-window attention lowering, fixed-step loop unrolling, tied-weight-safe `spectral_norm` / `EqualLinear` / eval `BatchNorm` folding, training-op stripping, and derived cache freezing.
 - Add static-export dispatch and window modes on live operators (`MixtureOfExperts.configure_dispatch("dense")`, `MoEBlockModule.configure_dispatch("dense")`, `Attention.configure_window_2d("local")`), automatically avoiding dynamic guards and dense `O(T^2)` 2D-window masks under `torch.compiler.is_compiling()`, and fix dynamic-batch `SymInt` tracing in `EqualLinear` and `Chunk`.
