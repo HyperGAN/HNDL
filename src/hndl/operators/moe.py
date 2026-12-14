@@ -11,6 +11,153 @@ from .feed_forward import ACTIVATIONS
 
 
 
+_ROUTED_BIAS_MAX_MASK_BYTES = 8 * 1024 * 1024
+_ROUTED_BIAS_SYMBOLIC_E_CHUNK = 64
+
+
+def _reduce_routed_grad(grad_output, expert_ids, num_experts):
+    """Sum routed gradients per expert without contended atomicAdd scatter.
+
+    Computes ``out[e] = sum_{i: expert_ids[i] == e} grad_output[i]`` via
+    chunked one-hot matrix multiplication, capping temporary mask memory at
+    ``_ROUTED_BIAS_MAX_MASK_BYTES`` and avoiding warp-serialized atomics when
+    ``n_routes >> num_experts``.
+    """
+    n_routes, width = grad_output.shape
+    is_symbolic = isinstance(n_routes, torch.SymInt) or isinstance(num_experts, torch.SymInt)
+    if not is_symbolic:
+        if n_routes == 0:
+            return grad_output.new_zeros((num_experts, width))
+        if num_experts == 0:
+            return grad_output.new_empty((0, width))
+        if num_experts == 1:
+            return grad_output.sum(dim=0, keepdim=True)
+
+    orig_dtype = grad_output.dtype
+    work = grad_output
+    if work.device.type == "cpu" and work.dtype == torch.float16:
+        work = work.float()
+    if work.stride(0) != 1 and work.stride(1) != 1:
+        work = work.contiguous()
+    work_dtype = work.dtype
+
+    def _compute():
+        if is_symbolic:
+            if isinstance(num_experts, torch.SymInt) or num_experts <= _ROUTED_BIAS_SYMBOLIC_E_CHUNK:
+                experts = torch.arange(num_experts, device=work.device, dtype=expert_ids.dtype)
+                mask = (expert_ids.unsqueeze(0) == experts.unsqueeze(1)).to(work_dtype)
+                return torch.mm(mask, work)
+            parts = []
+            for start in range(0, num_experts, _ROUTED_BIAS_SYMBOLIC_E_CHUNK):
+                end = min(start + _ROUTED_BIAS_SYMBOLIC_E_CHUNK, num_experts)
+                experts = torch.arange(start, end, device=work.device, dtype=expert_ids.dtype)
+                mask = (expert_ids.unsqueeze(0) == experts.unsqueeze(1)).to(work_dtype)
+                parts.append(torch.mm(mask, work))
+            return torch.cat(parts, dim=0)
+
+        chunk_n = max(1, _ROUTED_BIAS_MAX_MASK_BYTES // max(1, num_experts * work.element_size()))
+        experts = torch.arange(num_experts, device=work.device, dtype=expert_ids.dtype)
+        if chunk_n >= n_routes:
+            mask = (expert_ids.unsqueeze(0) == experts.unsqueeze(1)).to(work_dtype)
+            return torch.mm(mask, work)
+        out = work.new_zeros((num_experts, width))
+        for start in range(0, n_routes, chunk_n):
+            end = min(start + chunk_n, n_routes)
+            mask = (expert_ids[start:end].unsqueeze(0) == experts.unsqueeze(1)).to(work_dtype)
+            out = torch.addmm(out, mask, work[start:end])
+        return out
+
+    if torch.is_autocast_enabled(work.device.type):
+        with torch.amp.autocast(work.device.type, enabled=False):
+            out = _compute()
+    else:
+        out = _compute()
+    return out if out.dtype == orig_dtype else out.to(orig_dtype)
+
+
+class _RoutedBiasAdd(torch.autograd.Function):
+    """Add per-expert bias to routed activations with contention-free backward and fwAD JVP."""
+
+    @staticmethod
+    def forward(y, bias, expert_ids):
+        if bias.dtype != y.dtype:
+            bias = bias.to(y.dtype)
+        return y + bias.index_select(0, expert_ids)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        y, bias, expert_ids = inputs
+        ctx.save_for_backward(expert_ids)
+        ctx.save_for_forward(expert_ids)
+        ctx.num_experts = bias.shape[0]
+        ctx.y_dtype = y.dtype
+        ctx.bias_dtype = bias.dtype
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (expert_ids,) = ctx.saved_tensors
+        grad_y = None
+        if ctx.needs_input_grad[0]:
+            grad_y = grad_output if grad_output.dtype == ctx.y_dtype else grad_output.to(ctx.y_dtype)
+        grad_bias = None
+        if ctx.needs_input_grad[1]:
+            grad_bias = _reduce_routed_grad(grad_output, expert_ids, ctx.num_experts)
+            if grad_bias.dtype != ctx.bias_dtype:
+                grad_bias = grad_bias.to(ctx.bias_dtype)
+        return grad_y, grad_bias, None
+
+    @staticmethod
+    def jvp(ctx, grad_y, grad_bias, grad_ids):
+        if grad_bias is None:
+            if grad_y is None:
+                return None
+            return grad_y if grad_y.dtype == ctx.y_dtype else grad_y.to(ctx.y_dtype)
+        (expert_ids,) = ctx.saved_tensors
+        if grad_bias.dtype != ctx.y_dtype:
+            grad_bias = grad_bias.to(ctx.y_dtype)
+        if grad_y is None:
+            if grad_bias.requires_grad:
+                zeros = grad_bias.new_zeros((expert_ids.shape[0], grad_bias.shape[1]))
+                return _RoutedBiasAdd.apply(zeros, grad_bias, expert_ids)
+            return grad_bias.index_select(0, expert_ids)
+        if grad_y.dtype != ctx.y_dtype:
+            grad_y = grad_y.to(ctx.y_dtype)
+        return _RoutedBiasAdd.apply(grad_y, grad_bias, expert_ids)
+
+
+class _RoutedBiasAddCompiled(torch.autograd.Function):
+    """Dynamo-traceable variant of ``_RoutedBiasAdd`` (no custom ``jvp``)."""
+
+    @staticmethod
+    def forward(ctx, y, bias, expert_ids):
+        ctx.save_for_backward(expert_ids)
+        ctx.num_experts = bias.shape[0]
+        ctx.y_dtype = y.dtype
+        ctx.bias_dtype = bias.dtype
+        if bias.dtype != y.dtype:
+            bias = bias.to(y.dtype)
+        return y + bias.index_select(0, expert_ids)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (expert_ids,) = ctx.saved_tensors
+        grad_y = None
+        if ctx.needs_input_grad[0]:
+            grad_y = grad_output if grad_output.dtype == ctx.y_dtype else grad_output.to(ctx.y_dtype)
+        grad_bias = None
+        if ctx.needs_input_grad[1]:
+            grad_bias = _reduce_routed_grad(grad_output, expert_ids, ctx.num_experts)
+            if grad_bias.dtype != ctx.bias_dtype:
+                grad_bias = grad_bias.to(ctx.bias_dtype)
+        return grad_y, grad_bias, None
+
+
+def _add_routed_bias(y, bias, expert_ids):
+    if torch.compiler.is_compiling():
+        return _RoutedBiasAddCompiled.apply(y, bias, expert_ids)
+    return _RoutedBiasAdd.apply(y, bias, expert_ids)
+
+
 class _RoutedLinear(torch.autograd.Function):
     """Selected-expert matmuls with a bounded temporary in both passes.
 
@@ -55,26 +202,25 @@ class _RoutedLinear(torch.autograd.Function):
             gradient = gradient.to(inputs.dtype)
         input_gradient = torch.empty_like(inputs) if ctx.needs_input_grad[0] else None
         weight_gradient = torch.zeros_like(weights) if ctx.needs_input_grad[1] else None
-        bias_gradient = (gradient.new_zeros((weights.shape[0], weights.shape[1]))
-                         if ctx.has_bias and ctx.needs_input_grad[3] else None)
-        for start in range(0, inputs.shape[0], ctx.tile):
-            end = start + ctx.tile
-            ids = expert_ids[start:end]
-            grad = gradient[start:end]
-            if input_gradient is not None:
-                input_gradient[start:end] = torch.bmm(
-                    weights[ids].transpose(1, 2), grad.unsqueeze(-1)).squeeze(-1)
-            if weight_gradient is not None:
-                products = grad.unsqueeze(-1) * inputs[start:end].unsqueeze(1)
-                if torch.is_grad_enabled():
-                    weight_gradient = weight_gradient.index_add(0, ids, products)
-                else:
-                    weight_gradient.index_add_(0, ids, products)
-            if bias_gradient is not None:
-                if torch.is_grad_enabled():
-                    bias_gradient = bias_gradient.index_add(0, ids, grad)
-                else:
-                    bias_gradient.index_add_(0, ids, grad)
+        bias_gradient = (
+            _reduce_routed_grad(gradient, expert_ids, weights.shape[0])
+            if ctx.has_bias and ctx.needs_input_grad[3]
+            else None
+        )
+        if input_gradient is not None or weight_gradient is not None:
+            for start in range(0, inputs.shape[0], ctx.tile):
+                end = start + ctx.tile
+                ids = expert_ids[start:end]
+                grad = gradient[start:end]
+                if input_gradient is not None:
+                    input_gradient[start:end] = torch.bmm(
+                        weights[ids].transpose(1, 2), grad.unsqueeze(-1)).squeeze(-1)
+                if weight_gradient is not None:
+                    products = grad.unsqueeze(-1) * inputs[start:end].unsqueeze(1)
+                    if torch.is_grad_enabled():
+                        weight_gradient = weight_gradient.index_add(0, ids, products)
+                    else:
+                        weight_gradient.index_add_(0, ids, products)
         return input_gradient, weight_gradient, None, bias_gradient
 
 
@@ -476,28 +622,28 @@ class MixtureOfExperts(nn.Module):
                         w_gu = torch.cat((gate_w_c, up_w_c), dim=1)
                         gu = torch._grouped_mm(routed_gu, w_gu.transpose(1, 2), offsets)
                         if self.bias:
-                            gu = gu + torch.cat((gate_b_c, up_b_c), dim=1)[expert_ids]
+                            gu = _add_routed_bias(gu, torch.cat((gate_b_c, up_b_c), dim=1), expert_ids)
                         gate, up = gu.chunk(2, dim=-1)
                     else:
                         up_in = guard_expert_input(self, "up", routed_inputs, up_w)
                         up = torch._grouped_mm(up_in, up_w_c.transpose(1, 2), offsets)
                         if up_b_c is not None:
-                            up = up + up_b_c[expert_ids]
+                            up = _add_routed_bias(up, up_b_c, expert_ids)
                         gate_in = guard_expert_input(self, "gate", routed_inputs, gate_w)
                         gate = torch._grouped_mm(gate_in, gate_w_c.transpose(1, 2), offsets)
                         if gate_b_c is not None:
-                            gate = gate + gate_b_c[expert_ids]
+                            gate = _add_routed_bias(gate, gate_b_c, expert_ids)
                     hidden = F.silu(gate) * up
                 else:
                     up_in = guard_expert_input(self, "up", routed_inputs, up_w)
                     up = torch._grouped_mm(up_in, up_w_c.transpose(1, 2), offsets)
                     if up_b_c is not None:
-                        up = up + up_b_c[expert_ids]
+                        up = _add_routed_bias(up, up_b_c, expert_ids)
                     hidden = self.experts[0].activation(up)
                 down_in = guard_expert_input(self, "down", hidden, down_w)
                 expert_out = torch._grouped_mm(down_in, down_w_c.transpose(1, 2), offsets)
                 if down_b_c is not None:
-                    expert_out = expert_out + down_b_c[expert_ids]
+                    expert_out = _add_routed_bias(expert_out, down_b_c, expert_ids)
                 expert_out = expert_out * routing_weights.to(expert_out.dtype)
             elif padded:
                 experts = torch.arange(num_experts, device=expert_ids.device)
