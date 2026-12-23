@@ -2340,7 +2340,7 @@ def _apply_initializer(parameter, override, name, node_id):
             parameter.copy_(work)
         else:
             INITIALIZERS[kind](parameter, **arguments)
-    except (ValueError, RuntimeError) as exc:
+    except (ArithmeticError, ValueError, RuntimeError) as exc:
         raise HNDLError("E_INITIALIZATION",
                         f"Initializer {kind} cannot initialize parameter {name!r} with shape "
                         f"{tuple(parameter.shape)}: {exc}", node=node_id) from None

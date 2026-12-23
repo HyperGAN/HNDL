@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Report initializer arithmetic failures, including a truncated normal standard deviation rounded to zero, as `E_INITIALIZATION` with the parameter name and shape (#141).
+
 ## 0.19.1 (2026-12-14)
 
 - Replace contended `atomicAdd` scatter in `MixtureOfExperts` grouped routed-bias backward (`bias[expert_ids]`) and `_RoutedLinear` bias backward with a bounded-memory, contention-free chunked one-hot matmul reduction (`_RoutedBiasAdd`), supporting double backward, `torch.autograd.forward_ad`, and `torch.compile(fullgraph=True)`.
