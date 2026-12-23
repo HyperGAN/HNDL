@@ -17,7 +17,7 @@ import torch
 import torch._inductor as inductor
 
 from hndl import HNDLError, Registry
-from hndl.deployment import DeploymentModel, export, inspect_artifact, load
+from hndl.deployment import DeploymentModel, _digest, export, inspect_artifact, load
 from hndl.torch import network
 
 
@@ -41,13 +41,15 @@ def fake_compiler(monkeypatch):
     return calls
 
 
-def test_import_and_manifest_inspection_do_not_import_torch(tmp_path):
+def test_import_and_manifest_inspection_do_not_import_torch(tmp_path, fake_compiler):
+    artifact = export(mlp(), (torch.randn(2, 4),), tmp_path)
     script = (
         "import sys\n"
         "import hndl.deployment\n"
+        "hndl.deployment.inspect_artifact(sys.argv[1])\n"
         "assert 'torch' not in sys.modules\n"
     )
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    result = subprocess.run([sys.executable, "-c", script, str(artifact.path)], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
 
 
@@ -266,6 +268,82 @@ def test_manifest_tampering_is_rejected(tmp_path, fake_compiler):
     artifact.manifest_path.write_text(json.dumps(manifest))
     with pytest.raises(HNDLError, match="digest"):
         inspect_artifact(artifact)
+
+
+@pytest.mark.parametrize("section,field,value", [
+    ("manifest", "schema_version", True),
+    ("manifest", "package_sha256", ...),
+    ("manifest", "specification", "hello"),
+    ("manifest", "specification", [1, 2]),
+    ("spec", "inputs", ...),
+    ("spec", "inputs", []),
+    ("spec", "inputs", {"name": "x"}),
+    ("spec", "inputs", [None]),
+    ("spec", "environment", ...),
+    ("spec", "environment", []),
+    ("spec", "environment", {}),
+    ("spec", "graph", "invalid"),
+    ("spec", "toolchain", None),
+    ("spec", "prepare_options", []),
+    ("spec", "outputs", []),
+    ("input", "name", ...),
+    ("input", "name", ""),
+    ("input", "dtype", ...),
+    ("input", "dtype", "bogus"),
+    ("input", "dtype", "torch.Tensor"),
+    ("input", "device", ...),
+    ("input", "device", "bogusdev"),
+    ("input", "device", "cuda:-1"),
+    ("input", "device", "cuda:256"),
+    ("input", "shape", ...),
+    ("input", "shape", [2, "x"]),
+    ("input", "shape", [True, 4]),
+    ("input", "shape", [2, -4]),
+    ("input", "stride", ...),
+    ("input", "stride", [1]),
+    ("input", "stride", [4, 1.0]),
+])
+def test_manifest_contract_checked_even_with_matching_digest(
+        tmp_path, fake_compiler, monkeypatch, section, field, value):
+    artifact = export(mlp(), (torch.randn(2, 4),), tmp_path)
+    manifest = json.loads(artifact.manifest_path.read_text())
+    spec = manifest["specification"]
+    record = {"manifest": manifest, "spec": spec, "input": spec["inputs"][0]}[section]
+    if value is ...:
+        del record[field]
+    else:
+        record[field] = value
+    manifest["cache_key"] = _digest(manifest["specification"])
+    artifact.manifest_path.write_text(json.dumps(manifest))
+    monkeypatch.setattr(inductor, "aoti_load_package", lambda *a, **kw: pytest.fail("native loader was called"))
+    with pytest.raises(HNDLError, match="E_DEPLOYMENT"):
+        inspect_artifact(artifact)
+    with pytest.raises(HNDLError, match="E_DEPLOYMENT"):
+        load(artifact, check_environment=False)
+
+
+@pytest.mark.parametrize("change", [{"name": "x"}, {"name": "y", "device": "cuda:0"}, {"name": "y", "dtype": None}])
+def test_manifest_checks_all_inputs_and_requires_unique_names_and_one_device(tmp_path, fake_compiler, change):
+    artifact = export(mlp(), (torch.randn(2, 4),), tmp_path)
+    manifest = json.loads(artifact.manifest_path.read_text())
+    spec = manifest["specification"]
+    spec["inputs"].append({**spec["inputs"][0], **change})
+    manifest["cache_key"] = _digest(spec)
+    artifact.manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(HNDLError, match="E_DEPLOYMENT"):
+        inspect_artifact(artifact)
+
+
+def test_unavailable_cuda_target_fails_before_loading(tmp_path, fake_compiler, monkeypatch):
+    artifact = export(mlp(), (torch.randn(2, 4),), tmp_path)
+    manifest = json.loads(artifact.manifest_path.read_text())
+    manifest["specification"]["inputs"][0]["device"] = "cuda:1"
+    manifest["cache_key"] = _digest(manifest["specification"])
+    artifact.manifest_path.write_text(json.dumps(manifest))
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(inductor, "aoti_load_package", lambda *a, **kw: pytest.fail("native loader was called"))
+    with pytest.raises(HNDLError, match="E_DEPLOYMENT.*cuda:1"):
+        load(artifact, check_environment=False)
 
 
 def test_serial_loader_checks_capability_and_option_type(monkeypatch):

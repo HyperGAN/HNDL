@@ -8,6 +8,7 @@
 - Handle empty batches and sequences in latent attention, including absorbed weights and the reference implementation (#115).
 - Return an empty tensor with the expert's output dimensions when block MoE has no rows to route, in both eager and standalone models (#125).
 - Report missing or unreadable native package files as `E_DEPLOYMENT` with the package path and original file error (#136).
+- Validate deployment manifest structure and all input contracts during inspection and before native loading, even when the content digest matches (#137).
 
 ## 0.19.1 (2026-12-14)
 

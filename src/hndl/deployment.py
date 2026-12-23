@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import shutil
 import subprocess
@@ -27,6 +28,8 @@ import threading
 import types
 
 from .errors import HNDLError
+from .operator import COMPUTE_DTYPES, INDEX_DTYPES, SUPPORTED_RANKS
+from .types import MAX_EXTERNAL_PORTS, _validate_port_name
 
 __all__ = [
     "DeploymentArtifact",
@@ -41,6 +44,7 @@ __all__ = [
 ]
 
 _SCHEMA = 1
+_INPUT_DTYPES = frozenset(f"torch.{name}" for name in (*COMPUTE_DTYPES, *INDEX_DTYPES, "float64"))
 _DEFAULT_MAX_BYTES = 2 * 1024**3
 _MODULE_INTERNALS = frozenset({
     "_parameters", "_buffers", "_modules", "_non_persistent_buffers_set",
@@ -315,15 +319,69 @@ def _paths(artifact):
     return path, path.with_suffix(".json")
 
 
+def _validate_manifest(manifest):
+    """Check the schema written by export without invoking the native runtime."""
+    spec = manifest["specification"]
+    if type(manifest["schema_version"]) is not int or manifest["schema_version"] != _SCHEMA:
+        raise ValueError("unsupported schema version")
+    if not isinstance(spec, dict):
+        raise ValueError("specification must be an object")
+    if _digest(spec) != manifest["cache_key"]:
+        raise ValueError("content digest mismatch")
+    if not re.fullmatch(r"[0-9a-f]{64}", manifest["package_sha256"]):
+        raise ValueError("invalid package checksum")
+    for key in ("plan", "implementation", "state", "graph"):
+        if not re.fullmatch(r"[0-9a-f]{64}", spec[key]):
+            raise ValueError(f"invalid {key} digest")
+    for key in ("environment", "toolchain", "exporter", "inductor_configs"):
+        if not isinstance(spec[key], dict):
+            raise ValueError(f"{key} must be an object")
+    for key in ("python", "system", "machine", "torch"):
+        if not isinstance(spec["environment"].get(key), str):
+            raise ValueError(f"missing or invalid environment field {key!r}")
+    if "prepare_options" in spec and not isinstance(spec["prepare_options"], dict):
+        raise ValueError("prepare_options must be an object")
+
+    for key in ("inputs", "outputs"):
+        ports = spec[key]
+        if not isinstance(ports, list) or not 1 <= len(ports) <= MAX_EXTERNAL_PORTS:
+            raise ValueError(f"{key} must be a nonempty list of at most {MAX_EXTERNAL_PORTS} ports")
+        names = set()
+        for port in ports:
+            name = port["name"] if key == "inputs" else port
+            _validate_port_name(name, key)
+            if name in names:
+                raise ValueError(f"duplicate name {name!r} in {key}")
+            names.add(name)
+
+    device = spec["inputs"][0]["device"]
+    # PyTorch stores a device index in a signed byte. Reject overflow before
+    # constructing a torch.device, which can otherwise wrap the index.
+    if device != "cpu" and (not re.fullmatch(r"cuda:(0|[1-9][0-9]{0,2})", device) or int(device[5:]) > 127):
+        raise ValueError(f"invalid deployment device {device!r}")
+    for contract in spec["inputs"]:
+        name = contract["name"]
+        if contract["device"] != device:
+            raise ValueError("deployment inputs must share one device")
+        if contract["dtype"] not in _INPUT_DTYPES:
+            raise ValueError(f"invalid dtype for input {name!r}")
+        shape, stride = contract["shape"], contract["stride"]
+        if (not isinstance(shape, list) or len(shape) not in SUPPORTED_RANKS
+                or any(type(d) is not int or not 0 < d < 2**63 for d in shape)):
+            raise ValueError(f"invalid shape for input {name!r}")
+        if (not isinstance(stride, list) or len(stride) != len(shape)
+                or any(type(s) is not int or not 0 <= s < 2**63 for s in stride)):
+            raise ValueError(f"invalid stride for input {name!r}")
+
+
 def inspect_artifact(artifact):
     """Read a package's manifest without importing PyTorch or loading native code."""
     _, manifest_path = _paths(artifact)
     try:
         manifest = json.loads(manifest_path.read_text())
-        if manifest["schema_version"] != _SCHEMA or _digest(manifest["specification"]) != manifest["cache_key"]:
-            raise ValueError("schema or content digest mismatch")
+        _validate_manifest(manifest)
         return manifest
-    except (OSError, ValueError, KeyError, TypeError) as error:
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         raise HNDLError("E_DEPLOYMENT", f"invalid deployment manifest {manifest_path}: {error}") from error
 
 
@@ -603,11 +661,13 @@ def load(artifact, *, check_environment=True, run_single_threaded=False):
     with _locked(cache_root, reader=True) if managed else nullcontext():
         manifest = _checked_manifest(path)
         contract = manifest["specification"]["inputs"][0]
-        if check_environment and _environment(torch.device(contract["device"])) != manifest["specification"]["environment"]:
+        device = torch.device(contract["device"])
+        if device.type == "cuda" and device.index >= torch.cuda.device_count():
+            raise HNDLError("E_DEPLOYMENT", f"deployment device {device} is unavailable")
+        if check_environment and _environment(device) != manifest["specification"]["environment"]:
             raise HNDLError("E_DEPLOYMENT", "deployment runtime or hardware differs from the compilation environment; rebuild the package")
         if not hasattr(inductor, "aoti_load_package"):
             raise HNDLError("E_UNSUPPORTED", "this PyTorch build does not provide AOTInductor package loading")
-        device = torch.device(contract["device"])
         with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
             runner = inductor.aoti_load_package(str(path), **options)
         if managed:
