@@ -5,6 +5,7 @@
 - Report initializer arithmetic failures, including a truncated normal standard deviation rounded to zero, as `E_INITIALIZATION` with the parameter name and shape (#141).
 - Report exact ties to disabled parameters on either side as `E_SCHEMA` (#119).
 - Require matching `max_period` values when aligning sinusoidal embeddings so matched loading with a source plan preserves the target's frequencies (#128).
+- Handle empty batches and sequences in latent attention, including absorbed weights and the reference implementation (#115).
 
 ## 0.19.1 (2026-12-14)
 
