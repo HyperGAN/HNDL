@@ -6,6 +6,7 @@
 - Report exact ties to disabled parameters on either side as `E_SCHEMA` (#119).
 - Require matching `max_period` values when aligning sinusoidal embeddings so matched loading with a source plan preserves the target's frequencies (#128).
 - Handle empty batches and sequences in latent attention, including absorbed weights and the reference implementation (#115).
+- Return an empty tensor with the expert's output dimensions when block MoE has no rows to route, in both eager and standalone models (#125).
 
 ## 0.19.1 (2026-12-14)
 

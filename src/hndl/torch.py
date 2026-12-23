@@ -538,6 +538,7 @@ class MoEBlockModule(nn.Module):
         self.const_ports = tuple(node.args["const_ports"])
         x_shape = tuple(node.input_shapes["x"])
         self.router_dim = moe_block_router_dim(x_shape, self.granularity)
+        self._expert_output_shape = tuple(node.body.output_shape[1:])
         self._x_ndim = len(x_shape)
         self._const_per_token = tuple(
             (self.granularity == "token" and self._x_ndim == 3 and len(node.input_shapes[c]) == 3)
@@ -618,6 +619,12 @@ class MoEBlockModule(nn.Module):
                 router_feat = x.mean(dim=(2, 3))
             else:
                 router_feat = x.mean(dim=tuple(range(2, x.ndim)))
+
+        if N == 0:
+            # No expert runs to supply a shape. Keep the input gradient path
+            # even when the expert changes the width or spatial dimensions.
+            prefix = x.shape[:2] if T is not None else x.shape[:1]
+            return x.reshape(*prefix, *self._expert_output_shape)
 
         logits = self.router(router_feat)
         if self.top_k == self.num_experts:
