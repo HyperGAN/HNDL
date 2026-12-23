@@ -95,6 +95,36 @@ def _dense_token_oracle(module: MoEBlockModule, x: torch.Tensor, *consts: torch.
     return res
 
 
+@pytest.mark.parametrize("top_k", [2, 3])
+@pytest.mark.parametrize("granularity,shape", [
+    ("token", (0, 16)),
+    ("token", (0, 4, 16)),
+    ("token", (2, 0, 16)),
+    ("sample", (0, 4, 16)),
+])
+def test_empty_moe_uses_expert_output_shape(granularity, shape, top_k):
+    src = f"""
+    def expert(h):
+        return relu(linear(h, 12))
+
+    out = moe(expert, x, experts=3, top_k={top_k}, granularity="{granularity}", name="m")
+    """
+    # The public graph keeps its declared sequence length. Exercise the layer
+    # directly with no rows to route, including an empty time dimension.
+    prefix = ("B", 4) if len(shape) == 3 else ("B",)
+    plan = resolve(src, input_shape=(*prefix, 16), output_shape=(*prefix, 12))
+    layer = build(plan, device="cpu")["m"]
+    _, standalone = _exec_standalone(plan)
+    for module in (layer, standalone):
+        x = torch.randn(shape, requires_grad=True)
+        y = module(x)
+        assert y.shape == (*shape[:-1], 12)
+        assert y.dtype == x.dtype and y.device == x.device
+        y.sum().backward()
+        assert x.grad.shape == x.shape
+        assert all(p.grad is None for p in module.parameters())
+
+
 # ==============================================================================
 # Sample-Level Block MoE (2D-RoPE Attention, Conv/Image, Rank-2, Sparse Skip)
 # ==============================================================================
@@ -218,6 +248,7 @@ class TestSampleLevelBlockMoE:
         model = build(plan, device="cpu", initialization_seed=5)
         layer = model["conv_moe"]
         assert layer.router.weight.shape == (4, 8)  # C = 8 after spatial mean over (2, 3)
+        assert layer(torch.empty(0, 8, 8, 8)).shape == (0, 12, 4, 4)
 
         x = torch.randn(3, 8, 8, 8, requires_grad=True)
         y = model(x=x)["output"]

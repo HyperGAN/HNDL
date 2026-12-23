@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Report initializer arithmetic failures, including a truncated normal standard deviation rounded to zero, as `E_INITIALIZATION` with the parameter name and shape (#141).
+- Report exact ties to disabled parameters on either side as `E_SCHEMA` (#119).
+- Require matching `max_period` values when aligning sinusoidal embeddings so matched loading with a source plan preserves the target's frequencies (#128).
+- Handle empty batches and sequences in latent attention, including absorbed weights and the reference implementation (#115).
+- Return an empty tensor with the expert's output dimensions when block MoE has no rows to route, in both eager and standalone models (#125).
+- Report missing or unreadable native package files as `E_DEPLOYMENT` with the package path and original file error (#136).
+- Validate deployment manifest structure and all input contracts during inspection and before native loading, even when the content digest matches (#137).
+- Report malformed checkpoint configurations, invalid image dimensions, and Transformers configuration errors as `E_PRETRAINED` (#138).
+- Validate provider `shape_fn` dimensions and output counts before resolving ports, including multi-layer returns (#139).
+- Reject incomplete Transformers directory and Hub loads with `E_PRETRAINED`, preserve tied weights and CLIP tower selection, and load timm directory classifiers using the checkpoint's class count (#140).
+
 ## 0.19.1 (2026-12-14)
 
 - Replace contended `atomicAdd` scatter in `MixtureOfExperts` grouped routed-bias backward (`bias[expert_ids]`) and `_RoutedLinear` bias backward with a bounded-memory, contention-free chunked one-hot matmul reduction (`_RoutedBiasAdd`), supporting double backward, `torch.autograd.forward_ad`, and `torch.compile(fullgraph=True)`.

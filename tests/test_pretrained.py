@@ -69,6 +69,91 @@ def test_text_checkpoint_resolves_freezes_and_matches_transformers(text_checkpoi
     assert "source=" in repr(model["lm"]) and "input_dtype=int64" in repr(model)
 
 
+@pytest.mark.parametrize("damage,detail", [
+    ("absent", "Cannot load weights"),
+    ("missing", "missing keys.*ln_f"),
+    ("missing_embedding", "missing keys.*wte"),
+    ("unexpected", "unexpected keys.*extra.weight"),
+    ("mismatch", "Cannot load weights"),
+])
+def test_incomplete_transformers_directory_fails_at_build(text_checkpoint, damage, detail):
+    from safetensors.torch import load_file, save_file
+
+    weights = text_checkpoint / "model.safetensors"
+    state = {key: value.clone() for key, value in load_file(str(weights)).items()}
+    weights.unlink()
+    if damage != "absent":
+        if damage == "missing":
+            del state["transformer.ln_f.weight"]
+            del state["transformer.ln_f.bias"]
+        elif damage == "missing_embedding":
+            del state["transformer.wte.weight"]
+        elif damage == "unexpected":
+            state["extra.weight"] = torch.ones(8)
+        else:
+            state["transformer.ln_f.weight"] = torch.ones(9)
+        save_file(state, str(weights), metadata={"format": "pt"})
+
+    plan = resolve(f'pretrained("{text_checkpoint}", output="logits")', input_shape=("B", 5),
+                   output_shape=("B", 5, 16), input_dtype="int64")
+    assert parameter_counts(plan)["n0"] > 0
+    with pytest.raises(HNDLError, match=f"E_PRETRAINED.*{detail}"):
+        build(plan, device="cpu")
+
+
+def test_loading_features_allows_only_the_declared_unused_head(tmp_path):
+    from safetensors.torch import load_file, save_file
+
+    config = transformers.GPT2Config(n_layer=1, n_embd=8, n_head=2, vocab_size=16, n_positions=16,
+                                     tie_word_embeddings=False, bos_token_id=0, eos_token_id=1)
+    reference = transformers.GPT2LMHeadModel(config).eval()
+    reference.save_pretrained(tmp_path, safe_serialization=True)
+    source = f'pretrained("{tmp_path}", output="features")'
+    args = dict(input_shape=("B", 5), output_shape=("B", 5, 8), input_dtype="int64", device="cpu")
+    model = network(source, **args)
+    ids = torch.arange(10).reshape(2, 5)
+    with torch.no_grad():
+        torch.testing.assert_close(model(ids), reference.transformer(ids).last_hidden_state)
+
+    weights = tmp_path / "model.safetensors"
+    state = {key: value.clone() for key, value in load_file(str(weights)).items()}
+    state["lm_head.unknown"] = torch.ones(8)
+    save_file(state, str(weights), metadata={"format": "pt"})
+    with pytest.raises(HNDLError, match=r"E_PRETRAINED.*unexpected keys.*lm_head\.unknown"):
+        network(source, **args)
+
+
+@pytest.mark.parametrize("legacy_positions", [False, True])
+def test_loading_a_single_clip_tower_allows_the_other_towers_weights(tmp_path, legacy_positions):
+    from safetensors.torch import load_file, save_file
+
+    common = dict(hidden_size=8, num_hidden_layers=1, num_attention_heads=2, intermediate_size=16, projection_dim=8)
+    text = transformers.CLIPTextConfig(**common, vocab_size=32, max_position_embeddings=10, eos_token_id=1,
+                                       bos_token_id=0)
+    vision = transformers.CLIPVisionConfig(**common, image_size=8, patch_size=4)
+    config = transformers.CLIPConfig(text_config=text.to_dict(), vision_config=vision.to_dict(), projection_dim=8)
+    reference = transformers.CLIPModel(config).eval()
+    reference.save_pretrained(tmp_path, safe_serialization=True)
+    if legacy_positions:
+        # The public CLIP checkpoint predates non-persistent position IDs.
+        weights = tmp_path / "model.safetensors"
+        state = {key: value.clone() for key, value in load_file(str(weights)).items()}
+        for tower in ("text_model", "vision_model"):
+            state[f"{tower}.embeddings.position_ids"] = getattr(reference, tower).embeddings.position_ids.clone()
+        save_file(state, str(weights), metadata={"format": "pt"})
+    model = network(f'pretrained("{tmp_path}", component="vision", output="embeds")',
+                    input_shape=("B", 3, 8, 8), output_shape=("B", 8), device="cpu")
+    encoder = network(f'pretrained("{tmp_path}", component="text", output="embeds")',
+                      input_shape=("B", 5), output_shape=("B", 8), input_dtype="int64", device="cpu")
+    pixels = torch.randn(2, 3, 8, 8)
+    ids = torch.arange(10).reshape(2, 5)
+    with torch.no_grad():
+        expected = reference.visual_projection(reference.vision_model(pixel_values=pixels).pooler_output)
+        torch.testing.assert_close(model(pixels), expected)
+        expected = reference.text_projection(reference.text_model(input_ids=ids).pooler_output)
+        torch.testing.assert_close(encoder(ids), expected)
+
+
 def test_trainable_unfreezes_and_a_new_head_trains(text_checkpoint):
     source = f'pretrained("{text_checkpoint}", name="lm")\nlinear(2, name="head")'
     model = network(source, input_shape=("B", 5), output_shape=("B", 5, 2), input_dtype="int64", device=DEVICE)

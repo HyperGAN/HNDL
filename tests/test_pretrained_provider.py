@@ -234,6 +234,44 @@ def reference(checkpoint):
     return model.to(DEVICE).eval()
 
 
+@pytest.mark.parametrize("result", [
+    "abc", None, 7, (), ("B",), ("B", "x"), ("B", "2"), ("B", 2.5), ("B", True),
+    ("invalid", 2), (False, 2), ("B", 0), ("B", -1), [("B", 2), ("B", 2)],
+])
+def test_shape_callback_rejects_malformed_single_output(checkpoint, result):
+    registry = Registry.builtins()
+    registry.pretrained_provider("tiny", TinyExtractor, shape_fn=lambda shape: result)
+    with pytest.raises(HNDLError, match="E_PRETRAINED.*shape_fn"):
+        resolve(call(checkpoint, digest_of(checkpoint)), input_shape=("B", 3, 8, 8),
+                output_shape=("B", 2), registry=registry)
+
+
+@pytest.mark.parametrize("result", [
+    ("B", 4, 8, 8),
+    list(TRUNK_OUTPUTS.values())[:2],
+    [*TRUNK_OUTPUTS.values(), ("B", 2)],
+    [("B", 4, 8, 8), ("B", 6, 4, 4), ("B", 8, 2.5, 2)],
+])
+def test_shape_callback_validates_every_layer_and_count(trunk_checkpoint, result):
+    registry = Registry.builtins()
+    registry.pretrained_provider("trunk", TinyTrunk, shape_fn=lambda shape, layers=(): result)
+    with pytest.raises(HNDLError, match="E_PRETRAINED.*shape_fn"):
+        resolve(trunk_source(trunk_checkpoint, digest_of(trunk_checkpoint)), input_shape=TRUNK_INPUT,
+                output_shape=TRUNK_OUTPUTS, registry=registry)
+
+
+@pytest.mark.parametrize("result", [("B", 2), [("B", 2)], ("2*B", 2), torch.Size([3, 2]),
+                                    torch.empty(3, 2, device="meta")])
+def test_shape_callback_preserves_symbolic_batch_for_one_layer(checkpoint, result):
+    registry = Registry.builtins()
+    registry.pretrained_provider("tiny", TinyExtractor, shape_fn=lambda shape: result)
+    source = trunk_call(checkpoint, digest_of(checkpoint), layers=("head",), provider="tiny")
+    plan = resolve(f"pair = concat(x, y, axis=0)\nvalue, = {source}\n"
+                   "a, b = chunk(value, 2, dim=0)\nout = add(a, b)",
+                   input_shape={"x": TRUNK_INPUT, "y": TRUNK_INPUT}, output_shape=("B", 2), registry=registry)
+    assert plan.nodes[1].output_shapes["out0"] == ("2*B", 2)
+
+
 def test_intermediate_layer_matches_a_manual_hook_and_stays_frozen(checkpoint, registry, reference):
     digest = digest_of(checkpoint)
     plan = resolve(call(checkpoint, digest, layer="features.2"), input_shape=("B", 3, 8, 8),
