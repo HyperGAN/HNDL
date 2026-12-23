@@ -364,7 +364,8 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
 
     if op == "sinusoidal_embed@1":
         features = int(args.get("features") or args.get("dim") or out_s["out"][-1])
-        return (op, features, int(in_s["x"][-1]))
+        # Equal-sized persistent frequency buffers depend on the period.
+        return (op, features, int(in_s["x"][-1]), float(args.get("max_period", 10000.0)))
 
     if op == "coordinate_grid@1":
         return (op, int(args["height"]), int(args["width"]))

@@ -397,6 +397,22 @@ def test_elementwise_schemes_accept_one_dimensional_parameters(scheme):
     assert torch.isfinite(model[0].bias).all()
 
 
+@pytest.mark.parametrize("std", [0.0, 1e-46])
+def test_truncated_normal_zero_after_float32_rounding(std):
+    shapes = dict(input_shape=("B", 8), output_shape=("B", 8))
+    plan = resolve(f'linear(8, init={{"weight": truncated_normal(std={std})}})', **shapes)
+    assert plan.nodes[0].initialization["overrides"]["weight"]["std"] == 0.0
+    error = r"E_INITIALIZATION.*truncated_normal.*weight.*shape \(8, 8\)"
+    with pytest.raises(HNDLError, match=error):
+        build(plan, device="cpu", initialization_seed=0)
+
+    model = network("linear(8)", **shapes, device="cpu")
+    original = model[0].weight.detach().clone()
+    with pytest.raises(HNDLError, match=error):
+        model.initialize_weights(weight=truncated_normal(std=std))
+    assert torch.equal(model[0].weight, original)
+
+
 def test_scheme_targets_are_validated_before_any_node_is_initialized():
     layer = Aliased()
     registry = custom_registry(lambda: layer)

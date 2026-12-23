@@ -160,6 +160,19 @@ class TestWildcardWeightTying:
         with torch.no_grad():
             torch.testing.assert_close(standalone(x), moe_model(x=x)["output"])
 
+    @pytest.mark.parametrize("source_bias,target_bias,detail", [
+        (False, True, "source a.bias does not exist"),
+        (True, False, "target bias does not exist on b"),
+    ])
+    def test_exact_tie_requires_an_enabled_parameter(self, source_bias, target_bias, detail):
+        plan = resolve(
+            f'h = linear(x, 16, bias={source_bias}, name="a")\n'
+            f'out = linear(h, 16, bias={target_bias}, name="b", tie={{"bias": "a.bias"}})',
+            input_shape=("B", 4, 16), output_shape=("B", 4, 16),
+        )
+        with pytest.raises(HNDLError, match=f"E_SCHEMA.*{detail}"):
+            build(plan, device="cpu")
+
     def test_invalid_wildcard_ties_rejected(self):
         shapes = {"input_shape": ("B", 4, 16), "output_shape": ("B", 4, 16)}
         with pytest.raises(HNDLError, match="E_SCHEMA"):

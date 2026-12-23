@@ -111,9 +111,9 @@ def _reference(module):
         if module.q_lora_rank > 0:
             cq = F.linear(x, module.q_down.weight, module.q_down.bias)
             cq = F.rms_norm(cq, (module.q_lora_rank,), module.q_norm.weight, module.q_norm.eps)
-            q_all = F.linear(cq, module.q_up.weight, module.q_up.bias).view(b, t, heads, -1).transpose(1, 2)
+            q_all = F.linear(cq, module.q_up.weight, module.q_up.bias).view(b, t, heads, d_nope + d_rope).transpose(1, 2)
         else:
-            q_all = F.linear(x, module.q_up.weight, module.q_up.bias).view(b, t, heads, -1).transpose(1, 2)
+            q_all = F.linear(x, module.q_up.weight, module.q_up.bias).view(b, t, heads, d_nope + d_rope).transpose(1, 2)
 
         if d_rope > 0:
             qc = q_all[..., :d_nope]
@@ -456,7 +456,8 @@ class LatentAttention(nn.Module):
         offset, end = state.position, state.position + t
         c_kv = self.kv_norm(self.kv_down(x))
         q_input = self.q_norm(self.q_down(x)) if self.q_lora_rank > 0 else x
-        q = self.q_up(q_input).view(b, t, self.heads, -1).transpose(1, 2)
+        qk_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
+        q = self.q_up(q_input).view(b, t, self.heads, qk_dim).transpose(1, 2)
         if self.qk_rope_head_dim > 0:
             cos, sin = self._tables(end, self.qk_rope_head_dim, x.device, q.dtype,
                                     start=offset, capacity=cache.max_seq_len)
@@ -525,13 +526,15 @@ class LatentAttention(nn.Module):
                     f"but input carries T={t}",
                 )
         c_kv = self.kv_norm(self.kv_down(x))
+        # The head width cannot be inferred from a zero-element projection.
+        qk_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
 
         if getattr(self, "_weight_absorption", False):
             if self.q_lora_rank > 0:
                 cq = self.q_norm(self.q_down(x))
-                q_all = self.q_up(cq).view(b, t, self.heads, -1).transpose(1, 2)
+                q_all = self.q_up(cq).view(b, t, self.heads, qk_dim).transpose(1, 2)
             else:
-                q_all = self.q_up(x).view(b, t, self.heads, -1).transpose(1, 2)
+                q_all = self.q_up(x).view(b, t, self.heads, qk_dim).transpose(1, 2)
 
             qc = q_all[..., : self.qk_nope_head_dim]
             W_uk, W_o_flat = self._absorbed_weights()
@@ -582,9 +585,9 @@ class LatentAttention(nn.Module):
 
         if self.q_lora_rank > 0:
             cq = self.q_norm(self.q_down(x))
-            q_all = self.q_up(cq).view(b, t, self.heads, -1).transpose(1, 2)
+            q_all = self.q_up(cq).view(b, t, self.heads, qk_dim).transpose(1, 2)
         else:
-            q_all = self.q_up(x).view(b, t, self.heads, -1).transpose(1, 2)
+            q_all = self.q_up(x).view(b, t, self.heads, qk_dim).transpose(1, 2)
 
         if self.qk_rope_head_dim > 0:
             qr_raw = q_all[..., self.qk_nope_head_dim :]

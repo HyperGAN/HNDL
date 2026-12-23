@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from hndl import HNDLError, Registry, resolve
+from hndl.operators.latent_attention import LatentAttention, _reference
 from hndl.testing import check_operator
 from hndl.torch import DTYPES, build, parameter_counts
 
@@ -12,6 +13,23 @@ REGISTRY = Registry.builtins()
 
 def test_passes_standard_operator_checks():
     check_operator(REGISTRY, "latent_attention")
+
+
+@pytest.mark.parametrize("shape", [(2, 0, 64), (0, 5, 64), (0, 0, 64)])
+@pytest.mark.parametrize("rope,rank", [(0, 0), (16, 0), (16, 8)])
+def test_empty_latent_attention_and_reference(device, shape, rope, rank):
+    module = LatentAttention(heads=4, kv_lora_rank=32, q_lora_rank=rank, qk_nope_head_dim=16,
+                             qk_rope_head_dim=rope, causal=True, D=64).to(device).eval()
+    x = torch.randn(shape, device=device, requires_grad=True)
+    expected = _reference(module)(x)
+    assert expected.shape == shape
+    actual = module(x)
+    torch.testing.assert_close(actual, expected)
+    actual.sum().backward()
+    assert x.grad.shape == shape
+    with torch.no_grad():
+        module.absorb_weights()
+        torch.testing.assert_close(module(x), expected)
 
 
 def test_nope_mode_runs_and_preserves_shape(device):

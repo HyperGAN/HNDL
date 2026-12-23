@@ -135,6 +135,7 @@ def _moe_block_source(bundle) -> str:
         "        routed_scaling_factor: float,",
         "        router_bias: bool,",
         "        const_per_token: tuple[bool, ...],",
+        "        expert_output_shape: tuple[int, ...],",
         "        has_nested_loop: bool = False,",
         "    ):",
         "        super().__init__()",
@@ -144,6 +145,7 @@ def _moe_block_source(bundle) -> str:
         "        self.scoring = scoring",
         "        self.routed_scaling_factor = routed_scaling_factor",
         "        self.const_per_token = const_per_token",
+        "        self.expert_output_shape = expert_output_shape",
         "        self.has_nested_loop = has_nested_loop",
         "        self.router = nn.Linear(router_dim, num_experts, bias=router_bias)",
         "        self.experts = nn.ModuleList([expert_cls() for _ in range(num_experts)])",
@@ -174,6 +176,9 @@ def _moe_block_source(bundle) -> str:
         "                router_feat = x.mean(dim=(2, 3))",
         "            else:",
         "                router_feat = x.mean(dim=tuple(range(2, x.ndim)))",
+        "        if N == 0:",
+        "            prefix = x.shape[:2] if T is not None else x.shape[:1]",
+        "            return x.reshape(*prefix, *self.expert_output_shape)",
         "        logits = self.router(router_feat)",
         "        if self.top_k == self.num_experts:",
         "            if self.scoring == 'sigmoid':",
@@ -436,7 +441,7 @@ def _model_source(plan, class_name, bundle, submodels, is_submodule, prefix=""):
                 f"_MoEBlock({sub_cls_name}, {int(node.args['experts'])}, {int(node.args['top_k'])}, "
                 f"{rdim}, {gran!r}, {str(node.args['scoring'])!r}, "
                 f"{float(node.args['routed_scaling_factor'])!r}, {bool(node.args['router_bias'])!r}, "
-                f"{const_per_token!r}, {nested_loop!r})"
+                f"{const_per_token!r}, {tuple(node.body.output_shape[1:])!r}, {nested_loop!r})"
             )
             continue
         spec = specs[node.id]

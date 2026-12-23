@@ -740,6 +740,26 @@ out = conv(h, 4, kernel_size=1, name="head")
     assert torch.allclose(src_model(x=x_test)["output"], tgt_model(x=x_test)["output"], atol=1e-6)
 
 
+@pytest.mark.parametrize("name", ["", ', name="time"'])
+def test_sinusoidal_embed_buffer_matching_requires_same_period(name):
+    shapes = dict(input_shape=("B", 1), output_shape=("B", 64), device="cpu")
+    source = network(f"sinusoidal_embed(64{name})", **shapes)
+    target = network(f"sinusoidal_embed(64, max_period=100.0{name})", **shapes)
+    x = torch.tensor([[1.0], [2.0]])
+    before = target(x)
+    freqs = target[0].freqs.clone()
+    assert not torch.equal(source[0].freqs, freqs)
+    assert align_plans(source.plan, target.plan).matches == ()
+    receipt = load_matched_state_dict(target, source.state_dict(), source_plan=source.plan)
+    assert receipt.buffers_loaded == ()
+    assert torch.equal(target[0].freqs, freqs)
+    assert torch.equal(target(x), before)
+
+    compatible = network(f"sinusoidal_embed(64, max_period=10000.0{name})", **shapes)
+    receipt = load_matched_state_dict(compatible, source.state_dict(), source_plan=source.plan)
+    assert receipt.buffers_loaded == (f"nodes.n_{compatible.plan.nodes[0].id}.freqs",)
+
+
 def test_copy_buffers_false_and_separate_source_buffers():
     code = """\
 h = fourier_features(x, 8, name="ff")

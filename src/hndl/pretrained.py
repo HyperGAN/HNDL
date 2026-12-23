@@ -13,11 +13,13 @@ their ``sha256`` has been verified.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha256
 import inspect
 import json
+from numbers import Integral
 import os
 from pathlib import Path
 from typing import Any
@@ -25,6 +27,7 @@ from typing import Any
 import torch
 
 from .errors import HNDLError
+from .operator import SUPPORTED_RANKS
 from .registry import Registry
 from .types import Immutable
 
@@ -112,13 +115,18 @@ def _provider_for(config):
 
 
 def _load_config_json(config_file):
-    """Read and parse config.json, wrapping any IO, decoding, or JSON errors in E_PRETRAINED."""
+    """Read the shared config.json contract before dispatching to a provider."""
     try:
         content = config_file.read_bytes()
         config = json.loads(content.decode("utf-8"))
-        return content, config
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         _fail(f"Cannot read config {config_file}: {exc}")
+    if not isinstance(config, dict):
+        _fail(f"{config_file}: config.json must contain a JSON object")
+    for key in ("model_type", "architecture"):
+        if key in config and (not isinstance(config[key], str) or not config[key].strip()):
+            _fail(f"{config_file}: config.json field {key!r} must be a nonempty string")
+    return content, config
 
 
 def _local_checkpoint_meta(source, config_path, provider):
@@ -415,14 +423,30 @@ def _load_safetensors_state(location: str) -> dict[str, torch.Tensor]:
         _fail(f"Cannot load weights from {location}: {exc}")
 
 
+@contextmanager
+def _loading_weights(source):
+    """Translate optional library errors at the point of materialization."""
+    try:
+        yield
+    except HNDLError:
+        raise
+    except Exception as exc:
+        _fail(f"Cannot load weights from {source.spec}: {type(exc).__name__}: {exc}")
+
+
 class TransformersProvider(Immutable):
     name = "transformers"
+    _heads = ("AutoModelForCausalLM", "AutoModelForImageClassification",
+              "AutoModelForSequenceClassification", "AutoModelForMaskedLM")
 
     def __init__(self, source, output, component):
         self.source, self.output, self.component = source, output, component
         transformers = _require("transformers")
         self.transformers = transformers
-        self.config = transformers.AutoConfig.from_pretrained(source.config_path)
+        try:
+            self.config = transformers.AutoConfig.from_pretrained(source.config_path)
+        except Exception as exc:
+            _fail(f"Cannot load transformers config {source.config_path}: {exc}")
         towers = [name for name in ("vision", "text") if hasattr(self.config, f"{name}_config")]
         if towers and not component:
             _fail(f"{source.location} has {' and '.join(towers)} towers; pass component=\"vision\" or component=\"text\"")
@@ -437,6 +461,8 @@ class TransformersProvider(Immutable):
         channels = getattr(self.tower, "num_channels", 3)
         if image_size is not None and getattr(self.tower, "vocab_size", None) is None or self.component == "vision":
             size = image_size if isinstance(image_size, (tuple, list)) else (image_size, image_size)
+            if len(size) != 2 or any(type(d) is not int or d <= 0 for d in (channels, *size)):
+                _fail(f"{self.source.config_path}: invalid num_channels or image_size for a vision checkpoint")
             return Contract("pixels", channels, tuple(size))
         return Contract("ids")
 
@@ -451,8 +477,7 @@ class TransformersProvider(Immutable):
                 _fail(f"transformers has no {name}; output={self.output!r} is unavailable for this component")
             return cls, None
         if self.output == "logits":
-            for name in ("AutoModelForCausalLM", "AutoModelForImageClassification", "AutoModelForSequenceClassification",
-                         "AutoModelForMaskedLM"):
+            for name in self._heads:
                 auto = getattr(transformers, name)
                 try:
                     if type(self.config) in auto._model_mapping:
@@ -470,31 +495,71 @@ class TransformersProvider(Immutable):
         return cls.from_config(config) if hasattr(cls, "from_config") else cls(config)
 
     def instantiate(self, weights):
-        cls, auto_name = self._class()
+        cls, _ = self._class()
         if not weights:
             return self._from_config(cls)
-        location = self.source.location if self.source.kind != "file" else None
-        if self.source.kind == "file":
-            model = self._from_config(cls)
-            self._load_safetensors(model)
+        with _loading_weights(self.source):
+            if self.source.kind == "file":
+                model = self._from_config(cls)
+                self._load_safetensors(model)
+                return model
+            kwargs = {"revision": self.source.revision} if self.source.kind == "hf" else {}
+            # Load on CPU and let the backend move the module. Transformers
+            # may initialize missing tensors and only warn, even on success.
+            with torch.device("cpu"):
+                model, report = cls.from_pretrained(self.source.location, output_loading_info=True, **kwargs)
+            for field in ("mismatched_keys", "error_msgs"):
+                if report.get(field):
+                    _fail(f"{self.source.spec}: {field} {list(report[field])[:5]}")
+            self._check_keys(model, report["missing_keys"], report["unexpected_keys"])
             return model
-        kwargs = {"revision": self.source.revision} if self.source.kind == "hf" else {}
-        # transformers refuses to load under a torch.device context without
-        # accelerate; load on the CPU and let the backend move the module.
-        with torch.device("cpu"):
-            return cls.from_pretrained(location, **kwargs)
 
     def _load_safetensors(self, model):
         state = _load_safetensors_state(self.source.location)
         missing, unexpected = model.load_state_dict(state, strict=False)
-        # Tied parameters (e.g. GPT-2's lm_head) are not stored; retie them.
-        tied = getattr(model, "_tied_weights_keys", None) or ()
-        tied = set(tied.keys() if isinstance(tied, dict) else tied)
         if hasattr(model, "tie_weights"):
             model.tie_weights()
-        missing = [key for key in missing if key not in tied]
+        self._check_keys(model, missing, unexpected)
+
+    def _check_keys(self, model, missing, unexpected):
+        if missing:
+            # A tied alias can be absent only if another name for the same
+            # tensor was loaded. Missing the entire group leaves random state.
+            state = model.state_dict(keep_vars=True)
+            missing = set(missing)
+            loaded = {id(value) for key, value in state.items() if key not in missing}
+            missing = [key for key in missing if key not in state or id(state[key]) not in loaded]
+        if unexpected and not missing and self.output != "logits":
+            unexpected = set(unexpected) - self._checkpoint_keys()
         if missing or unexpected:
-            _fail(f"{self.source.location}: missing keys {sorted(missing)[:5]}, unexpected keys {sorted(unexpected)[:5]}")
+            _fail(f"{self.source.spec}: missing keys {sorted(missing)[:5]}, unexpected keys {sorted(unexpected)[:5]}")
+
+    def _checkpoint_keys(self):
+        """Recognize unused towers or task heads without permitting arbitrary extra keys."""
+        if self.component:
+            auto = self.transformers.AutoModel
+        else:
+            declared = getattr(self.config, "architectures", None)
+            if not declared:
+                return set()
+            # Select only a registered library class, never import a class
+            # named by checkpoint data. Match the full declared architecture.
+            for name in self._heads:
+                auto = getattr(self.transformers, name)
+                mapping = auto._model_mapping
+                if type(self.config) in mapping and mapping[type(self.config)].__name__ in declared:
+                    break
+            else:
+                return set()
+        with torch.device("meta"):
+            full = auto.from_config(self.config, trust_remote_code=False)
+            keys = set(full.state_dict())
+            if self.component:
+                # Older CLIP checkpoints saved both towers' position IDs.
+                # Transformers 4 can report the unused tower's buffer even
+                # though it is now registered as non-persistent.
+                keys.update(name for name, _ in full.named_buffers() if name.endswith(".position_ids"))
+            return keys
 
     def select(self, result):
         embeds = {"vision": "image_embeds", "text": "text_embeds"}.get(self.component, "embeds")
@@ -522,7 +587,12 @@ class TimmProvider(Immutable):
         self.timm = _require("timm")
         self.architecture = source.config.get("architecture", "")
         pretrained_cfg = source.config.get("pretrained_cfg", {})
-        self.input_size = tuple(pretrained_cfg.get("input_size", (3, 224, 224)))
+        if not isinstance(pretrained_cfg, dict):
+            _fail(f"{source.config_path}: pretrained_cfg must be an object")
+        size = pretrained_cfg.get("input_size", (3, 224, 224))
+        if not isinstance(size, (tuple, list)) or len(size) != 3 or any(type(d) is not int or d <= 0 for d in size):
+            _fail(f"{source.config_path}: pretrained_cfg.input_size must be three positive integers")
+        self.input_size = tuple(size)
         self.num_classes = source.config.get("num_classes", pretrained_cfg.get("num_classes"))
 
     def contract(self):
@@ -532,21 +602,25 @@ class TimmProvider(Immutable):
         kwargs = {} if self.num_classes is None else {"num_classes": self.num_classes}
         if not weights or self.source.kind == "file":
             model = self.timm.create_model(self.architecture, pretrained=False, **kwargs)
-            if weights:
+            if not weights:
+                return model
+            with _loading_weights(self.source):
                 state = _load_safetensors_state(self.source.location)
                 missing, unexpected = model.load_state_dict(state, strict=False)
                 if missing or unexpected:
                     _fail(f"{self.source.location}: missing keys {sorted(missing)[:5]}, unexpected keys {sorted(unexpected)[:5]}")
             return model
-        with torch.device("cpu"):
+        with _loading_weights(self.source), torch.device("cpu"):
             _require("safetensors")
             if self.source.kind == "hf":
                 model_name = f"hf-hub:{self.source.location}"
                 if self.source.revision:
                     model_name = f"{model_name}@{self.source.revision}"
                 return self.timm.create_model(model_name, pretrained=True, **kwargs)
-            return self.timm.create_model(self.architecture, pretrained=True, **kwargs,
-                                          pretrained_cfg_overlay={"file": str(Path(self.source.location) / "model.safetensors")})
+            # Tell timm the local checkpoint's class count as well as the
+            # model's. Otherwise it may discard a perfectly matching head.
+            overlay = {"file": str(Path(self.source.location) / "model.safetensors"), **kwargs}
+            return self.timm.create_model(self.architecture, pretrained=True, **kwargs, pretrained_cfg_overlay=overlay)
 
     def select(self, result):
         return result
@@ -771,6 +845,28 @@ def _traced(source_key, config_path, output, component, input_shape, provider, c
                                  readout, layers, build, read, source.revision, shape_fn)
 
 
+def _normalize_callback_shapes(raw, batch, count):
+    """Validate every output before the solver binds any ports."""
+    nested = isinstance(raw, (list, tuple)) and raw and isinstance(raw[0], (list, tuple, torch.Tensor))
+    results = raw if nested else (raw,)
+    if len(results) != count:
+        raise ValueError(f"expected {count} output shapes, got {len(results)}")
+    shapes = []
+    for index, shape in enumerate(results):
+        if isinstance(shape, torch.Tensor):
+            shape = shape.shape
+        if not isinstance(shape, (list, tuple)) or len(shape) not in SUPPORTED_RANKS:
+            raise ValueError(f"output {index} must be a shape including the batch axis")
+        for axis, dim in enumerate(shape):
+            if axis == 0 and ((isinstance(dim, str) and dim in ("B", batch)) or dim is batch is None):
+                continue
+            if isinstance(dim, bool) or not isinstance(dim, Integral) or dim <= 0:
+                raise ValueError(f"output {index} axis {axis} must be a positive integer")
+        # As in a meta trace, a concrete example batch never fixes the graph batch.
+        shapes.append((batch, *(int(dim) for dim in shape[1:])))
+    return tuple(shapes)
+
+
 @lru_cache(maxsize=256)
 def _traced_output_shapes(source_key, config_path, output, component, input_shape, provider_name, checksum, layer,
                           readout, layers, build, read, revision="", shape_fn=None):
@@ -781,6 +877,7 @@ def _traced_output_shapes(source_key, config_path, output, component, input_shap
     if fn is not None:
         try:
             raw = _invoke_shape_fn(fn, input_shape, output=output, layer=layer, readout=readout, layers=layers)
+            return _normalize_callback_shapes(raw, input_shape[0], len(layers) or 1)
         except HNDLError:
             raise
         except Exception as exc:
@@ -788,26 +885,6 @@ def _traced_output_shapes(source_key, config_path, output, component, input_shap
                        else f" through layers {list(layers)}" if layers else "")
             _fail(f"{source.location}: shape_fn failed for input shape {list(input_shape)}{through}: "
                   f"{type(exc).__name__}: {exc}")
-        if isinstance(raw, torch.Tensor):
-            raw = raw.shape
-        if layers:
-            if isinstance(raw, (list, tuple)) and len(raw) == len(layers) and all(isinstance(s, (list, tuple, torch.Size)) for s in raw):
-                results = tuple(raw)
-            elif len(layers) == 1 and isinstance(raw, (list, tuple, torch.Size)) and not (raw and isinstance(raw[0], (list, tuple, torch.Size))):
-                results = (raw,)
-            else:
-                results = tuple(raw) if isinstance(raw, (list, tuple)) else (raw,)
-        else:
-            if isinstance(raw, (list, tuple)) and raw and isinstance(raw[0], (list, tuple, torch.Size)):
-                results = tuple(raw)
-            else:
-                results = (raw,)
-        shapes = []
-        for s in results:
-            s_tuple = tuple(s)
-            norm = (input_shape[0], *tuple(int(d) for d in s_tuple[1:]))
-            shapes.append(norm)
-        return tuple(shapes)
 
     with torch.device("meta"):
         try:
