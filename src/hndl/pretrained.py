@@ -553,7 +553,13 @@ class TransformersProvider(Immutable):
                 return set()
         with torch.device("meta"):
             full = auto.from_config(self.config, trust_remote_code=False)
-            return set(full.state_dict())
+            keys = set(full.state_dict())
+            if self.component:
+                # Older CLIP checkpoints saved both towers' position IDs.
+                # Transformers 4 can report the unused tower's buffer even
+                # though it is now registered as non-persistent.
+                keys.update(name for name, _ in full.named_buffers() if name.endswith(".position_ids"))
+            return keys
 
     def select(self, result):
         embeds = {"vision": "image_embeds", "text": "text_embeds"}.get(self.component, "embeds")

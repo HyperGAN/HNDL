@@ -123,7 +123,10 @@ def test_loading_features_allows_only_the_declared_unused_head(tmp_path):
         network(source, **args)
 
 
-def test_loading_a_single_clip_tower_allows_the_other_towers_weights(tmp_path):
+@pytest.mark.parametrize("legacy_positions", [False, True])
+def test_loading_a_single_clip_tower_allows_the_other_towers_weights(tmp_path, legacy_positions):
+    from safetensors.torch import load_file, save_file
+
     common = dict(hidden_size=8, num_hidden_layers=1, num_attention_heads=2, intermediate_size=16, projection_dim=8)
     text = transformers.CLIPTextConfig(**common, vocab_size=32, max_position_embeddings=10, eos_token_id=1,
                                        bos_token_id=0)
@@ -131,12 +134,24 @@ def test_loading_a_single_clip_tower_allows_the_other_towers_weights(tmp_path):
     config = transformers.CLIPConfig(text_config=text.to_dict(), vision_config=vision.to_dict(), projection_dim=8)
     reference = transformers.CLIPModel(config).eval()
     reference.save_pretrained(tmp_path, safe_serialization=True)
+    if legacy_positions:
+        # The public CLIP checkpoint predates non-persistent position IDs.
+        weights = tmp_path / "model.safetensors"
+        state = {key: value.clone() for key, value in load_file(str(weights)).items()}
+        for tower in ("text_model", "vision_model"):
+            state[f"{tower}.embeddings.position_ids"] = getattr(reference, tower).embeddings.position_ids.clone()
+        save_file(state, str(weights), metadata={"format": "pt"})
     model = network(f'pretrained("{tmp_path}", component="vision", output="embeds")',
                     input_shape=("B", 3, 8, 8), output_shape=("B", 8), device="cpu")
+    encoder = network(f'pretrained("{tmp_path}", component="text", output="embeds")',
+                      input_shape=("B", 5), output_shape=("B", 8), input_dtype="int64", device="cpu")
     pixels = torch.randn(2, 3, 8, 8)
+    ids = torch.arange(10).reshape(2, 5)
     with torch.no_grad():
         expected = reference.visual_projection(reference.vision_model(pixel_values=pixels).pooler_output)
         torch.testing.assert_close(model(pixels), expected)
+        expected = reference.text_projection(reference.text_model(input_ids=ids).pooler_output)
+        torch.testing.assert_close(encoder(ids), expected)
 
 
 def test_trainable_unfreezes_and_a_new_head_trains(text_checkpoint):
