@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Report initializer arithmetic failures, including a truncated normal standard deviation rounded to zero, as `E_INITIALIZATION` with the parameter name and shape (#141).
+- Report exact ties to disabled parameters on either side as `E_SCHEMA` (#119).
 
 ## 0.19.1 (2026-12-14)
 

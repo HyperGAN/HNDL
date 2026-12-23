@@ -2441,6 +2441,9 @@ def _get_parameter_or_buffer(module: nn.Module, name: str) -> torch.Tensor:
     curr = module
     for part in name.split("."):
         curr = getattr(curr, part)
+    # Disabled parameters (e.g. Linear(bias=False)) still have an attribute.
+    if not isinstance(curr, torch.Tensor):
+        raise AttributeError(name)
     return curr
 
 
