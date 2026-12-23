@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.19.2 (2026-12-23)
 
 - Report initializer arithmetic failures, including a truncated normal standard deviation rounded to zero, as `E_INITIALIZATION` with the parameter name and shape (#141).
 - Report exact ties to disabled parameters on either side as `E_SCHEMA` (#119).
@@ -12,6 +12,7 @@
 - Report malformed checkpoint configurations, invalid image dimensions, and Transformers configuration errors as `E_PRETRAINED` (#138).
 - Validate provider `shape_fn` dimensions and output counts before resolving ports, including multi-layer returns (#139).
 - Reject incomplete Transformers directory and Hub loads with `E_PRETRAINED`, preserve tied weights and CLIP tower selection, and load timm directory classifiers using the checkpoint's class count (#140).
+- Document how to load local checkpoints offline on CUDA when Transformers 5.27.1 requests an uncached activation kernel.
 
 ## 0.19.1 (2026-12-14)
 
