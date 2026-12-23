@@ -18,6 +18,7 @@ from functools import lru_cache
 from hashlib import sha256
 import inspect
 import json
+from numbers import Integral
 import os
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ from typing import Any
 import torch
 
 from .errors import HNDLError
+from .operator import SUPPORTED_RANKS
 from .registry import Registry
 from .types import Immutable
 
@@ -786,6 +788,28 @@ def _traced(source_key, config_path, output, component, input_shape, provider, c
                                  readout, layers, build, read, source.revision, shape_fn)
 
 
+def _normalize_callback_shapes(raw, batch, count):
+    """Validate every output before the solver binds any ports."""
+    nested = isinstance(raw, (list, tuple)) and raw and isinstance(raw[0], (list, tuple, torch.Tensor))
+    results = raw if nested else (raw,)
+    if len(results) != count:
+        raise ValueError(f"expected {count} output shapes, got {len(results)}")
+    shapes = []
+    for index, shape in enumerate(results):
+        if isinstance(shape, torch.Tensor):
+            shape = shape.shape
+        if not isinstance(shape, (list, tuple)) or len(shape) not in SUPPORTED_RANKS:
+            raise ValueError(f"output {index} must be a shape including the batch axis")
+        for axis, dim in enumerate(shape):
+            if axis == 0 and ((isinstance(dim, str) and dim in ("B", batch)) or dim is batch is None):
+                continue
+            if isinstance(dim, bool) or not isinstance(dim, Integral) or dim <= 0:
+                raise ValueError(f"output {index} axis {axis} must be a positive integer")
+        # As in a meta trace, a concrete example batch never fixes the graph batch.
+        shapes.append((batch, *(int(dim) for dim in shape[1:])))
+    return tuple(shapes)
+
+
 @lru_cache(maxsize=256)
 def _traced_output_shapes(source_key, config_path, output, component, input_shape, provider_name, checksum, layer,
                           readout, layers, build, read, revision="", shape_fn=None):
@@ -796,6 +820,7 @@ def _traced_output_shapes(source_key, config_path, output, component, input_shap
     if fn is not None:
         try:
             raw = _invoke_shape_fn(fn, input_shape, output=output, layer=layer, readout=readout, layers=layers)
+            return _normalize_callback_shapes(raw, input_shape[0], len(layers) or 1)
         except HNDLError:
             raise
         except Exception as exc:
@@ -803,26 +828,6 @@ def _traced_output_shapes(source_key, config_path, output, component, input_shap
                        else f" through layers {list(layers)}" if layers else "")
             _fail(f"{source.location}: shape_fn failed for input shape {list(input_shape)}{through}: "
                   f"{type(exc).__name__}: {exc}")
-        if isinstance(raw, torch.Tensor):
-            raw = raw.shape
-        if layers:
-            if isinstance(raw, (list, tuple)) and len(raw) == len(layers) and all(isinstance(s, (list, tuple, torch.Size)) for s in raw):
-                results = tuple(raw)
-            elif len(layers) == 1 and isinstance(raw, (list, tuple, torch.Size)) and not (raw and isinstance(raw[0], (list, tuple, torch.Size))):
-                results = (raw,)
-            else:
-                results = tuple(raw) if isinstance(raw, (list, tuple)) else (raw,)
-        else:
-            if isinstance(raw, (list, tuple)) and raw and isinstance(raw[0], (list, tuple, torch.Size)):
-                results = tuple(raw)
-            else:
-                results = (raw,)
-        shapes = []
-        for s in results:
-            s_tuple = tuple(s)
-            norm = (input_shape[0], *tuple(int(d) for d in s_tuple[1:]))
-            shapes.append(norm)
-        return tuple(shapes)
 
     with torch.device("meta"):
         try:

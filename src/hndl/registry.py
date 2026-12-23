@@ -194,9 +194,10 @@ class Registry:
         ``contract`` declares what inputs the model consumes: ``"tensor"`` (default,
         floating-point), ``"ids"`` (rank 2 [B, T] int64 token IDs), or ``"pixels"``.
 
-        ``shape_fn`` optionally provides an explicit output shape calculation
-        ``callable(input_shape, output, **kwargs) -> tuple[int, ...]``, bypassing
-        PyTorch meta-device tracing during graph resolution.
+        ``shape_fn(input_shape, output, **kwargs)`` can bypass meta-device tracing.
+        Return one shape including batch, or one per entry of ``layers`` in order.
+        Non-batch dimensions must be positive integers. The input batch passes
+        through unchanged, including symbolic multiples such as ``"2*B"``.
         """
         if len(args) == 1:
             contract = args[0]
