@@ -51,6 +51,21 @@ loader's report for missing, unexpected, and mismatched weights. A tied
 tensor needs only one stored copy. A feature extractor can leave a declared
 task head unused, and selecting a CLIP tower can leave the other tower unused.
 
+### Offline CUDA inference
+
+With Transformers 5.27.1, loading a local checkpoint on CUDA can still
+trigger a request for an optional activation kernel. If the kernel is
+missing from the cache, set both variables before starting Python to use
+the built-in PyTorch operations offline.
+
+```sh
+export HF_HUB_OFFLINE=1
+export USE_HUB_KERNELS=NO
+```
+
+The model configuration and weights must already be available locally.
+For an `hf://` source, cache the requested revision before going offline.
+
 ## Inputs and outputs
 
 The input contract follows the checkpoint:
