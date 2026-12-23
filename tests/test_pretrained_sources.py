@@ -4,6 +4,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from torch import nn
 
 from hndl import HNDLError, resolve
 from hndl import pretrained as sources
@@ -62,3 +63,34 @@ def test_timm_config_requires_image_dimensions(tmp_path, monkeypatch, cfg):
     monkeypatch.setattr(sources, "_require", lambda name: SimpleNamespace())
     with pytest.raises(HNDLError, match="E_PRETRAINED.*pretrained_cfg"):
         sources.provider_for(sources.resolve_source(str(tmp_path)), "features", "")
+
+
+@pytest.mark.parametrize("field", ["missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs"])
+def test_transformers_hub_load_checks_pinned_revision_and_report(monkeypatch, field):
+    calls = []
+
+    def load(location, **kwargs):
+        calls.append((location, kwargs))
+        model = nn.Linear(2, 2)
+        report = {"missing_keys": [], "unexpected_keys": [], field: ["weight"]}
+        return (model, report) if kwargs.get("output_loading_info") else model
+
+    library = SimpleNamespace(AutoConfig=SimpleNamespace(from_pretrained=lambda path: SimpleNamespace()),
+                              AutoModel=SimpleNamespace(from_pretrained=load))
+    monkeypatch.setattr(sources, "_require", lambda name: library)
+    source = sources.Source("hf", "example/test", "pinned", {"model_type": "test"}, "config.json", "transformers")
+    provider = sources.TransformersProvider(source, "features", "")
+    with pytest.raises(HNDLError, match="E_PRETRAINED.*example/test.*weight"):
+        provider.instantiate(weights=True)
+    assert calls == [("example/test", {"revision": "pinned", "output_loading_info": True})]
+
+
+@pytest.mark.parametrize("kind", ["hf", "directory"])
+def test_timm_unreadable_checkpoint_is_a_pretrained_error(monkeypatch, kind):
+    def fail(*args, **kwargs):
+        raise FileNotFoundError("model.safetensors")
+
+    monkeypatch.setattr(sources, "_require", lambda name: SimpleNamespace(create_model=fail))
+    source = sources.Source(kind, "example/test", "pinned", {"architecture": "resnet18"}, "config.json", "timm")
+    with pytest.raises(HNDLError, match="E_PRETRAINED.*example/test.*model.safetensors"):
+        sources.TimmProvider(source, "logits").instantiate(weights=True)

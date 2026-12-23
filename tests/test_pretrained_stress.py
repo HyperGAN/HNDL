@@ -390,6 +390,29 @@ def test_timm_provider_instantiate_local_directory(tmp_path):
         assert overlay.get("file") == str(tmp_path / "model.safetensors")
 
 
+def test_timm_directory_loads_custom_classifier_and_rejects_missing_weights(tmp_path):
+    import timm
+    from safetensors.torch import save_file
+
+    config = {"architecture": "mobilenetv3_small_050", "num_classes": 3, "pretrained_cfg": {"input_size": [3, 32, 32]}}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    model = timm.create_model(config["architecture"], pretrained=False, num_classes=3).eval()
+    weights = tmp_path / "model.safetensors"
+    state = model.state_dict()
+    save_file(state, str(weights))
+    args = dict(input_shape=("B", 3, 32, 32), output_shape=("B", 3), device="cpu")
+    source = f'pretrained("{tmp_path}", output="logits")'
+    restored = network(source, **args)
+    with torch.no_grad():
+        x = torch.randn(2, 3, 32, 32)
+        torch.testing.assert_close(restored(x), model(x))
+    del state["classifier.weight"]
+    save_file(state, str(weights))
+    with pytest.raises(HNDLError, match=r"classifier\.weight") as error:
+        network(source, **args)
+    assert error.value.code == "E_PRETRAINED"
+
+
 # ==============================================================================
 # 5. Error Handling & Structured Exceptions (M-02)
 # ==============================================================================

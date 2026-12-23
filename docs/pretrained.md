@@ -44,6 +44,13 @@ the node's `revision` argument. Weights are downloaded and loaded when the
 network is built. Restoring a saved plan re-resolves the source; if it now
 points at a different checkpoint the restore fails with `E_CONSTRAINT`.
 
+The configuration must be a JSON object with a nonempty string `model_type`
+or `architecture`. Invalid configurations and unreadable weights raise
+`E_PRETRAINED`. For Transformers directory and Hub loads, HNDL checks the
+loader's report for missing, unexpected, and mismatched weights. A tied
+tensor needs only one stored copy. A feature extractor can leave a declared
+task head unused, and selecting a CLIP tower can leave the other tower unused.
+
 ## Inputs and outputs
 
 The input contract follows the checkpoint:

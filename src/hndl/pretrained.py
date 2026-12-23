@@ -13,6 +13,7 @@ their ``sha256`` has been verified.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha256
@@ -422,8 +423,21 @@ def _load_safetensors_state(location: str) -> dict[str, torch.Tensor]:
         _fail(f"Cannot load weights from {location}: {exc}")
 
 
+@contextmanager
+def _loading_weights(source):
+    """Translate optional library errors at the point of materialization."""
+    try:
+        yield
+    except HNDLError:
+        raise
+    except Exception as exc:
+        _fail(f"Cannot load weights from {source.spec}: {type(exc).__name__}: {exc}")
+
+
 class TransformersProvider(Immutable):
     name = "transformers"
+    _heads = ("AutoModelForCausalLM", "AutoModelForImageClassification",
+              "AutoModelForSequenceClassification", "AutoModelForMaskedLM")
 
     def __init__(self, source, output, component):
         self.source, self.output, self.component = source, output, component
@@ -463,8 +477,7 @@ class TransformersProvider(Immutable):
                 _fail(f"transformers has no {name}; output={self.output!r} is unavailable for this component")
             return cls, None
         if self.output == "logits":
-            for name in ("AutoModelForCausalLM", "AutoModelForImageClassification", "AutoModelForSequenceClassification",
-                         "AutoModelForMaskedLM"):
+            for name in self._heads:
                 auto = getattr(transformers, name)
                 try:
                     if type(self.config) in auto._model_mapping:
@@ -482,31 +495,65 @@ class TransformersProvider(Immutable):
         return cls.from_config(config) if hasattr(cls, "from_config") else cls(config)
 
     def instantiate(self, weights):
-        cls, auto_name = self._class()
+        cls, _ = self._class()
         if not weights:
             return self._from_config(cls)
-        location = self.source.location if self.source.kind != "file" else None
-        if self.source.kind == "file":
-            model = self._from_config(cls)
-            self._load_safetensors(model)
+        with _loading_weights(self.source):
+            if self.source.kind == "file":
+                model = self._from_config(cls)
+                self._load_safetensors(model)
+                return model
+            kwargs = {"revision": self.source.revision} if self.source.kind == "hf" else {}
+            # Load on CPU and let the backend move the module. Transformers
+            # may initialize missing tensors and only warn, even on success.
+            with torch.device("cpu"):
+                model, report = cls.from_pretrained(self.source.location, output_loading_info=True, **kwargs)
+            for field in ("mismatched_keys", "error_msgs"):
+                if report.get(field):
+                    _fail(f"{self.source.spec}: {field} {list(report[field])[:5]}")
+            self._check_keys(model, report["missing_keys"], report["unexpected_keys"])
             return model
-        kwargs = {"revision": self.source.revision} if self.source.kind == "hf" else {}
-        # transformers refuses to load under a torch.device context without
-        # accelerate; load on the CPU and let the backend move the module.
-        with torch.device("cpu"):
-            return cls.from_pretrained(location, **kwargs)
 
     def _load_safetensors(self, model):
         state = _load_safetensors_state(self.source.location)
         missing, unexpected = model.load_state_dict(state, strict=False)
-        # Tied parameters (e.g. GPT-2's lm_head) are not stored; retie them.
-        tied = getattr(model, "_tied_weights_keys", None) or ()
-        tied = set(tied.keys() if isinstance(tied, dict) else tied)
         if hasattr(model, "tie_weights"):
             model.tie_weights()
-        missing = [key for key in missing if key not in tied]
+        self._check_keys(model, missing, unexpected)
+
+    def _check_keys(self, model, missing, unexpected):
+        if missing:
+            # A tied alias can be absent only if another name for the same
+            # tensor was loaded. Missing the entire group leaves random state.
+            state = model.state_dict(keep_vars=True)
+            missing = set(missing)
+            loaded = {id(value) for key, value in state.items() if key not in missing}
+            missing = [key for key in missing if key not in state or id(state[key]) not in loaded]
+        if unexpected and not missing and self.output != "logits":
+            unexpected = set(unexpected) - self._checkpoint_keys()
         if missing or unexpected:
-            _fail(f"{self.source.location}: missing keys {sorted(missing)[:5]}, unexpected keys {sorted(unexpected)[:5]}")
+            _fail(f"{self.source.spec}: missing keys {sorted(missing)[:5]}, unexpected keys {sorted(unexpected)[:5]}")
+
+    def _checkpoint_keys(self):
+        """Recognize unused towers or task heads without permitting arbitrary extra keys."""
+        if self.component:
+            auto = self.transformers.AutoModel
+        else:
+            declared = getattr(self.config, "architectures", None)
+            if not declared:
+                return set()
+            # Select only a registered library class, never import a class
+            # named by checkpoint data. Match the full declared architecture.
+            for name in self._heads:
+                auto = getattr(self.transformers, name)
+                mapping = auto._model_mapping
+                if type(self.config) in mapping and mapping[type(self.config)].__name__ in declared:
+                    break
+            else:
+                return set()
+        with torch.device("meta"):
+            full = auto.from_config(self.config, trust_remote_code=False)
+            return set(full.state_dict())
 
     def select(self, result):
         embeds = {"vision": "image_embeds", "text": "text_embeds"}.get(self.component, "embeds")
@@ -549,21 +596,25 @@ class TimmProvider(Immutable):
         kwargs = {} if self.num_classes is None else {"num_classes": self.num_classes}
         if not weights or self.source.kind == "file":
             model = self.timm.create_model(self.architecture, pretrained=False, **kwargs)
-            if weights:
+            if not weights:
+                return model
+            with _loading_weights(self.source):
                 state = _load_safetensors_state(self.source.location)
                 missing, unexpected = model.load_state_dict(state, strict=False)
                 if missing or unexpected:
                     _fail(f"{self.source.location}: missing keys {sorted(missing)[:5]}, unexpected keys {sorted(unexpected)[:5]}")
             return model
-        with torch.device("cpu"):
+        with _loading_weights(self.source), torch.device("cpu"):
             _require("safetensors")
             if self.source.kind == "hf":
                 model_name = f"hf-hub:{self.source.location}"
                 if self.source.revision:
                     model_name = f"{model_name}@{self.source.revision}"
                 return self.timm.create_model(model_name, pretrained=True, **kwargs)
-            return self.timm.create_model(self.architecture, pretrained=True, **kwargs,
-                                          pretrained_cfg_overlay={"file": str(Path(self.source.location) / "model.safetensors")})
+            # Tell timm the local checkpoint's class count as well as the
+            # model's. Otherwise it may discard a perfectly matching head.
+            overlay = {"file": str(Path(self.source.location) / "model.safetensors"), **kwargs}
+            return self.timm.create_model(self.architecture, pretrained=True, **kwargs, pretrained_cfg_overlay=overlay)
 
     def select(self, result):
         return result
