@@ -341,7 +341,11 @@ def _locked(directory, *, reader=False):
 
 def _checked_manifest(path):
     manifest = inspect_artifact(path)
-    if _file_digest(path) != manifest.get("package_sha256"):
+    try:
+        checksum = _file_digest(path)
+    except OSError as error:
+        raise HNDLError("E_DEPLOYMENT", f"cannot read deployment package {path}: {error}") from error
+    if checksum != manifest.get("package_sha256"):
         raise HNDLError("E_DEPLOYMENT", f"deployment package checksum mismatch: {path}")
     return manifest
 

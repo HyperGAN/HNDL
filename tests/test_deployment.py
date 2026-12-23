@@ -70,6 +70,19 @@ def test_standalone_package_loads_without_writing(tmp_path, fake_compiler, monke
         standalone.chmod(0o755)
 
 
+@pytest.mark.parametrize("as_directory", [False, True])
+def test_unreadable_standalone_package_is_a_deployment_error(tmp_path, fake_compiler, monkeypatch, as_directory):
+    artifact = export(mlp(), (torch.randn(2, 4),), tmp_path / "cache")
+    package = tmp_path / "model.pt2"
+    shutil.copy(artifact.manifest_path, package.with_suffix(".json"))
+    if as_directory:
+        package.mkdir()
+    monkeypatch.setattr(inductor, "aoti_load_package", lambda *a, **kw: pytest.fail("native loader was called"))
+    with pytest.raises(HNDLError, match=r"E_DEPLOYMENT.*model\.pt2") as error:
+        load(package)
+    assert isinstance(error.value.__cause__, IsADirectoryError if as_directory else FileNotFoundError)
+
+
 def test_repeated_export_hits_cache_but_weight_updates_recompile(tmp_path, fake_compiler):
     model, x = mlp(), torch.randn(2, 4)
     first = export(model, (x,), tmp_path)
