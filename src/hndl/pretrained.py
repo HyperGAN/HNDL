@@ -112,13 +112,18 @@ def _provider_for(config):
 
 
 def _load_config_json(config_file):
-    """Read and parse config.json, wrapping any IO, decoding, or JSON errors in E_PRETRAINED."""
+    """Read the shared config.json contract before dispatching to a provider."""
     try:
         content = config_file.read_bytes()
         config = json.loads(content.decode("utf-8"))
-        return content, config
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         _fail(f"Cannot read config {config_file}: {exc}")
+    if not isinstance(config, dict):
+        _fail(f"{config_file}: config.json must contain a JSON object")
+    for key in ("model_type", "architecture"):
+        if key in config and (not isinstance(config[key], str) or not config[key].strip()):
+            _fail(f"{config_file}: config.json field {key!r} must be a nonempty string")
+    return content, config
 
 
 def _local_checkpoint_meta(source, config_path, provider):
@@ -422,7 +427,10 @@ class TransformersProvider(Immutable):
         self.source, self.output, self.component = source, output, component
         transformers = _require("transformers")
         self.transformers = transformers
-        self.config = transformers.AutoConfig.from_pretrained(source.config_path)
+        try:
+            self.config = transformers.AutoConfig.from_pretrained(source.config_path)
+        except Exception as exc:
+            _fail(f"Cannot load transformers config {source.config_path}: {exc}")
         towers = [name for name in ("vision", "text") if hasattr(self.config, f"{name}_config")]
         if towers and not component:
             _fail(f"{source.location} has {' and '.join(towers)} towers; pass component=\"vision\" or component=\"text\"")
@@ -437,6 +445,8 @@ class TransformersProvider(Immutable):
         channels = getattr(self.tower, "num_channels", 3)
         if image_size is not None and getattr(self.tower, "vocab_size", None) is None or self.component == "vision":
             size = image_size if isinstance(image_size, (tuple, list)) else (image_size, image_size)
+            if len(size) != 2 or any(type(d) is not int or d <= 0 for d in (channels, *size)):
+                _fail(f"{self.source.config_path}: invalid num_channels or image_size for a vision checkpoint")
             return Contract("pixels", channels, tuple(size))
         return Contract("ids")
 
@@ -522,7 +532,12 @@ class TimmProvider(Immutable):
         self.timm = _require("timm")
         self.architecture = source.config.get("architecture", "")
         pretrained_cfg = source.config.get("pretrained_cfg", {})
-        self.input_size = tuple(pretrained_cfg.get("input_size", (3, 224, 224)))
+        if not isinstance(pretrained_cfg, dict):
+            _fail(f"{source.config_path}: pretrained_cfg must be an object")
+        size = pretrained_cfg.get("input_size", (3, 224, 224))
+        if not isinstance(size, (tuple, list)) or len(size) != 3 or any(type(d) is not int or d <= 0 for d in size):
+            _fail(f"{source.config_path}: pretrained_cfg.input_size must be three positive integers")
+        self.input_size = tuple(size)
         self.num_classes = source.config.get("num_classes", pretrained_cfg.get("num_classes"))
 
     def contract(self):
