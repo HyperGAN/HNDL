@@ -1,6 +1,6 @@
 # Developing HNDL
 
-Use Python 3.11–3.14 on Linux. Create an environment and install the editable
+Use Python 3.11–3.15 on Linux. Create an environment and install the editable
 package with its development tools:
 
 ```sh
@@ -18,9 +18,9 @@ CI does not establish GPU correctness. Operator documentation under
 with `python -m hndl.docs` after changing one. See
 [docs/ADDING_OPERATORS.md](docs/ADDING_OPERATORS.md) to add an operator.
 
-Changes go through pull requests. CI tests the CPU backend on Python 3.11 and
-3.14, testing PyTorch 2.13 on Python 3.11 and the latest supported 2.x version
-on Python 3.14. Keep the explicit activation and implicit
+Changes go through pull requests. CI tests the CPU backend on Python 3.11,
+3.14 and 3.15, testing PyTorch 2.13 on Python 3.11 and the latest supported 2.x
+version on Python 3.14 and 3.15. Keep the explicit activation and implicit
 current-tensor behavior consistent between declarative configurations and
 trusted Python callables. Configuration input must never be executed as Python.
 

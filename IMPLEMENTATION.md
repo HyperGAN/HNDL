@@ -57,7 +57,7 @@ and the [authored networks](docs/networks.md) are generated from the code.
 
 ## Runtime and operation arguments
 
-The tested platform is Linux, on Python 3.11–3.14. Config parsing uses a
+The tested platform is Linux, on Python 3.11–3.15. Config parsing uses a
 Python 3.11 grammar with an explicit AST allowlist, in process; it compiles and
 executes nothing and does not depend on the platform. Native authoring executes
 trusted Python; it is not sandboxed.
@@ -309,7 +309,7 @@ parameter gradients, not input gradients or train/eval mode.
 ## Development and publication
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for local checks and publishing setup.
-CI tests the CPU backend on Python 3.11 and 3.14, checks that the generated
+CI tests the CPU backend on Python 3.11, 3.14 and 3.15, checks that the generated
 documentation is current, checks the built distributions, and exercises a
 wheel installation outside the checkout. CUDA and network-dependent tests run
 locally; CPU CI does not qualify CUDA execution or checkpoint downloads.
