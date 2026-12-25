@@ -138,7 +138,7 @@ levels of bracket nesting or more than 8 levels of loop indentation fails with
 `E_RESOURCE`, and more than 32 Python operators or keywords (valid configs use
 none besides a loop's `for` and `in`) with `E_SYNTAX`. With the
 screen, every adversarial source tried at the size cap parses or fails with
-an `HNDLError` in a 256 KiB thread on 3.11–3.14, and the test suite keeps a
+an `HNDLError` in a 256 KiB thread on 3.11–3.15, and the test suite keeps a
 set of them. Parsing never invokes `compile`, `eval`, `exec`, or a
 configuration-provided import or callback. Each statement kind is one handler
 in the parser's `Validator.STATEMENTS` and one in the interpreter's

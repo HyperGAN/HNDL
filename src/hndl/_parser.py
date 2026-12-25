@@ -38,7 +38,7 @@ MAX_SOURCE_BYTES = 65_536
 # ``ast.parse`` sees the source. Valid configs contain no counted token and
 # rarely nest brackets past five. Within these bounds, every adversarial
 # source tried at the size cap parses or fails with HNDLError in a 256 KiB
-# thread on 3.11-3.14 (tests/test_config.py keeps a set of them).
+# thread on 3.11-3.15 (tests/test_config.py keeps a set of them).
 MAX_DEPTH = 50
 MAX_OPERATORS = 32
 # Loops nest one indentation level each; the tokenizer caps indentation at 100
