@@ -9,7 +9,7 @@ description = "Human-readable neural network definitions with explicit shape con
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.11,<3.15"
+requires-python = ">=3.11,<3.16"
 authors = [{name = "HNDL contributors"}]
 keywords = ["neural-network", "pytorch", "shape-inference", "configuration"]
 classifiers = [
@@ -22,6 +22,7 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = ["torch>=2.13,<3"]

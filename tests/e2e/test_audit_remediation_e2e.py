@@ -1054,7 +1054,7 @@ class TestTier2BoundaryCases:
     def test_tier2_f9_package_build_metadata_strict(self):
         """[F9 Boundary 5] pyproject.toml dependencies and versions."""
         pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        assert 'requires-python = ">=3.11,<3.15"' in pyproject_text
+        assert 'requires-python = ">=3.11,<3.16"' in pyproject_text
         assert 'dependencies = ["torch>=2.13,<3"]' in pyproject_text
 
     # --------------------------------------------------------------------------

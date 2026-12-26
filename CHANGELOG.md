@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Support Python 3.15, which needs PyTorch 2.15 or newer. The optional `hndl[onnx]` extra is not available there yet, because `onnxruntime` has no Python 3.15 wheels.
+
 ## 0.19.2 (2026-12-23)
 
 - Report initializer arithmetic failures, including a truncated normal standard deviation rounded to zero, as `E_INITIALIZATION` with the parameter name and shape (#141).
