@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Reject NaN, infinite and out-of-range values in `ArkBudgetController` settings, `step()` and `load_state_dict()` with `ValueError`, and leave the controller unchanged when a step or load is rejected. An infinite `eta` or `lambda_max` is no longer accepted, and a state without `lambda_budget` or `ema_deficit` raises `ValueError` instead of `KeyError` (#151).
+
 ## 0.19.2 (2026-12-23)
 
 - Report initializer arithmetic failures, including a truncated normal standard deviation rounded to zero, as `E_INITIALIZATION` with the parameter name and shape (#141).

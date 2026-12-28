@@ -16,6 +16,29 @@ from .operators.ark_attention import ArkAttention, _stable_softmax_lse
 __all__ = ["ArkBudgetController", "ark_router_supervision"]
 
 
+def _check_settings(
+    target_kv_ratio: float,
+    lambda_budget: float,
+    eta: float,
+    ema_decay: float,
+    lambda_max: float,
+    *,
+    budget_name: str = "lambda_budget",
+) -> None:
+    """Raise ValueError for a controller setting that is out of range or not finite."""
+    # Chained comparisons are False for NaN, so each check rejects it.
+    if isinstance(target_kv_ratio, bool) or not (0.0 <= float(target_kv_ratio) <= 1.0):
+        raise ValueError("target_kv_ratio must be in [0.0, 1.0]")
+    if isinstance(lambda_max, bool) or not (0.0 <= float(lambda_max) < math.inf):
+        raise ValueError("lambda_max must be finite and >= 0.0")
+    if isinstance(lambda_budget, bool) or not (0.0 <= float(lambda_budget) <= float(lambda_max)):
+        raise ValueError(f"{budget_name} must be in [0.0, lambda_max]")
+    if isinstance(eta, bool) or not (0.0 <= float(eta) < math.inf):
+        raise ValueError("eta must be finite and >= 0.0")
+    if isinstance(ema_decay, bool) or not (0.0 <= float(ema_decay) < 1.0):
+        raise ValueError("ema_decay must be in [0.0, 1.0)")
+
+
 class ArkBudgetController:
     """Primal-dual EMA budget controller for Ark router supervision (Eq. 7).
 
@@ -32,16 +55,7 @@ class ArkBudgetController:
         ema_decay: float = 0.9,
         lambda_max: float = 10.0,
     ) -> None:
-        if isinstance(target_kv_ratio, bool) or not (0.0 <= float(target_kv_ratio) <= 1.0):
-            raise ValueError("target_kv_ratio must be in [0.0, 1.0]")
-        if isinstance(lambda_max, bool) or float(lambda_max) < 0.0:
-            raise ValueError("lambda_max must be >= 0.0")
-        if isinstance(lambda_init, bool) or not (0.0 <= float(lambda_init) <= float(lambda_max)):
-            raise ValueError("lambda_init must be in [0.0, lambda_max]")
-        if isinstance(eta, bool) or float(eta) < 0.0:
-            raise ValueError("eta must be >= 0.0")
-        if isinstance(ema_decay, bool) or not (0.0 <= float(ema_decay) < 1.0):
-            raise ValueError("ema_decay must be in [0.0, 1.0)")
+        _check_settings(target_kv_ratio, lambda_init, eta, ema_decay, lambda_max, budget_name="lambda_init")
 
         self.target_kv_ratio = float(target_kv_ratio)
         self.lambda_budget = float(lambda_init)
@@ -51,11 +65,17 @@ class ArkBudgetController:
         self.lambda_max = float(lambda_max)
 
     def step(self, realized_linear_fraction: float | torch.Tensor) -> float:
-        """Update EMA deficit and dual budget multiplier from realized linear fraction."""
+        """Update EMA deficit and dual budget multiplier from realized linear fraction.
+
+        A fraction outside ``[0.0, 1.0]``, NaN included, raises ``ValueError``
+        and leaves the controller unchanged.
+        """
         if isinstance(realized_linear_fraction, torch.Tensor):
             realized = float(realized_linear_fraction.detach().item())
         else:
             realized = float(realized_linear_fraction)
+        if not (0.0 <= realized <= 1.0):
+            raise ValueError(f"realized_linear_fraction must be in [0.0, 1.0], got {realized}")
         deficit = (1.0 - self.target_kv_ratio) - realized
         self.ema_deficit = self.ema_decay * self.ema_deficit + (1.0 - self.ema_decay) * deficit
         self.lambda_budget = min(
@@ -76,17 +96,31 @@ class ArkBudgetController:
         }
 
     def load_state_dict(self, state: dict[str, float]) -> None:
-        """Restore controller state from a checkpoint dictionary."""
-        if "target_kv_ratio" in state:
-            self.target_kv_ratio = float(state["target_kv_ratio"])
-        self.lambda_budget = float(state["lambda_budget"])
-        self.ema_deficit = float(state["ema_deficit"])
-        if "eta" in state:
-            self.eta = float(state["eta"])
-        if "ema_decay" in state:
-            self.ema_decay = float(state["ema_decay"])
-        if "lambda_max" in state:
-            self.lambda_max = float(state["lambda_max"])
+        """Restore controller state from a checkpoint dictionary.
+
+        ``lambda_budget`` and ``ema_deficit`` are required; a setting the
+        dictionary omits keeps its current value. A missing key or an invalid
+        value raises ``ValueError`` and leaves the controller unchanged.
+        """
+        missing = [key for key in ("lambda_budget", "ema_deficit") if key not in state]
+        if missing:
+            raise ValueError(f"controller state is missing {', '.join(missing)}")
+        target_kv_ratio = state.get("target_kv_ratio", self.target_kv_ratio)
+        lambda_budget = state["lambda_budget"]
+        ema_deficit = float(state["ema_deficit"])
+        eta = state.get("eta", self.eta)
+        ema_decay = state.get("ema_decay", self.ema_decay)
+        lambda_max = state.get("lambda_max", self.lambda_max)
+        _check_settings(target_kv_ratio, lambda_budget, eta, ema_decay, lambda_max)
+        if not math.isfinite(ema_deficit):
+            raise ValueError("ema_deficit must be finite")
+
+        self.target_kv_ratio = float(target_kv_ratio)
+        self.lambda_budget = float(lambda_budget)
+        self.ema_deficit = ema_deficit
+        self.eta = float(eta)
+        self.ema_decay = float(ema_decay)
+        self.lambda_max = float(lambda_max)
 
 
 class _ArkRouterCollector:
