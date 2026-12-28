@@ -37,6 +37,8 @@ reuses the convolution rule on its length axis::
 ``docs/ADDING_OPERATORS.md`` declares that operator in full.
 """
 
+from numbers import Integral
+
 from .errors import HNDLError
 
 __all__ = ["broadcast", "conv_axis", "conv_input_range", "conv_output", "conv_transpose_axis",
@@ -116,36 +118,52 @@ def _extents(s, axis, x, out):
     return extents
 
 
-def _unpack_conv_axis_args(args, kwargs, kernel, stride, padding, dilation, x, out):
-    if not args and "axis" not in kwargs:
-        raise HNDLError("E_ARGUMENT", "conv_axis requires an axis argument")
+def _argument_error(s, message):
+    """Fail with ``E_ARGUMENT``, at the node's source location when there is a node view."""
+    if s is None:
+        raise HNDLError("E_ARGUMENT", message)
+    s.error("E_ARGUMENT", message)
 
+
+def _check_integers(s, helper, minimum=None, **values):
+    """Fail with ``E_ARGUMENT`` unless every value is an integer of at least ``minimum``."""
+    for name, value in values.items():
+        if isinstance(value, bool) or not isinstance(value, Integral):
+            _argument_error(s, f"{helper} {name} must be an integer, got {value!r}")
+        if minimum is not None and value < minimum:
+            _argument_error(s, f"{helper} {name} must be at least {minimum}, got {value}")
+
+
+def _bind_conv_axis_args(s, args, kwargs, x, out):
+    """The ports and the other arguments of a :func:`conv_axis` call by name, without defaults."""
+    names = ("axis", "kernel", "stride", "padding", "dilation")
     if args and isinstance(args[0], str):
-        x = args[0]
-        if len(args) > 1 and isinstance(args[1], str):
-            out = args[1]
-        axis = kwargs.get("axis")
-    elif args:
-        axis = args[0]
-        if len(args) > 1 and kernel is None:
-            kernel = args[1]
-        if len(args) > 2 and "stride" not in kwargs:
-            stride = args[2]
-        if len(args) > 3 and "padding" not in kwargs:
-            padding = args[3]
-        if len(args) > 4 and "dilation" not in kwargs:
-            dilation = args[4]
-    else:
-        axis = kwargs.get("axis")
-
-    if "kernel" in kwargs:
-        kernel = kwargs["kernel"]
-
-    return axis, kernel, stride, padding, dilation, x, out
+        # Port names may come first; every other argument is then a keyword.
+        x, *args = args
+        if args and isinstance(args[0], str):
+            out, *args = args
+        if args:
+            _argument_error(s, "conv_axis takes axis and the window arguments by keyword after port names, "
+                               f"got {args[0]!r}")
+    if len(args) > len(names):
+        _argument_error(s, f"conv_axis takes at most {len(names)} positional arguments, got {len(args)}")
+    bound = dict(zip(names, args))
+    for name, value in kwargs.items():
+        if name not in names:
+            _argument_error(s, f"conv_axis has no argument {name!r}")
+        if name in bound:
+            _argument_error(s, f"conv_axis {name} supplied positionally and by keyword")
+        bound[name] = value
+    return x, out, bound
 
 
-def conv_axis(s, *args, kernel=None, stride=1, padding=0, dilation=1, x="x", out="out", **kwargs):
+def conv_axis(s, *args, x="x", out="out", **kwargs):
     """Relate one axis of ``x`` and ``out`` by :func:`conv_output`, in both directions.
+
+    Call it as ``conv_axis(s, axis, kernel, stride=1, padding=0, dilation=1,
+    *, x="x", out="out")``. The port names may also come first, as in
+    ``conv_axis(s, "x", "out", axis=2, kernel=3)``; the rest is then passed by
+    keyword. A malformed call fails with ``E_ARGUMENT``.
 
     A known input extent fixes the output extent. A known output extent
     narrows the input to :func:`conv_input_range`; with ``stride > 1`` that
@@ -158,14 +176,23 @@ def conv_axis(s, *args, kernel=None, stride=1, padding=0, dilation=1, x="x", out
     ``s.axis`` for the rest of the shape. A port whose rank has no ``axis``
     fails with ``E_CONSTRAINT``.
     """
-    axis, kernel, stride, padding, dilation, x, out = _unpack_conv_axis_args(
-        args, kwargs, kernel, stride, padding, dilation, x, out
-    )
+    x, out, bound = _bind_conv_axis_args(s, args, kwargs, x, out)
+    if "axis" not in bound:
+        _argument_error(s, "conv_axis requires an axis argument")
+    axis = bound["axis"]
+    _check_integers(s, "conv_axis", axis=axis)
 
     if s is None:
-        if axis is None or not (0 <= axis < 4):
+        if not (0 <= axis < 4):
             raise HNDLError("E_CONSTRAINT", f"Axis {axis} is out of bounds for 4D convolution")
         raise HNDLError("E_ARGUMENT", "NodeView s cannot be None")
+
+    if "kernel" not in bound:
+        _argument_error(s, "conv_axis requires a kernel argument")
+    kernel = bound["kernel"]
+    stride, padding, dilation = bound.get("stride", 1), bound.get("padding", 0), bound.get("dilation", 1)
+    _check_integers(s, "conv_axis", 1, kernel=kernel, stride=stride, dilation=dilation)
+    _check_integers(s, "conv_axis", padding=padding)
 
     a, b = _extents(s, axis, x, out)
     if a is not None:
@@ -182,8 +209,11 @@ def conv_transpose_axis(s, axis, kernel, stride=1, padding=0, dilation=1, output
 
     Both directions are exact. An output extent that no integer input extent
     reaches fails with ``E_CONSTRAINT``, as does a port whose rank has no
-    ``axis``. Like :func:`conv_axis`, it does not set ranks.
+    ``axis``. A non-integer argument, or a kernel, stride or dilation below 1,
+    fails with ``E_ARGUMENT``. Like :func:`conv_axis`, it does not set ranks.
     """
+    _check_integers(s, "conv_transpose_axis", axis=axis, padding=padding, output_padding=output_padding)
+    _check_integers(s, "conv_transpose_axis", 1, kernel=kernel, stride=stride, dilation=dilation)
     a, b = _extents(s, axis, x, out)
     if a is not None:
         s.axis(out, axis, conv_transpose_output(a, kernel, stride, padding, dilation, output_padding))
