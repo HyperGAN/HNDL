@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Reject NaN, infinite and out-of-range values in `ArkBudgetController` settings, `step()` and `load_state_dict()` with `ValueError`, and leave the controller unchanged when a step or load is rejected. An infinite `eta` or `lambda_max` is no longer accepted, and a state without `lambda_budget` or `ema_deficit` raises `ValueError` instead of `KeyError` (#151).
+- Report malformed `hndl.relations.conv_axis` and `conv_transpose_axis` calls as `E_ARGUMENT` at the node's source location: a missing axis or kernel, a non-integer argument, or a kernel, stride or dilation below 1. `conv_axis` also rejects surplus, duplicate and unknown arguments, which it used to ignore (#150).
+
 ## 0.19.2 (2026-12-23)
 
 - Report initializer arithmetic failures, including a truncated normal standard deviation rounded to zero, as `E_INITIALIZATION` with the parameter name and shape (#141).

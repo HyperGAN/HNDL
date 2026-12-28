@@ -441,6 +441,66 @@ def test_conv_axis_helpers_reject_a_port_without_the_axis(helper):
         resolve("bad()", registry=registry, input_shape=("B", 4), output_shape=("B", 2))
 
 
+def _resolve_relation(relation):
+    registry = Registry()
+
+    @registry.operator("probe", identity="host.probe", summary="Probes a relation.", shape="x -> out",
+                       relation=relation, shape_text="probe")
+    class Probe(Shift):
+        """``out = x + 1``."""
+
+    return resolve("probe()", registry=registry, input_shape=("B", 4, 16), output_shape=("B", 4, 8))
+
+
+@pytest.mark.parametrize("args, kwargs", [
+    ((2,), {"kernel": 1, "stride": 2}),
+    ((2, 1, 2, 0, 1), {}),
+    ((), {"axis": 2, "kernel": 1, "stride": 2}),
+    (("x", "out"), {"axis": 2, "kernel": 1, "stride": 2}),
+    (("x",), {"axis": 2, "kernel": 1, "stride": 2, "out": "out"}),
+    ((2, 1), {"stride": 2, "x": "x", "out": "out"}),
+])
+def test_conv_axis_accepts_every_call_form(args, kwargs):
+    plan = _resolve_relation(lambda s: conv_axis(s, *args, **kwargs))
+    assert plan.nodes[-1].output_shapes["out"] == ("B", 4, 8)
+
+
+@pytest.mark.parametrize("args, kwargs, message", [
+    ((), {"kernel": 1, "stride": 2}, "requires an axis argument"),
+    (("x", "out"), {"kernel": 1, "stride": 2}, "requires an axis argument"),
+    (("x", "out", 2), {"kernel": 1, "stride": 2}, "axis .*by keyword after port names, got 2"),
+    (("x", 2), {"kernel": 1, "stride": 2}, "axis .*by keyword after port names, got 2"),
+    ((2,), {"stride": 2}, "requires a kernel argument"),
+    ((2.0,), {"kernel": 1}, "axis must be an integer, got 2.0"),
+    ((None,), {"kernel": 1}, "axis must be an integer, got None"),
+    ((True,), {"kernel": 1}, "axis must be an integer, got True"),
+    ((2,), {"kernel": None}, "kernel must be an integer, got None"),
+    ((2,), {"kernel": 0}, "kernel must be at least 1, got 0"),
+    ((2,), {"kernel": 1, "stride": 0}, "stride must be at least 1, got 0"),
+    ((2,), {"kernel": 1, "stride": 2.0}, "stride must be an integer, got 2.0"),
+    ((2,), {"kernel": 1, "padding": "same"}, "padding must be an integer, got 'same'"),
+    ((2,), {"kernel": 1, "dilation": 0}, "dilation must be at least 1, got 0"),
+    ((2, 1, 2, 0, 1, 999), {}, "at most 5 positional arguments, got 6"),
+    ((2, 1), {"kernel": 3, "stride": 2}, "kernel supplied positionally and by keyword"),
+    ((2, 1, 2), {"stride": 3}, "stride supplied positionally and by keyword"),
+    ((2,), {"kernel": 1, "strides": 2}, "no argument 'strides'"),
+])
+def test_conv_axis_reports_a_malformed_call_as_e_argument(args, kwargs, message):
+    with pytest.raises(HNDLError, match=rf"E_ARGUMENT \(node n0; .*conv_axis.*{message}"):
+        _resolve_relation(lambda s: conv_axis(s, *args, **kwargs))
+
+
+@pytest.mark.parametrize("args, kwargs, message", [
+    ((2.0, 1), {}, "axis must be an integer, got 2.0"),
+    ((2, None), {}, "kernel must be an integer, got None"),
+    ((2, 1), {"stride": 0}, "stride must be at least 1, got 0"),
+    ((2, 1), {"output_padding": 0.5}, "output_padding must be an integer, got 0.5"),
+])
+def test_conv_transpose_axis_reports_a_malformed_call_as_e_argument(args, kwargs, message):
+    with pytest.raises(HNDLError, match=rf"E_ARGUMENT \(node n0; .*conv_transpose_axis {message}"):
+        _resolve_relation(lambda s: conv_transpose_axis(s, *args, **kwargs))
+
+
 def test_importing_hndl_and_its_harness_does_not_import_pytest():
     src = str(Path(hndl.__file__).resolve().parents[1])
     code = ("import sys, hndl, hndl.testing, hndl.relations\n"
