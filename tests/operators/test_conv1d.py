@@ -313,3 +313,36 @@ def test_causal_and_channels_last_combined(device):
     ref_fn = _reference(module)
     expected = ref_fn(x)
     torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("kernel_size,dilation,groups", [(4, 1, 16), (3, 2, 1), (1, 1, 16)])
+@pytest.mark.parametrize("parts", [(1,) * 10, (4, 1, 2, 3)])
+def test_causal_channels_last_conv1d_inference_cache_parity(device, kernel_size, dilation, groups, parts):
+    from hndl.torch import InferenceCache
+
+    source = f"conv1d(16, kernel_size={kernel_size}, dilation={dilation}, groups={groups}, causal=True, channels_last=True)"
+    plan = resolve(source, input_shape=("B", 10, 16), output_shape=("B", 10, 16))
+    model = build(plan, device=device, initialization_seed=29).eval()
+    x = torch.randn(2, 10, 16, device=device)
+
+    with torch.no_grad():
+        expected = model(x)
+        cache = InferenceCache(max_seq_len=10)
+        streamed = torch.cat([model(chunk, cache=cache) for chunk in x.split(parts, dim=1)], dim=1)
+        torch.testing.assert_close(streamed, expected, rtol=1e-5, atol=1e-5)
+        prof = plan.profile(batch_size=2, cache_capacity=10)
+        assert prof.kv_cache_bytes == cache.allocated_bytes
+
+
+@pytest.mark.parametrize("source", [
+    "conv1d(16, kernel_size=3, padding=1, channels_last=True)",
+    "conv1d(16, kernel_size=3, causal=True)",
+])
+def test_non_streaming_conv1d_rejected_by_inference_cache(source):
+    from hndl.torch import InferenceCache
+
+    in_shape = ("B", 8, 16) if "channels_last=True" in source else ("B", 16, 8)
+    plan = resolve(source, input_shape=in_shape, output_shape=in_shape)
+    model = build(plan, device="cpu").eval()
+    with torch.no_grad(), pytest.raises(HNDLError, match="E_UNSUPPORTED"):
+        model(torch.randn(1, *in_shape[1:]), cache=InferenceCache(max_seq_len=8))

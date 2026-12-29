@@ -1,0 +1,40 @@
+# NVIDIA nGPT (Normalized Transformer with Representation Learning on the
+# Hypersphere, arXiv:2410.01131, ICLR 2025) causal decoder at toy scale:
+# zero LayerNorm/RMSNorm layers, unit-hypersphere embeddings (weight_norm="l2"),
+# cosine QK RoPE attention (qk_norm="l2_norm"), unit-norm MLP and LM projections
+# (weight_norm="l2_in" / "l2_out"), geodesic LERP residual updates
+# l2_norm(h + alpha * (h_sub - h)), and learned output logit scaling.
+
+def ngpt_block(h):
+    h_a = l2_norm(attention(h, 4, causal=True, rope=True, qk_norm="l2_norm", bias=False, name="attn"))
+    h = l2_norm(add(h, learned_scale(sub(h_a, h), per_channel=True, init_value=0.05, name="alpha_a")))
+
+    u = learned_scale(
+        linear(h, 192, bias=False, weight_norm="l2_in", name="mlp_u"),
+        per_channel=True,
+        init_value=1.0,
+        name="s_u",
+    )
+    v = scale(
+        learned_scale(
+            linear(h, 192, bias=False, weight_norm="l2_in", name="mlp_v"),
+            per_channel=True,
+            init_value=1.0,
+            name="s_v",
+        ),
+        8.0,
+    )
+    h_m = l2_norm(linear(mul(u, silu(v)), 64, bias=False, weight_norm="l2_out", name="mlp_o"))
+    return l2_norm(add(h, learned_scale(sub(h_m, h), per_channel=True, init_value=0.05, name="alpha_m")))
+
+
+h = embedding(256, 64, weight_norm="l2", name="tok_emb")
+for _ in range(4):
+    h = ngpt_block(h)
+
+learned_scale(
+    linear(h, 256, bias=False, weight_norm="l2_in", name="lm_head"),
+    per_channel=True,
+    init_value=1.0,
+    name="s_z",
+)

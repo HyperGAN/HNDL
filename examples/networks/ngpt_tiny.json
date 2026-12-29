@@ -1,0 +1,9 @@
+{
+  "title": "Tiny NVIDIA nGPT Hyperspherical Normalized Transformer",
+  "description": "A 32-token, 4-layer hyperspherical causal language model with zero LayerNorm or RMSNorm layers: unit-norm token embeddings (embedding weight_norm=\"l2\"), causal RoPE attention with L2-normalized Q/K (qk_norm=\"l2_norm\"), unit-row/unit-column hyperspherical SwiGLU MLP projections (linear weight_norm=\"l2_in\" and \"l2_out\") with sqrt(d_model) SiLU gate scaling, geodesic LERP residual updates l2_norm(h + alpha * (h_sub - h)) using per-channel eigen-learning-rates, and a unit-row LM head with per-token-class logit scaling.",
+  "input_shape": ["B", 32],
+  "output_shape": ["B", 32, 256],
+  "input_dtype": "int64",
+  "parameters": 248064,
+  "reference": "Architecture follows Loshchilov et al. 2024 (NVIDIA, ICLR 2025), \"nGPT: Normalized Transformer with Representation Learning on the Hypersphere\" (arXiv:2410.01131); parameter count: tok_emb 256·64 = 16,384, 4 blocks (each 4·64·64 attention + 64 alpha_a + 64·192 mlp_u + 192 s_u + 64·192 mlp_v + 192 s_v + 192·64 mlp_o + 64 alpha_m = 53,760 -> 215,040), lm_head 64·256 = 16,384, s_z 256; total 248,064."
+}

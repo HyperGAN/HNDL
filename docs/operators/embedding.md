@@ -21,6 +21,7 @@ ids[B, T]:int64 -> out[B, T, D]
 | --- | --- | --- | --- | --- |
 | `num_embeddings` (positional) | int | required | >= 1; <= 2147483647 | Vocabulary size; ids must lie in [0, num_embeddings). |
 | `dim` (positional) | int | inferred | >= 1; <= 2147483647; binds `D` | Width of each embedding vector. Omit it to infer the width from what follows. |
+| `weight_norm` | str | `"none"` | one of `none`, `l2` | Forward-time L2 normalization of each embedding row along dim=-1: 'none' or 'l2'. |
 
 ## Description
 
@@ -46,9 +47,12 @@ is the ``[B, T, D]`` sequence those tokens embed to. Every id must satisfy
 CPU-side indexing fault, not a shape error, because ids are data.
 
 The single parameter is ``weight`` of shape ``[num_embeddings, dim]``,
-initialized from the standard normal distribution. It is dense: the whole
-table receives a gradient contribution on every step. There is no padding
-index and no norm clipping; train and eval behave identically.
+initialized from the standard normal distribution. With
+``weight_norm="l2"``, every retrieved row is L2-normalized along ``dim=-1``
+(``eps=1e-12``, accumulated in ``float32`` for ``float16``/``bfloat16``
+stability) so all embeddings lie on the unit hypersphere without renaming
+``weight`` or requiring a custom optimizer hook. Train and eval behave
+identically.
 
 ## Examples
 
@@ -93,6 +97,26 @@ index  name  operation  input shape  output shape
 Parameters: 320
 
 ### Example 3
+
+Hyperspherical unit-norm token embeddings paired with a unit-row linear projection.
+
+```python
+embedding(128, 16, weight_norm='l2')
+linear(8, bias=False, weight_norm='l2_in')
+```
+
+Input `['B', 6]` (`input_dtype="int64"`) → output `['B', 6, 8]`.
+
+```text
+Network: [B, 6] -> [B, 6, 8]  dtype=float32  input_dtype=int64
+index  name  operation  input shape  output shape
+0      n0    embedding  [B, 6]       [B, 6, 16]
+1      n1    linear     [B, 6, 16]   [B, 6, 8]
+```
+
+Parameters: 2,176
+
+### Example 4
 
 A token embedding followed by a class token and learned positions.
 

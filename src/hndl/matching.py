@@ -52,6 +52,7 @@ _ALWAYS_STATELESS_OPS: frozenset[str] = frozenset({
     "mean@1",
     "mish@1",
     "mul@1",
+    "ngram_hash@1",
     "pad@1",
     "patch_fold@1",
     "patch_unfold@1",
@@ -196,6 +197,9 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
         num_emb = int(args["num_embeddings"])
         dim = int(args.get("dim") or out_s["out"][-1])
         return (op, num_emb, dim)
+
+    if op == "int_remap@1":
+        return (op, int(args["vocab_size"]), int(args["target_size"]))
 
     if op == "pos_embed@1":
         max_len = int(args.get("max_len") or in_s["x"][1])

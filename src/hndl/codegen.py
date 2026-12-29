@@ -18,7 +18,8 @@ if TYPE_CHECKING:
 def _constructor(spec, node, kwargs, bundle, submodels) -> str:
     """Return the PyTorch expression that constructs this node."""
     alias = spec.alias if spec.module.__module__.startswith("hndl.operators.") else ""
-    if alias == "linear" and not kwargs.get("equalized") and not kwargs.get("spectral_norm"):
+    if (alias == "linear" and not kwargs.get("equalized") and not kwargs.get("spectral_norm")
+            and kwargs.get("weight_norm", "none") == "none"):
         in_f = kwargs["in_features"]
         out_f = kwargs["out_features"]
         bias = kwargs.get("bias", True)
@@ -44,7 +45,7 @@ def _constructor(spec, node, kwargs, bundle, submodels) -> str:
         p = kwargs.get("p", 0.5)
         return f"nn.Dropout(p={p})"
 
-    if alias == "embedding":
+    if alias == "embedding" and kwargs.get("weight_norm", "none") == "none":
         num_emb = kwargs.get("num_embeddings")
         emb_dim = kwargs.get("dim") or kwargs.get("embedding_dim")
         return f"nn.Embedding({num_emb}, {emb_dim})"
