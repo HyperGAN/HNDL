@@ -454,6 +454,76 @@ class _Interpreter:
                 _branch_builders=builders,
                 **kwargs,
             )
+        if kind == "ttt_block_call":
+            macro_name = expression["macro"]
+            macro = self.macros[macro_name]
+            args = [self.evaluate(item) for item in expression["args"]]
+            kwargs = {name: self.evaluate(value) for name, value in expression["kwargs"]}
+            source = self.where(expression["source"])
+            q_val = _DEFAULT
+            k_val = _DEFAULT
+            v_val = _DEFAULT
+            if len(args) > 3:
+                raise _error("E_ARGUMENT", "Too many positional arguments for ttt_memory(memory, q, k, v, ...)", source)
+            pos_names = ("q", "k", "v")
+            bound_pos = {}
+            for pname, pval in zip(pos_names, args):
+                if pname in kwargs:
+                    raise _error("E_BINDING", f"Duplicate input binding {pname}", source)
+                bound_pos[pname] = pval
+            q_val = bound_pos.get("q", kwargs.pop("q", _DEFAULT))
+            k_val = bound_pos.get("k", kwargs.pop("k", _DEFAULT))
+            v_val = bound_pos.get("v", kwargs.pop("v", _DEFAULT))
+            for pname, pval in (("q", q_val), ("k", k_val), ("v", v_val)):
+                if pval is _DEFAULT:
+                    raise _error("E_ARGUMENT", f"ttt_memory() requires {pname}", source)
+            raw_local_name = kwargs["name"] if "name" in kwargs and isinstance(kwargs["name"], str) else None
+            if "name" in kwargs:
+                kwargs["name"] = self.node_name(kwargs["name"], source)
+            if self.macro_stack:
+                body_index = self.macro_body_counts[-1]
+                self.macro_body_counts[-1] = body_index + 1
+                source = {
+                    **source,
+                    "explicit_name": (raw_local_name is not None) and all(self.macro_explicit_stack),
+                    "local_name": raw_local_name,
+                    "macro_body_index": body_index,
+                }
+
+            def _build_ttt_body(body_capture):
+                child = _Interpreter(body_capture)
+                child.macros = dict(self.macros)
+                child.constants = dict(self.constants)
+                params = macro["params"]
+                if params:
+                    primary = params[0]
+                    if primary != "x":
+                        child.locals.pop("x", None)
+                    child.locals[primary] = body_capture.inputs["x"]
+                    for p in params[1:]:
+                        if p in macro["defaults"]:
+                            child.locals[p] = child.evaluate(macro["defaults"][p])
+                        else:
+                            raise _error(
+                                "E_ARGUMENT",
+                                f"ttt_memory() macro {macro_name!r} has unbound parameter {p!r}",
+                                source,
+                            )
+                for stmt in macro["body"]:
+                    if stmt["kind"] == "return":
+                        return child.evaluate(stmt["value"]) if stmt["value"] else body_capture.current
+                    child.STATEMENTS[stmt["kind"]](child, stmt)
+                return body_capture.current
+
+            return self.capture.emit_ttt_memory(
+                None,
+                q_val,
+                k_val,
+                v_val,
+                source=source,
+                _body_builder=_build_ttt_body,
+                **kwargs,
+            )
         if kind == "init_call":
             # A scheme record is plain data: no registry lookup, no emitted node.
             arguments = {name: self.evaluate(value) for name, value in expression["kwargs"]}

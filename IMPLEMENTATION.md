@@ -24,12 +24,20 @@ and the [authored networks](docs/networks.md) are generated from the code.
   Mixture of Experts `moe(expert_macro, ...)` / `ops.moe_block(...)`
   (`moe_block@1`, composing freely with `loop()` and supporting sample/token
   routing, sparse expert skipping, and smooth `fwAD`-compatible dense routing
-  when `top_k == experts`), and structured higher-order deterministic dispatch
+  when `top_k == experts`), structured higher-order deterministic dispatch
   `route((branch_0, ...), x, route_ids, ...)` / `ops.route(...)`
   (`route_block@1`, supporting heterogeneous single- or multi-output branch
   subgraphs, token/sample granularity, sparse skipping on absent modalities,
   static dense-masked export/compile lowering, `InferenceCache` tokenwise
-  streaming, bidirectional shape inference, and composition with `loop()`).
+  streaming, bidirectional shape inference, and composition with `loop()`),
+  and structured higher-order fast-weight test-time training memory
+  `ttt_memory(mem_macro, q, k, v, ...)` / `ops.ttt_memory(...)` (`ttt_block@1`,
+  turning any pure-functional rank-2 HNDL subgraph into per-example fast weights
+  updated chunkwise via outer-differentiable `torch.func.vmap(grad(...))` with
+  L2/Huber associative losses, optional gradient clipping, surprise momentum and
+  forgetting gates, exact chunk-aligned and token-by-token `InferenceCache`
+  streaming, static fast-weight state profiling, IR alignment, and standalone
+  PyTorch codegen).
 - Bidirectional inference for widths, reshape products, convolution and pooling
   arithmetic, split/concat extents, sequence lengths, and the exact `up2` and
   `down2` policies. Contradictions fail; the resolver does not choose arbitrary

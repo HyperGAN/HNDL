@@ -356,6 +356,15 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
             branch_sigs,
         )
 
+    if op == "ttt_block@1":
+        body_sig = tuple((n.op, _param_shape_signature(n)) for n in node.body.nodes) if node.body is not None else ()
+        return (
+            op,
+            int(in_s["q"][-1]),
+            int(in_s["v"][-1]),
+            body_sig,
+        )
+
     if op == "cross_attention@1":
         d = int(in_s["x"][-1])
         d_ctx = int(in_s["context"][-1])

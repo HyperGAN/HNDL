@@ -56,6 +56,7 @@ _ACCEPTED_KEYWORDS = frozenset({"True", "False", "None", "for", "in", "def", "re
 LOOP_TARGET, LOOP_ITERATOR, LOOP_CONSTRUCT = "_", "range", "loop"
 MOE_CONSTRUCT = "moe"
 ROUTE_CONSTRUCT = "route"
+TTT_CONSTRUCT = "ttt_memory"
 _LOOP_KWARGS = frozenset({
     "state", "const", "steps", "step_input", "step_dtype",
     "backprop_steps", "halt_port", "halt_mode", "halt_threshold",
@@ -67,6 +68,12 @@ _MOE_BLOCK_KWARGS = frozenset({
 })
 _ROUTE_BLOCK_KWARGS = frozenset({
     "x", "route_ids", "const", "granularity", "name", "init", "trainable", "tie",
+})
+_TTT_BLOCK_KWARGS = frozenset({
+    "q", "k", "v", "lr", "decay", "momentum",
+    "chunk_size", "loss", "huber_delta", "grad_clip",
+    "default_lr", "default_decay", "default_momentum",
+    "name", "init", "trainable", "tie",
 })
 _LOOP_FORM = "`for _ in range(N):`"
 _ESCAPE_HATCH = "use network_from_callable (native Python) for index-dependent logic"
@@ -307,6 +314,8 @@ class Validator:
             self.reject("loop cannot be rebound; it is reserved for structured recurrent loops", node)
         if ROUTE_CONSTRUCT in names:
             self.reject("route cannot be rebound; it is reserved for structured deterministic routing", node)
+        if TTT_CONSTRUCT in names:
+            self.reject("ttt_memory cannot be rebound; it is reserved for test-time training fast-weight memory", node)
         matching_constants = [name for name in non_discard if name in self.constants]
         if matching_constants:
             self.reject(f"Constant '{matching_constants[0]}' cannot be rebound", node, code="E_BINDING")
@@ -343,6 +352,8 @@ class Validator:
             self.reject("loop cannot be rebound; it is reserved for structured recurrent loops", node)
         if name == ROUTE_CONSTRUCT:
             self.reject("route cannot be rebound; it is reserved for structured deterministic routing", node)
+        if name == TTT_CONSTRUCT:
+            self.reject("ttt_memory cannot be rebound; it is reserved for test-time training fast-weight memory", node)
         if name == LOOP_TARGET:
             self.reject("_ cannot be used as a macro name", node)
         if name in self.constants:
@@ -357,7 +368,7 @@ class Validator:
                 self.reject("Macro parameter must be a valid identifier", node)
             if p in self.aliases:
                 self.reject("Registered operator aliases cannot be used as parameters", node, code="E_NAME")
-            if p in (LOOP_ITERATOR, LOOP_CONSTRUCT, ROUTE_CONSTRUCT, LOOP_TARGET, "name"):
+            if p in (LOOP_ITERATOR, LOOP_CONSTRUCT, ROUTE_CONSTRUCT, TTT_CONSTRUCT, LOOP_TARGET, "name"):
                 self.reject(f"{p} cannot be used as a macro parameter", node)
             if p in self.constants:
                 self.reject(f"Macro parameter {p!r} collides with defined constant", node, code="E_BINDING")
@@ -378,6 +389,9 @@ class Validator:
                         and isinstance(n.args[0], (ast.Tuple, ast.List))
                         and any(isinstance(elt, ast.Name) and elt.id == name for elt in n.args[0].elts)):
                     self.reject(f"Recursion is forbidden; macro {name!r} cannot route over itself", node)
+                if (n.func.id == TTT_CONSTRUCT and n.args
+                        and isinstance(n.args[0], ast.Name) and n.args[0].id == name):
+                    self.reject(f"Recursion is forbidden; macro {name!r} cannot wrap itself in ttt_memory", node)
 
         defaults = {}
         for param, value in zip(reversed(params), reversed(node.args.defaults)):
@@ -460,6 +474,8 @@ class Validator:
                     self.reject("loop cannot be rebound", target)
                 if name == ROUTE_CONSTRUCT:
                     self.reject("route cannot be rebound", target)
+                if name == TTT_CONSTRUCT:
+                    self.reject("ttt_memory cannot be rebound", target)
                 if name in self.constants:
                     self.reject(f"Constant '{name}' cannot be rebound", target, code="E_BINDING")
                 if name != LOOP_TARGET and name in targets:
@@ -534,6 +550,8 @@ class Validator:
             self.reject("loop is reserved for structured recurrent loop calls loop(macro, state, ...)", node)
         if isinstance(node, ast.Name) and node.id == ROUTE_CONSTRUCT:
             self.reject("route is reserved for structured routing calls route((branch_0, ...), x, route_ids, ...)", node)
+        if isinstance(node, ast.Name) and node.id == TTT_CONSTRUCT:
+            self.reject("ttt_memory is reserved for fast-weight memory calls ttt_memory(mem_macro, q, k, v, ...)", node)
         comprehension = self.COMPREHENSIONS.get(type(node))
         if comprehension is not None:
             self.reject(f"{comprehension} are not permitted; use {_LOOP_FORM} to repeat statements", node)
@@ -698,6 +716,49 @@ class Validator:
             "source": self.location(node),
         }
 
+    def _ttt_block_call(self, node, depth=1):
+        self._check_depth(node, depth)
+        if any(isinstance(arg, ast.Starred) for arg in node.args):
+            self.reject("Star argument expansion is not permitted", node)
+        kw_names = self.keywords(node)
+        unknown = sorted(set(kw_names) - _TTT_BLOCK_KWARGS)
+        if unknown:
+            self.reject(f"Unknown ttt_memory() argument(s): {', '.join(unknown)}", node, code="E_ARGUMENT")
+        if len(node.args) < 1:
+            self.reject("ttt_memory() requires a defined macro name as its first argument", node, code="E_ARGUMENT")
+        if len(node.args) > 4:
+            self.reject(
+                "ttt_memory() accepts at most 4 positional arguments (memory, q, k, v)",
+                node,
+                code="E_ARGUMENT",
+            )
+        body_arg = node.args[0]
+        if not isinstance(body_arg, ast.Name):
+            self.reject("ttt_memory() first argument must be a defined def macro name", body_arg, code="E_SYNTAX")
+        if body_arg.id not in self.macros or body_arg.id in self.bound_values:
+            self.reject(f"ttt_memory() target macro {body_arg.id!r} is not defined", body_arg, code="E_NAME")
+        parsed_args = [self.expression(arg, assignment=True, depth=depth + 1) for arg in node.args[1:]]
+        parsed_kwargs = []
+        for kw in node.keywords:
+            if kw.arg in ("q", "k", "v"):
+                parsed_kwargs.append([kw.arg, self.expression(kw.value, assignment=True, depth=depth + 1)])
+            elif kw.arg in ("lr", "decay", "momentum"):
+                if isinstance(kw.value, ast.Constant) and kw.value.value is None:
+                    parsed_kwargs.append([kw.arg, {"kind": "literal", "value": None}])
+                else:
+                    parsed_kwargs.append([kw.arg, self.expression(kw.value, assignment=True, depth=depth + 1)])
+            elif kw.arg == "init":
+                parsed_kwargs.append(["init", self.literal(kw.value, initializers=True, depth=depth + 1)])
+            else:
+                parsed_kwargs.append([kw.arg, self.literal(kw.value, depth=depth + 1)])
+        return {
+            "kind": "ttt_block_call",
+            "macro": body_arg.id,
+            "args": parsed_args,
+            "kwargs": parsed_kwargs,
+            "source": self.location(node),
+        }
+
     def expression(self, node, *, assignment=False, initializers=False, depth=1):
         self._check_depth(node, depth)
         self.reserved(node)
@@ -719,6 +780,8 @@ class Validator:
                 return self._loop_call(node, depth=depth + 1)
             if alias == ROUTE_CONSTRUCT:
                 return self._route_block_call(node, depth=depth + 1)
+            if alias == TTT_CONSTRUCT:
+                return self._ttt_block_call(node, depth=depth + 1)
             if (alias == MOE_CONSTRUCT and node.args
                     and isinstance(node.args[0], ast.Name)
                     and node.args[0].id in self.macros
@@ -830,6 +893,8 @@ def _node_count(record):
         return 1 + sum(map(_node_count, record["args"])) + sum(_node_count(value) for _, value in record["kwargs"])
     if kind == "route_block_call":
         return 1 + sum(map(_node_count, record["args"])) + sum(_node_count(value) for _, value in record["kwargs"])
+    if kind == "ttt_block_call":
+        return 1 + sum(map(_node_count, record["args"])) + sum(_node_count(value) for _, value in record["kwargs"])
     if kind == "tensor_dict":
         return sum(_node_count(value) for _, value in record["items"])
     if kind in ("tuple", "list", "tensor_tuple"):
@@ -841,8 +906,12 @@ def parse(source, aliases):
     """Validate ``source`` against the allowlist and return its statement records."""
     source = _source_text(source)
     aliases = tuple(aliases)
-    if "x" in aliases or "out" in aliases or LOOP_ITERATOR in aliases or LOOP_CONSTRUCT in aliases or ROUTE_CONSTRUCT in aliases:
-        raise HNDLError("E_NAME", "Operator aliases x, out, range, loop and route are reserved by the declarative frontend")
+    if ("x" in aliases or "out" in aliases or LOOP_ITERATOR in aliases
+            or LOOP_CONSTRUCT in aliases or ROUTE_CONSTRUCT in aliases or TTT_CONSTRUCT in aliases):
+        raise HNDLError(
+            "E_NAME",
+            "Operator aliases x, out, range, loop, route and ttt_memory are reserved by the declarative frontend",
+        )
     shadowed = sorted(SCHEME_NAMES.intersection(aliases))
     if shadowed:
         raise HNDLError("E_NAME", "Operator aliases shadow initializer schemes reserved by the "
