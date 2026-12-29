@@ -28,6 +28,7 @@ are generated from those declarations by `python -m hndl.docs`.
 | Operator | Summary |
 | --- | --- |
 | [`add`](add.md) | Elementwise sum of two tensors with identical shapes. |
+| [`birkhoff_mix`](birkhoff_mix.md) | Map permutation logits to an exact doubly-stochastic matrix via Birkhoff-von Neumann mixing. |
 | [`broadcast_add`](broadcast_add.md) | Elementwise sum of two tensors of equal rank, broadcasting size-1 axes. |
 | [`broadcast_mul`](broadcast_mul.md) | Elementwise product of equal-rank tensors, broadcasting size-1 axes. |
 | [`clamp`](clamp.md) | Saturate every element into the closed interval [min, max]. |
@@ -76,6 +77,7 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`l2_norm`](l2_norm.md) | Parameter-free L2 normalization along a specified axis. |
 | [`layer_norm`](layer_norm.md) | Normalize the last axis of every position with a learned scale and bias. |
 | [`rms_norm`](rms_norm.md) | Scale the last axis by its root-mean-square, with a learned per-feature gain. |
+| [`sinkhorn`](sinkhorn.md) | Project square logit matrices onto the Birkhoff polytope of doubly-stochastic matrices. |
 
 ## pretrained
 
@@ -110,6 +112,7 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`moe`](moe.md) | Sparse mixture of experts: route every token to its top-k feed-forward experts. |
 | [`pool_tokens`](pool_tokens.md) | Reduce a [B, T, D] sequence to one [B, D] vector per example. |
 | [`pos_embed`](pos_embed.md) | Add a learned position vector to every position of a sequence. |
+| [`query_merge`](query_merge.md) | Content-dependent softmax attention pooling across equal-shape branch or depth tensors. |
 | [`rope`](rope.md) | Standalone rotary position embedding over a [B, T, D] or [B, H, T, D_h] sequence. |
 | [`sinusoidal_embed`](sinusoidal_embed.md) | Deterministic log-spaced sinusoidal timestep embeddings. |
 | [`swiglu`](swiglu.md) | SwiGLU feed-forward block: a SiLU-gated projection folded back to the input width. |
@@ -127,6 +130,7 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`permute`](permute.md) | Reorder the non-batch axes, keeping the batch axis first. |
 | [`reshape`](reshape.md) | View the tensor with new non-batch dimensions, preserving the element count. |
 | [`split`](split.md) | Cut one axis into a first section and the remainder. |
+| [`stack`](stack.md) | Stack two or more equal-shape tensors along a new non-batch axis. |
 | [`sum`](sum.md) | Add up one non-batch axis. |
 | [`transpose`](transpose.md) | Swap two non-batch axes of the tensor. |
 

@@ -66,6 +66,103 @@ lm_head     linear         x=node:final_norm/out:[B, 64, 128]                   
 
 Parameters: 950,024. Bick et al., "Not Every Token Deserves Softmax" (arXiv:2612.06276, 2026); 4-layer 128-wide Ark decoder (950,024 parameters).
 
+## Tiny Kimi Block AttnRes Causal Decoder
+
+A 64-token causal language model implementing Kimi Block Attention Residuals (Block AttnRes): 4 transformer layers (8 RoPE attention and SwiGLU sublayers) partitioned into 2 blocks of 4 sublayers each, accumulating intra-block residuals additively while replacing fixed inter-block depth sums with RMSNorm-keyed query_merge softmax attention over completed block summaries and the active partial block.
+
+`examples/networks/attnres_transformer_tiny.hndl`
+
+```python
+# Kimi Block Attention Residuals (Block AttnRes, arXiv:2603.15031) causal
+# decoder at toy scale: 4 transformer layers (8 sublayers) partitioned into
+# 2 blocks of 4 sublayers each, using additive partial sums inside each block
+# and RMSNorm-keyed softmax depth attention (query_merge) over completed block
+# summaries plus the current partial block.
+
+def attn_sublayer(h):
+    return attention(rms_norm(h, name="norm"), 4, causal=True, rope=True, bias=False, name="attn")
+
+
+def ffn_sublayer(h):
+    return swiglu(rms_norm(h, name="norm"), 384, bias=False, name="ffn")
+
+
+# Block 0: token embedding
+b0 = embedding(256, 128, name="tok_emb")
+
+# Block 1: layers 0 and 1 (4 sublayers), attending over [b0] + partial
+p1 = attn_sublayer(b0, name="l0_attn")
+
+h = query_merge(b0, p1, name="l0_ffn_res")
+p1 = add(p1, ffn_sublayer(h, name="l0_ffn"), name="l0_ffn_acc")
+
+h = query_merge(b0, p1, name="l1_attn_res")
+p1 = add(p1, attn_sublayer(h, name="l1_attn"), name="l1_attn_acc")
+
+h = query_merge(b0, p1, name="l1_ffn_res")
+b1 = add(p1, ffn_sublayer(h, name="l1_ffn"), name="l1_ffn_acc")
+
+# Block 2: layers 2 and 3 (4 sublayers), attending over [b0, b1] + partial
+h = query_merge(b0, b1, name="l2_attn_res")
+p2 = attn_sublayer(h, name="l2_attn")
+
+h = query_merge(b0, b1, p2, name="l2_ffn_res")
+p2 = add(p2, ffn_sublayer(h, name="l2_ffn"), name="l2_ffn_acc")
+
+h = query_merge(b0, b1, p2, name="l3_attn_res")
+p2 = add(p2, attn_sublayer(h, name="l3_attn"), name="l3_attn_acc")
+
+h = query_merge(b0, b1, p2, name="l3_ffn_res")
+b2 = add(p2, ffn_sublayer(h, name="l3_ffn"), name="l3_ffn_acc")
+
+# Final readout aggregates all completed block summaries [b0, b1, b2]
+h = query_merge(b0, b1, b2, name="final_res")
+rms_norm(h, name="final_norm")
+linear(bias=False, name="lm_head")
+```
+
+Input `['B', 64]` (`input_dtype="int64"`) → output `['B', 64, 256]`.
+
+```text
+Network: [B, 64] -> [B, 64, 256]  dtype=float32  input_dtype=int64
+name          operation    input shapes                                                                                                  output shapes
+tok_emb       embedding    ids=input:x:[B, 64]                                                                                           out=[B, 64, 128]
+l0_attn_norm  rms_norm     x=node:tok_emb/out:[B, 64, 128]                                                                               out=[B, 64, 128]
+l0_attn_attn  attention    x=node:l0_attn_norm/out:[B, 64, 128]                                                                          out=[B, 64, 128]
+l0_ffn_res    query_merge  x0=node:tok_emb/out:[B, 64, 128], x1=node:l0_attn_attn/out:[B, 64, 128]                                       out=[B, 64, 128]
+l0_ffn_norm   rms_norm     x=node:l0_ffn_res/out:[B, 64, 128]                                                                            out=[B, 64, 128]
+l0_ffn_ffn    swiglu       x=node:l0_ffn_norm/out:[B, 64, 128]                                                                           out=[B, 64, 128]
+l0_ffn_acc    add          a=node:l0_attn_attn/out:[B, 64, 128], b=node:l0_ffn_ffn/out:[B, 64, 128]                                      out=[B, 64, 128]
+l1_attn_res   query_merge  x0=node:tok_emb/out:[B, 64, 128], x1=node:l0_ffn_acc/out:[B, 64, 128]                                         out=[B, 64, 128]
+l1_attn_norm  rms_norm     x=node:l1_attn_res/out:[B, 64, 128]                                                                           out=[B, 64, 128]
+l1_attn_attn  attention    x=node:l1_attn_norm/out:[B, 64, 128]                                                                          out=[B, 64, 128]
+l1_attn_acc   add          a=node:l0_ffn_acc/out:[B, 64, 128], b=node:l1_attn_attn/out:[B, 64, 128]                                      out=[B, 64, 128]
+l1_ffn_res    query_merge  x0=node:tok_emb/out:[B, 64, 128], x1=node:l1_attn_acc/out:[B, 64, 128]                                        out=[B, 64, 128]
+l1_ffn_norm   rms_norm     x=node:l1_ffn_res/out:[B, 64, 128]                                                                            out=[B, 64, 128]
+l1_ffn_ffn    swiglu       x=node:l1_ffn_norm/out:[B, 64, 128]                                                                           out=[B, 64, 128]
+l1_ffn_acc    add          a=node:l1_attn_acc/out:[B, 64, 128], b=node:l1_ffn_ffn/out:[B, 64, 128]                                       out=[B, 64, 128]
+l2_attn_res   query_merge  x0=node:tok_emb/out:[B, 64, 128], x1=node:l1_ffn_acc/out:[B, 64, 128]                                         out=[B, 64, 128]
+l2_attn_norm  rms_norm     x=node:l2_attn_res/out:[B, 64, 128]                                                                           out=[B, 64, 128]
+l2_attn_attn  attention    x=node:l2_attn_norm/out:[B, 64, 128]                                                                          out=[B, 64, 128]
+l2_ffn_res    query_merge  x0=node:tok_emb/out:[B, 64, 128], x1=node:l1_ffn_acc/out:[B, 64, 128], x2=node:l2_attn_attn/out:[B, 64, 128]  out=[B, 64, 128]
+l2_ffn_norm   rms_norm     x=node:l2_ffn_res/out:[B, 64, 128]                                                                            out=[B, 64, 128]
+l2_ffn_ffn    swiglu       x=node:l2_ffn_norm/out:[B, 64, 128]                                                                           out=[B, 64, 128]
+l2_ffn_acc    add          a=node:l2_attn_attn/out:[B, 64, 128], b=node:l2_ffn_ffn/out:[B, 64, 128]                                      out=[B, 64, 128]
+l3_attn_res   query_merge  x0=node:tok_emb/out:[B, 64, 128], x1=node:l1_ffn_acc/out:[B, 64, 128], x2=node:l2_ffn_acc/out:[B, 64, 128]    out=[B, 64, 128]
+l3_attn_norm  rms_norm     x=node:l3_attn_res/out:[B, 64, 128]                                                                           out=[B, 64, 128]
+l3_attn_attn  attention    x=node:l3_attn_norm/out:[B, 64, 128]                                                                          out=[B, 64, 128]
+l3_attn_acc   add          a=node:l2_ffn_acc/out:[B, 64, 128], b=node:l3_attn_attn/out:[B, 64, 128]                                      out=[B, 64, 128]
+l3_ffn_res    query_merge  x0=node:tok_emb/out:[B, 64, 128], x1=node:l1_ffn_acc/out:[B, 64, 128], x2=node:l3_attn_acc/out:[B, 64, 128]   out=[B, 64, 128]
+l3_ffn_norm   rms_norm     x=node:l3_ffn_res/out:[B, 64, 128]                                                                            out=[B, 64, 128]
+l3_ffn_ffn    swiglu       x=node:l3_ffn_norm/out:[B, 64, 128]                                                                           out=[B, 64, 128]
+l3_ffn_acc    add          a=node:l3_attn_acc/out:[B, 64, 128], b=node:l3_ffn_ffn/out:[B, 64, 128]                                       out=[B, 64, 128]
+final_res     query_merge  x0=node:tok_emb/out:[B, 64, 128], x1=node:l1_ffn_acc/out:[B, 64, 128], x2=node:l3_ffn_acc/out:[B, 64, 128]    out=[B, 64, 128]
+final_norm    rms_norm     x=node:final_res/out:[B, 64, 128]                                                                             out=[B, 64, 128]
+lm_head       linear       x=node:final_norm/out:[B, 64, 128]                                                                            out=[B, 64, 256]
+```
+
+Parameters: 919,680. Architecture follows Chen et al. 2026 (Kimi Team / Moonshot AI), "Attention Residuals" (arXiv:2603.15031); parameter count: embedding 256·128 = 32,768, 4 layers with (RMSNorm 128 + 4·128·128 attention + RMSNorm 128 + 3·128·384 SwiGLU) = 4·213,248 = 852,992, 8 query_merge pseudo-queries = 8·128 = 1,024, final RMSNorm 128, head 128·256 = 32,768; total 919,680.
+
 ## Fully connected autoencoder
 
 Compress a 28×28 image through a 32-unit bottleneck and reconstruct it. The decoder's final width is inferred from the reshape target and the output contract.
@@ -1011,6 +1108,403 @@ lm_head     linear             x=node:final_norm/out:[B, 64, 128]               
 ```
 
 Parameters: 706,945. Louapre, "Looped Transformers" (Hugging Face Space, 2026) and Geiping et al., "Scaling up Test-Time Compute with Latent Reasoning" (Huginn, 2025); 1 prelude + 1 shared core (default 4 passes) + 1 coda at width 128 (706,945 stored parameters, 1,349,764 applied parameters at 4 passes).
+
+## Tiny DeepSeek mHC Causal Decoder
+
+A 64-token causal language model using DeepSeek Manifold-Constrained Hyper-Connections (mHC) with n=4 parallel residual streams: reusable mhc_pre/mhc_post macros project stream-mixing matrices onto the Birkhoff polytope via 20-step log-domain sinkhorn iterations around 4 layers of RoPE causal attention and SwiGLU feed-forward sublayers, followed by mean stream pooling, final RMSNorm, and an untied vocabulary head.
+
+`examples/networks/mhc_transformer_tiny.hndl`
+
+```python
+# DeepSeek mHC (Manifold-Constrained Hyper-Connections, arXiv:2512.24880)
+# causal decoder at toy scale: n=4 parallel residual streams with
+# Sinkhorn-Knopp doubly-stochastic stream mixing (H_res), non-negative
+# pre/post stream mappings (H_pre, H_post), 4-head RoPE causal attention,
+# and bias-free SwiGLU feed-forward sublayers.
+
+def mhc_pre(s0, s1, s2, s3):
+    x_flat = concat(s0, s1, s2, s3, axis=2)
+    x_norm = rms_norm(x_flat, affine=False)
+    pre_logits = linear(learned_scale(x_norm, init_value=0.01, name="alpha_pre"), 4, name="phi_pre")
+    post_logits = linear(learned_scale(x_norm, init_value=0.01, name="alpha_post"), 4, name="phi_post")
+    res_logits = linear(learned_scale(x_norm, init_value=0.01, name="alpha_res"), 16, name="phi_res")
+    h_pre = sigmoid(pre_logits)
+    h_post = scale(sigmoid(post_logits), 2.0)
+    r0, r1, r2, r3 = chunk(res_logits, 4, dim=2)
+    h_res = sinkhorn(stack(r0, r1, r2, r3, axis=-2), iters=20, name="h_res")
+    x_stack = stack(s0, s1, s2, s3, axis=-2)
+    mixed = matmul(h_res, x_stack)
+    p0, p1, p2, p3 = chunk(h_pre, 4, dim=2)
+    sub_in = add(
+        add(broadcast_mul(s0, p0), broadcast_mul(s1, p1)),
+        add(broadcast_mul(s2, p2), broadcast_mul(s3, p3)),
+    )
+    return sub_in, mixed, h_post
+
+
+def mhc_post(mixed, h_post, y):
+    m0, m1, m2, m3 = chunk(mixed, 4, dim=2)
+    q0, q1, q2, q3 = chunk(h_post, 4, dim=2)
+    o0 = add(sum(m0, dim=2), broadcast_mul(y, q0))
+    o1 = add(sum(m1, dim=2), broadcast_mul(y, q1))
+    o2 = add(sum(m2, dim=2), broadcast_mul(y, q2))
+    o3 = add(sum(m3, dim=2), broadcast_mul(y, q3))
+    return o0, o1, o2, o3
+
+
+e = embedding(256, 128, name="tok_emb")
+s0 = e
+s1 = e
+s2 = e
+s3 = e
+
+for _ in range(4):
+    u_a, mixed_a, post_a = mhc_pre(s0, s1, s2, s3, name="attn_mhc_pre")
+    y_a = attention(rms_norm(u_a, name="attn_norm"), 4, causal=True, rope=True, bias=False, name="attn")
+    s0, s1, s2, s3 = mhc_post(mixed_a, post_a, y_a, name="attn_mhc_post")
+
+    u_f, mixed_f, post_f = mhc_pre(s0, s1, s2, s3, name="ffn_mhc_pre")
+    y_f = swiglu(rms_norm(u_f, name="ffn_norm"), 384, bias=False, name="ffn")
+    s0, s1, s2, s3 = mhc_post(mixed_f, post_f, y_f, name="ffn_mhc_post")
+
+h = mean(stack(s0, s1, s2, s3, axis=-2), dim=2, name="stream_pool")
+rms_norm(h, name="final_norm")
+linear(bias=False, name="lm_head")
+```
+
+Input `['B', 64]` (`input_dtype="int64"`) → output `['B', 64, 256]`.
+
+```text
+Network: [B, 64] -> [B, 64, 256]  dtype=float32  input_dtype=int64
+name                       operation      input shapes                                                                                                                                                                                output shapes
+tok_emb                    embedding      ids=input:x:[B, 64]                                                                                                                                                                         out=[B, 64, 128]
+attn_mhc_pre_0_n1          concat         x0=node:tok_emb/out:[B, 64, 128], x1=node:tok_emb/out:[B, 64, 128], x2=node:tok_emb/out:[B, 64, 128], x3=node:tok_emb/out:[B, 64, 128]                                                      out=[B, 64, 512]
+attn_mhc_pre_0_n2          rms_norm       x=node:attn_mhc_pre_0_n1/out:[B, 64, 512]                                                                                                                                                   out=[B, 64, 512]
+attn_mhc_pre_0_alpha_pre   learned_scale  x=node:attn_mhc_pre_0_n2/out:[B, 64, 512]                                                                                                                                                   out=[B, 64, 512]
+attn_mhc_pre_0_phi_pre     linear         x=node:attn_mhc_pre_0_alpha_pre/out:[B, 64, 512]                                                                                                                                            out=[B, 64, 4]
+attn_mhc_pre_0_alpha_post  learned_scale  x=node:attn_mhc_pre_0_n2/out:[B, 64, 512]                                                                                                                                                   out=[B, 64, 512]
+attn_mhc_pre_0_phi_post    linear         x=node:attn_mhc_pre_0_alpha_post/out:[B, 64, 512]                                                                                                                                           out=[B, 64, 4]
+attn_mhc_pre_0_alpha_res   learned_scale  x=node:attn_mhc_pre_0_n2/out:[B, 64, 512]                                                                                                                                                   out=[B, 64, 512]
+attn_mhc_pre_0_phi_res     linear         x=node:attn_mhc_pre_0_alpha_res/out:[B, 64, 512]                                                                                                                                            out=[B, 64, 16]
+attn_mhc_pre_0_n9          sigmoid        x=node:attn_mhc_pre_0_phi_pre/out:[B, 64, 4]                                                                                                                                                out=[B, 64, 4]
+attn_mhc_pre_0_n10         sigmoid        x=node:attn_mhc_pre_0_phi_post/out:[B, 64, 4]                                                                                                                                               out=[B, 64, 4]
+attn_mhc_pre_0_n11         scale          x=node:attn_mhc_pre_0_n10/out:[B, 64, 4]                                                                                                                                                    out=[B, 64, 4]
+attn_mhc_pre_0_n12         chunk          x=node:attn_mhc_pre_0_phi_res/out:[B, 64, 16]                                                                                                                                               out0=[B, 64, 4], out1=[B, 64, 4], out2=[B, 64, 4], out3=[B, 64, 4]
+attn_mhc_pre_0_n13         stack          x0=node:attn_mhc_pre_0_n12/out0:[B, 64, 4], x1=node:attn_mhc_pre_0_n12/out1:[B, 64, 4], x2=node:attn_mhc_pre_0_n12/out2:[B, 64, 4], x3=node:attn_mhc_pre_0_n12/out3:[B, 64, 4]              out=[B, 64, 4, 4]
+attn_mhc_pre_0_h_res       sinkhorn       x=node:attn_mhc_pre_0_n13/out:[B, 64, 4, 4]                                                                                                                                                 out=[B, 64, 4, 4]
+attn_mhc_pre_0_n15         stack          x0=node:tok_emb/out:[B, 64, 128], x1=node:tok_emb/out:[B, 64, 128], x2=node:tok_emb/out:[B, 64, 128], x3=node:tok_emb/out:[B, 64, 128]                                                      out=[B, 64, 4, 128]
+attn_mhc_pre_0_n16         matmul         a=node:attn_mhc_pre_0_h_res/out:[B, 64, 4, 4], b=node:attn_mhc_pre_0_n15/out:[B, 64, 4, 128]                                                                                                out=[B, 64, 4, 128]
+attn_mhc_pre_0_n17         chunk          x=node:attn_mhc_pre_0_n9/out:[B, 64, 4]                                                                                                                                                     out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+attn_mhc_pre_0_n18         broadcast_mul  a=node:tok_emb/out:[B, 64, 128], b=node:attn_mhc_pre_0_n17/out0:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_pre_0_n19         broadcast_mul  a=node:tok_emb/out:[B, 64, 128], b=node:attn_mhc_pre_0_n17/out1:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_pre_0_n20         add            a=node:attn_mhc_pre_0_n18/out:[B, 64, 128], b=node:attn_mhc_pre_0_n19/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+attn_mhc_pre_0_n21         broadcast_mul  a=node:tok_emb/out:[B, 64, 128], b=node:attn_mhc_pre_0_n17/out2:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_pre_0_n22         broadcast_mul  a=node:tok_emb/out:[B, 64, 128], b=node:attn_mhc_pre_0_n17/out3:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_pre_0_n23         add            a=node:attn_mhc_pre_0_n21/out:[B, 64, 128], b=node:attn_mhc_pre_0_n22/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+attn_mhc_pre_0_n24         add            a=node:attn_mhc_pre_0_n20/out:[B, 64, 128], b=node:attn_mhc_pre_0_n23/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+attn_norm0                 rms_norm       x=node:attn_mhc_pre_0_n24/out:[B, 64, 128]                                                                                                                                                  out=[B, 64, 128]
+attn0                      attention      x=node:attn_norm0/out:[B, 64, 128]                                                                                                                                                          out=[B, 64, 128]
+attn_mhc_post_0_n27        chunk          x=node:attn_mhc_pre_0_n16/out:[B, 64, 4, 128]                                                                                                                                               out0=[B, 64, 1, 128], out1=[B, 64, 1, 128], out2=[B, 64, 1, 128], out3=[B, 64, 1, 128]
+attn_mhc_post_0_n28        chunk          x=node:attn_mhc_pre_0_n11/out:[B, 64, 4]                                                                                                                                                    out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+attn_mhc_post_0_n29        sum            x=node:attn_mhc_post_0_n27/out0:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+attn_mhc_post_0_n30        broadcast_mul  a=node:attn0/out:[B, 64, 128], b=node:attn_mhc_post_0_n28/out0:[B, 64, 1]                                                                                                                   out=[B, 64, 128]
+attn_mhc_post_0_n31        add            a=node:attn_mhc_post_0_n29/out:[B, 64, 128], b=node:attn_mhc_post_0_n30/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+attn_mhc_post_0_n32        sum            x=node:attn_mhc_post_0_n27/out1:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+attn_mhc_post_0_n33        broadcast_mul  a=node:attn0/out:[B, 64, 128], b=node:attn_mhc_post_0_n28/out1:[B, 64, 1]                                                                                                                   out=[B, 64, 128]
+attn_mhc_post_0_n34        add            a=node:attn_mhc_post_0_n32/out:[B, 64, 128], b=node:attn_mhc_post_0_n33/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+attn_mhc_post_0_n35        sum            x=node:attn_mhc_post_0_n27/out2:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+attn_mhc_post_0_n36        broadcast_mul  a=node:attn0/out:[B, 64, 128], b=node:attn_mhc_post_0_n28/out2:[B, 64, 1]                                                                                                                   out=[B, 64, 128]
+attn_mhc_post_0_n37        add            a=node:attn_mhc_post_0_n35/out:[B, 64, 128], b=node:attn_mhc_post_0_n36/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+attn_mhc_post_0_n38        sum            x=node:attn_mhc_post_0_n27/out3:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+attn_mhc_post_0_n39        broadcast_mul  a=node:attn0/out:[B, 64, 128], b=node:attn_mhc_post_0_n28/out3:[B, 64, 1]                                                                                                                   out=[B, 64, 128]
+attn_mhc_post_0_n40        add            a=node:attn_mhc_post_0_n38/out:[B, 64, 128], b=node:attn_mhc_post_0_n39/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+ffn_mhc_pre_0_n41          concat         x0=node:attn_mhc_post_0_n31/out:[B, 64, 128], x1=node:attn_mhc_post_0_n34/out:[B, 64, 128], x2=node:attn_mhc_post_0_n37/out:[B, 64, 128], x3=node:attn_mhc_post_0_n40/out:[B, 64, 128]      out=[B, 64, 512]
+ffn_mhc_pre_0_n42          rms_norm       x=node:ffn_mhc_pre_0_n41/out:[B, 64, 512]                                                                                                                                                   out=[B, 64, 512]
+ffn_mhc_pre_0_alpha_pre    learned_scale  x=node:ffn_mhc_pre_0_n42/out:[B, 64, 512]                                                                                                                                                   out=[B, 64, 512]
+ffn_mhc_pre_0_phi_pre      linear         x=node:ffn_mhc_pre_0_alpha_pre/out:[B, 64, 512]                                                                                                                                             out=[B, 64, 4]
+ffn_mhc_pre_0_alpha_post   learned_scale  x=node:ffn_mhc_pre_0_n42/out:[B, 64, 512]                                                                                                                                                   out=[B, 64, 512]
+ffn_mhc_pre_0_phi_post     linear         x=node:ffn_mhc_pre_0_alpha_post/out:[B, 64, 512]                                                                                                                                            out=[B, 64, 4]
+ffn_mhc_pre_0_alpha_res    learned_scale  x=node:ffn_mhc_pre_0_n42/out:[B, 64, 512]                                                                                                                                                   out=[B, 64, 512]
+ffn_mhc_pre_0_phi_res      linear         x=node:ffn_mhc_pre_0_alpha_res/out:[B, 64, 512]                                                                                                                                             out=[B, 64, 16]
+ffn_mhc_pre_0_n49          sigmoid        x=node:ffn_mhc_pre_0_phi_pre/out:[B, 64, 4]                                                                                                                                                 out=[B, 64, 4]
+ffn_mhc_pre_0_n50          sigmoid        x=node:ffn_mhc_pre_0_phi_post/out:[B, 64, 4]                                                                                                                                                out=[B, 64, 4]
+ffn_mhc_pre_0_n51          scale          x=node:ffn_mhc_pre_0_n50/out:[B, 64, 4]                                                                                                                                                     out=[B, 64, 4]
+ffn_mhc_pre_0_n52          chunk          x=node:ffn_mhc_pre_0_phi_res/out:[B, 64, 16]                                                                                                                                                out0=[B, 64, 4], out1=[B, 64, 4], out2=[B, 64, 4], out3=[B, 64, 4]
+ffn_mhc_pre_0_n53          stack          x0=node:ffn_mhc_pre_0_n52/out0:[B, 64, 4], x1=node:ffn_mhc_pre_0_n52/out1:[B, 64, 4], x2=node:ffn_mhc_pre_0_n52/out2:[B, 64, 4], x3=node:ffn_mhc_pre_0_n52/out3:[B, 64, 4]                  out=[B, 64, 4, 4]
+ffn_mhc_pre_0_h_res        sinkhorn       x=node:ffn_mhc_pre_0_n53/out:[B, 64, 4, 4]                                                                                                                                                  out=[B, 64, 4, 4]
+ffn_mhc_pre_0_n55          stack          x0=node:attn_mhc_post_0_n31/out:[B, 64, 128], x1=node:attn_mhc_post_0_n34/out:[B, 64, 128], x2=node:attn_mhc_post_0_n37/out:[B, 64, 128], x3=node:attn_mhc_post_0_n40/out:[B, 64, 128]      out=[B, 64, 4, 128]
+ffn_mhc_pre_0_n56          matmul         a=node:ffn_mhc_pre_0_h_res/out:[B, 64, 4, 4], b=node:ffn_mhc_pre_0_n55/out:[B, 64, 4, 128]                                                                                                  out=[B, 64, 4, 128]
+ffn_mhc_pre_0_n57          chunk          x=node:ffn_mhc_pre_0_n49/out:[B, 64, 4]                                                                                                                                                     out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+ffn_mhc_pre_0_n58          broadcast_mul  a=node:attn_mhc_post_0_n31/out:[B, 64, 128], b=node:ffn_mhc_pre_0_n57/out0:[B, 64, 1]                                                                                                       out=[B, 64, 128]
+ffn_mhc_pre_0_n59          broadcast_mul  a=node:attn_mhc_post_0_n34/out:[B, 64, 128], b=node:ffn_mhc_pre_0_n57/out1:[B, 64, 1]                                                                                                       out=[B, 64, 128]
+ffn_mhc_pre_0_n60          add            a=node:ffn_mhc_pre_0_n58/out:[B, 64, 128], b=node:ffn_mhc_pre_0_n59/out:[B, 64, 128]                                                                                                        out=[B, 64, 128]
+ffn_mhc_pre_0_n61          broadcast_mul  a=node:attn_mhc_post_0_n37/out:[B, 64, 128], b=node:ffn_mhc_pre_0_n57/out2:[B, 64, 1]                                                                                                       out=[B, 64, 128]
+ffn_mhc_pre_0_n62          broadcast_mul  a=node:attn_mhc_post_0_n40/out:[B, 64, 128], b=node:ffn_mhc_pre_0_n57/out3:[B, 64, 1]                                                                                                       out=[B, 64, 128]
+ffn_mhc_pre_0_n63          add            a=node:ffn_mhc_pre_0_n61/out:[B, 64, 128], b=node:ffn_mhc_pre_0_n62/out:[B, 64, 128]                                                                                                        out=[B, 64, 128]
+ffn_mhc_pre_0_n64          add            a=node:ffn_mhc_pre_0_n60/out:[B, 64, 128], b=node:ffn_mhc_pre_0_n63/out:[B, 64, 128]                                                                                                        out=[B, 64, 128]
+ffn_norm0                  rms_norm       x=node:ffn_mhc_pre_0_n64/out:[B, 64, 128]                                                                                                                                                   out=[B, 64, 128]
+ffn0                       swiglu         x=node:ffn_norm0/out:[B, 64, 128]                                                                                                                                                           out=[B, 64, 128]
+ffn_mhc_post_0_n67         chunk          x=node:ffn_mhc_pre_0_n56/out:[B, 64, 4, 128]                                                                                                                                                out0=[B, 64, 1, 128], out1=[B, 64, 1, 128], out2=[B, 64, 1, 128], out3=[B, 64, 1, 128]
+ffn_mhc_post_0_n68         chunk          x=node:ffn_mhc_pre_0_n51/out:[B, 64, 4]                                                                                                                                                     out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+ffn_mhc_post_0_n69         sum            x=node:ffn_mhc_post_0_n67/out0:[B, 64, 1, 128]                                                                                                                                              out=[B, 64, 128]
+ffn_mhc_post_0_n70         broadcast_mul  a=node:ffn0/out:[B, 64, 128], b=node:ffn_mhc_post_0_n68/out0:[B, 64, 1]                                                                                                                     out=[B, 64, 128]
+ffn_mhc_post_0_n71         add            a=node:ffn_mhc_post_0_n69/out:[B, 64, 128], b=node:ffn_mhc_post_0_n70/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+ffn_mhc_post_0_n72         sum            x=node:ffn_mhc_post_0_n67/out1:[B, 64, 1, 128]                                                                                                                                              out=[B, 64, 128]
+ffn_mhc_post_0_n73         broadcast_mul  a=node:ffn0/out:[B, 64, 128], b=node:ffn_mhc_post_0_n68/out1:[B, 64, 1]                                                                                                                     out=[B, 64, 128]
+ffn_mhc_post_0_n74         add            a=node:ffn_mhc_post_0_n72/out:[B, 64, 128], b=node:ffn_mhc_post_0_n73/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+ffn_mhc_post_0_n75         sum            x=node:ffn_mhc_post_0_n67/out2:[B, 64, 1, 128]                                                                                                                                              out=[B, 64, 128]
+ffn_mhc_post_0_n76         broadcast_mul  a=node:ffn0/out:[B, 64, 128], b=node:ffn_mhc_post_0_n68/out2:[B, 64, 1]                                                                                                                     out=[B, 64, 128]
+ffn_mhc_post_0_n77         add            a=node:ffn_mhc_post_0_n75/out:[B, 64, 128], b=node:ffn_mhc_post_0_n76/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+ffn_mhc_post_0_n78         sum            x=node:ffn_mhc_post_0_n67/out3:[B, 64, 1, 128]                                                                                                                                              out=[B, 64, 128]
+ffn_mhc_post_0_n79         broadcast_mul  a=node:ffn0/out:[B, 64, 128], b=node:ffn_mhc_post_0_n68/out3:[B, 64, 1]                                                                                                                     out=[B, 64, 128]
+ffn_mhc_post_0_n80         add            a=node:ffn_mhc_post_0_n78/out:[B, 64, 128], b=node:ffn_mhc_post_0_n79/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+attn_mhc_pre_1_n81         concat         x0=node:ffn_mhc_post_0_n71/out:[B, 64, 128], x1=node:ffn_mhc_post_0_n74/out:[B, 64, 128], x2=node:ffn_mhc_post_0_n77/out:[B, 64, 128], x3=node:ffn_mhc_post_0_n80/out:[B, 64, 128]          out=[B, 64, 512]
+attn_mhc_pre_1_n82         rms_norm       x=node:attn_mhc_pre_1_n81/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+attn_mhc_pre_1_alpha_pre   learned_scale  x=node:attn_mhc_pre_1_n82/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+attn_mhc_pre_1_phi_pre     linear         x=node:attn_mhc_pre_1_alpha_pre/out:[B, 64, 512]                                                                                                                                            out=[B, 64, 4]
+attn_mhc_pre_1_alpha_post  learned_scale  x=node:attn_mhc_pre_1_n82/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+attn_mhc_pre_1_phi_post    linear         x=node:attn_mhc_pre_1_alpha_post/out:[B, 64, 512]                                                                                                                                           out=[B, 64, 4]
+attn_mhc_pre_1_alpha_res   learned_scale  x=node:attn_mhc_pre_1_n82/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+attn_mhc_pre_1_phi_res     linear         x=node:attn_mhc_pre_1_alpha_res/out:[B, 64, 512]                                                                                                                                            out=[B, 64, 16]
+attn_mhc_pre_1_n89         sigmoid        x=node:attn_mhc_pre_1_phi_pre/out:[B, 64, 4]                                                                                                                                                out=[B, 64, 4]
+attn_mhc_pre_1_n90         sigmoid        x=node:attn_mhc_pre_1_phi_post/out:[B, 64, 4]                                                                                                                                               out=[B, 64, 4]
+attn_mhc_pre_1_n91         scale          x=node:attn_mhc_pre_1_n90/out:[B, 64, 4]                                                                                                                                                    out=[B, 64, 4]
+attn_mhc_pre_1_n92         chunk          x=node:attn_mhc_pre_1_phi_res/out:[B, 64, 16]                                                                                                                                               out0=[B, 64, 4], out1=[B, 64, 4], out2=[B, 64, 4], out3=[B, 64, 4]
+attn_mhc_pre_1_n93         stack          x0=node:attn_mhc_pre_1_n92/out0:[B, 64, 4], x1=node:attn_mhc_pre_1_n92/out1:[B, 64, 4], x2=node:attn_mhc_pre_1_n92/out2:[B, 64, 4], x3=node:attn_mhc_pre_1_n92/out3:[B, 64, 4]              out=[B, 64, 4, 4]
+attn_mhc_pre_1_h_res       sinkhorn       x=node:attn_mhc_pre_1_n93/out:[B, 64, 4, 4]                                                                                                                                                 out=[B, 64, 4, 4]
+attn_mhc_pre_1_n95         stack          x0=node:ffn_mhc_post_0_n71/out:[B, 64, 128], x1=node:ffn_mhc_post_0_n74/out:[B, 64, 128], x2=node:ffn_mhc_post_0_n77/out:[B, 64, 128], x3=node:ffn_mhc_post_0_n80/out:[B, 64, 128]          out=[B, 64, 4, 128]
+attn_mhc_pre_1_n96         matmul         a=node:attn_mhc_pre_1_h_res/out:[B, 64, 4, 4], b=node:attn_mhc_pre_1_n95/out:[B, 64, 4, 128]                                                                                                out=[B, 64, 4, 128]
+attn_mhc_pre_1_n97         chunk          x=node:attn_mhc_pre_1_n89/out:[B, 64, 4]                                                                                                                                                    out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+attn_mhc_pre_1_n98         broadcast_mul  a=node:ffn_mhc_post_0_n71/out:[B, 64, 128], b=node:attn_mhc_pre_1_n97/out0:[B, 64, 1]                                                                                                       out=[B, 64, 128]
+attn_mhc_pre_1_n99         broadcast_mul  a=node:ffn_mhc_post_0_n74/out:[B, 64, 128], b=node:attn_mhc_pre_1_n97/out1:[B, 64, 1]                                                                                                       out=[B, 64, 128]
+attn_mhc_pre_1_n100        add            a=node:attn_mhc_pre_1_n98/out:[B, 64, 128], b=node:attn_mhc_pre_1_n99/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+attn_mhc_pre_1_n101        broadcast_mul  a=node:ffn_mhc_post_0_n77/out:[B, 64, 128], b=node:attn_mhc_pre_1_n97/out2:[B, 64, 1]                                                                                                       out=[B, 64, 128]
+attn_mhc_pre_1_n102        broadcast_mul  a=node:ffn_mhc_post_0_n80/out:[B, 64, 128], b=node:attn_mhc_pre_1_n97/out3:[B, 64, 1]                                                                                                       out=[B, 64, 128]
+attn_mhc_pre_1_n103        add            a=node:attn_mhc_pre_1_n101/out:[B, 64, 128], b=node:attn_mhc_pre_1_n102/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+attn_mhc_pre_1_n104        add            a=node:attn_mhc_pre_1_n100/out:[B, 64, 128], b=node:attn_mhc_pre_1_n103/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+attn_norm1                 rms_norm       x=node:attn_mhc_pre_1_n104/out:[B, 64, 128]                                                                                                                                                 out=[B, 64, 128]
+attn1                      attention      x=node:attn_norm1/out:[B, 64, 128]                                                                                                                                                          out=[B, 64, 128]
+attn_mhc_post_1_n107       chunk          x=node:attn_mhc_pre_1_n96/out:[B, 64, 4, 128]                                                                                                                                               out0=[B, 64, 1, 128], out1=[B, 64, 1, 128], out2=[B, 64, 1, 128], out3=[B, 64, 1, 128]
+attn_mhc_post_1_n108       chunk          x=node:attn_mhc_pre_1_n91/out:[B, 64, 4]                                                                                                                                                    out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+attn_mhc_post_1_n109       sum            x=node:attn_mhc_post_1_n107/out0:[B, 64, 1, 128]                                                                                                                                            out=[B, 64, 128]
+attn_mhc_post_1_n110       broadcast_mul  a=node:attn1/out:[B, 64, 128], b=node:attn_mhc_post_1_n108/out0:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_post_1_n111       add            a=node:attn_mhc_post_1_n109/out:[B, 64, 128], b=node:attn_mhc_post_1_n110/out:[B, 64, 128]                                                                                                  out=[B, 64, 128]
+attn_mhc_post_1_n112       sum            x=node:attn_mhc_post_1_n107/out1:[B, 64, 1, 128]                                                                                                                                            out=[B, 64, 128]
+attn_mhc_post_1_n113       broadcast_mul  a=node:attn1/out:[B, 64, 128], b=node:attn_mhc_post_1_n108/out1:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_post_1_n114       add            a=node:attn_mhc_post_1_n112/out:[B, 64, 128], b=node:attn_mhc_post_1_n113/out:[B, 64, 128]                                                                                                  out=[B, 64, 128]
+attn_mhc_post_1_n115       sum            x=node:attn_mhc_post_1_n107/out2:[B, 64, 1, 128]                                                                                                                                            out=[B, 64, 128]
+attn_mhc_post_1_n116       broadcast_mul  a=node:attn1/out:[B, 64, 128], b=node:attn_mhc_post_1_n108/out2:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_post_1_n117       add            a=node:attn_mhc_post_1_n115/out:[B, 64, 128], b=node:attn_mhc_post_1_n116/out:[B, 64, 128]                                                                                                  out=[B, 64, 128]
+attn_mhc_post_1_n118       sum            x=node:attn_mhc_post_1_n107/out3:[B, 64, 1, 128]                                                                                                                                            out=[B, 64, 128]
+attn_mhc_post_1_n119       broadcast_mul  a=node:attn1/out:[B, 64, 128], b=node:attn_mhc_post_1_n108/out3:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_post_1_n120       add            a=node:attn_mhc_post_1_n118/out:[B, 64, 128], b=node:attn_mhc_post_1_n119/out:[B, 64, 128]                                                                                                  out=[B, 64, 128]
+ffn_mhc_pre_1_n121         concat         x0=node:attn_mhc_post_1_n111/out:[B, 64, 128], x1=node:attn_mhc_post_1_n114/out:[B, 64, 128], x2=node:attn_mhc_post_1_n117/out:[B, 64, 128], x3=node:attn_mhc_post_1_n120/out:[B, 64, 128]  out=[B, 64, 512]
+ffn_mhc_pre_1_n122         rms_norm       x=node:ffn_mhc_pre_1_n121/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+ffn_mhc_pre_1_alpha_pre    learned_scale  x=node:ffn_mhc_pre_1_n122/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+ffn_mhc_pre_1_phi_pre      linear         x=node:ffn_mhc_pre_1_alpha_pre/out:[B, 64, 512]                                                                                                                                             out=[B, 64, 4]
+ffn_mhc_pre_1_alpha_post   learned_scale  x=node:ffn_mhc_pre_1_n122/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+ffn_mhc_pre_1_phi_post     linear         x=node:ffn_mhc_pre_1_alpha_post/out:[B, 64, 512]                                                                                                                                            out=[B, 64, 4]
+ffn_mhc_pre_1_alpha_res    learned_scale  x=node:ffn_mhc_pre_1_n122/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+ffn_mhc_pre_1_phi_res      linear         x=node:ffn_mhc_pre_1_alpha_res/out:[B, 64, 512]                                                                                                                                             out=[B, 64, 16]
+ffn_mhc_pre_1_n129         sigmoid        x=node:ffn_mhc_pre_1_phi_pre/out:[B, 64, 4]                                                                                                                                                 out=[B, 64, 4]
+ffn_mhc_pre_1_n130         sigmoid        x=node:ffn_mhc_pre_1_phi_post/out:[B, 64, 4]                                                                                                                                                out=[B, 64, 4]
+ffn_mhc_pre_1_n131         scale          x=node:ffn_mhc_pre_1_n130/out:[B, 64, 4]                                                                                                                                                    out=[B, 64, 4]
+ffn_mhc_pre_1_n132         chunk          x=node:ffn_mhc_pre_1_phi_res/out:[B, 64, 16]                                                                                                                                                out0=[B, 64, 4], out1=[B, 64, 4], out2=[B, 64, 4], out3=[B, 64, 4]
+ffn_mhc_pre_1_n133         stack          x0=node:ffn_mhc_pre_1_n132/out0:[B, 64, 4], x1=node:ffn_mhc_pre_1_n132/out1:[B, 64, 4], x2=node:ffn_mhc_pre_1_n132/out2:[B, 64, 4], x3=node:ffn_mhc_pre_1_n132/out3:[B, 64, 4]              out=[B, 64, 4, 4]
+ffn_mhc_pre_1_h_res        sinkhorn       x=node:ffn_mhc_pre_1_n133/out:[B, 64, 4, 4]                                                                                                                                                 out=[B, 64, 4, 4]
+ffn_mhc_pre_1_n135         stack          x0=node:attn_mhc_post_1_n111/out:[B, 64, 128], x1=node:attn_mhc_post_1_n114/out:[B, 64, 128], x2=node:attn_mhc_post_1_n117/out:[B, 64, 128], x3=node:attn_mhc_post_1_n120/out:[B, 64, 128]  out=[B, 64, 4, 128]
+ffn_mhc_pre_1_n136         matmul         a=node:ffn_mhc_pre_1_h_res/out:[B, 64, 4, 4], b=node:ffn_mhc_pre_1_n135/out:[B, 64, 4, 128]                                                                                                 out=[B, 64, 4, 128]
+ffn_mhc_pre_1_n137         chunk          x=node:ffn_mhc_pre_1_n129/out:[B, 64, 4]                                                                                                                                                    out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+ffn_mhc_pre_1_n138         broadcast_mul  a=node:attn_mhc_post_1_n111/out:[B, 64, 128], b=node:ffn_mhc_pre_1_n137/out0:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+ffn_mhc_pre_1_n139         broadcast_mul  a=node:attn_mhc_post_1_n114/out:[B, 64, 128], b=node:ffn_mhc_pre_1_n137/out1:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+ffn_mhc_pre_1_n140         add            a=node:ffn_mhc_pre_1_n138/out:[B, 64, 128], b=node:ffn_mhc_pre_1_n139/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+ffn_mhc_pre_1_n141         broadcast_mul  a=node:attn_mhc_post_1_n117/out:[B, 64, 128], b=node:ffn_mhc_pre_1_n137/out2:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+ffn_mhc_pre_1_n142         broadcast_mul  a=node:attn_mhc_post_1_n120/out:[B, 64, 128], b=node:ffn_mhc_pre_1_n137/out3:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+ffn_mhc_pre_1_n143         add            a=node:ffn_mhc_pre_1_n141/out:[B, 64, 128], b=node:ffn_mhc_pre_1_n142/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+ffn_mhc_pre_1_n144         add            a=node:ffn_mhc_pre_1_n140/out:[B, 64, 128], b=node:ffn_mhc_pre_1_n143/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+ffn_norm1                  rms_norm       x=node:ffn_mhc_pre_1_n144/out:[B, 64, 128]                                                                                                                                                  out=[B, 64, 128]
+ffn1                       swiglu         x=node:ffn_norm1/out:[B, 64, 128]                                                                                                                                                           out=[B, 64, 128]
+ffn_mhc_post_1_n147        chunk          x=node:ffn_mhc_pre_1_n136/out:[B, 64, 4, 128]                                                                                                                                               out0=[B, 64, 1, 128], out1=[B, 64, 1, 128], out2=[B, 64, 1, 128], out3=[B, 64, 1, 128]
+ffn_mhc_post_1_n148        chunk          x=node:ffn_mhc_pre_1_n131/out:[B, 64, 4]                                                                                                                                                    out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+ffn_mhc_post_1_n149        sum            x=node:ffn_mhc_post_1_n147/out0:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+ffn_mhc_post_1_n150        broadcast_mul  a=node:ffn1/out:[B, 64, 128], b=node:ffn_mhc_post_1_n148/out0:[B, 64, 1]                                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_1_n151        add            a=node:ffn_mhc_post_1_n149/out:[B, 64, 128], b=node:ffn_mhc_post_1_n150/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_1_n152        sum            x=node:ffn_mhc_post_1_n147/out1:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+ffn_mhc_post_1_n153        broadcast_mul  a=node:ffn1/out:[B, 64, 128], b=node:ffn_mhc_post_1_n148/out1:[B, 64, 1]                                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_1_n154        add            a=node:ffn_mhc_post_1_n152/out:[B, 64, 128], b=node:ffn_mhc_post_1_n153/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_1_n155        sum            x=node:ffn_mhc_post_1_n147/out2:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+ffn_mhc_post_1_n156        broadcast_mul  a=node:ffn1/out:[B, 64, 128], b=node:ffn_mhc_post_1_n148/out2:[B, 64, 1]                                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_1_n157        add            a=node:ffn_mhc_post_1_n155/out:[B, 64, 128], b=node:ffn_mhc_post_1_n156/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_1_n158        sum            x=node:ffn_mhc_post_1_n147/out3:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+ffn_mhc_post_1_n159        broadcast_mul  a=node:ffn1/out:[B, 64, 128], b=node:ffn_mhc_post_1_n148/out3:[B, 64, 1]                                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_1_n160        add            a=node:ffn_mhc_post_1_n158/out:[B, 64, 128], b=node:ffn_mhc_post_1_n159/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+attn_mhc_pre_2_n161        concat         x0=node:ffn_mhc_post_1_n151/out:[B, 64, 128], x1=node:ffn_mhc_post_1_n154/out:[B, 64, 128], x2=node:ffn_mhc_post_1_n157/out:[B, 64, 128], x3=node:ffn_mhc_post_1_n160/out:[B, 64, 128]      out=[B, 64, 512]
+attn_mhc_pre_2_n162        rms_norm       x=node:attn_mhc_pre_2_n161/out:[B, 64, 512]                                                                                                                                                 out=[B, 64, 512]
+attn_mhc_pre_2_alpha_pre   learned_scale  x=node:attn_mhc_pre_2_n162/out:[B, 64, 512]                                                                                                                                                 out=[B, 64, 512]
+attn_mhc_pre_2_phi_pre     linear         x=node:attn_mhc_pre_2_alpha_pre/out:[B, 64, 512]                                                                                                                                            out=[B, 64, 4]
+attn_mhc_pre_2_alpha_post  learned_scale  x=node:attn_mhc_pre_2_n162/out:[B, 64, 512]                                                                                                                                                 out=[B, 64, 512]
+attn_mhc_pre_2_phi_post    linear         x=node:attn_mhc_pre_2_alpha_post/out:[B, 64, 512]                                                                                                                                           out=[B, 64, 4]
+attn_mhc_pre_2_alpha_res   learned_scale  x=node:attn_mhc_pre_2_n162/out:[B, 64, 512]                                                                                                                                                 out=[B, 64, 512]
+attn_mhc_pre_2_phi_res     linear         x=node:attn_mhc_pre_2_alpha_res/out:[B, 64, 512]                                                                                                                                            out=[B, 64, 16]
+attn_mhc_pre_2_n169        sigmoid        x=node:attn_mhc_pre_2_phi_pre/out:[B, 64, 4]                                                                                                                                                out=[B, 64, 4]
+attn_mhc_pre_2_n170        sigmoid        x=node:attn_mhc_pre_2_phi_post/out:[B, 64, 4]                                                                                                                                               out=[B, 64, 4]
+attn_mhc_pre_2_n171        scale          x=node:attn_mhc_pre_2_n170/out:[B, 64, 4]                                                                                                                                                   out=[B, 64, 4]
+attn_mhc_pre_2_n172        chunk          x=node:attn_mhc_pre_2_phi_res/out:[B, 64, 16]                                                                                                                                               out0=[B, 64, 4], out1=[B, 64, 4], out2=[B, 64, 4], out3=[B, 64, 4]
+attn_mhc_pre_2_n173        stack          x0=node:attn_mhc_pre_2_n172/out0:[B, 64, 4], x1=node:attn_mhc_pre_2_n172/out1:[B, 64, 4], x2=node:attn_mhc_pre_2_n172/out2:[B, 64, 4], x3=node:attn_mhc_pre_2_n172/out3:[B, 64, 4]          out=[B, 64, 4, 4]
+attn_mhc_pre_2_h_res       sinkhorn       x=node:attn_mhc_pre_2_n173/out:[B, 64, 4, 4]                                                                                                                                                out=[B, 64, 4, 4]
+attn_mhc_pre_2_n175        stack          x0=node:ffn_mhc_post_1_n151/out:[B, 64, 128], x1=node:ffn_mhc_post_1_n154/out:[B, 64, 128], x2=node:ffn_mhc_post_1_n157/out:[B, 64, 128], x3=node:ffn_mhc_post_1_n160/out:[B, 64, 128]      out=[B, 64, 4, 128]
+attn_mhc_pre_2_n176        matmul         a=node:attn_mhc_pre_2_h_res/out:[B, 64, 4, 4], b=node:attn_mhc_pre_2_n175/out:[B, 64, 4, 128]                                                                                               out=[B, 64, 4, 128]
+attn_mhc_pre_2_n177        chunk          x=node:attn_mhc_pre_2_n169/out:[B, 64, 4]                                                                                                                                                   out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+attn_mhc_pre_2_n178        broadcast_mul  a=node:ffn_mhc_post_1_n151/out:[B, 64, 128], b=node:attn_mhc_pre_2_n177/out0:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+attn_mhc_pre_2_n179        broadcast_mul  a=node:ffn_mhc_post_1_n154/out:[B, 64, 128], b=node:attn_mhc_pre_2_n177/out1:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+attn_mhc_pre_2_n180        add            a=node:attn_mhc_pre_2_n178/out:[B, 64, 128], b=node:attn_mhc_pre_2_n179/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+attn_mhc_pre_2_n181        broadcast_mul  a=node:ffn_mhc_post_1_n157/out:[B, 64, 128], b=node:attn_mhc_pre_2_n177/out2:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+attn_mhc_pre_2_n182        broadcast_mul  a=node:ffn_mhc_post_1_n160/out:[B, 64, 128], b=node:attn_mhc_pre_2_n177/out3:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+attn_mhc_pre_2_n183        add            a=node:attn_mhc_pre_2_n181/out:[B, 64, 128], b=node:attn_mhc_pre_2_n182/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+attn_mhc_pre_2_n184        add            a=node:attn_mhc_pre_2_n180/out:[B, 64, 128], b=node:attn_mhc_pre_2_n183/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+attn_norm2                 rms_norm       x=node:attn_mhc_pre_2_n184/out:[B, 64, 128]                                                                                                                                                 out=[B, 64, 128]
+attn2                      attention      x=node:attn_norm2/out:[B, 64, 128]                                                                                                                                                          out=[B, 64, 128]
+attn_mhc_post_2_n187       chunk          x=node:attn_mhc_pre_2_n176/out:[B, 64, 4, 128]                                                                                                                                              out0=[B, 64, 1, 128], out1=[B, 64, 1, 128], out2=[B, 64, 1, 128], out3=[B, 64, 1, 128]
+attn_mhc_post_2_n188       chunk          x=node:attn_mhc_pre_2_n171/out:[B, 64, 4]                                                                                                                                                   out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+attn_mhc_post_2_n189       sum            x=node:attn_mhc_post_2_n187/out0:[B, 64, 1, 128]                                                                                                                                            out=[B, 64, 128]
+attn_mhc_post_2_n190       broadcast_mul  a=node:attn2/out:[B, 64, 128], b=node:attn_mhc_post_2_n188/out0:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_post_2_n191       add            a=node:attn_mhc_post_2_n189/out:[B, 64, 128], b=node:attn_mhc_post_2_n190/out:[B, 64, 128]                                                                                                  out=[B, 64, 128]
+attn_mhc_post_2_n192       sum            x=node:attn_mhc_post_2_n187/out1:[B, 64, 1, 128]                                                                                                                                            out=[B, 64, 128]
+attn_mhc_post_2_n193       broadcast_mul  a=node:attn2/out:[B, 64, 128], b=node:attn_mhc_post_2_n188/out1:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_post_2_n194       add            a=node:attn_mhc_post_2_n192/out:[B, 64, 128], b=node:attn_mhc_post_2_n193/out:[B, 64, 128]                                                                                                  out=[B, 64, 128]
+attn_mhc_post_2_n195       sum            x=node:attn_mhc_post_2_n187/out2:[B, 64, 1, 128]                                                                                                                                            out=[B, 64, 128]
+attn_mhc_post_2_n196       broadcast_mul  a=node:attn2/out:[B, 64, 128], b=node:attn_mhc_post_2_n188/out2:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_post_2_n197       add            a=node:attn_mhc_post_2_n195/out:[B, 64, 128], b=node:attn_mhc_post_2_n196/out:[B, 64, 128]                                                                                                  out=[B, 64, 128]
+attn_mhc_post_2_n198       sum            x=node:attn_mhc_post_2_n187/out3:[B, 64, 1, 128]                                                                                                                                            out=[B, 64, 128]
+attn_mhc_post_2_n199       broadcast_mul  a=node:attn2/out:[B, 64, 128], b=node:attn_mhc_post_2_n188/out3:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_post_2_n200       add            a=node:attn_mhc_post_2_n198/out:[B, 64, 128], b=node:attn_mhc_post_2_n199/out:[B, 64, 128]                                                                                                  out=[B, 64, 128]
+ffn_mhc_pre_2_n201         concat         x0=node:attn_mhc_post_2_n191/out:[B, 64, 128], x1=node:attn_mhc_post_2_n194/out:[B, 64, 128], x2=node:attn_mhc_post_2_n197/out:[B, 64, 128], x3=node:attn_mhc_post_2_n200/out:[B, 64, 128]  out=[B, 64, 512]
+ffn_mhc_pre_2_n202         rms_norm       x=node:ffn_mhc_pre_2_n201/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+ffn_mhc_pre_2_alpha_pre    learned_scale  x=node:ffn_mhc_pre_2_n202/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+ffn_mhc_pre_2_phi_pre      linear         x=node:ffn_mhc_pre_2_alpha_pre/out:[B, 64, 512]                                                                                                                                             out=[B, 64, 4]
+ffn_mhc_pre_2_alpha_post   learned_scale  x=node:ffn_mhc_pre_2_n202/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+ffn_mhc_pre_2_phi_post     linear         x=node:ffn_mhc_pre_2_alpha_post/out:[B, 64, 512]                                                                                                                                            out=[B, 64, 4]
+ffn_mhc_pre_2_alpha_res    learned_scale  x=node:ffn_mhc_pre_2_n202/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+ffn_mhc_pre_2_phi_res      linear         x=node:ffn_mhc_pre_2_alpha_res/out:[B, 64, 512]                                                                                                                                             out=[B, 64, 16]
+ffn_mhc_pre_2_n209         sigmoid        x=node:ffn_mhc_pre_2_phi_pre/out:[B, 64, 4]                                                                                                                                                 out=[B, 64, 4]
+ffn_mhc_pre_2_n210         sigmoid        x=node:ffn_mhc_pre_2_phi_post/out:[B, 64, 4]                                                                                                                                                out=[B, 64, 4]
+ffn_mhc_pre_2_n211         scale          x=node:ffn_mhc_pre_2_n210/out:[B, 64, 4]                                                                                                                                                    out=[B, 64, 4]
+ffn_mhc_pre_2_n212         chunk          x=node:ffn_mhc_pre_2_phi_res/out:[B, 64, 16]                                                                                                                                                out0=[B, 64, 4], out1=[B, 64, 4], out2=[B, 64, 4], out3=[B, 64, 4]
+ffn_mhc_pre_2_n213         stack          x0=node:ffn_mhc_pre_2_n212/out0:[B, 64, 4], x1=node:ffn_mhc_pre_2_n212/out1:[B, 64, 4], x2=node:ffn_mhc_pre_2_n212/out2:[B, 64, 4], x3=node:ffn_mhc_pre_2_n212/out3:[B, 64, 4]              out=[B, 64, 4, 4]
+ffn_mhc_pre_2_h_res        sinkhorn       x=node:ffn_mhc_pre_2_n213/out:[B, 64, 4, 4]                                                                                                                                                 out=[B, 64, 4, 4]
+ffn_mhc_pre_2_n215         stack          x0=node:attn_mhc_post_2_n191/out:[B, 64, 128], x1=node:attn_mhc_post_2_n194/out:[B, 64, 128], x2=node:attn_mhc_post_2_n197/out:[B, 64, 128], x3=node:attn_mhc_post_2_n200/out:[B, 64, 128]  out=[B, 64, 4, 128]
+ffn_mhc_pre_2_n216         matmul         a=node:ffn_mhc_pre_2_h_res/out:[B, 64, 4, 4], b=node:ffn_mhc_pre_2_n215/out:[B, 64, 4, 128]                                                                                                 out=[B, 64, 4, 128]
+ffn_mhc_pre_2_n217         chunk          x=node:ffn_mhc_pre_2_n209/out:[B, 64, 4]                                                                                                                                                    out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+ffn_mhc_pre_2_n218         broadcast_mul  a=node:attn_mhc_post_2_n191/out:[B, 64, 128], b=node:ffn_mhc_pre_2_n217/out0:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+ffn_mhc_pre_2_n219         broadcast_mul  a=node:attn_mhc_post_2_n194/out:[B, 64, 128], b=node:ffn_mhc_pre_2_n217/out1:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+ffn_mhc_pre_2_n220         add            a=node:ffn_mhc_pre_2_n218/out:[B, 64, 128], b=node:ffn_mhc_pre_2_n219/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+ffn_mhc_pre_2_n221         broadcast_mul  a=node:attn_mhc_post_2_n197/out:[B, 64, 128], b=node:ffn_mhc_pre_2_n217/out2:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+ffn_mhc_pre_2_n222         broadcast_mul  a=node:attn_mhc_post_2_n200/out:[B, 64, 128], b=node:ffn_mhc_pre_2_n217/out3:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+ffn_mhc_pre_2_n223         add            a=node:ffn_mhc_pre_2_n221/out:[B, 64, 128], b=node:ffn_mhc_pre_2_n222/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+ffn_mhc_pre_2_n224         add            a=node:ffn_mhc_pre_2_n220/out:[B, 64, 128], b=node:ffn_mhc_pre_2_n223/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+ffn_norm2                  rms_norm       x=node:ffn_mhc_pre_2_n224/out:[B, 64, 128]                                                                                                                                                  out=[B, 64, 128]
+ffn2                       swiglu         x=node:ffn_norm2/out:[B, 64, 128]                                                                                                                                                           out=[B, 64, 128]
+ffn_mhc_post_2_n227        chunk          x=node:ffn_mhc_pre_2_n216/out:[B, 64, 4, 128]                                                                                                                                               out0=[B, 64, 1, 128], out1=[B, 64, 1, 128], out2=[B, 64, 1, 128], out3=[B, 64, 1, 128]
+ffn_mhc_post_2_n228        chunk          x=node:ffn_mhc_pre_2_n211/out:[B, 64, 4]                                                                                                                                                    out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+ffn_mhc_post_2_n229        sum            x=node:ffn_mhc_post_2_n227/out0:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+ffn_mhc_post_2_n230        broadcast_mul  a=node:ffn2/out:[B, 64, 128], b=node:ffn_mhc_post_2_n228/out0:[B, 64, 1]                                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_2_n231        add            a=node:ffn_mhc_post_2_n229/out:[B, 64, 128], b=node:ffn_mhc_post_2_n230/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_2_n232        sum            x=node:ffn_mhc_post_2_n227/out1:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+ffn_mhc_post_2_n233        broadcast_mul  a=node:ffn2/out:[B, 64, 128], b=node:ffn_mhc_post_2_n228/out1:[B, 64, 1]                                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_2_n234        add            a=node:ffn_mhc_post_2_n232/out:[B, 64, 128], b=node:ffn_mhc_post_2_n233/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_2_n235        sum            x=node:ffn_mhc_post_2_n227/out2:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+ffn_mhc_post_2_n236        broadcast_mul  a=node:ffn2/out:[B, 64, 128], b=node:ffn_mhc_post_2_n228/out2:[B, 64, 1]                                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_2_n237        add            a=node:ffn_mhc_post_2_n235/out:[B, 64, 128], b=node:ffn_mhc_post_2_n236/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_2_n238        sum            x=node:ffn_mhc_post_2_n227/out3:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+ffn_mhc_post_2_n239        broadcast_mul  a=node:ffn2/out:[B, 64, 128], b=node:ffn_mhc_post_2_n228/out3:[B, 64, 1]                                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_2_n240        add            a=node:ffn_mhc_post_2_n238/out:[B, 64, 128], b=node:ffn_mhc_post_2_n239/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+attn_mhc_pre_3_n241        concat         x0=node:ffn_mhc_post_2_n231/out:[B, 64, 128], x1=node:ffn_mhc_post_2_n234/out:[B, 64, 128], x2=node:ffn_mhc_post_2_n237/out:[B, 64, 128], x3=node:ffn_mhc_post_2_n240/out:[B, 64, 128]      out=[B, 64, 512]
+attn_mhc_pre_3_n242        rms_norm       x=node:attn_mhc_pre_3_n241/out:[B, 64, 512]                                                                                                                                                 out=[B, 64, 512]
+attn_mhc_pre_3_alpha_pre   learned_scale  x=node:attn_mhc_pre_3_n242/out:[B, 64, 512]                                                                                                                                                 out=[B, 64, 512]
+attn_mhc_pre_3_phi_pre     linear         x=node:attn_mhc_pre_3_alpha_pre/out:[B, 64, 512]                                                                                                                                            out=[B, 64, 4]
+attn_mhc_pre_3_alpha_post  learned_scale  x=node:attn_mhc_pre_3_n242/out:[B, 64, 512]                                                                                                                                                 out=[B, 64, 512]
+attn_mhc_pre_3_phi_post    linear         x=node:attn_mhc_pre_3_alpha_post/out:[B, 64, 512]                                                                                                                                           out=[B, 64, 4]
+attn_mhc_pre_3_alpha_res   learned_scale  x=node:attn_mhc_pre_3_n242/out:[B, 64, 512]                                                                                                                                                 out=[B, 64, 512]
+attn_mhc_pre_3_phi_res     linear         x=node:attn_mhc_pre_3_alpha_res/out:[B, 64, 512]                                                                                                                                            out=[B, 64, 16]
+attn_mhc_pre_3_n249        sigmoid        x=node:attn_mhc_pre_3_phi_pre/out:[B, 64, 4]                                                                                                                                                out=[B, 64, 4]
+attn_mhc_pre_3_n250        sigmoid        x=node:attn_mhc_pre_3_phi_post/out:[B, 64, 4]                                                                                                                                               out=[B, 64, 4]
+attn_mhc_pre_3_n251        scale          x=node:attn_mhc_pre_3_n250/out:[B, 64, 4]                                                                                                                                                   out=[B, 64, 4]
+attn_mhc_pre_3_n252        chunk          x=node:attn_mhc_pre_3_phi_res/out:[B, 64, 16]                                                                                                                                               out0=[B, 64, 4], out1=[B, 64, 4], out2=[B, 64, 4], out3=[B, 64, 4]
+attn_mhc_pre_3_n253        stack          x0=node:attn_mhc_pre_3_n252/out0:[B, 64, 4], x1=node:attn_mhc_pre_3_n252/out1:[B, 64, 4], x2=node:attn_mhc_pre_3_n252/out2:[B, 64, 4], x3=node:attn_mhc_pre_3_n252/out3:[B, 64, 4]          out=[B, 64, 4, 4]
+attn_mhc_pre_3_h_res       sinkhorn       x=node:attn_mhc_pre_3_n253/out:[B, 64, 4, 4]                                                                                                                                                out=[B, 64, 4, 4]
+attn_mhc_pre_3_n255        stack          x0=node:ffn_mhc_post_2_n231/out:[B, 64, 128], x1=node:ffn_mhc_post_2_n234/out:[B, 64, 128], x2=node:ffn_mhc_post_2_n237/out:[B, 64, 128], x3=node:ffn_mhc_post_2_n240/out:[B, 64, 128]      out=[B, 64, 4, 128]
+attn_mhc_pre_3_n256        matmul         a=node:attn_mhc_pre_3_h_res/out:[B, 64, 4, 4], b=node:attn_mhc_pre_3_n255/out:[B, 64, 4, 128]                                                                                               out=[B, 64, 4, 128]
+attn_mhc_pre_3_n257        chunk          x=node:attn_mhc_pre_3_n249/out:[B, 64, 4]                                                                                                                                                   out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+attn_mhc_pre_3_n258        broadcast_mul  a=node:ffn_mhc_post_2_n231/out:[B, 64, 128], b=node:attn_mhc_pre_3_n257/out0:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+attn_mhc_pre_3_n259        broadcast_mul  a=node:ffn_mhc_post_2_n234/out:[B, 64, 128], b=node:attn_mhc_pre_3_n257/out1:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+attn_mhc_pre_3_n260        add            a=node:attn_mhc_pre_3_n258/out:[B, 64, 128], b=node:attn_mhc_pre_3_n259/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+attn_mhc_pre_3_n261        broadcast_mul  a=node:ffn_mhc_post_2_n237/out:[B, 64, 128], b=node:attn_mhc_pre_3_n257/out2:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+attn_mhc_pre_3_n262        broadcast_mul  a=node:ffn_mhc_post_2_n240/out:[B, 64, 128], b=node:attn_mhc_pre_3_n257/out3:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+attn_mhc_pre_3_n263        add            a=node:attn_mhc_pre_3_n261/out:[B, 64, 128], b=node:attn_mhc_pre_3_n262/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+attn_mhc_pre_3_n264        add            a=node:attn_mhc_pre_3_n260/out:[B, 64, 128], b=node:attn_mhc_pre_3_n263/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+attn_norm3                 rms_norm       x=node:attn_mhc_pre_3_n264/out:[B, 64, 128]                                                                                                                                                 out=[B, 64, 128]
+attn3                      attention      x=node:attn_norm3/out:[B, 64, 128]                                                                                                                                                          out=[B, 64, 128]
+attn_mhc_post_3_n267       chunk          x=node:attn_mhc_pre_3_n256/out:[B, 64, 4, 128]                                                                                                                                              out0=[B, 64, 1, 128], out1=[B, 64, 1, 128], out2=[B, 64, 1, 128], out3=[B, 64, 1, 128]
+attn_mhc_post_3_n268       chunk          x=node:attn_mhc_pre_3_n251/out:[B, 64, 4]                                                                                                                                                   out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+attn_mhc_post_3_n269       sum            x=node:attn_mhc_post_3_n267/out0:[B, 64, 1, 128]                                                                                                                                            out=[B, 64, 128]
+attn_mhc_post_3_n270       broadcast_mul  a=node:attn3/out:[B, 64, 128], b=node:attn_mhc_post_3_n268/out0:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_post_3_n271       add            a=node:attn_mhc_post_3_n269/out:[B, 64, 128], b=node:attn_mhc_post_3_n270/out:[B, 64, 128]                                                                                                  out=[B, 64, 128]
+attn_mhc_post_3_n272       sum            x=node:attn_mhc_post_3_n267/out1:[B, 64, 1, 128]                                                                                                                                            out=[B, 64, 128]
+attn_mhc_post_3_n273       broadcast_mul  a=node:attn3/out:[B, 64, 128], b=node:attn_mhc_post_3_n268/out1:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_post_3_n274       add            a=node:attn_mhc_post_3_n272/out:[B, 64, 128], b=node:attn_mhc_post_3_n273/out:[B, 64, 128]                                                                                                  out=[B, 64, 128]
+attn_mhc_post_3_n275       sum            x=node:attn_mhc_post_3_n267/out2:[B, 64, 1, 128]                                                                                                                                            out=[B, 64, 128]
+attn_mhc_post_3_n276       broadcast_mul  a=node:attn3/out:[B, 64, 128], b=node:attn_mhc_post_3_n268/out2:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_post_3_n277       add            a=node:attn_mhc_post_3_n275/out:[B, 64, 128], b=node:attn_mhc_post_3_n276/out:[B, 64, 128]                                                                                                  out=[B, 64, 128]
+attn_mhc_post_3_n278       sum            x=node:attn_mhc_post_3_n267/out3:[B, 64, 1, 128]                                                                                                                                            out=[B, 64, 128]
+attn_mhc_post_3_n279       broadcast_mul  a=node:attn3/out:[B, 64, 128], b=node:attn_mhc_post_3_n268/out3:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_post_3_n280       add            a=node:attn_mhc_post_3_n278/out:[B, 64, 128], b=node:attn_mhc_post_3_n279/out:[B, 64, 128]                                                                                                  out=[B, 64, 128]
+ffn_mhc_pre_3_n281         concat         x0=node:attn_mhc_post_3_n271/out:[B, 64, 128], x1=node:attn_mhc_post_3_n274/out:[B, 64, 128], x2=node:attn_mhc_post_3_n277/out:[B, 64, 128], x3=node:attn_mhc_post_3_n280/out:[B, 64, 128]  out=[B, 64, 512]
+ffn_mhc_pre_3_n282         rms_norm       x=node:ffn_mhc_pre_3_n281/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+ffn_mhc_pre_3_alpha_pre    learned_scale  x=node:ffn_mhc_pre_3_n282/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+ffn_mhc_pre_3_phi_pre      linear         x=node:ffn_mhc_pre_3_alpha_pre/out:[B, 64, 512]                                                                                                                                             out=[B, 64, 4]
+ffn_mhc_pre_3_alpha_post   learned_scale  x=node:ffn_mhc_pre_3_n282/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+ffn_mhc_pre_3_phi_post     linear         x=node:ffn_mhc_pre_3_alpha_post/out:[B, 64, 512]                                                                                                                                            out=[B, 64, 4]
+ffn_mhc_pre_3_alpha_res    learned_scale  x=node:ffn_mhc_pre_3_n282/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+ffn_mhc_pre_3_phi_res      linear         x=node:ffn_mhc_pre_3_alpha_res/out:[B, 64, 512]                                                                                                                                             out=[B, 64, 16]
+ffn_mhc_pre_3_n289         sigmoid        x=node:ffn_mhc_pre_3_phi_pre/out:[B, 64, 4]                                                                                                                                                 out=[B, 64, 4]
+ffn_mhc_pre_3_n290         sigmoid        x=node:ffn_mhc_pre_3_phi_post/out:[B, 64, 4]                                                                                                                                                out=[B, 64, 4]
+ffn_mhc_pre_3_n291         scale          x=node:ffn_mhc_pre_3_n290/out:[B, 64, 4]                                                                                                                                                    out=[B, 64, 4]
+ffn_mhc_pre_3_n292         chunk          x=node:ffn_mhc_pre_3_phi_res/out:[B, 64, 16]                                                                                                                                                out0=[B, 64, 4], out1=[B, 64, 4], out2=[B, 64, 4], out3=[B, 64, 4]
+ffn_mhc_pre_3_n293         stack          x0=node:ffn_mhc_pre_3_n292/out0:[B, 64, 4], x1=node:ffn_mhc_pre_3_n292/out1:[B, 64, 4], x2=node:ffn_mhc_pre_3_n292/out2:[B, 64, 4], x3=node:ffn_mhc_pre_3_n292/out3:[B, 64, 4]              out=[B, 64, 4, 4]
+ffn_mhc_pre_3_h_res        sinkhorn       x=node:ffn_mhc_pre_3_n293/out:[B, 64, 4, 4]                                                                                                                                                 out=[B, 64, 4, 4]
+ffn_mhc_pre_3_n295         stack          x0=node:attn_mhc_post_3_n271/out:[B, 64, 128], x1=node:attn_mhc_post_3_n274/out:[B, 64, 128], x2=node:attn_mhc_post_3_n277/out:[B, 64, 128], x3=node:attn_mhc_post_3_n280/out:[B, 64, 128]  out=[B, 64, 4, 128]
+ffn_mhc_pre_3_n296         matmul         a=node:ffn_mhc_pre_3_h_res/out:[B, 64, 4, 4], b=node:ffn_mhc_pre_3_n295/out:[B, 64, 4, 128]                                                                                                 out=[B, 64, 4, 128]
+ffn_mhc_pre_3_n297         chunk          x=node:ffn_mhc_pre_3_n289/out:[B, 64, 4]                                                                                                                                                    out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+ffn_mhc_pre_3_n298         broadcast_mul  a=node:attn_mhc_post_3_n271/out:[B, 64, 128], b=node:ffn_mhc_pre_3_n297/out0:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+ffn_mhc_pre_3_n299         broadcast_mul  a=node:attn_mhc_post_3_n274/out:[B, 64, 128], b=node:ffn_mhc_pre_3_n297/out1:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+ffn_mhc_pre_3_n300         add            a=node:ffn_mhc_pre_3_n298/out:[B, 64, 128], b=node:ffn_mhc_pre_3_n299/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+ffn_mhc_pre_3_n301         broadcast_mul  a=node:attn_mhc_post_3_n277/out:[B, 64, 128], b=node:ffn_mhc_pre_3_n297/out2:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+ffn_mhc_pre_3_n302         broadcast_mul  a=node:attn_mhc_post_3_n280/out:[B, 64, 128], b=node:ffn_mhc_pre_3_n297/out3:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+ffn_mhc_pre_3_n303         add            a=node:ffn_mhc_pre_3_n301/out:[B, 64, 128], b=node:ffn_mhc_pre_3_n302/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+ffn_mhc_pre_3_n304         add            a=node:ffn_mhc_pre_3_n300/out:[B, 64, 128], b=node:ffn_mhc_pre_3_n303/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+ffn_norm3                  rms_norm       x=node:ffn_mhc_pre_3_n304/out:[B, 64, 128]                                                                                                                                                  out=[B, 64, 128]
+ffn3                       swiglu         x=node:ffn_norm3/out:[B, 64, 128]                                                                                                                                                           out=[B, 64, 128]
+ffn_mhc_post_3_n307        chunk          x=node:ffn_mhc_pre_3_n296/out:[B, 64, 4, 128]                                                                                                                                               out0=[B, 64, 1, 128], out1=[B, 64, 1, 128], out2=[B, 64, 1, 128], out3=[B, 64, 1, 128]
+ffn_mhc_post_3_n308        chunk          x=node:ffn_mhc_pre_3_n291/out:[B, 64, 4]                                                                                                                                                    out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+ffn_mhc_post_3_n309        sum            x=node:ffn_mhc_post_3_n307/out0:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+ffn_mhc_post_3_n310        broadcast_mul  a=node:ffn3/out:[B, 64, 128], b=node:ffn_mhc_post_3_n308/out0:[B, 64, 1]                                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_3_n311        add            a=node:ffn_mhc_post_3_n309/out:[B, 64, 128], b=node:ffn_mhc_post_3_n310/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_3_n312        sum            x=node:ffn_mhc_post_3_n307/out1:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+ffn_mhc_post_3_n313        broadcast_mul  a=node:ffn3/out:[B, 64, 128], b=node:ffn_mhc_post_3_n308/out1:[B, 64, 1]                                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_3_n314        add            a=node:ffn_mhc_post_3_n312/out:[B, 64, 128], b=node:ffn_mhc_post_3_n313/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_3_n315        sum            x=node:ffn_mhc_post_3_n307/out2:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+ffn_mhc_post_3_n316        broadcast_mul  a=node:ffn3/out:[B, 64, 128], b=node:ffn_mhc_post_3_n308/out2:[B, 64, 1]                                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_3_n317        add            a=node:ffn_mhc_post_3_n315/out:[B, 64, 128], b=node:ffn_mhc_post_3_n316/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_3_n318        sum            x=node:ffn_mhc_post_3_n307/out3:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+ffn_mhc_post_3_n319        broadcast_mul  a=node:ffn3/out:[B, 64, 128], b=node:ffn_mhc_post_3_n308/out3:[B, 64, 1]                                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_3_n320        add            a=node:ffn_mhc_post_3_n318/out:[B, 64, 128], b=node:ffn_mhc_post_3_n319/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+n321                       stack          x0=node:ffn_mhc_post_3_n311/out:[B, 64, 128], x1=node:ffn_mhc_post_3_n314/out:[B, 64, 128], x2=node:ffn_mhc_post_3_n317/out:[B, 64, 128], x3=node:ffn_mhc_post_3_n320/out:[B, 64, 128]      out=[B, 64, 4, 128]
+stream_pool                mean           x=node:n321/out:[B, 64, 4, 128]                                                                                                                                                             out=[B, 64, 128]
+final_norm                 rms_norm       x=node:stream_pool/out:[B, 64, 128]                                                                                                                                                         out=[B, 64, 128]
+lm_head                    linear         x=node:final_norm/out:[B, 64, 128]                                                                                                                                                          out=[B, 64, 256]
+```
+
+Parameters: 1,017,176. Architecture follows Xie et al. 2025 (DeepSeek-AI), "mHC: Manifold-Constrained Hyper-Connections" (arXiv:2512.24880); parameter count: embedding 256·128 = 32,768, 4 layers with 2 mHC wrappers (each 3 scalar gates + 512·4+4 + 512·4+4 + 512·16+16 = 12,315 -> 24,630 per layer) + (RMSNorm 128 + 4·128·128 attention + RMSNorm 128 + 3·128·384 SwiGLU = 213,248) = 4·237,878 = 951,512, final RMSNorm 128, head 128·256 = 32,768; total 1,017,176.
 
 ## Multilayer perceptron
 

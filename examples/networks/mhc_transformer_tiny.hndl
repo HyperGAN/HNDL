@@ -1,0 +1,54 @@
+# DeepSeek mHC (Manifold-Constrained Hyper-Connections, arXiv:2512.24880)
+# causal decoder at toy scale: n=4 parallel residual streams with
+# Sinkhorn-Knopp doubly-stochastic stream mixing (H_res), non-negative
+# pre/post stream mappings (H_pre, H_post), 4-head RoPE causal attention,
+# and bias-free SwiGLU feed-forward sublayers.
+
+def mhc_pre(s0, s1, s2, s3):
+    x_flat = concat(s0, s1, s2, s3, axis=2)
+    x_norm = rms_norm(x_flat, affine=False)
+    pre_logits = linear(learned_scale(x_norm, init_value=0.01, name="alpha_pre"), 4, name="phi_pre")
+    post_logits = linear(learned_scale(x_norm, init_value=0.01, name="alpha_post"), 4, name="phi_post")
+    res_logits = linear(learned_scale(x_norm, init_value=0.01, name="alpha_res"), 16, name="phi_res")
+    h_pre = sigmoid(pre_logits)
+    h_post = scale(sigmoid(post_logits), 2.0)
+    r0, r1, r2, r3 = chunk(res_logits, 4, dim=2)
+    h_res = sinkhorn(stack(r0, r1, r2, r3, axis=-2), iters=20, name="h_res")
+    x_stack = stack(s0, s1, s2, s3, axis=-2)
+    mixed = matmul(h_res, x_stack)
+    p0, p1, p2, p3 = chunk(h_pre, 4, dim=2)
+    sub_in = add(
+        add(broadcast_mul(s0, p0), broadcast_mul(s1, p1)),
+        add(broadcast_mul(s2, p2), broadcast_mul(s3, p3)),
+    )
+    return sub_in, mixed, h_post
+
+
+def mhc_post(mixed, h_post, y):
+    m0, m1, m2, m3 = chunk(mixed, 4, dim=2)
+    q0, q1, q2, q3 = chunk(h_post, 4, dim=2)
+    o0 = add(sum(m0, dim=2), broadcast_mul(y, q0))
+    o1 = add(sum(m1, dim=2), broadcast_mul(y, q1))
+    o2 = add(sum(m2, dim=2), broadcast_mul(y, q2))
+    o3 = add(sum(m3, dim=2), broadcast_mul(y, q3))
+    return o0, o1, o2, o3
+
+
+e = embedding(256, 128, name="tok_emb")
+s0 = e
+s1 = e
+s2 = e
+s3 = e
+
+for _ in range(4):
+    u_a, mixed_a, post_a = mhc_pre(s0, s1, s2, s3, name="attn_mhc_pre")
+    y_a = attention(rms_norm(u_a, name="attn_norm"), 4, causal=True, rope=True, bias=False, name="attn")
+    s0, s1, s2, s3 = mhc_post(mixed_a, post_a, y_a, name="attn_mhc_post")
+
+    u_f, mixed_f, post_f = mhc_pre(s0, s1, s2, s3, name="ffn_mhc_pre")
+    y_f = swiglu(rms_norm(u_f, name="ffn_norm"), 384, bias=False, name="ffn")
+    s0, s1, s2, s3 = mhc_post(mixed_f, post_f, y_f, name="ffn_mhc_post")
+
+h = mean(stack(s0, s1, s2, s3, axis=-2), dim=2, name="stream_pool")
+rms_norm(h, name="final_norm")
+linear(bias=False, name="lm_head")

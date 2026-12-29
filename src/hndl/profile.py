@@ -596,6 +596,10 @@ def _compute_node_parameters(
             params += 2 * cout
         return params, params
 
+    if alias == "query_merge":
+        dim = in_shapes["x0"][-1]
+        return dim, dim
+
     return 0, 0
 
 
@@ -918,6 +922,26 @@ def _compute_node_flops(
         mult = 3 if ffn_kind == "swiglu" else 2
         ffn = mult * 2 * b * t * d * hidden_dim
         return attn_total + norms + ffn
+
+    if alias == "sinkhorn":
+        iters = int(args.get("iters", 20))
+        return (8 * iters + 1) * out_elements
+
+    if alias == "birkhoff_mix":
+        n = int(args.get("n", 4))
+        n_fact = in_shapes["x"][-1]
+        tokens = math.prod(in_shapes["x"][:-1])
+        return tokens * (3 * n_fact + 2 * n_fact * n * n)
+
+    if alias == "query_merge":
+        tokens = math.prod(out_s[:-1])
+        k = int(args.get("input_count", len(in_shapes)))
+        d = out_s[-1]
+        norm_flops = (5 * tokens * k * d) if args.get("norm", "rms_norm") == "rms_norm" else 0
+        return norm_flops + 4 * tokens * k * d + 3 * tokens * k
+
+    if alias == "stack":
+        return out_elements
 
     if alias == "pixel_shuffle" and args.get("blur", False):
         return 4 * out_elements

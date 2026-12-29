@@ -27,6 +27,7 @@ _ALWAYS_STATELESS_OPS: frozenset[str] = frozenset({
     "adaptive_norm@1",
     "add@1",
     "avg_pool2d@1",
+    "birkhoff_mix@1",
     "broadcast_add@1",
     "broadcast_mul@1",
     "cast@1",
@@ -61,9 +62,11 @@ _ALWAYS_STATELESS_OPS: frozenset[str] = frozenset({
     "scale@1",
     "sigmoid@1",
     "silu@1",
+    "sinkhorn@1",
     "softmax@1",
     "softplus@1",
     "split@1",
+    "stack@1",
     "stochastic_depth@1",
     "stop_grad@1",
     "sub@1",
@@ -196,6 +199,9 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
 
     if op == "cls_token@1":
         return (op, int(in_s["x"][-1]))
+
+    if op == "query_merge@1":
+        return (op, int(in_s["x0"][-1]))
 
     if op in ("rms_norm@1", "layer_norm@1"):
         return (op, int(in_s["x"][-1]))

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add `sinkhorn` (`sinkhorn@1`) operator for numerically stable log-domain Sinkhorn-Knopp projection of square logit matrices (`[B, ..., N, N]`, ranks 3–5) onto the Birkhoff polytope of doubly-stochastic matrices, with float32 internal accumulation, `torch.autograd.forward_ad`, `torch.compile(fullgraph=True)`, and tokenwise streaming support.
+- Add `birkhoff_mix` (`birkhoff_mix@1`) operator implementing exact Birkhoff–von Neumann convex mixing over all $n!$ permutation matrices (`n in {2, 3, 4}`, mHC-lite) with a deterministic non-persistent basis buffer, exact row/column stochasticity, and backward shape inference.
+- Add `stack` (`stack@1`) variadic shape operator stacking 2–32 equal-shape tensors along a new non-batch axis (negative or non-negative, output rank ≤ 5) with full bidirectional shape inference.
+- Add `query_merge` (`query_merge@1`) variadic sequence operator for content-dependent RMSNorm-keyed softmax attention pooling across 2–32 equal-shape branch/depth tensors using a zero-initialized learned pseudo-query (`residual_gate` parameter role, Kimi Attention Residuals).
+- Extend `InferenceCache` streaming contracts to support rank-4/5 tokenwise sequence tensors preserving axis 1 alongside `sinkhorn`, `birkhoff_mix`, `stack`, `query_merge`, `matmul`, `transpose`, `sum`, and `mean` when operating strictly on axes ≥ 2.
+- Add bundled `mhc_transformer_tiny` (DeepSeek mHC, arXiv:2512.24880) and `attnres_transformer_tiny` (Kimi Block AttnRes, arXiv:2603.15031) example network recipes with reference-PyTorch forward/backward parity tests.
 - Add [Architectural Breakthroughs & Emergent-Architecture Roadmap](reports/arxiv-architectural-breakthroughs-2026-12-28.md) cataloging 24 verified 2024–2026 arXiv architectures, cross-cutting composable abstractions vs. justified kernels, a prioritized multi-PR roadmap, and the reference-PyTorch parity verification protocol for HNDL 0.19.3.
 
 ## 0.19.3 (2026-12-28)
