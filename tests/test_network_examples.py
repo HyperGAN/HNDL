@@ -3,7 +3,6 @@
 import json
 
 import pytest
-import torch
 
 from hndl import ResolvedPlan, resolve
 from hndl.docs import contract_value

@@ -2134,6 +2134,100 @@ lm_head               linear      x=node:final_norm/out:[B, 32, 64]             
 
 Parameters: 181,888. Top-k expert routing follows Shazeer et al. 2017 ("Outrageously Large Neural Networks") and the Switch Transformer (Fedus et al. 2021); the count was checked against an equivalent plain-PyTorch build: embedding 100·64 = 6,400, positions 32·64 = 2,048, five layer norms 5·128 = 640, two attentions 2·4·(64·64+64) = 33,280, two MoE layers 2·(4·64 + 4·(128·64+128 + 64·128+64)) = 133,120, head 100·64 = 6,400, total 181,888.
 
+## Tiny Mixture-of-Transformers (MoT) Multimodal Backbone
+
+A 2-layer interleaved 3-modality (text=0, image=1, speech=2) Mixture-of-Transformers backbone built with higher-order route(...) deterministic dispatch and shared global causal GQA sdpa(...). Decouples all non-embedding parameters (pre-RMSNorm, Q/K/V projections, O projections, heterogeneous SwiGLU/MLP FFNs, and final norms) per modality while skipping absent modalities with zero wasted FLOPs.
+
+`examples/networks/mot_tiny.hndl`
+
+```python
+# Tiny Mixture-of-Transformers (MoT, arXiv:2411.04996) interleaved 3-modality
+# backbone (text=0, image=1, speech=2) composed from higher-order `route(...)`
+# and standalone `sdpa(...)`. All non-embedding parameters (pre-norms, Q/K/V/O
+# projections, and heterogeneous modality FFNs) are decoupled per modality while
+# self-attention runs globally across all interleaved tokens.
+
+D = 64
+HEADS = 4
+KV_HEADS = 2
+KV_DIM = 32
+
+def text_qkv(h):
+    h = rms_norm(h, name="norm")
+    q = linear(h, D, bias=False, name="q")
+    k = linear(h, KV_DIM, bias=False, name="k")
+    v = linear(h, KV_DIM, bias=False, name="v")
+    return q, k, v
+
+def image_qkv(h):
+    h = rms_norm(h, name="norm")
+    q = linear(h, D, bias=False, name="q")
+    k = linear(h, KV_DIM, bias=False, name="k")
+    v = linear(h, KV_DIM, bias=False, name="v")
+    return q, k, v
+
+def speech_qkv(h):
+    h = rms_norm(h, name="norm")
+    q = linear(h, D, bias=False, name="q")
+    k = linear(h, KV_DIM, bias=False, name="k")
+    v = linear(h, KV_DIM, bias=False, name="v")
+    return q, k, v
+
+def modal_o(h):
+    return linear(h, D, bias=False, name="o")
+
+def text_ffn(h):
+    h = rms_norm(h, name="norm")
+    return swiglu(h, 192, bias=False, name="ffn")
+
+def image_ffn(h):
+    h = rms_norm(h, name="norm")
+    return swiglu(h, 160, bias=False, name="ffn")
+
+def speech_ffn(h):
+    h = rms_norm(h, name="norm")
+    return feed_forward(h, 128, activation="gelu", bias=False, name="ffn")
+
+def modal_norm(h):
+    return rms_norm(h, name="norm")
+
+def mot_block(h, modality_ids):
+    q, k, v = route((text_qkv, image_qkv, speech_qkv), h, modality_ids, name="qkv")
+    attn = sdpa(q, k, v, HEADS, kv_heads=KV_HEADS, causal=True, name="attn")
+    o = route((modal_o, modal_o, modal_o), attn, modality_ids, name="o_proj")
+    h = add(h, o)
+    ffn = route((text_ffn, image_ffn, speech_ffn), h, modality_ids, name="ffn")
+    return add(h, ffn)
+
+h = x
+for _ in range(2):
+    h = mot_block(h, modality_ids, name="block")
+
+out = route((modal_norm, modal_norm, modal_norm), h, modality_ids, name="final_norm")
+```
+
+Input `x=['B', 32, 64]`, `modality_ids=['B', 32]` (`input_dtype="{'modality_ids': 'int64'}"`) → output `['B', 32, 64]`.
+
+```text
+Network: x=[B, 32, 64], modality_ids=[B, 32] -> [B, 32, 64]  dtype=float32  input_dtype=modality_ids=int64
+name            operation               input shapes                                                                                                   output shapes
+block_0_qkv     route_block(3x, token)  x=input:x:[B, 32, 64], route_ids=input:modality_ids:[B, 32]                                                    out0=[B, 32, 64], out1=[B, 32, 32], out2=[B, 32, 32]
+block_0_attn    sdpa                    q=node:block_0_qkv/out0:[B, 32, 64], k=node:block_0_qkv/out1:[B, 32, 32], v=node:block_0_qkv/out2:[B, 32, 32]  out=[B, 32, 64]
+block_0_o_proj  route_block(3x, token)  x=node:block_0_attn/out:[B, 32, 64], route_ids=input:modality_ids:[B, 32]                                      out=[B, 32, 64]
+block_0_n3      add                     a=input:x:[B, 32, 64], b=node:block_0_o_proj/out:[B, 32, 64]                                                   out=[B, 32, 64]
+block_0_ffn     route_block(3x, token)  x=node:block_0_n3/out:[B, 32, 64], route_ids=input:modality_ids:[B, 32]                                        out=[B, 32, 64]
+block_0_n5      add                     a=node:block_0_n3/out:[B, 32, 64], b=node:block_0_ffn/out:[B, 32, 64]                                          out=[B, 32, 64]
+block_1_qkv     route_block(3x, token)  x=node:block_0_n5/out:[B, 32, 64], route_ids=input:modality_ids:[B, 32]                                        out0=[B, 32, 64], out1=[B, 32, 32], out2=[B, 32, 32]
+block_1_attn    sdpa                    q=node:block_1_qkv/out0:[B, 32, 64], k=node:block_1_qkv/out1:[B, 32, 32], v=node:block_1_qkv/out2:[B, 32, 32]  out=[B, 32, 64]
+block_1_o_proj  route_block(3x, token)  x=node:block_1_attn/out:[B, 32, 64], route_ids=input:modality_ids:[B, 32]                                      out=[B, 32, 64]
+block_1_n9      add                     a=node:block_0_n5/out:[B, 32, 64], b=node:block_1_o_proj/out:[B, 32, 64]                                       out=[B, 32, 64]
+block_1_ffn     route_block(3x, token)  x=node:block_1_n9/out:[B, 32, 64], route_ids=input:modality_ids:[B, 32]                                        out=[B, 32, 64]
+block_1_n11     add                     a=node:block_1_n9/out:[B, 32, 64], b=node:block_1_ffn/out:[B, 32, 64]                                          out=[B, 32, 64]
+final_norm      route_block(3x, token)  x=node:block_1_n11/out:[B, 32, 64], route_ids=input:modality_ids:[B, 32]                                       out=[B, 32, 64]
+```
+
+Parameters: 242,624. Architecture follows Liang et al. 2024, "Mixture-of-Transformers: A Sparse and Scalable Architecture for Multi-Modal Foundation Models" (MoT, arXiv:2411.04996) and the MoT backbone of Deng et al. 2025 (BAGEL, arXiv:2505.14683); parameter count checked against plain PyTorch: 2 blocks x (3x QKV [64 + 4096 + 2048 + 2048] = 24,768 + 3x O [4096] = 12,288 + heterogeneous FFNs [text SwiGLU-192: 36,928 + image SwiGLU-160: 30,784 + speech GELU-MLP-128: 16,448 = 84,160] = 121,216) = 242,432, plus 3x final RMSNorm (192); total 242,624.
+
 ## NeRF Continuous Coordinate Radiance Field
 
 A neural radiance field coordinate network: combined random Fourier and log-spaced sinusoidal positional features on 3D spatial coordinates, MLP trunk with rotary embeddings, and split outputs for RGB color and volume density.
