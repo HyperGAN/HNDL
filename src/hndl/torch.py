@@ -1154,7 +1154,8 @@ class TTTBlockModule(nn.Module):
 
     def _update_step(self, fast_params, mom_state, grads, B, lr_c, decay_c, mom_c, use_mom):
         if self.grad_clip is not None:
-            sq_norms = [g.reshape(B, -1).square().sum(dim=-1) for g in grads.values()]
+            acc_dtype = torch.float64 if any(g.dtype == torch.float64 for g in grads.values()) else torch.float32
+            sq_norms = [g.to(acc_dtype).reshape(B, -1).square().sum(dim=-1) for g in grads.values()]
             total_sq = torch.stack(sq_norms, dim=0).sum(dim=0)
             total_norm = (total_sq + 1e-12).sqrt()
             clip_coef = (self.grad_clip / total_norm).clamp(max=1.0)

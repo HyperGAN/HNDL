@@ -499,6 +499,40 @@ class TestMathAndGradients:
                 assert q.grad is not None and q.grad.isfinite().all()
                 assert all(p.grad is not None and p.grad.isfinite().all() for p in m_lp.parameters())
 
+    @pytest.mark.parametrize("device", DEVICES)
+    def test_float16_grad_clip_zero_inner_grad_bptt_finite(self, device):
+        # Regression test: float16 grad_clip must upcast norm accumulation to float32
+        # so 1e-12 does not underflow to 0 and produce NaN outer BPTT gradients when pred == v.
+        src = """
+        def mem(h):
+            h = linear(h, 8, name="w1")
+            h = silu(h)
+            return linear(h, 6, name="w2")
+        q = linear(x, 6, name="q_proj")
+        k = linear(x, 6, name="k_proj")
+        v = linear(x, 6, name="v_proj")
+        out = ttt_memory(mem, q, k, v, chunk_size=3, grad_clip=1.0, default_lr=0.1, name="ltm")
+        """
+        plan = resolve(src, input_shape=("B", 6, 6), output_shape=("B", 6, 6), dtype="float16")
+        model = build(plan, device=device, initialization_seed=7)
+        with torch.no_grad():
+            model.nodes["n_v_proj"].weight.zero_()
+            model.nodes["n_v_proj"].bias.zero_()
+            model.nodes["n_ltm"].memory.nodes["n_w2"].weight.zero_()
+            model.nodes["n_ltm"].memory.nodes["n_w2"].bias.zero_()
+        gen = _compile_standalone(plan, model, device)
+
+        for mod in (model, gen):
+            mod.train()
+            mod.zero_grad()
+            x = torch.randn(2, 6, 6, device=device, dtype=torch.float16, requires_grad=True)
+            y = mod(x)
+            assert y.dtype == torch.float16 and y.isfinite().all()
+            y.float().sum().backward()
+            assert x.grad is not None and x.grad.isfinite().all()
+            for name, p in mod.named_parameters():
+                assert p.grad is not None and p.grad.isfinite().all(), f"Non-finite float16 grad for {name}"
+
 
 # ---------------------------------------------------------------------------
 # 4. InferenceCache streaming, profiling, alignment, prepare, export, codegen
