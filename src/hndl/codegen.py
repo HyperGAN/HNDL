@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING
 from .errors import HNDLError
 from ._source_bundle import SourceBundle
 from .types import (EXTERNAL_OUTPUT, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, STRUCTURED_OPS,
-                    _collect_loop_defaults, _has_loop, _resolve_loop_steps, moe_block_router_dim, plain)
+                    TTT_BLOCK_OP, _collect_loop_defaults, _has_loop, _resolve_loop_steps,
+                    moe_block_router_dim, plain)
 from ._version import __version__
 
 if TYPE_CHECKING:
@@ -428,6 +429,132 @@ def _route_block_source(bundle) -> str:
     ])
 
 
+def _ttt_block_source() -> str:
+    return "\n".join([
+        "class _TTTBlock(torch.nn.Module):",
+        "    def __init__(",
+        "        self,",
+        "        memory_cls,",
+        "        chunk_size: int,",
+        "        loss: str,",
+        "        huber_delta: float,",
+        "        grad_clip: float | None,",
+        "        default_lr: float,",
+        "        default_decay: float,",
+        "        default_momentum: float,",
+        "        bound_ports: tuple[str, ...],",
+        "        out_features: int,",
+        "    ):",
+        "        super().__init__()",
+        "        self.chunk_size = chunk_size",
+        "        self.loss = loss",
+        "        self.huber_delta = huber_delta",
+        "        self.grad_clip = grad_clip",
+        "        self.default_lr = default_lr",
+        "        self.default_decay = default_decay",
+        "        self.default_momentum = default_momentum",
+        "        self.bound_ports = bound_ports",
+        "        self.out_features = out_features",
+        "        self.memory = memory_cls()",
+        "",
+        "    def forward(self, *inputs):",
+        "        mapping = dict(zip(self.bound_ports, inputs))",
+        "        q = mapping['q']",
+        "        k = mapping['k']",
+        "        v = mapping['v']",
+        "        lr_t = mapping.get('lr')",
+        "        decay_t = mapping.get('decay')",
+        "        mom_t = mapping.get('momentum')",
+        "        B, T, _ = q.shape",
+        "        if B == 0 or T == 0:",
+        "            return q.new_zeros((B, T, self.out_features))",
+        "        use_mom = (mom_t is not None) or (self.default_momentum > 0.0)",
+        "        C = self.chunk_size",
+        "        unique_params = dict(self.memory.named_parameters())",
+        "        id_to_canon = {id(p): name for name, p in unique_params.items()}",
+        "        alias_map = tuple(",
+        "            (name, id_to_canon[id(p)])",
+        "            for name, p in self.memory.named_parameters(remove_duplicate=False)",
+        "            if name != id_to_canon[id(p)]",
+        "        )",
+        "        buffers = dict(self.memory.named_buffers())",
+        "        fast_params = {n: p.unsqueeze(0).expand(B, *p.shape) for n, p in unique_params.items()}",
+        "        mom_state = {n: torch.zeros_like(fp) for n, fp in fast_params.items()} if use_mom else None",
+        "        memory_mod = self.memory",
+        "        loss_kind = self.loss",
+        "        huber_delta = self.huber_delta",
+        "",
+        "        def _expand(params):",
+        "            if not alias_map:",
+        "                return params",
+        "            full = dict(params)",
+        "            for alias_name, canon_name in alias_map:",
+        "                full[alias_name] = params[canon_name]",
+        "            return full",
+        "",
+        "        def _eval_one(params, x_b):",
+        "            return torch.func.functional_call(memory_mod, (_expand(params), buffers), (x_b,), tie_weights=False)",
+        "",
+        "        def _loss_one(params, k_b, v_b):",
+        "            pred = torch.func.functional_call(memory_mod, (_expand(params), buffers), (k_b,), tie_weights=False)",
+        "            if loss_kind == 'huber':",
+        "                return torch.nn.functional.huber_loss(pred, v_b, reduction='mean', delta=huber_delta)",
+        "            return torch.nn.functional.mse_loss(pred, v_b, reduction='mean')",
+        "",
+        "        read_fn = torch.func.vmap(_eval_one)",
+        "        grad_fn = torch.func.vmap(torch.func.grad(_loss_one))",
+        "        outs = []",
+        "        for t0 in range(0, T, C):",
+        "            t1 = min(T, t0 + C)",
+        "            outs.append(read_fn(fast_params, q[:, t0:t1]))",
+        "            if t1 < T:",
+        "                k_c = k[:, t0:t1]",
+        "                v_c = v[:, t0:t1]",
+        "                if torch.is_grad_enabled():",
+        "                    grads = grad_fn(fast_params, k_c, v_c)",
+        "                elif torch.is_inference_mode_enabled():",
+        "                    with torch.inference_mode(False), torch.enable_grad():",
+        "                        fp_g = {n: p.detach().clone() for n, p in fast_params.items()}",
+        "                        buf_g = {n: b.detach().clone() for n, b in buffers.items()}",
+        "                        def _loss_inf(params, k_b, v_b):",
+        "                            pred = torch.func.functional_call(memory_mod, (_expand(params), buf_g), (k_b,), tie_weights=False)",
+        "                            if loss_kind == 'huber':",
+        "                                return torch.nn.functional.huber_loss(pred, v_b, reduction='mean', delta=huber_delta)",
+        "                            return torch.nn.functional.mse_loss(pred, v_b, reduction='mean')",
+        "                        grads = torch.func.vmap(torch.func.grad(_loss_inf))(fp_g, k_c.detach().clone(), v_c.detach().clone())",
+        "                    grads = {n: g.detach() for n, g in grads.items()}",
+        "                else:",
+        "                    with torch.enable_grad():",
+        "                        grads = grad_fn(fast_params, k_c, v_c)",
+        "                    grads = {n: g.detach() for n, g in grads.items()}",
+        "                if self.grad_clip is not None:",
+        "                    sq_norms = [g.reshape(B, -1).square().sum(dim=-1) for g in grads.values()]",
+        "                    total_norm = (torch.stack(sq_norms, dim=0).sum(dim=0) + 1e-12).sqrt()",
+        "                    clip_coef = (self.grad_clip / total_norm).clamp(max=1.0)",
+        "                    grads = {n: g * clip_coef.reshape((B,) + (1,) * (g.ndim - 1)).to(g.dtype) for n, g in grads.items()}",
+        "                lr_c = lr_t[:, t0:t1, 0].mean(dim=1) if lr_t is not None else self.default_lr",
+        "                dc_c = decay_t[:, t0:t1, 0].mean(dim=1) if decay_t is not None else self.default_decay",
+        "                mm_c = mom_t[:, t0:t1, 0].mean(dim=1) if mom_t is not None else self.default_momentum",
+        "                new_fast = {}",
+        "                new_mom = {} if use_mom else None",
+        "                for name, p in fast_params.items():",
+        "                    g = grads[name]",
+        "                    vs = (B,) + (1,) * (p.ndim - 1)",
+        "                    lr_v = lr_c.reshape(vs).to(p.dtype) if isinstance(lr_c, torch.Tensor) else lr_c",
+        "                    dc_v = dc_c.reshape(vs).to(p.dtype) if isinstance(dc_c, torch.Tensor) else dc_c",
+        "                    if use_mom:",
+        "                        mm_v = mm_c.reshape(vs).to(p.dtype) if isinstance(mm_c, torch.Tensor) else mm_c",
+        "                        s = mm_v * mom_state[name] - lr_v * g",
+        "                        new_mom[name] = s",
+        "                        new_fast[name] = (1.0 - dc_v) * p + s",
+        "                    else:",
+        "                        new_fast[name] = (1.0 - dc_v) * p - lr_v * g",
+        "                fast_params, mom_state = new_fast, new_mom",
+        "        return outs[0] if len(outs) == 1 else torch.cat(outs, dim=1)",
+        "",
+    ])
+
+
 def _emit_loop_forward(node, output_lines, path, bundle, ref_expr):
     nid = node.id
     state_ports = tuple(node.args["state_ports"])
@@ -641,6 +768,19 @@ def _model_source(plan, class_name, bundle, submodels, is_submodule, prefix=""):
                 f"{len(node.outputs)}, {branch_has_loop!r}, {node.id!r})"
             )
             continue
+        if node.op == TTT_BLOCK_OP:
+            if "_TTTBlock" not in submodels:
+                submodels["_TTTBlock"] = _ttt_block_source()
+            mem_cls_name = _submodel(node.body, node.id, bundle, submodels, prefix + node.id + "/")
+            bound_ports = tuple(p for p in ("q", "k", "v", "lr", "decay", "momentum") if p in node.inputs)
+            out_features = int(node.output_shapes["out"][-1])
+            node_calls[node.id] = (
+                f"_TTTBlock({mem_cls_name}, {int(node.args['chunk_size'])}, {str(node.args['loss'])!r}, "
+                f"{float(node.args['huber_delta'])!r}, {node.args['grad_clip']!r}, "
+                f"{float(node.args['default_lr'])!r}, {float(node.args['default_decay'])!r}, "
+                f"{float(node.args['default_momentum'])!r}, {bound_ports!r}, {out_features})"
+            )
+            continue
         spec = specs[node.id]
         kwargs = {name: arg.default for name, arg in spec.args.items() if arg.since is not None}
         kwargs.update(node.args)
@@ -784,6 +924,15 @@ def _model_source(plan, class_name, bundle, submodels, is_submodule, prefix=""):
             )
             out_vars = ", ".join(ref_expr(f"node:{node.id}/{port}") for port in node.outputs)
             output_lines.append(f"        {out_vars} = self.nodes['n_{node.id}']({', '.join(call_parts)})")
+            continue
+        if node.op == TTT_BLOCK_OP:
+            bound_ports = tuple(p for p in ("q", "k", "v", "lr", "decay", "momentum") if p in node.inputs)
+            call_parts = [ref_expr(node.inputs[p]) for p in bound_ports]
+            out_shapes = [str(list(s)) for s in node.output_shapes.values()]
+            output_lines.append(
+                f"        # [{node.id}] ttt_block(chunk={node.args['chunk_size']}, loss={node.args['loss']}) -> shape {', '.join(out_shapes)}"
+            )
+            output_lines.append(f"        {ref_expr(f'node:{node.id}/out')} = self.nodes['n_{node.id}']({', '.join(call_parts)})")
             continue
         spec = specs[node.id]
         port_order = spec.input_ports_for(node.args, node.inputs)

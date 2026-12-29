@@ -22,8 +22,8 @@ _TOKENWISE = frozenset({
 
 
 def _axes_info(model, *, input_axes=None):
-    from .torch import LoopModule, MoEBlockModule, RouteBlockModule
-    from .types import LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP
+    from .torch import LoopModule, MoEBlockModule, RouteBlockModule, TTTBlockModule
+    from .types import LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, TTT_BLOCK_OP
 
     if input_axes is None:
         axes = {}
@@ -123,6 +123,22 @@ def _axes_info(model, *, input_axes=None):
                 if len(out_shape) != 3 or out_shape[1] != x_shape[1]:
                     raise HNDLError("E_UNSUPPORTED", f"route_block {node.id!r} must preserve the sequence axis")
                 axes[f"node:{node.id}/{port}"] = 1
+            continue
+        if node.op == TTT_BLOCK_OP and isinstance(layer, TTTBlockModule):
+            streaming = [port for port, ref in node.inputs.items() if ref in axes]
+            if not streaming:
+                raise HNDLError("E_UNSUPPORTED", f"cached node {node.id!r} must consume a sequence")
+            if set(streaming) != set(node.inputs):
+                raise HNDLError(
+                    "E_UNSUPPORTED",
+                    f"incremental ttt_block {node.id!r} requires sequence inputs on all connected ports",
+                )
+            q_shape = node.input_shapes["q"]
+            out_shape = node.output_shapes["out"]
+            if len(out_shape) != 3 or out_shape[1] != q_shape[1]:
+                raise HNDLError("E_UNSUPPORTED", f"ttt_block {node.id!r} must preserve the sequence axis")
+            stateful = True
+            axes[f"node:{node.id}/out"] = 1
             continue
         if getattr(layer, "_subgraph_plan", None) is not None and hasattr(layer, "submodel"):
             streaming = [port for port, ref in node.inputs.items() if ref in axes]

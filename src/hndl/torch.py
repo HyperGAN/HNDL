@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING, Any
 import weakref
 
 import torch
+from torch.func import functional_call as _functional_call, grad as _func_grad, vmap as _func_vmap
+from torch.nn import functional as _F
 from torch.utils.checkpoint import checkpoint as _checkpoint
 from torch import nn
 from torch.nn.modules import module as _torch_module
@@ -29,7 +31,7 @@ from .matching import _json_plain, align_plans
 from .operator import COMPUTE_DTYPES
 from .settings import MATRIX_SCHEMES, normalize_initialization
 from .types import (EXTERNAL_OUTPUT, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, STRUCTURED_OPS,
-                    _collect_loop_defaults, _is_chain, _loop_aliases, _resolve_loop_steps,
+                    TTT_BLOCK_OP, _collect_loop_defaults, _is_chain, _loop_aliases, _resolve_loop_steps,
                     batch_multiple, contract_header, moe_block_router_dim)
 
 if TYPE_CHECKING:
@@ -45,6 +47,7 @@ __all__ = [
     "MoEBlockModule",
     "Network",
     "RouteBlockModule",
+    "TTTBlockModule",
     "WeightMatchReceipt",
     "build",
     "construct",
@@ -977,12 +980,343 @@ class RouteBlockModule(nn.Module):
         return ", ".join(parts)
 
 
+_FUNCTIONAL_EVAL_DEPTH = 0
+_FUNCTIONAL_EVAL_THREADS: dict[int, int] = {}
+
+
+@contextmanager
+def _functional_eval_scope():
+    global _FUNCTIONAL_EVAL_DEPTH
+    tid = threading.get_ident()
+    _FUNCTIONAL_EVAL_THREADS[tid] = _FUNCTIONAL_EVAL_THREADS.get(tid, 0) + 1
+    _FUNCTIONAL_EVAL_DEPTH += 1
+    try:
+        yield
+    finally:
+        _FUNCTIONAL_EVAL_DEPTH -= 1
+        remaining = _FUNCTIONAL_EVAL_THREADS[tid] - 1
+        if remaining:
+            _FUNCTIONAL_EVAL_THREADS[tid] = remaining
+        else:
+            _FUNCTIONAL_EVAL_THREADS.pop(tid, None)
+
+
+def _in_functional_eval() -> bool:
+    return bool(_FUNCTIONAL_EVAL_DEPTH and _FUNCTIONAL_EVAL_THREADS.get(threading.get_ident(), 0))
+
+
+class TTTBlockModule(nn.Module):
+    """Higher-order chunkwise test-time training (fast-weight) neural memory block."""
+
+    _supports_inference_cache = True
+    _hndl_cuda_graph_safe = False
+
+    def __init__(
+        self,
+        node,
+        *,
+        device,
+        registry=None,
+        limits=None,
+        checkpoint=False,
+        init_policy="default",
+        _allow_meta=False,
+        _inherit_seed_mode=False,
+    ):
+        super().__init__()
+        self.node_id = node.id
+        self.chunk_size = int(node.args["chunk_size"])
+        self.loss = str(node.args["loss"])
+        self.huber_delta = float(node.args["huber_delta"])
+        self.grad_clip = None if node.args["grad_clip"] is None else float(node.args["grad_clip"])
+        self.default_lr = float(node.args["default_lr"])
+        self.default_decay = float(node.args["default_decay"])
+        self.default_momentum = float(node.args["default_momentum"])
+        self.bound_ports = tuple(
+            p for p in ("q", "k", "v", "lr", "decay", "momentum") if p in node.inputs
+        )
+        self.has_lr_port = "lr" in node.inputs
+        self.has_decay_port = "decay" in node.inputs
+        self.has_momentum_port = "momentum" in node.inputs
+        self.use_momentum = self.has_momentum_port or (self.default_momentum > 0.0)
+        self.out_features = int(node.output_shapes["out"][-1])
+
+        device_obj = device if isinstance(device, torch.device) else torch.device(device)
+        self.memory = _build(
+            node.body,
+            device=device_obj,
+            initialization_seed=None,
+            registry=registry,
+            facade=False,
+            limits=limits,
+            checkpoint=checkpoint,
+            init_policy=init_policy,
+            _allow_meta=_allow_meta,
+            _inherit_seed_mode=_inherit_seed_mode,
+        )
+        if not any(True for _ in self.memory.parameters()):
+            raise HNDLError(
+                "E_CONSTRAINT",
+                f"TTT block {node.id!r} memory subgraph must have at least one parameter",
+                node=node.id,
+            )
+        for sub_mod in self.memory.modules():
+            if sub_mod is self.memory:
+                continue
+            if getattr(sub_mod, "_supports_inference_cache", False):
+                raise HNDLError(
+                    "E_UNSUPPORTED",
+                    f"TTT block {node.id!r} memory subgraph cannot contain stateful module {type(sub_mod).__name__}",
+                    node=node.id,
+                )
+
+    def _unpack_inputs(self, args, lr, decay, momentum):
+        if len(args) == len(self.bound_ports):
+            mapping = dict(zip(self.bound_ports, args))
+            q = mapping["q"]
+            k = mapping["k"]
+            v = mapping["v"]
+            lr_t = mapping.get("lr", lr)
+            decay_t = mapping.get("decay", decay)
+            mom_t = mapping.get("momentum", momentum)
+            return q, k, v, lr_t, decay_t, mom_t
+        if len(args) == 3:
+            return args[0], args[1], args[2], lr, decay, momentum
+        raise TypeError(
+            f"TTTBlockModule expected {len(self.bound_ports)} positional inputs {self.bound_ports}, got {len(args)}"
+        )
+
+    def _collect_memory_state(self):
+        unique_params = dict(self.memory.named_parameters())
+        id_to_canon = {id(p): name for name, p in unique_params.items()}
+        alias_map = tuple(
+            (name, id_to_canon[id(p)])
+            for name, p in self.memory.named_parameters(remove_duplicate=False)
+            if name != id_to_canon[id(p)]
+        )
+        buffers = dict(self.memory.named_buffers())
+        return unique_params, alias_map, buffers
+
+    def _make_functional_fns(self, alias_map, buffers):
+        memory_mod = self.memory
+        loss_kind = self.loss
+        huber_delta = self.huber_delta
+
+        def _expand(params):
+            if not alias_map:
+                return params
+            full = dict(params)
+            for alias_name, canon_name in alias_map:
+                full[alias_name] = params[canon_name]
+            return full
+
+        def _eval_one(params, x_b):
+            return _functional_call(memory_mod, (_expand(params), buffers), (x_b,), tie_weights=False)
+
+        def _loss_one(params, k_b, v_b):
+            pred = _functional_call(memory_mod, (_expand(params), buffers), (k_b,), tie_weights=False)
+            if loss_kind == "huber":
+                return _F.huber_loss(pred, v_b, reduction="mean", delta=huber_delta)
+            return _F.mse_loss(pred, v_b, reduction="mean")
+
+        return _func_vmap(_eval_one), _func_vmap(_func_grad(_loss_one))
+
+    def _compute_inner_grads(self, grad_fn, fast_params, alias_map, buffers, k_c, v_c):
+        if torch.is_grad_enabled():
+            return grad_fn(fast_params, k_c, v_c)
+        if torch.is_inference_mode_enabled():
+            memory_mod = self.memory
+            loss_kind = self.loss
+            huber_delta = self.huber_delta
+            with torch.inference_mode(False), torch.enable_grad():
+                fp_grad = {n: p.detach().clone() for n, p in fast_params.items()}
+                buf_grad = {n: b.detach().clone() for n, b in buffers.items()}
+                k_grad = k_c.detach().clone()
+                v_grad = v_c.detach().clone()
+
+                def _loss_inf(params, k_b, v_b):
+                    if alias_map:
+                        full = dict(params)
+                        for alias_name, canon_name in alias_map:
+                            full[alias_name] = params[canon_name]
+                    else:
+                        full = params
+                    pred = _functional_call(memory_mod, (full, buf_grad), (k_b,), tie_weights=False)
+                    if loss_kind == "huber":
+                        return _F.huber_loss(pred, v_b, reduction="mean", delta=huber_delta)
+                    return _F.mse_loss(pred, v_b, reduction="mean")
+
+                grads = _func_vmap(_func_grad(_loss_inf))(fp_grad, k_grad, v_grad)
+            return {n: g.detach() for n, g in grads.items()}
+        with torch.enable_grad():
+            grads = grad_fn(fast_params, k_c, v_c)
+        return {n: g.detach() for n, g in grads.items()}
+
+    def _update_step(self, fast_params, mom_state, grads, B, lr_c, decay_c, mom_c, use_mom):
+        if self.grad_clip is not None:
+            sq_norms = [g.reshape(B, -1).square().sum(dim=-1) for g in grads.values()]
+            total_sq = torch.stack(sq_norms, dim=0).sum(dim=0)
+            total_norm = (total_sq + 1e-12).sqrt()
+            clip_coef = (self.grad_clip / total_norm).clamp(max=1.0)
+            grads = {
+                n: g * clip_coef.reshape((B,) + (1,) * (g.ndim - 1)).to(g.dtype)
+                for n, g in grads.items()
+            }
+
+        new_fast = {}
+        new_mom = {} if use_mom else None
+        for name, p in fast_params.items():
+            g = grads[name]
+            view_shape = (B,) + (1,) * (p.ndim - 1)
+            lr_v = lr_c.reshape(view_shape).to(p.dtype) if isinstance(lr_c, torch.Tensor) else lr_c
+            dc_v = decay_c.reshape(view_shape).to(p.dtype) if isinstance(decay_c, torch.Tensor) else decay_c
+            if use_mom:
+                mm_v = mom_c.reshape(view_shape).to(p.dtype) if isinstance(mom_c, torch.Tensor) else mom_c
+                s = mm_v * mom_state[name] - lr_v * g
+                new_mom[name] = s
+                new_fast[name] = (1.0 - dc_v) * p + s
+            else:
+                new_fast[name] = (1.0 - dc_v) * p - lr_v * g
+        return new_fast, new_mom
+
+    def forward(
+        self,
+        *inputs: torch.Tensor,
+        lr: torch.Tensor | None = None,
+        decay: torch.Tensor | None = None,
+        momentum: torch.Tensor | None = None,
+        cache: InferenceCache | None = None,
+        node_id: str | None = None,
+    ) -> torch.Tensor:
+        q, k, v, lr_t, decay_t, mom_t = self._unpack_inputs(inputs, lr, decay, momentum)
+        B, T, _ = q.shape
+        use_mom = (mom_t is not None) or (self.default_momentum > 0.0)
+        C = self.chunk_size
+
+        if cache is not None:
+            state = cache._node(self, node_id or self.node_id, q, "ttt_memory")
+            init_params, alias_map, init_buffers = self._collect_memory_state()
+            if state.position == 0 and not state.tensors:
+                fast_params = {
+                    name: p.detach().unsqueeze(0).expand(B, *p.shape).contiguous()
+                    for name, p in init_params.items()
+                }
+                mom_state = (
+                    {name: torch.zeros_like(fp) for name, fp in fast_params.items()}
+                    if use_mom
+                    else None
+                )
+            else:
+                fast_params = {name: state.tensors[f"fp:{name}"] for name in init_params}
+                mom_state = (
+                    {name: state.tensors[f"ms:{name}"] for name in init_params}
+                    if use_mom
+                    else None
+                )
+            read_fn, grad_fn = self._make_functional_fns(alias_map, init_buffers)
+            outs = []
+            offset = 0
+            pos = state.position
+            with _functional_eval_scope():
+                while offset < T:
+                    pending = pos % C
+                    take = min(C - pending, T - offset)
+                    end = offset + take
+                    y_sub = read_fn(fast_params, q[:, offset:end])
+                    outs.append(y_sub)
+                    if pending == 0 and take == C:
+                        k_c = k[:, offset:end]
+                        v_c = v[:, offset:end]
+                        lr_c = lr_t[:, offset:end, 0].mean(dim=1) if lr_t is not None else self.default_lr
+                        dc_c = decay_t[:, offset:end, 0].mean(dim=1) if decay_t is not None else self.default_decay
+                        mm_c = mom_t[:, offset:end, 0].mean(dim=1) if mom_t is not None else self.default_momentum
+                        grads = self._compute_inner_grads(grad_fn, fast_params, alias_map, init_buffers, k_c, v_c)
+                        fast_params, mom_state = self._update_step(
+                            fast_params, mom_state, grads, B, lr_c, dc_c, mm_c, use_mom,
+                        )
+                    else:
+                        if "buf_k" not in state.tensors:
+                            state.tensors["buf_k"] = k.new_empty((B, C, k.shape[2]))
+                            state.tensors["buf_v"] = v.new_empty((B, C, v.shape[2]))
+                            if lr_t is not None:
+                                state.tensors["buf_lr"] = lr_t.new_empty((B, C, 1))
+                            if decay_t is not None:
+                                state.tensors["buf_decay"] = decay_t.new_empty((B, C, 1))
+                            if mom_t is not None:
+                                state.tensors["buf_momentum"] = mom_t.new_empty((B, C, 1))
+                        state.tensors["buf_k"][:, pending:pending + take].copy_(k[:, offset:end])
+                        state.tensors["buf_v"][:, pending:pending + take].copy_(v[:, offset:end])
+                        if lr_t is not None:
+                            state.tensors["buf_lr"][:, pending:pending + take].copy_(lr_t[:, offset:end])
+                        if decay_t is not None:
+                            state.tensors["buf_decay"][:, pending:pending + take].copy_(decay_t[:, offset:end])
+                        if mom_t is not None:
+                            state.tensors["buf_momentum"][:, pending:pending + take].copy_(mom_t[:, offset:end])
+                        if pending + take == C:
+                            k_c = state.tensors["buf_k"]
+                            v_c = state.tensors["buf_v"]
+                            lr_c = state.tensors["buf_lr"][:, :, 0].mean(dim=1) if lr_t is not None else self.default_lr
+                            dc_c = state.tensors["buf_decay"][:, :, 0].mean(dim=1) if decay_t is not None else self.default_decay
+                            mm_c = state.tensors["buf_momentum"][:, :, 0].mean(dim=1) if mom_t is not None else self.default_momentum
+                            grads = self._compute_inner_grads(grad_fn, fast_params, alias_map, init_buffers, k_c, v_c)
+                            fast_params, mom_state = self._update_step(
+                                fast_params, mom_state, grads, B, lr_c, dc_c, mm_c, use_mom,
+                            )
+                    pos += take
+                    offset = end
+            for name, fp in fast_params.items():
+                state.tensors[f"fp:{name}"] = fp.detach()
+            if use_mom and mom_state is not None:
+                for name, ms in mom_state.items():
+                    state.tensors[f"ms:{name}"] = ms.detach()
+            if pos % C == 0:
+                for buf_key in ("buf_k", "buf_v", "buf_lr", "buf_decay", "buf_momentum"):
+                    state.tensors.pop(buf_key, None)
+            state.position = pos
+            return outs[0] if len(outs) == 1 else torch.cat(outs, dim=1)
+
+        if B == 0 or T == 0:
+            return q.new_zeros((B, T, self.out_features))
+
+        init_params, alias_map, init_buffers = self._collect_memory_state()
+        fast_params = {name: p.unsqueeze(0).expand(B, *p.shape) for name, p in init_params.items()}
+        mom_state = {name: torch.zeros_like(fp) for name, fp in fast_params.items()} if use_mom else None
+        read_fn, grad_fn = self._make_functional_fns(alias_map, init_buffers)
+        outs = []
+        with _functional_eval_scope():
+            for t0 in range(0, T, C):
+                t1 = min(T, t0 + C)
+                y_c = read_fn(fast_params, q[:, t0:t1])
+                outs.append(y_c)
+                if t1 < T:
+                    k_c = k[:, t0:t1]
+                    v_c = v[:, t0:t1]
+                    lr_c = lr_t[:, t0:t1, 0].mean(dim=1) if lr_t is not None else self.default_lr
+                    dc_c = decay_t[:, t0:t1, 0].mean(dim=1) if decay_t is not None else self.default_decay
+                    mm_c = mom_t[:, t0:t1, 0].mean(dim=1) if mom_t is not None else self.default_momentum
+                    grads = self._compute_inner_grads(grad_fn, fast_params, alias_map, init_buffers, k_c, v_c)
+                    fast_params, mom_state = self._update_step(
+                        fast_params, mom_state, grads, B, lr_c, dc_c, mm_c, use_mom,
+                    )
+        return outs[0] if len(outs) == 1 else torch.cat(outs, dim=1)
+
+    def extra_repr(self):
+        parts = [f"chunk_size={self.chunk_size}", f"loss={self.loss!r}"]
+        if self.loss == "huber":
+            parts.append(f"huber_delta={self.huber_delta}")
+        if self.grad_clip is not None:
+            parts.append(f"grad_clip={self.grad_clip}")
+        if self.use_momentum:
+            parts.append("momentum=True")
+        return ", ".join(parts)
+
+
 def _checkpoint_node(module, *args):
     # Replaying only one participant cannot reconstruct a shared first-pass KV store.
     if _get_kv_reuse() is not None:
         return module(*args)
     runtime = _get_loop_runtime()
-    if runtime is None or not isinstance(module, (LoopModule, MoEBlockModule, RouteBlockModule)):
+    if runtime is None or not isinstance(module, (LoopModule, MoEBlockModule, RouteBlockModule, TTTBlockModule)):
         return _checkpoint(module, *args, use_reentrant=False)
 
     replay = dict(runtime, trace=None)
@@ -1127,6 +1461,20 @@ class GraphModule(nn.Module):
                     produced_is_compute[ref] = out_is_comp
                 self._port_dtypes[node.id] = {port: None if name == "any" else DTYPES[name] for port, name in declared.items()}
                 continue
+            if node.op == TTT_BLOCK_OP:
+                declared = {}
+                for port, producer_ref in node.inputs.items():
+                    d = produced[producer_ref]
+                    declared[port] = d
+                    if produced_is_compute.get(producer_ref, False):
+                        self._symbolic_compute_ports.add((node.id, port))
+                declared["out"] = plan.dtype
+                self._symbolic_compute_ports.add((node.id, "out"))
+                self._port_dtypes[node.id] = {port: None if name == "any" else DTYPES[name] for port, name in declared.items()}
+                ref = f"node:{node.id}/out"
+                produced[ref] = plan.dtype
+                produced_is_compute[ref] = True
+                continue
             spec = plan.registry.by_identity(node.op)
             declared = {}
             for port in (*node.inputs, *node.outputs):
@@ -1172,6 +1520,8 @@ class GraphModule(nn.Module):
                 bodies = ((None, layer.body),)
             elif node.op == MOE_BLOCK_OP:
                 bodies = tuple((None, exp) for exp in layer.experts)
+            elif node.op == TTT_BLOCK_OP:
+                bodies = ((None, layer.memory),)
             else:
                 bodies = tuple((f"branches.{idx}", br) for idx, br in enumerate(layer.branches))
             for sub_prefix, body in bodies:
@@ -1930,6 +2280,24 @@ class GraphModule(nn.Module):
     def _execute(self, inputs, single=False, cache=None):
         if type(inputs) is not tuple:
             inputs = tuple(inputs[n] for n in self._input_names)
+        if cache is None and _in_functional_eval():
+            padding, program, output_slots = self._fast
+            values = [*inputs, *padding]
+            for module, ins, out, node, to_clear in program:
+                result = (module(values[ins]) if type(ins) is int
+                          else module(*ins(values)) if ins is not None
+                          else module())
+                if out is not None and isinstance(result, torch.Tensor):
+                    values[out] = result
+                else:
+                    _, outs, out_ports, out_set, node_id = node
+                    for slot, value in zip(outs, self._split_result(result, out_ports, out_set, node_id)):
+                        values[slot] = value
+                for slot in to_clear:
+                    values[slot] = None
+            if single:
+                return values[output_slots[0][1]]
+            return OutputDict((name, values[slot]) for name, slot in output_slots)
         if cache is not None:
             from .streaming import execute
             return execute(self, inputs, cache, single=single)
@@ -2223,6 +2591,8 @@ class GraphModule(nn.Module):
             return "moe_block"
         if op == ROUTE_BLOCK_OP:
             return "route_block"
+        if op == TTT_BLOCK_OP:
+            return "ttt_block"
         registry = self.plan.registry
         try:
             return registry.by_identity(op).alias if registry is not None else op.split("@")[0]
@@ -2451,6 +2821,21 @@ def parameter_counts(
                         break
                     total_p += sum(inner_counts.values())
                 counts[node.id] = None if failed else total_p
+                continue
+            if node.op == TTT_BLOCK_OP:
+                if node.parameter_ties or node.id in sources:
+                    try:
+                        layer = TTTBlockModule(node, device="meta", registry=registry, _allow_meta=True)
+                        tied = _tie_parameters(layer, node, layers, compute_dtype=DTYPES[plan.dtype])
+                    except Exception:
+                        counts[node.id] = None
+                        continue
+                    if node.id in sources:
+                        layers[f"n_{node.id}"] = layer
+                    counts[node.id] = sum(p.numel() for p in layer.parameters() if not unique or p not in tied)
+                    continue
+                inner_counts = parameter_counts(node.body, registry=registry, unique=unique)
+                counts[node.id] = None if any(v is None for v in inner_counts.values()) else sum(inner_counts.values())
                 continue
             spec = registry.by_identity(node.op)
             try:
@@ -2848,9 +3233,13 @@ def _depth_scaled_exit_weights(layer: nn.Module) -> list[torch.Tensor]:
             weights.append(down.weight)
         if weights:
             return weights
-    if isinstance(layer, (MoEBlockModule, RouteBlockModule)):
+    if isinstance(layer, (MoEBlockModule, RouteBlockModule, TTTBlockModule)):
         weights = []
-        subgraphs = layer.experts if isinstance(layer, MoEBlockModule) else layer.branches
+        subgraphs = (
+            layer.experts if isinstance(layer, MoEBlockModule)
+            else layer.branches if isinstance(layer, RouteBlockModule)
+            else (layer.memory,)
+        )
         for sub in subgraphs:
             for sub_node in reversed(sub.plan.nodes):
                 sub_mod = sub.nodes[f"n_{sub_node.id}"]
@@ -3051,6 +3440,8 @@ def _build(
             if node.op == MOE_BLOCK_OP
             else ("x", "route_ids", *tuple(node.args["const_ports"]))
             if node.op == ROUTE_BLOCK_OP
+            else tuple(p for p in ("q", "k", "v", "lr", "decay", "momentum") if p in node.inputs)
+            if node.op == TTT_BLOCK_OP
             else specs[node.id].input_ports_for(node.args, node.inputs)
         )
         for node in plan.nodes
@@ -3109,6 +3500,14 @@ def _build(
                         )
                     elif node.op == ROUTE_BLOCK_OP:
                         probe = RouteBlockModule(
+                            node,
+                            device="meta",
+                            registry=registry,
+                            limits=bounds,
+                            _allow_meta=True,
+                        )
+                    elif node.op == TTT_BLOCK_OP:
+                        probe = TTTBlockModule(
                             node,
                             device="meta",
                             registry=registry,
@@ -3177,6 +3576,17 @@ def _build(
                 )
             elif node.op == ROUTE_BLOCK_OP:
                 layer = RouteBlockModule(
+                    node,
+                    device=device,
+                    registry=registry,
+                    limits=bounds,
+                    checkpoint=checkpoint if isinstance(checkpoint, bool) else False,
+                    init_policy=init_policy,
+                    _allow_meta=(device.type == "meta"),
+                    _inherit_seed_mode=seed_mode,
+                )
+            elif node.op == TTT_BLOCK_OP:
+                layer = TTTBlockModule(
                     node,
                     device=device,
                     registry=registry,

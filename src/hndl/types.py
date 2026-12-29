@@ -27,7 +27,8 @@ EXTERNAL_OUTPUT = "output"
 LOOP_OP = "loop@1"
 MOE_BLOCK_OP = "moe_block@1"
 ROUTE_BLOCK_OP = "route_block@1"
-STRUCTURED_OPS = frozenset({LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP})
+TTT_BLOCK_OP = "ttt_block@1"
+STRUCTURED_OPS = frozenset({LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, TTT_BLOCK_OP})
 MAX_EXTERNAL_PORTS = 32
 BATCH = "B"
 MAX_BATCH_MULTIPLE = 1024
@@ -593,7 +594,7 @@ class ResolvedPlan(Immutable):
                 raise HNDLError("E_STATE_VERSION", "Expected plan schema 1 and resolution version 1")
             raise HNDLError(
                 "E_STATE_VERSION",
-                "Expected plan schema 2 for plans containing structured (loop/moe_block/route_block) nodes and resolution version 1",
+                "Expected plan schema 2 for plans containing structured (loop/moe_block/route_block/ttt_block) nodes and resolution version 1",
             )
         data = dict(data)
         serialized_nodes = data.pop("nodes")
@@ -667,7 +668,7 @@ class ResolvedPlan(Immutable):
                     raise HNDLError("E_STATE_VERSION", "Expected plan schema 1 and resolution version 1")
                 raise HNDLError(
                     "E_STATE_VERSION",
-                    "Expected plan schema 2 for plans containing structured (loop/moe_block/route_block) nodes and resolution version 1",
+                    "Expected plan schema 2 for plans containing structured (loop/moe_block/route_block/ttt_block) nodes and resolution version 1",
                 )
             # The digests detect corruption and hand edits; they are not a
             # signature. Consistency with the operators is checked below.
@@ -702,6 +703,8 @@ class ResolvedPlan(Immutable):
             return "moe_block"
         if op == ROUTE_BLOCK_OP:
             return "route_block"
+        if op == TTT_BLOCK_OP:
+            return "ttt_block"
         if self.registry is not None:
             try:
                 return self.registry.by_identity(op).alias
@@ -728,6 +731,11 @@ class ResolvedPlan(Immutable):
                     lines.append(
                         f"  moe_block body (experts={node.args.get('experts')}, "
                         f"top_k={node.args.get('top_k')}, granularity={node.args.get('granularity')!r}):"
+                    )
+                elif node.op == TTT_BLOCK_OP:
+                    lines.append(
+                        f"  ttt_block body (chunk_size={node.args.get('chunk_size')}, "
+                        f"loss={node.args.get('loss')!r}):"
                     )
                 else:
                     lines.append(f"  loop body (steps={node.args.get('steps')}):")
@@ -781,6 +789,8 @@ class ResolvedPlan(Immutable):
             elif node.op == ROUTE_BLOCK_OP:
                 n_br = len(node.branches) if node.branches is not None else "?"
                 op_name = f"route_block({n_br}x, {node.args.get('granularity', 'token')})"
+            elif node.op == TTT_BLOCK_OP:
+                op_name = f"ttt_block(chunk={node.args.get('chunk_size', '?')}, loss={node.args.get('loss', 'l2')})"
             sanitized = node.id.replace("-", "_").replace(".", "_")
             in_s = ", ".join(f"{p}:{format_shape(s)}" for p, s in node.input_shapes.items()) if len(node.input_shapes) > 1 else (format_shape(next(iter(node.input_shapes.values()))) if node.input_shapes else "")
             out_s = ", ".join(f"{p}:{format_shape(s)}" for p, s in node.output_shapes.items()) if len(node.output_shapes) > 1 else (format_shape(next(iter(node.output_shapes.values()))) if node.output_shapes else "")
@@ -955,6 +965,10 @@ def diff_plans(plan1: ResolvedPlan, plan2: ResolvedPlan) -> PlanDiff:
                     b_profs = [_safe_profile(branch) for branch in node.branches]
                     params += sum(bp for bp, _ in b_profs)
                     flops += round(sum(bf for _, bf in b_profs) / len(b_profs))
+                elif node.op == TTT_BLOCK_OP and node.body is not None:
+                    bp, bf = _safe_profile(node.body)
+                    params += bp
+                    flops += 3 * bf
             return params, flops
 
     p1, f1 = _safe_profile(plan1)
@@ -988,6 +1002,8 @@ def format_plan_table(plan: ResolvedPlan, label: str) -> str:
         elif node.op == ROUTE_BLOCK_OP:
             n_br = len(node.branches) if node.branches is not None else "?"
             op_name = f"route_block({n_br}x, {node.args.get('granularity', 'token')})"
+        elif node.op == TTT_BLOCK_OP:
+            op_name = f"ttt_block(chunk={node.args.get('chunk_size', '?')}, loss={node.args.get('loss', 'l2')})"
         if chain:
             rows.append((str(index), node.id, op_name,
                          format_shape(next(iter(node.input_shapes.values()))),

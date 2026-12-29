@@ -49,7 +49,7 @@ from .operators.sdpa import (
 from .operators.sinusoidal_embed import SinusoidalEmbed
 from .operators.stop_grad import StopGrad
 from .operators.transformer_block import TransformerBlock
-from .types import LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP
+from .types import LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, TTT_BLOCK_OP
 
 __all__ = ["ExportModule", "prepare_for_export"]
 
@@ -870,7 +870,7 @@ def _configure_and_lower_graph(
     runtime_dtype: torch.dtype,
     metadata: dict[str, dict[str, Any]],
 ) -> tuple[nn.ModuleDict, dict[str, bool]]:
-    from .torch import GraphModule, LoopModule, MoEBlockModule, RouteBlockModule
+    from .torch import GraphModule, LoopModule, MoEBlockModule, RouteBlockModule, TTTBlockModule
 
     plan = graph_mod.plan
     node_modules: OrderedDict[str, nn.Module] = OrderedDict()
@@ -1038,6 +1038,39 @@ def _configure_and_lower_graph(
             layer.branches = lowered_branches
             continue
 
+        if node.op == TTT_BLOCK_OP and isinstance(layer, TTTBlockModule):
+            mem_nodes, _ = _configure_and_lower_graph(
+                layer.memory,
+                path_prefix=f"{node_path}.memory.",
+                loop_paths=loop_paths,
+                resolved_loop_steps=resolved_loop_steps,
+                moe_dispatch=moe_dispatch,
+                window_2d_mode=window_2d_mode,
+                unroll_loops=unroll_loops,
+                fold_weights=fold_weights,
+                strip_training_ops=strip_training_ops,
+                strip_checks=strip_checks,
+                freeze_caches=freeze_caches,
+                runtime_device=runtime_device,
+                runtime_dtype=runtime_dtype,
+                metadata=metadata,
+            )
+            if strip_checks:
+                mem_arg_names = _valid_arg_names(layer.memory._input_names)
+                mem_src = _emit_straight_line_forward(
+                    layer.memory.plan,
+                    layer.memory._port_orders,
+                    layer.memory._input_names,
+                    mem_arg_names,
+                    multi_output_as_tuple=False,
+                )
+                mem_cls = _compile_export_class(_ExportSubgraph, "ExportSubgraph", mem_src)
+                layer.memory = mem_cls(mem_nodes, layer.memory.plan, runtime_dtype, mem_src)
+            else:
+                _replace_locked_nodes(layer.memory, mem_nodes)
+                layer.memory.rebind_state()
+            continue
+
         if isinstance(layer, GraphModule):
             sub_nodes, _ = _configure_and_lower_graph(
                 layer,
@@ -1083,7 +1116,7 @@ def _configure_and_lower_graph(
         for node in plan.nodes:
             key = f"n_{node.id}"
             layer = node_modules[key]
-            if isinstance(layer, (_UnrolledLoopModule, MoEBlockModule, RouteBlockModule, _ExportSubgraph, GraphModule)):
+            if isinstance(layer, (_UnrolledLoopModule, MoEBlockModule, RouteBlockModule, TTTBlockModule, _ExportSubgraph, GraphModule)):
                 continue
             if _fold_parametrizations_recursive(layer):
                 folded_flags[node.id] = True
@@ -1142,7 +1175,7 @@ def _configure_and_lower_graph(
         for node in plan.nodes:
             key = f"n_{node.id}"
             layer = node_modules[key]
-            if isinstance(layer, (_UnrolledLoopModule, MoEBlockModule, RouteBlockModule, _ExportSubgraph, GraphModule)):
+            if isinstance(layer, (_UnrolledLoopModule, MoEBlockModule, RouteBlockModule, TTTBlockModule, _ExportSubgraph, GraphModule)):
                 continue
             new_layer, stripped = _strip_training_ops_recursive(layer)
             if stripped:
@@ -1153,7 +1186,7 @@ def _configure_and_lower_graph(
     for node in plan.nodes:
         key = f"n_{node.id}"
         layer = node_modules[key]
-        if isinstance(layer, (_UnrolledLoopModule, MoEBlockModule, RouteBlockModule, _ExportSubgraph, GraphModule)):
+        if isinstance(layer, (_UnrolledLoopModule, MoEBlockModule, RouteBlockModule, TTTBlockModule, _ExportSubgraph, GraphModule)):
             continue
         if moe_dispatch == "dense":
             for child in layer.modules():

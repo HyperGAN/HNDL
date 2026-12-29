@@ -17,7 +17,7 @@ from .registry import Registry, normalize_arguments
 from .resolver import _limits, _validate_port_reservations
 from .settings import normalize_settings
 from .types import (EXTERNAL_INPUT, EXTERNAL_OUTPUT, LOOP_OP, MAX_EXTERNAL_PORTS,
-                    MOE_BLOCK_OP, ROUTE_BLOCK_OP, Graph, Node,
+                    MOE_BLOCK_OP, ROUTE_BLOCK_OP, TTT_BLOCK_OP, Graph, Node,
                     _validate_port_name, named_contracts, named_dtypes)
 
 if TYPE_CHECKING:
@@ -1202,6 +1202,245 @@ class Capture:
         self.current = None
         return outputs
 
+    def emit_ttt_memory(
+        self,
+        body_fn: Callable[..., Any] | None,
+        q: Any = _DEFAULT,
+        k: Any = _DEFAULT,
+        v: Any = _DEFAULT,
+        *,
+        lr: Any = None,
+        decay: Any = None,
+        momentum: Any = None,
+        chunk_size: Any = 16,
+        loss: str = "l2",
+        huber_delta: Any = 1.0,
+        grad_clip: Any = None,
+        default_lr: Any = 0.1,
+        default_decay: Any = 0.0,
+        default_momentum: Any = 0.0,
+        name: Any = _DEFAULT,
+        init: Any = _DEFAULT,
+        trainable: Any = _DEFAULT,
+        tie: Any = _DEFAULT,
+        source: Mapping[str, Any] | None = None,
+        _body_builder: Callable[..., Any] | None = None,
+    ) -> Symbol:
+        curr_scope = _SCOPE_PREFIX.get()
+        raw_name = _DEFAULT if name is None else name
+        node_context = (
+            f"{curr_scope}_{raw_name}" if curr_scope else raw_name
+        ) if (raw_name is not _DEFAULT and isinstance(raw_name, str) and _NODE_ID.fullmatch(raw_name)) else None
+
+        if _body_builder is None and not callable(body_fn):
+            raise _error("E_ARGUMENT", "ttt_memory() memory body must be a callable", source, node=node_context)
+
+        normalized_tie = _normalize_tie(tie, source=source, node=node_context) if tie is not _DEFAULT else None
+        construction = {}
+        if init is not _DEFAULT:
+            construction["init"] = init
+        if trainable is not _DEFAULT:
+            construction["trainable"] = trainable
+        try:
+            initialization, trainability = normalize_settings(**construction)
+        except HNDLError as exc:
+            _rethrow_with_source(exc, source, node_context)
+
+        for port_name, val in (("q", q), ("k", k), ("v", v)):
+            if val is _DEFAULT or val is None:
+                raise _error("E_ARGUMENT", f"ttt_memory() requires {port_name}", source, node=node_context)
+        q_sym = self._symbol(q, source, node=node_context)
+        k_sym = self._symbol(k, source, node=node_context)
+        v_sym = self._symbol(v, source, node=node_context)
+
+        optional_syms: dict[str, Symbol] = {}
+        for port_name, val in (("lr", lr), ("decay", decay), ("momentum", momentum)):
+            if val is not None and val is not _DEFAULT:
+                optional_syms[port_name] = self._symbol(val, source, node=node_context)
+
+        if type(chunk_size) is not int or chunk_size < 1 or chunk_size > MAX_INTEGER_ARGUMENT:
+            raise _error(
+                "E_ARGUMENT",
+                f"ttt_memory() chunk_size must be a positive integer, got {chunk_size!r}",
+                source,
+                node=node_context,
+            )
+        if loss not in ("l2", "huber"):
+            raise _error(
+                "E_ARGUMENT",
+                f"ttt_memory() loss must be 'l2' or 'huber', got {loss!r}",
+                source,
+                node=node_context,
+            )
+        if (type(huber_delta) not in (int, float) or isinstance(huber_delta, bool)
+                or not math.isfinite(huber_delta) or float(huber_delta) <= 0.0):
+            raise _error(
+                "E_ARGUMENT",
+                f"ttt_memory() huber_delta must be a positive finite number, got {huber_delta!r}",
+                source,
+                node=node_context,
+            )
+        huber_delta = float(huber_delta)
+        if grad_clip is not None:
+            if (type(grad_clip) not in (int, float) or isinstance(grad_clip, bool)
+                    or not math.isfinite(grad_clip) or float(grad_clip) <= 0.0):
+                raise _error(
+                    "E_ARGUMENT",
+                    f"ttt_memory() grad_clip must be a positive finite number or None, got {grad_clip!r}",
+                    source,
+                    node=node_context,
+                )
+            grad_clip = float(grad_clip)
+        if (type(default_lr) not in (int, float) or isinstance(default_lr, bool)
+                or not math.isfinite(default_lr) or float(default_lr) < 0.0):
+            raise _error(
+                "E_ARGUMENT",
+                f"ttt_memory() default_lr must be a non-negative finite number, got {default_lr!r}",
+                source,
+                node=node_context,
+            )
+        default_lr = float(default_lr)
+        if (type(default_decay) not in (int, float) or isinstance(default_decay, bool)
+                or not math.isfinite(default_decay) or not (0.0 <= float(default_decay) <= 1.0)):
+            raise _error(
+                "E_ARGUMENT",
+                f"ttt_memory() default_decay must be a finite number in [0, 1], got {default_decay!r}",
+                source,
+                node=node_context,
+            )
+        default_decay = float(default_decay)
+        if (type(default_momentum) not in (int, float) or isinstance(default_momentum, bool)
+                or not math.isfinite(default_momentum) or not (0.0 <= float(default_momentum) <= 1.0)):
+            raise _error(
+                "E_ARGUMENT",
+                f"ttt_memory() default_momentum must be a finite number in [0, 1], got {default_momentum!r}",
+                source,
+                node=node_context,
+            )
+        default_momentum = float(default_momentum)
+
+        if raw_name is _DEFAULT:
+            node_name = f"{curr_scope}_n{len(self.nodes)}" if curr_scope else f"n{len(self.nodes)}"
+        else:
+            if type(raw_name) is not str or _NODE_ID.fullmatch(raw_name) is None:
+                raise _error("E_NAME", "Node names must match [a-z][a-z0-9_]*", source)
+            node_name = f"{curr_scope}_{raw_name}" if curr_scope else raw_name
+        if node_name in self._ids:
+            raise _error("E_NAME", f"Duplicate node name {node_name!r}", source, node=node_name)
+        if len(self.nodes) >= self.max_nodes:
+            raise _error("E_RESOURCE", "Graph exceeds max_nodes", source, node=node_name)
+
+        body_capture = Capture(
+            input_shape=(),
+            output_shape=(),
+            dtype=self.dtype,
+            registry=self.registry,
+            frontend=self.frontend,
+            limits={"max_nodes": self.max_nodes},
+            input_dtype=self.dtype,
+        )
+        scope_token = _SCOPE_PREFIX.set("")
+        try:
+            with body_capture:
+                if _body_builder is not None:
+                    raw_out = _body_builder(body_capture)
+                else:
+                    raw_out = self._invoke_ttt_callable(body_fn, body_capture, source, node_name)
+                if raw_out is None:
+                    if body_capture.current is not None:
+                        selected = body_capture.current
+                    else:
+                        raise _error("E_OUTPUT", "ttt_memory() body must return a symbolic tensor", source, node=node_name)
+                elif isinstance(raw_out, Symbol):
+                    selected = raw_out
+                else:
+                    raise _error("E_OUTPUT", "ttt_memory() body must return a single symbolic tensor", source, node=node_name)
+                if not body_capture.nodes:
+                    raise _error("E_SCHEMA", "ttt_memory() body must contain at least one operation", source, node=node_name)
+                body_graph = body_capture.finish(selected)
+        finally:
+            _SCOPE_PREFIX.reset(scope_token)
+
+        ttt_args = {
+            "chunk_size": chunk_size,
+            "loss": loss,
+            "huber_delta": huber_delta,
+            "grad_clip": grad_clip,
+            "default_lr": default_lr,
+            "default_decay": default_decay,
+            "default_momentum": default_momentum,
+        }
+        metadata = dict(source or {})
+        metadata["argument_origins"] = {
+            "chunk_size": "explicit" if chunk_size != 16 else "operator default",
+            "loss": "explicit" if loss != "l2" else "operator default",
+            "huber_delta": "explicit" if huber_delta != 1.0 else "operator default",
+            "grad_clip": "explicit" if grad_clip is not None else "operator default",
+            "default_lr": "explicit" if default_lr != 0.1 else "operator default",
+            "default_decay": "explicit" if default_decay != 0.0 else "operator default",
+            "default_momentum": "explicit" if default_momentum != 0.0 else "operator default",
+        }
+        if normalized_tie is not None:
+            metadata["tie"] = normalized_tie
+            if curr_scope:
+                metadata["tie_scope"] = curr_scope
+        if "explicit_name" not in metadata:
+            if curr_scope:
+                metadata["explicit_name"] = raw_name is not _DEFAULT
+                metadata["local_name"] = raw_name if isinstance(raw_name, str) else None
+            elif isinstance(raw_name, str) and (
+                _AUTO_NODE_ID.fullmatch(raw_name) is not None
+                or _SCOPED_AUTO_ID.fullmatch(raw_name) is not None
+            ):
+                metadata["explicit_name"] = True
+                metadata["local_name"] = raw_name
+
+        outer_inputs = {"q": q_sym.ref, "k": k_sym.ref, "v": v_sym.ref}
+        for port_name in ("lr", "decay", "momentum"):
+            if port_name in optional_syms:
+                outer_inputs[port_name] = optional_syms[port_name].ref
+
+        node = Node(
+            id=node_name,
+            op=TTT_BLOCK_OP,
+            args=ttt_args,
+            inputs=outer_inputs,
+            outputs=("out",),
+            source=metadata,
+            initialization=initialization,
+            trainability=trainability,
+            body=body_graph,
+        )
+        self.nodes.append(node)
+        self._ids.add(node_name)
+        out_sym = Symbol(self, f"node:{node_name}/out")
+        self.current = out_sym
+        return out_sym
+
+    @staticmethod
+    def _invoke_ttt_callable(body_fn, body_capture, source, node_name):
+        x_sym = body_capture.inputs[EXTERNAL_INPUT]
+        try:
+            sig = inspect.signature(body_fn)
+        except (TypeError, ValueError):
+            sig = None
+        if sig is not None:
+            params = list(sig.parameters.values())
+            positional = [
+                p for p in params
+                if p.kind in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.VAR_POSITIONAL,
+                )
+            ]
+            if not positional:
+                return body_fn()
+        try:
+            return body_fn(x_sym)
+        except TypeError as exc:
+            raise _error("E_ARGUMENT", f"Failed to invoke ttt_memory callable: {exc}", source, node=node_name) from None
+
     def finish(self, selected: Any = _DEFAULT) -> Graph:
         if self.named_outputs:
             if not isinstance(selected, Mapping):
@@ -1445,6 +1684,54 @@ class OperatorNamespace:
             route_ids,
             granularity=granularity,
             const=const,
+            name=_DEFAULT if name is None else name,
+            init=init,
+            trainable=trainable,
+            tie=tie,
+            source={"line": lineno},
+        )
+
+    @staticmethod
+    def ttt_memory(
+        body: Callable[..., Any],
+        q: Symbol,
+        k: Symbol,
+        v: Symbol,
+        *,
+        lr: Symbol | None = None,
+        decay: Symbol | None = None,
+        momentum: Symbol | None = None,
+        chunk_size: int = 16,
+        loss: str = "l2",
+        huber_delta: float = 1.0,
+        grad_clip: float | None = None,
+        default_lr: float = 0.1,
+        default_decay: float = 0.0,
+        default_momentum: float = 0.0,
+        name: str | None = None,
+        init: Any = _DEFAULT,
+        trainable: Any = _DEFAULT,
+        tie: Any = _DEFAULT,
+    ) -> Symbol:
+        capture = _ACTIVE.get()
+        if capture is None:
+            raise HNDLError("E_CAPTURE", "Symbolic operations require an active authoring capture")
+        lineno = sys._getframe(1).f_lineno
+        return capture.emit_ttt_memory(
+            body,
+            q,
+            k,
+            v,
+            lr=lr,
+            decay=decay,
+            momentum=momentum,
+            chunk_size=chunk_size,
+            loss=loss,
+            huber_delta=huber_delta,
+            grad_clip=grad_clip,
+            default_lr=default_lr,
+            default_decay=default_decay,
+            default_momentum=default_momentum,
             name=_DEFAULT if name is None else name,
             init=init,
             trainable=trainable,

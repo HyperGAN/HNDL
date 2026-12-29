@@ -9,8 +9,9 @@ from typing import TYPE_CHECKING, Any
 
 from .registry import Registry
 from .resolver import _propagate_dtypes
-from .types import (LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, STRUCTURED_OPS, _collect_loop_defaults,
-                    _has_loop, _resolve_loop_steps, batch_multiple, moe_block_router_dim)
+from .types import (LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, STRUCTURED_OPS, TTT_BLOCK_OP,
+                    _collect_loop_defaults, _has_loop, _resolve_loop_steps, batch_multiple,
+                    moe_block_router_dim)
 
 if TYPE_CHECKING:
     from .types import ResolvedPlan
@@ -1453,7 +1454,7 @@ def _tied_parameter_counts(plan, registry, specs):
     if not involved:
         return {}, 0, 0
 
-    from .torch import DTYPES, MoEBlockModule, RouteBlockModule, construct, _tie_parameters
+    from .torch import DTYPES, MoEBlockModule, RouteBlockModule, TTTBlockModule, construct, _tie_parameters
 
     counts = {}
     layers = {}
@@ -1468,6 +1469,8 @@ def _tied_parameter_counts(plan, registry, specs):
                 layer = MoEBlockModule(node, device="meta", registry=registry, _allow_meta=True)
             elif node.op == ROUTE_BLOCK_OP:
                 layer = RouteBlockModule(node, device="meta", registry=registry, _allow_meta=True)
+            elif node.op == TTT_BLOCK_OP:
+                layer = TTTBlockModule(node, device="meta", registry=registry, _allow_meta=True)
             else:
                 layer = construct(spec, node, "meta", DTYPES[plan.dtype])
             _tie_parameters(layer, node, layers, compute_dtype=DTYPES[plan.dtype])
@@ -1639,6 +1642,33 @@ def profile_plan(
             if num_branches == 1:
                 reusable += branch_profs[0]._reusable_kv_bytes
             peak = max(peak, live + max(bp.peak_activation_bytes for bp in branch_profs))
+        elif node.op == TTT_BLOCK_OP:
+            alias = "ttt_block"
+            q_shape = ins["q"]
+            b_size, seq_len = q_shape[0], q_shape[1]
+            body_prof = profile_plan(
+                node.body,
+                batch_size=b_size * seq_len,
+                sequence_lengths=seq_lens,
+                cache_capacity=cache_capacity,
+                absorbed_mla=absorbed_mla if isinstance(absorbed_mla, bool) else False,
+                _resolved_loop_steps=loop_step_map,
+                _prefix=_prefix + node.id + "/",
+            )
+            total = body_prof.total_parameters
+            active = body_prof.active_parameters
+            if node.id in counts:
+                inactive = total - active
+                total = counts[node.id]
+                active = max(0, total - inactive)
+            body_applied = body_prof.applied_parameters if body_prof.applied_parameters is not None else body_prof.active_parameters
+            applied_total += body_applied
+            # Chunk read (1x) + inner forward & backward (2x) ~= 3x memory subgraph FLOPs.
+            flops = 3 * body_prof.forward_flops
+            has_momentum = ("momentum" in node.inputs) or (float(node.args.get("default_momentum", 0.0)) > 0.0)
+            state_copies = 2 if has_momentum else 1
+            state = state_copies * b_size * body_prof.total_parameters * DTYPE_SIZES[plan.dtype]
+            peak = max(peak, live + body_prof.peak_activation_bytes)
         else:
             spec = specs[node.id]
             alias = spec.alias
