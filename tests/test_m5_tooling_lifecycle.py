@@ -328,10 +328,12 @@ class TestFeature42CLITooling:
         assert "passed" in captured.lower()
 
     def test_cli_check_directory(self, capsys):
+        expected = len(list(EXAMPLES_DIR.rglob("*.hndl")))
+        assert expected > 0
         exit_code = main(["check", str(EXAMPLES_DIR)])
         assert exit_code == 0
         captured = capsys.readouterr().out
-        assert "28 passed, 0 failed" in captured
+        assert f"{expected} passed, 0 failed" in captured
 
     def test_cli_error_on_nonexistent_file(self):
         exit_code = main(["inspect", "nonexistent_file.hndl"])

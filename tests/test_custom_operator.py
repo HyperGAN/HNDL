@@ -515,9 +515,9 @@ def test_restoration_rechecks_rule_incompatible_under_same_identity():
 
 
 def test_module_level_operator_is_declared_but_not_registered_until_added():
-    @operator("shift", identity="example.shift", summary="Add a constant.", shape="features[B, ...] -> shifted[B, ...]",
+    @operator("nudge", identity="example.nudge", summary="Add a constant.", shape="features[B, ...] -> nudged[B, ...]",
               args={"amount": Arg(float, 0.25, help="Offset.")})
-    class Shift(nn.Module):
+    class Nudge(nn.Module):
         def __init__(self, amount):
             super().__init__()
             self.amount = amount
@@ -526,10 +526,10 @@ def test_module_level_operator_is_declared_but_not_registered_until_added():
             return features + self.amount
 
     with pytest.raises(HNDLError, match="E_SYNTAX|E_OPERATOR"):
-        resolve("shift()", input_shape=("B", 3), output_shape=("B", 3))
+        resolve("nudge()", input_shape=("B", 3), output_shape=("B", 3))
     registry = Registry.builtins()
-    registry.add(Shift)
-    model = network('shift(0.5, name="offset"); relu()', input_shape=("B", 3), output_shape=("B", 3),
+    registry.add(Nudge)
+    model = network('nudge(0.5, name="offset"); relu()', input_shape=("B", 3), output_shape=("B", 3),
                     registry=registry, device="cpu")
     assert model[0] is model["offset"] and len(model) == 2
     assert model[:][0] is model[0]

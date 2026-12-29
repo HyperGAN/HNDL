@@ -241,12 +241,13 @@ def test_mamba3_recipe_forward_backward_streaming_and_export_parity(device):
     bind(ref.lm_head.weight, hndl_model["lm_head"].weight, "lm_head")
     assert len(pairs) == len(list(ref.parameters())) == len(list(hndl_model.parameters()))
 
-    ids = torch.randint(0, 256, (2, t), device=device, dtype=torch.int64)
+    gen = torch.Generator().manual_seed(1041)
+    ids = torch.randint(0, 256, (2, t), generator=gen, dtype=torch.int64).to(device)
     y_hndl = hndl_model(ids)
     y_ref = ref(ids)
     torch.testing.assert_close(y_hndl, y_ref, atol=2e-4, rtol=2e-4)
 
-    grad_out = torch.randn_like(y_hndl)
+    grad_out = torch.randn(y_hndl.shape, generator=gen, dtype=y_hndl.dtype).to(device) / (y_hndl.numel() ** 0.5)
     y_hndl.backward(grad_out)
     y_ref.backward(grad_out)
     for rp, hp, label in pairs:
@@ -308,7 +309,8 @@ add(h, mamba3(rms_norm(h, name="n1"), d_state=8, expand=2, heads=2, mimo_rank=2,
     pairs.extend(_copy_mamba3(m0, model["m0"], "m0"))
     pairs.extend(_copy_mamba3(m1, model["m1"], "m1"))
 
-    x_hndl = torch.randn(b, t, d, device=device, requires_grad=True)
+    gen = torch.Generator().manual_seed(1053)
+    x_hndl = torch.randn((b, t, d), generator=gen).to(device).requires_grad_()
     x_ref = x_hndl.detach().clone().requires_grad_()
 
     y_hndl = model(x_hndl)
@@ -316,7 +318,7 @@ add(h, mamba3(rms_norm(h, name="n1"), d_state=8, expand=2, heads=2, mimo_rank=2,
     y_ref = h_ref + m1(n1(h_ref))
     torch.testing.assert_close(y_hndl, y_ref, atol=2e-4, rtol=2e-4)
 
-    g = torch.randn_like(y_hndl)
+    g = torch.randn(y_hndl.shape, generator=gen, dtype=y_hndl.dtype).to(device) / (y_hndl.numel() ** 0.5)
     y_hndl.backward(g)
     y_ref.backward(g)
     torch.testing.assert_close(x_hndl.grad, x_ref.grad, atol=3e-4, rtol=3e-4)
@@ -523,12 +525,13 @@ def test_rwkv7_goose_recipe_forward_backward_streaming_and_export_parity(device)
     bind(ref.lm_head.weight, hndl_model["lm_head"].weight, "lm_head")
     assert len(pairs) == len(list(ref.parameters())) == len(list(hndl_model.parameters()))
 
-    ids = torch.randint(0, 256, (2, t), device=device, dtype=torch.int64)
+    gen = torch.Generator().manual_seed(2061)
+    ids = torch.randint(0, 256, (2, t), generator=gen, dtype=torch.int64).to(device)
     y_hndl = hndl_model(ids)
     y_ref = ref(ids)
     torch.testing.assert_close(y_hndl, y_ref, atol=2e-4, rtol=2e-4)
 
-    grad_out = torch.randn_like(y_hndl)
+    grad_out = torch.randn(y_hndl.shape, generator=gen, dtype=y_hndl.dtype).to(device) / (y_hndl.numel() ** 0.5)
     y_hndl.backward(grad_out)
     y_ref.backward(grad_out)
     for rp, hp, label in pairs:
@@ -611,7 +614,8 @@ add(h, gated_delta_attention(x1_in, 2, decay_kind="channel", rule="dplr", conv_s
     pairs.extend(_copy_rwkv7_tm(tm0, model["tm0"], "tm0"))
     pairs.extend(_copy_rwkv7_tm(tm1, model["tm1"], "tm1"))
 
-    x_hndl = torch.randn(b, t, d, device=device, requires_grad=True)
+    gen = torch.Generator().manual_seed(2071)
+    x_hndl = torch.randn((b, t, d), generator=gen).to(device).requires_grad_()
     x_ref = x_hndl.detach().clone().requires_grad_()
 
     y_hndl = model(x_hndl)
@@ -622,7 +626,7 @@ add(h, gated_delta_attention(x1_in, 2, decay_kind="channel", rule="dplr", conv_s
     y_ref = h_r + tm1(x1_r + torch.sigmoid(vg(x1_r)) * (vf_r - x1_r))
     torch.testing.assert_close(y_hndl, y_ref, atol=2e-4, rtol=2e-4)
 
-    g = torch.randn_like(y_hndl)
+    g = torch.randn(y_hndl.shape, generator=gen, dtype=y_hndl.dtype).to(device) / (y_hndl.numel() ** 0.5)
     y_hndl.backward(g)
     y_ref.backward(g)
     torch.testing.assert_close(x_hndl.grad, x_ref.grad, atol=3e-4, rtol=3e-4)

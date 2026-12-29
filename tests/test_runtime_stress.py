@@ -128,25 +128,26 @@ def test_is_chain_branched_topologies_are_not_chains(topology, source):
         _ = m[:2]
 
 
-def test_is_chain_custom_unary_semantic_output_name_shift():
-    """Custom unary operator with single semantic output port (e.g. 'shifted') is a chain."""
+def test_is_chain_custom_unary_semantic_output_name_nudge():
+    """Custom unary operator with single semantic output port (e.g. 'nudged') is a chain."""
     registry = Registry.builtins()
 
-    def _rel_shift(s):
-        s.equal("x", "shifted")
+    def _rel_nudge(s):
+        s.equal("x", "nudged")
 
     @registry.operator(
-        "shift",
-        summary="Shift input by 1",
-        shape="x -> shifted",
-        relation=_rel_shift,
+        "nudge",
+        identity="host.nudge",
+        summary="Add one to input",
+        shape="x -> nudged",
+        relation=_rel_nudge,
         category="elementwise",
     )
-    class Shift(nn.Module):
+    class Nudge(nn.Module):
         def forward(self, x):
             return x + 1.0
 
-    m = network("shift()\nlinear(4)", input_shape=("B", 4), output_shape=("B", 4), device="cpu", registry=registry)
+    m = network("nudge()\nlinear(4)", input_shape=("B", 4), output_shape=("B", 4), device="cpu", registry=registry)
     assert m._chain is True
     assert _is_chain(m.plan) is True
 
