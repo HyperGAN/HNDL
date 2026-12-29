@@ -3821,6 +3821,78 @@ transformers or timm checkpoints, which select ``output=``.
         """
         ...
     @overload
+    def product_key_experts(self, x: Symbol, subkeys: int, *, heads: int = 4, top_k: int = 8, key_dim: int = 32, activation: str = "gelu", query_norm: str = "layer_norm", eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """O(sqrt(N)) 2D product-key routing over N = subkeys**2 sparse singleton rank-1 experts (PEER).
+
+        Parameter Efficient Expert Retrieval (PEER, arXiv:2407.04153) layer
+performing exact $O(\sqrt{N})$ 2D product-key top-k routing over
+$N = \text{subkeys}^2$ singleton rank-1 experts.
+
+For each input token $x \in \mathbb{R}^D$:
+
+```text
+q = query_norm(query_proj(x).view(..., heads, key_dim))
+q1, q2 = split(q, key_dim // 2, dim=-1)
+s1 = q1 @ keys_a.T                                # [..., heads, subkeys]
+s2 = q2 @ keys_b.T                                # [..., heads, subkeys]
+top_scores, idx = product_key_topk(s1, s2, top_k) # exact global top-k of N = subkeys**2 sums
+PEER(x) = sum_{h=1..heads} sum_{m=1..top_k} softmax_m(top_scores[h, m])
+          * act(u_weights[idx[h, m]] . x) * v_weights[idx[h, m]]
+```
+
+Taking the top $k_{\text{sub}} = \min(\text{top\_k}, \text{subkeys})$
+entries from each sub-key bank, forming their $k_{\text{sub}}^2$ Cartesian
+sums, and selecting the top ``top_k`` pairs is mathematically guaranteed to
+return the exact global top-``top_k`` composite keys among all
+$N = \text{subkeys}^2$ product keys while reducing router cost from $O(N)$
+to $O(\sqrt{N})$.
+
+Only the ``heads * top_k`` retrieved rows of ``u_weights[N, D]`` and
+``v_weights[N, D]`` are fetched via ``F.embedding`` per token, allowing
+scaling to millions of singleton experts (e.g., ``subkeys=1024`` for
+$N = 1,048,576$) with sparse compute and active parameters.
+
+Operates independently per token on ``[B, D]`` and ``[B, T, D]`` inputs
+(tokenwise streaming-safe with zero ``InferenceCache`` overhead).
+        """
+        ...
+    @overload
+    def product_key_experts(self, subkeys: int, *, heads: int = 4, top_k: int = 8, key_dim: int = 32, activation: str = "gelu", query_norm: str = "layer_norm", eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """O(sqrt(N)) 2D product-key routing over N = subkeys**2 sparse singleton rank-1 experts (PEER).
+
+        Parameter Efficient Expert Retrieval (PEER, arXiv:2407.04153) layer
+performing exact $O(\sqrt{N})$ 2D product-key top-k routing over
+$N = \text{subkeys}^2$ singleton rank-1 experts.
+
+For each input token $x \in \mathbb{R}^D$:
+
+```text
+q = query_norm(query_proj(x).view(..., heads, key_dim))
+q1, q2 = split(q, key_dim // 2, dim=-1)
+s1 = q1 @ keys_a.T                                # [..., heads, subkeys]
+s2 = q2 @ keys_b.T                                # [..., heads, subkeys]
+top_scores, idx = product_key_topk(s1, s2, top_k) # exact global top-k of N = subkeys**2 sums
+PEER(x) = sum_{h=1..heads} sum_{m=1..top_k} softmax_m(top_scores[h, m])
+          * act(u_weights[idx[h, m]] . x) * v_weights[idx[h, m]]
+```
+
+Taking the top $k_{\text{sub}} = \min(\text{top\_k}, \text{subkeys})$
+entries from each sub-key bank, forming their $k_{\text{sub}}^2$ Cartesian
+sums, and selecting the top ``top_k`` pairs is mathematically guaranteed to
+return the exact global top-``top_k`` composite keys among all
+$N = \text{subkeys}^2$ product keys while reducing router cost from $O(N)$
+to $O(\sqrt{N})$.
+
+Only the ``heads * top_k`` retrieved rows of ``u_weights[N, D]`` and
+``v_weights[N, D]`` are fetched via ``F.embedding`` per token, allowing
+scaling to millions of singleton experts (e.g., ``subkeys=1024`` for
+$N = 1,048,576$) with sparse compute and active parameters.
+
+Operates independently per token on ``[B, D]`` and ``[B, T, D]`` inputs
+(tokenwise streaming-safe with zero ``InferenceCache`` overhead).
+        """
+        ...
+    @overload
     def quantize(self, x: Symbol, mode: str = "bsq", *, levels: int | Sequence[int] = (), num_codes: int = 256, stages: int = 1, eps: float = 1e-06, return_indices: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
         """Differentiable Straight-Through Estimator (STE) quantization supporting BSQ, LFQ, FSQ, and Residual VQ.
 
@@ -4940,6 +5012,77 @@ incoming dtype, with no upcasting.
         """Hyperbolic tangent, squashing values into (-1, 1).
 
         Elementwise ``tanh(x)``.
+        """
+        ...
+    def token_scatter(self, base: Symbol, update: Symbol, indices: Symbol, *, weights: Symbol | None = None, mode: str = "add", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Scatter processed active tokens back into a full sequence via residual add or out-of-place replace.
+
+        Inverse of ``token_select``: merges a packed active token tensor
+``update[B, K, D]`` back into the untouched residual stream
+``base[B, T, D]`` at positions ``indices[B, K]:int64``.
+
+```text
+weighted = update * weights if weights is bound else update
+out = base.scatter_add(1, indices, weighted)    # mode="add" (default)
+out = base.scatter(1, indices, weighted)        # mode="replace"
+```
+
+When the optional ``weights`` port (shape ``[B, K, 1]`` or ``[B, K]``) is
+connected, ``update`` is scaled elementwise by ``weights`` before
+scattering, placing the router weight cleanly on the residual output path
+so gradients propagate into ``base``, ``update``, ``weights``, and upstream
+router logits.
+
+- ``mode="add"`` adds ``weighted`` into ``base`` at ``indices``, leaving
+  unselected positions equal to ``base`` (Mixture-of-Depths and
+  Mixture-of-Recursions residual routing).
+- ``mode="replace"`` overwrites the selected slots of ``base`` out of place
+  with ``weighted`` while preserving all unselected positions of ``base``.
+  Positions in ``indices`` should be unique per batch element in replace
+  mode.
+
+The operator is stateless with zero learnable parameters and supports
+reverse-mode autograd, forward-mode AD (``fwAD``), ``torch.compile``,
+``prepare_for_export``, and standalone PyTorch export.
+        """
+        ...
+    def token_select(self, x: Symbol, scores: Symbol, k: int, *, preserve_order: bool = True, gate: str = "sigmoid", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
+        """Select top-k tokens per sequence from router logits, returning packed tokens, positions, and router weights.
+
+        Expert-choice static-capacity token selector for dynamic token compute
+architectures such as Mixture-of-Depths (MoD, arXiv:2404.02258) and
+Mixture-of-Recursions (MoR, arXiv:2507.10524).
+
+Given a sequence ``x[B, T, D]`` and per-token scalar router logits
+``scores[B, T, 1]`` (or ``[B, T]``), selects the ``k`` highest-scoring
+positions per batch element and returns three tensors:
+
+```text
+top_idx = topk(scores, k, dim=1).indices             # [B, k]
+indices = sort(top_idx, dim=1) if preserve_order else top_idx
+packed  = gather(x, dim=1, index=indices)            # [B, k, D]
+weights = gate(scores)[indices]                      # [B, k, 1]
+```
+
+When ``preserve_order=True`` (the default), ``indices`` is sorted in
+strictly ascending temporal order along axis 1 so downstream causal
+attention or recurrent blocks operating on ``packed[B, k, D]`` never leak
+future token information into earlier positions.
+
+``gate`` controls how router weights are computed from ``scores``:
+
+- ``"sigmoid"``: ``sigmoid(scores[b, indices[b, j]])`` independently per
+  selected token.
+- ``"softmax"``: ``softmax(scores, dim=1)[b, indices[b, j]]`` normalized
+  over all ``T`` positions before gathering the selected ``k`` weights.
+- ``"none"``: unit weights ``ones([B, k, 1])`` in ``x.dtype`` (hard
+  selection with no gradient path into ``scores``).
+
+The operator is stateless with zero learnable parameters. Gradients flow
+through ``packed`` into the selected positions of ``x`` and through
+``weights`` into ``scores`` (when ``gate != "none"``). Pair with
+``token_scatter`` to merge processed active tokens back into the full
+``[B, T, D]`` residual stream.
         """
         ...
     @overload

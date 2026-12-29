@@ -66,6 +66,7 @@ are generated from those declarations by `python -m hndl.docs`.
 | Operator | Summary |
 | --- | --- |
 | [`hopfield`](hopfield.md) | Retrieve learned patterns by iterating the modern Hopfield update on the last axis. |
+| [`product_key_experts`](product_key_experts.md) | O(sqrt(N)) 2D product-key routing over N = subkeys**2 sparse singleton rank-1 experts (PEER). |
 
 ## normalization
 
@@ -125,6 +126,8 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`shift`](shift.md) | Causal right-shift (lag) along a non-batch axis by steps positions, zero-padding the leading entries. |
 | [`sinusoidal_embed`](sinusoidal_embed.md) | Deterministic log-spaced sinusoidal timestep embeddings. |
 | [`swiglu`](swiglu.md) | SwiGLU feed-forward block: a SiLU-gated projection folded back to the input width. |
+| [`token_scatter`](token_scatter.md) | Scatter processed active tokens back into a full sequence via residual add or out-of-place replace. |
+| [`token_select`](token_select.md) | Select top-k tokens per sequence from router logits, returning packed tokens, positions, and router weights. |
 | [`transformer_block`](transformer_block.md) | Pre-norm transformer block: residual self-attention followed by a residual feed-forward. |
 
 ## shape
