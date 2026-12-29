@@ -470,6 +470,33 @@ model = network(
 
 Passing a declared `def` macro as the first argument to `moe(...)` (or a callable to `ops.moe(...)` / `ops.moe_block(...)`) instantiates `experts` independent copies of that subgraph with a learned linear router. Existing `moe(x, experts=..., hidden=...)` feed-forward MoE calls remain unchanged. `granularity="sample"` routes whole examples (`[B, D]`, `[B, T, D]`, or `[B, C, H, W]`), while `granularity="token"` routes individual `[B, T, D]` positions. Sparse routing (`top_k < experts`) skips unselected experts; dense routing (`top_k == experts`) uses smooth weights compatible with `torch.autograd.forward_ad`.
 
+### Heterogeneous deterministic routing (`route(...)`)
+
+For multimodal and conditional-compute backbones such as Mixture-of-Transformers (MoT) and BAGEL, `route((branch_0, branch_1, ...), x, route_ids, ...)` (or `ops.route(...)` in Python) dispatches tokens (`granularity="token"`, `route_ids[B, T]:int64|int32`) or whole examples (`granularity="sample"`, `route_ids[B, 1]:int64|int32`) to **heterogeneous** single- or multi-output branch subgraphs with independent layers, widths, and parameter counts:
+
+```python
+mot = network(
+    """
+    def text_qkv(h):
+        h = rms_norm(h)
+        return linear(h, 64, bias=False), linear(h, 32, bias=False), linear(h, 32, bias=False)
+
+    def image_qkv(h):
+        h = rms_norm(h)
+        return linear(h, 64, bias=False), linear(h, 32, bias=False), linear(h, 32, bias=False)
+
+    q, k, v = route((text_qkv, image_qkv), x, modality_ids, name="qkv")
+    out = sdpa(q, k, v, 4, kv_heads=2, causal=True)
+    """,
+    input_shape={"x": ("B", 32, 64), "modality_ids": ("B", 32)},
+    input_dtype={"modality_ids": "int64"},
+    output_shape=("B", 32, 64),
+    device="cpu",
+)
+```
+
+Empty branches are skipped with zero wasted FLOPs in eager mode; `prepare_for_export` and `torch.compile(fullgraph=True)` lower `RouteBlockModule` automatically to static dense-masked dispatch. See [examples/networks/mot_tiny.hndl](https://github.com/HyperGAN/HNDL/blob/master/examples/networks/mot_tiny.hndl) for a full 3-modality MoT recipe.
+
 ## Load a config file
 
 Save declarative operation calls and optional assignments in a file such as `generator.hndl`, using the same syntax as `generator_config` above. Load it with constraints from your application:

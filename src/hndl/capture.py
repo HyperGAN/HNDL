@@ -16,7 +16,8 @@ from .operator import MAX_DIMENSION_LITERAL, MAX_INTEGER_ARGUMENT
 from .registry import Registry, normalize_arguments
 from .resolver import _limits, _validate_port_reservations
 from .settings import normalize_settings
-from .types import (EXTERNAL_INPUT, EXTERNAL_OUTPUT, LOOP_OP, MOE_BLOCK_OP, Graph, Node,
+from .types import (EXTERNAL_INPUT, EXTERNAL_OUTPUT, LOOP_OP, MAX_EXTERNAL_PORTS,
+                    MOE_BLOCK_OP, ROUTE_BLOCK_OP, Graph, Node,
                     _validate_port_name, named_contracts, named_dtypes)
 
 if TYPE_CHECKING:
@@ -865,6 +866,330 @@ class Capture:
         except TypeError as exc:
             raise _error("E_ARGUMENT", f"Failed to invoke MoE expert callable: {exc}", source, node=node_name) from None
 
+    def emit_route(
+        self,
+        branches: Sequence[Callable[..., Any]] | None,
+        x: Any = _DEFAULT,
+        route_ids: Any = _DEFAULT,
+        *,
+        granularity: str = "token",
+        const: Mapping[str, Symbol] | None = None,
+        name: Any = _DEFAULT,
+        init: Any = _DEFAULT,
+        trainable: Any = _DEFAULT,
+        tie: Any = _DEFAULT,
+        source: Mapping[str, Any] | None = None,
+        _branch_builders: Sequence[Callable[..., Any]] | None = None,
+    ) -> Symbol | tuple[Symbol, ...]:
+        curr_scope = _SCOPE_PREFIX.get()
+        raw_name = _DEFAULT if name is None else name
+        node_context = (
+            f"{curr_scope}_{raw_name}" if curr_scope else raw_name
+        ) if (raw_name is not _DEFAULT and isinstance(raw_name, str) and _NODE_ID.fullmatch(raw_name)) else None
+
+        if _branch_builders is None:
+            if isinstance(branches, (str, bytes, Mapping)) or not isinstance(branches, (tuple, list)):
+                raise _error(
+                    "E_ARGUMENT",
+                    "route() branches must be a non-empty tuple or list of callables",
+                    source,
+                    node=node_context,
+                )
+            if not branches:
+                raise _error("E_ARGUMENT", "route() requires at least one branch", source, node=node_context)
+            if len(branches) > MAX_DIMENSION_LITERAL:
+                raise _error(
+                    "E_ARGUMENT",
+                    f"route() branch count {len(branches)} exceeds limit",
+                    source,
+                    node=node_context,
+                )
+            for idx, fn in enumerate(branches):
+                if not callable(fn):
+                    raise _error("E_ARGUMENT", f"route() branch[{idx}] must be callable", source, node=node_context)
+            branch_count = len(branches)
+        else:
+            if not _branch_builders:
+                raise _error("E_ARGUMENT", "route() requires at least one branch", source, node=node_context)
+            branch_count = len(_branch_builders)
+
+        normalized_tie = _normalize_tie(tie, source=source, node=node_context) if tie is not _DEFAULT else None
+        construction = {}
+        if init is not _DEFAULT:
+            construction["init"] = init
+        if trainable is not _DEFAULT:
+            construction["trainable"] = trainable
+        try:
+            initialization, trainability = normalize_settings(**construction)
+        except HNDLError as exc:
+            _rethrow_with_source(exc, source, node_context)
+
+        if x is _DEFAULT or x is None:
+            if self.current is None:
+                raise _error(
+                    "E_CURRENT",
+                    "No current tensor; supply an explicit input after a multi-output operation",
+                    source,
+                    node=node_context,
+                )
+            x_sym = self.current
+        else:
+            x_sym = self._symbol(x, source, node=node_context)
+
+        if route_ids is _DEFAULT or route_ids is None:
+            raise _error("E_ARGUMENT", "route() requires route_ids", source, node=node_context)
+        route_ids_sym = self._symbol(route_ids, source, node=node_context)
+
+        if granularity not in ("sample", "token"):
+            raise _error(
+                "E_ARGUMENT",
+                f"route() granularity must be 'token' or 'sample', got {granularity!r}",
+                source,
+                node=node_context,
+            )
+
+        const_map: dict[str, Symbol] = {}
+        if const is not None:
+            if not isinstance(const, Mapping):
+                raise _error(
+                    "E_ARGUMENT",
+                    "route() const must be a mapping of port name to symbolic tensor",
+                    source,
+                    node=node_context,
+                )
+            for key, val in const.items():
+                try:
+                    _validate_port_name(key, "const port")
+                except HNDLError as exc:
+                    _rethrow_with_source(exc, source, node=node_context)
+                if key in (EXTERNAL_INPUT, "route_ids"):
+                    raise _error(
+                        "E_BINDING",
+                        f"route() const port cannot be named {key!r}",
+                        source,
+                        node=node_context,
+                    )
+                const_map[key] = self._symbol(val, source, node=node_context)
+        const_ports = tuple(const_map.keys())
+        if const_ports:
+            try:
+                _validate_port_reservations(set(const_ports), self.registry)
+            except HNDLError as exc:
+                _rethrow_with_source(exc, source, node=node_context)
+
+        if raw_name is _DEFAULT:
+            node_name = f"{curr_scope}_n{len(self.nodes)}" if curr_scope else f"n{len(self.nodes)}"
+        else:
+            if type(raw_name) is not str or _NODE_ID.fullmatch(raw_name) is None:
+                raise _error("E_NAME", "Node names must match [a-z][a-z0-9_]*", source)
+            node_name = f"{curr_scope}_{raw_name}" if curr_scope else raw_name
+        if node_name in self._ids:
+            raise _error("E_NAME", f"Duplicate node name {node_name!r}", source, node=node_name)
+        if len(self.nodes) >= self.max_nodes:
+            raise _error("E_RESOURCE", "Graph exceeds max_nodes", source, node=node_name)
+
+        body_in_ports = (EXTERNAL_INPUT, *const_ports)
+        body_input_shapes: tuple[Any, ...] | dict[str, tuple[Any, ...]] = (
+            {p: () for p in body_in_ports} if const_ports else ()
+        )
+        body_input_dtypes: str | dict[str, str] = (
+            {p: self.dtype for p in body_in_ports} if const_ports else self.dtype
+        )
+
+        branch_graphs: list[Graph] = []
+        output_mode: str | None = None
+        output_ports: tuple[str, ...] | None = None
+
+        scope_token = _SCOPE_PREFIX.set("")
+        try:
+            for idx in range(branch_count):
+                branch_capture = Capture(
+                    input_shape=body_input_shapes,
+                    output_shape=(),
+                    dtype=self.dtype,
+                    registry=self.registry,
+                    frontend=self.frontend,
+                    limits={"max_nodes": self.max_nodes},
+                    input_dtype=body_input_dtypes,
+                )
+                with branch_capture:
+                    if _branch_builders is not None:
+                        raw_out = _branch_builders[idx](branch_capture, const_ports)
+                    else:
+                        raw_out = self._invoke_moe_callable(
+                            branches[idx], branch_capture, const_ports, source, node_name
+                        )
+                    if not branch_capture.nodes:
+                        raise _error(
+                            "E_SCHEMA",
+                            f"route() branch[{idx}] must contain at least one operation",
+                            source,
+                            node=node_name,
+                        )
+                    if raw_out is None:
+                        if branch_capture.current is None:
+                            raise _error(
+                                "E_OUTPUT",
+                                f"route() branch[{idx}] must return a symbolic tensor, tuple, or mapping of symbolic tensors",
+                                source,
+                                node=node_name,
+                            )
+                        b_mode = "single"
+                        b_ports = ("out",)
+                        b_selected = {EXTERNAL_OUTPUT: branch_capture._symbol(branch_capture.current, source, node=node_name)}
+                    elif isinstance(raw_out, Symbol):
+                        b_mode = "single"
+                        b_ports = ("out",)
+                        b_selected = {EXTERNAL_OUTPUT: branch_capture._symbol(raw_out, source, node=node_name)}
+                    elif isinstance(raw_out, tuple):
+                        if not raw_out or not all(isinstance(item, Symbol) for item in raw_out):
+                            raise _error(
+                                "E_OUTPUT",
+                                f"route() branch[{idx}] tuple return must be a non-empty tuple of symbolic tensors",
+                                source,
+                                node=node_name,
+                            )
+                        if len(raw_out) > MAX_EXTERNAL_PORTS:
+                            raise _error(
+                                "E_SCHEMA",
+                                f"route() branch[{idx}] exceeds max output ports ({MAX_EXTERNAL_PORTS})",
+                                source,
+                                node=node_name,
+                            )
+                        if len(raw_out) == 1:
+                            b_mode = "single"
+                            b_ports = ("out",)
+                            b_selected = {EXTERNAL_OUTPUT: branch_capture._symbol(raw_out[0], source, node=node_name)}
+                        else:
+                            b_mode = "tuple"
+                            b_ports = tuple(f"out{k}" for k in range(len(raw_out)))
+                            b_selected = {
+                                p: branch_capture._symbol(sym, source, node=node_name)
+                                for p, sym in zip(b_ports, raw_out)
+                            }
+                    elif isinstance(raw_out, Mapping):
+                        if not raw_out or len(raw_out) > MAX_EXTERNAL_PORTS:
+                            raise _error(
+                                "E_OUTPUT",
+                                f"route() branch[{idx}] dict return must name 1 to {MAX_EXTERNAL_PORTS} symbolic tensors",
+                                source,
+                                node=node_name,
+                            )
+                        b_mode = "dict"
+                        b_ports = tuple(raw_out.keys())
+                        b_selected = {}
+                        for p, sym in raw_out.items():
+                            try:
+                                _validate_port_name(p, "route output port")
+                            except HNDLError as exc:
+                                _rethrow_with_source(exc, source, node_name)
+                            if not isinstance(sym, Symbol):
+                                raise _error(
+                                    "E_OUTPUT",
+                                    f"route() branch[{idx}] output {p!r} must be a symbolic tensor",
+                                    source,
+                                    node=node_name,
+                                )
+                            b_selected[p] = branch_capture._symbol(sym, source, node=node_name)
+                    else:
+                        raise _error(
+                            "E_OUTPUT",
+                            f"route() branch[{idx}] must return a symbolic tensor, tuple, or mapping of symbolic tensors",
+                            source,
+                            node=node_name,
+                        )
+
+                    if output_mode is None:
+                        output_mode = b_mode
+                        output_ports = b_ports
+                    else:
+                        if b_mode == "dict" and output_mode == "dict":
+                            if set(b_ports) != set(output_ports):
+                                raise _error(
+                                    "E_OUTPUT",
+                                    f"route() branch[{idx}] output keys {b_ports} do not match branch[0] keys {output_ports}",
+                                    source,
+                                    node=node_name,
+                                )
+                            b_selected = {p: b_selected[p] for p in output_ports}
+                        elif b_mode != output_mode or b_ports != output_ports:
+                            raise _error(
+                                "E_OUTPUT",
+                                f"route() branch[{idx}] outputs {b_ports} do not match branch[0] outputs {output_ports}",
+                                source,
+                                node=node_name,
+                            )
+
+                    if b_mode == "single":
+                        branch_graph = branch_capture.finish(b_selected[EXTERNAL_OUTPUT])
+                    else:
+                        out_entries = {p: {"ref": sym.ref, "shape": ()} for p, sym in b_selected.items()}
+                        leading_out = next(iter(out_entries.values()))
+                        branch_graph = Graph(
+                            nodes=tuple(branch_capture.nodes),
+                            input_shape=branch_capture.input_shape,
+                            output_shape=leading_out["shape"],
+                            output_ref=leading_out["ref"],
+                            dtype=branch_capture.dtype,
+                            frontend=branch_capture.frontend,
+                            input_dtype=next(iter(branch_capture.input_contracts.values()))["dtype"],
+                            named_inputs=branch_capture.input_contracts,
+                            named_outputs=out_entries,
+                        )
+                    branch_graphs.append(branch_graph)
+        finally:
+            _SCOPE_PREFIX.reset(scope_token)
+
+        assert output_ports is not None
+        route_args = {
+            "granularity": granularity,
+            "const_ports": const_ports,
+        }
+        metadata = dict(source or {})
+        metadata["argument_origins"] = {
+            "granularity": "explicit" if granularity != "token" else "operator default",
+            "const_ports": "explicit" if const_ports else "operator default",
+        }
+        if normalized_tie is not None:
+            metadata["tie"] = normalized_tie
+            if curr_scope:
+                metadata["tie_scope"] = curr_scope
+        if "explicit_name" not in metadata:
+            if curr_scope:
+                metadata["explicit_name"] = raw_name is not _DEFAULT
+                metadata["local_name"] = raw_name if isinstance(raw_name, str) else None
+            elif isinstance(raw_name, str) and (
+                _AUTO_NODE_ID.fullmatch(raw_name) is not None
+                or _SCOPED_AUTO_ID.fullmatch(raw_name) is not None
+            ):
+                metadata["explicit_name"] = True
+                metadata["local_name"] = raw_name
+
+        outer_inputs = {
+            EXTERNAL_INPUT: x_sym.ref,
+            "route_ids": route_ids_sym.ref,
+            **{port: sym.ref for port, sym in const_map.items()},
+        }
+        node = Node(
+            id=node_name,
+            op=ROUTE_BLOCK_OP,
+            args=route_args,
+            inputs=outer_inputs,
+            outputs=output_ports,
+            source=metadata,
+            initialization=initialization,
+            trainability=trainability,
+            branches=tuple(branch_graphs),
+        )
+        self.nodes.append(node)
+        self._ids.add(node_name)
+        outputs = tuple(Symbol(self, f"node:{node_name}/{port}") for port in output_ports)
+        if len(outputs) == 1:
+            self.current = outputs[0]
+            return outputs[0]
+        self.current = None
+        return outputs
+
     def finish(self, selected: Any = _DEFAULT) -> Graph:
         if self.named_outputs:
             if not isinstance(selected, Mapping):
@@ -1075,6 +1400,38 @@ class OperatorNamespace:
             scoring=scoring,
             routed_scaling_factor=routed_scaling_factor,
             router_bias=router_bias,
+            const=const,
+            name=_DEFAULT if name is None else name,
+            init=init,
+            trainable=trainable,
+            tie=tie,
+            source={"line": lineno},
+        )
+
+    @staticmethod
+    def route(
+        branches: Sequence[Callable[..., Any]],
+        x: Symbol | None = None,
+        route_ids: Symbol | None = None,
+        *,
+        granularity: str = "token",
+        const: Mapping[str, Symbol] | None = None,
+        name: str | None = None,
+        init: Any = _DEFAULT,
+        trainable: Any = _DEFAULT,
+        tie: Any = _DEFAULT,
+    ) -> Symbol | tuple[Symbol, ...]:
+        capture = _ACTIVE.get()
+        if capture is None:
+            raise HNDLError("E_CAPTURE", "Symbolic operations require an active authoring capture")
+        if route_ids is None:
+            raise HNDLError("E_ARGUMENT", "route() requires route_ids")
+        lineno = sys._getframe(1).f_lineno
+        return capture.emit_route(
+            branches,
+            _DEFAULT if x is None else x,
+            route_ids,
+            granularity=granularity,
             const=const,
             name=_DEFAULT if name is None else name,
             init=init,

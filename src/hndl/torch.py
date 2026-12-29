@@ -28,8 +28,8 @@ from .inference import InferenceCache, _get_kv_reuse, _kv_reuse_scope, _suspend_
 from .matching import _json_plain, align_plans
 from .operator import COMPUTE_DTYPES
 from .settings import MATRIX_SCHEMES, normalize_initialization
-from .types import (LOOP_OP, MOE_BLOCK_OP, STRUCTURED_OPS, _collect_loop_defaults,
-                    _is_chain, _loop_aliases, _resolve_loop_steps,
+from .types import (EXTERNAL_OUTPUT, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, STRUCTURED_OPS,
+                    _collect_loop_defaults, _is_chain, _loop_aliases, _resolve_loop_steps,
                     batch_multiple, contract_header, moe_block_router_dim)
 
 if TYPE_CHECKING:
@@ -44,6 +44,7 @@ __all__ = [
     "LoopModule",
     "MoEBlockModule",
     "Network",
+    "RouteBlockModule",
     "WeightMatchReceipt",
     "build",
     "construct",
@@ -755,12 +756,233 @@ class MoEBlockModule(nn.Module):
         return ", ".join(parts)
 
 
+class RouteBlockModule(nn.Module):
+    """Deterministic index-based routing across heterogeneous branch subgraphs."""
+
+    def __init__(
+        self,
+        node,
+        *,
+        device,
+        registry=None,
+        limits=None,
+        checkpoint=False,
+        init_policy="default",
+        _allow_meta=False,
+        _inherit_seed_mode=False,
+    ):
+        super().__init__()
+        self.node_id = node.id
+        self.num_branches = len(node.branches)
+        self._dispatch = "auto"
+        self._skip_bounds_check = False
+        self.granularity = str(node.args["granularity"])
+        self.const_ports = tuple(node.args["const_ports"])
+        self.output_ports = tuple(node.outputs)
+        self._single_out = len(self.output_ports) == 1
+        x_shape = tuple(node.input_shapes["x"])
+        self._x_ndim = len(x_shape)
+        self._const_per_token = tuple(
+            (self.granularity == "token" and self._x_ndim == 3 and len(node.input_shapes[c]) == 3)
+            for c in self.const_ports
+        )
+        branch0_outs = node.branches[0].outputs
+        self._branch_out_keys = tuple(
+            port if port in branch0_outs else EXTERNAL_OUTPUT
+            for port in self.output_ports
+        )
+        self._branch_output_shapes = tuple(
+            tuple(branch0_outs[k]["shape"][1:]) for k in self._branch_out_keys
+        )
+        device_obj = device if isinstance(device, torch.device) else torch.device(device)
+        self.branches = nn.ModuleList(
+            _build(
+                branch_plan,
+                device=device_obj,
+                initialization_seed=None,
+                registry=registry,
+                facade=False,
+                limits=limits,
+                checkpoint=checkpoint,
+                init_policy=init_policy,
+                _allow_meta=_allow_meta,
+                _inherit_seed_mode=_inherit_seed_mode,
+            )
+            for branch_plan in node.branches
+        )
+
+    def configure_dispatch(self, mode: str = "auto"):
+        """Select automatic, sparse, or static dense-masked branch dispatch.
+
+        In ``"auto"`` mode, eager execution skips empty branches while
+        compiled/exported execution (``torch.compiler.is_compiling()``) uses
+        static dense-masked routing to avoid data-dependent control flow.
+        """
+        if mode not in ("auto", "sparse", "dense"):
+            raise ValueError("RouteBlockModule dispatch must be 'auto', 'sparse', or 'dense'")
+        self._dispatch = mode
+        return self
+
+    def _unpack_branch_result(self, raw):
+        if self._single_out:
+            return (raw,)
+        if isinstance(raw, Mapping):
+            return tuple(raw[k] for k in self._branch_out_keys)
+        return tuple(raw)
+
+    def _empty_outputs(self, x, T):
+        prefix = x.shape[:2] if T is not None else x.shape[:1]
+        branch0 = self.branches[0]
+        outs = []
+        for idx, shape_tail in enumerate(self._branch_output_shapes):
+            b_key = self._branch_out_keys[idx]
+            if hasattr(branch0, "_output_dtypes"):
+                is_comp = branch0._output_is_compute.get(b_key, True)
+                out_dtype = branch0._runtime_dtype if is_comp else branch0._output_dtypes[b_key]
+            else:
+                out_dtype = x.dtype
+            if x.is_floating_point() and out_dtype.is_floating_point:
+                t = x.reshape(*prefix, *shape_tail)
+                if t.dtype != out_dtype:
+                    t = t.to(out_dtype)
+                outs.append(t)
+            else:
+                outs.append(torch.empty((*prefix, *shape_tail), device=x.device, dtype=out_dtype))
+        return outs[0] if self._single_out else tuple(outs)
+
+    def forward(self, *inputs):
+        x = inputs[0]
+        route_ids = inputs[1]
+        const_vals = inputs[2:]
+        if self.granularity == "token":
+            if x.ndim == 3:
+                B, T, D = x.shape
+                N = B * T
+                flat_x = x.reshape(N, D)
+                flat_ids = route_ids.reshape(N)
+            else:
+                B = x.shape[0]
+                T = None
+                N = B
+                flat_x = x
+                flat_ids = route_ids.reshape(N)
+        else:
+            N = x.shape[0]
+            T = None
+            flat_x = x
+            flat_ids = route_ids.reshape(N)
+
+        if N == 0:
+            return self._empty_outputs(x, T)
+
+        use_dense = (self._dispatch == "dense") or (self._dispatch == "auto" and _is_compiling())
+        if not _is_compiling() and not self._skip_bounds_check:
+            min_id = int(flat_ids.min().item())
+            max_id = int(flat_ids.max().item())
+            if min_id < 0 or max_id >= self.num_branches:
+                raise HNDLError(
+                    "E_RUNTIME",
+                    f"route_block {self.node_id!r} route_ids values must lie in [0, {self.num_branches}), "
+                    f"got range [{min_id}, {max_id}]",
+                    node=self.node_id,
+                )
+
+        if use_dense:
+            if self.granularity == "token" and T is not None:
+                dense_consts = tuple(
+                    c.reshape(N, c.shape[-1])
+                    if per_tok
+                    else c.unsqueeze(1).expand(B, T, c.shape[-1]).reshape(N, c.shape[-1])
+                    for c, per_tok in zip(const_vals, self._const_per_token)
+                )
+            else:
+                dense_consts = const_vals
+            full_inputs = (flat_x, *dense_consts)
+            outs = None
+            with _suspend_kv_reuse():
+                for m, branch in enumerate(self.branches):
+                    raw_m = (
+                        branch._execute(full_inputs, single=self._single_out)
+                        if hasattr(branch, "_execute")
+                        else branch(*full_inputs)
+                    )
+                    b_outs = self._unpack_branch_result(raw_m)
+                    mask_bool = flat_ids == m
+                    if outs is None:
+                        outs = []
+                        for y_m in b_outs:
+                            mask_k = mask_bool.reshape((N,) + (1,) * (y_m.ndim - 1))
+                            outs.append((y_m & mask_k) if y_m.dtype == torch.bool else (y_m * mask_k.to(y_m.dtype)))
+                    else:
+                        for k, y_m in enumerate(b_outs):
+                            mask_k = mask_bool.reshape((N,) + (1,) * (y_m.ndim - 1))
+                            if y_m.dtype == torch.bool:
+                                outs[k] = outs[k] | (y_m & mask_k)
+                            else:
+                                outs[k] = outs[k] + y_m * mask_k.to(y_m.dtype)
+        else:
+            if self.granularity == "token" and T is not None:
+                flat_consts = tuple(
+                    c.reshape(N, c.shape[-1]) if per_tok else c
+                    for c, per_tok in zip(const_vals, self._const_per_token)
+                )
+            else:
+                flat_consts = const_vals
+            outs = None
+            for m, branch in enumerate(self.branches):
+                item_idx = torch.nonzero(flat_ids == m, as_tuple=False).squeeze(-1)
+                if item_idx.numel() == 0:
+                    continue
+                x_m = flat_x[item_idx]
+                if flat_consts:
+                    if self.granularity == "token" and T is not None:
+                        sample_idx = None
+                        c_list = []
+                        for c, per_tok in zip(flat_consts, self._const_per_token):
+                            if per_tok:
+                                c_list.append(c[item_idx])
+                            else:
+                                if sample_idx is None:
+                                    sample_idx = torch.div(item_idx, T, rounding_mode="floor")
+                                c_list.append(c[sample_idx])
+                        branch_inputs = (x_m, *c_list)
+                    else:
+                        branch_inputs = (x_m, *(c[item_idx] for c in flat_consts))
+                else:
+                    branch_inputs = (x_m,)
+                with _suspend_kv_reuse():
+                    raw_m = (
+                        branch._execute(branch_inputs, single=self._single_out)
+                        if hasattr(branch, "_execute")
+                        else branch(*branch_inputs)
+                    )
+                b_outs = self._unpack_branch_result(raw_m)
+                if outs is None:
+                    outs = [y_m.new_zeros((N, *y_m.shape[1:])) for y_m in b_outs]
+                for k, y_m in enumerate(b_outs):
+                    if y_m.dtype != outs[k].dtype:
+                        y_m = y_m.to(outs[k].dtype)
+                    outs[k] = outs[k].index_copy(0, item_idx, y_m)
+
+        if T is not None:
+            outs = [o.reshape(B, T, *o.shape[1:]) for o in outs]
+        return outs[0] if self._single_out else tuple(outs)
+
+    def extra_repr(self):
+        parts = [f"branches={self.num_branches}", f"granularity={self.granularity!r}"]
+        if not self._single_out:
+            parts.append(f"outputs={self.output_ports!r}")
+        if self._dispatch != "auto":
+            parts.append(f"dispatch={self._dispatch!r}")
+        return ", ".join(parts)
+
+
 def _checkpoint_node(module, *args):
     # Replaying only one participant cannot reconstruct a shared first-pass KV store.
     if _get_kv_reuse() is not None:
         return module(*args)
     runtime = _get_loop_runtime()
-    if runtime is None or not isinstance(module, (LoopModule, MoEBlockModule)):
+    if runtime is None or not isinstance(module, (LoopModule, MoEBlockModule, RouteBlockModule)):
         return _checkpoint(module, *args, use_reentrant=False)
 
     replay = dict(runtime, trace=None)
@@ -883,6 +1105,28 @@ class GraphModule(nn.Module):
                 produced[ref] = plan.dtype
                 produced_is_compute[ref] = True
                 continue
+            if node.op == ROUTE_BLOCK_OP:
+                declared = {}
+                for port, producer_ref in node.inputs.items():
+                    d = produced[producer_ref]
+                    declared[port] = d
+                    if produced_is_compute.get(producer_ref, False):
+                        self._symbolic_compute_ports.add((node.id, port))
+                layer = self.nodes[f"n_{node.id}"]
+                branch0 = layer.branches[0]
+                dtype_to_name = {v: k for k, v in DTYPES.items()}
+                for port, b_key in zip(node.outputs, layer._branch_out_keys):
+                    out_torch_dt = branch0._output_dtypes[b_key]
+                    out_is_comp = branch0._output_is_compute.get(b_key, False)
+                    out_dt_name = plan.dtype if out_is_comp else dtype_to_name[out_torch_dt]
+                    declared[port] = out_dt_name
+                    if out_is_comp:
+                        self._symbolic_compute_ports.add((node.id, port))
+                    ref = f"node:{node.id}/{port}"
+                    produced[ref] = out_dt_name
+                    produced_is_compute[ref] = out_is_comp
+                self._port_dtypes[node.id] = {port: None if name == "any" else DTYPES[name] for port, name in declared.items()}
+                continue
             spec = plan.registry.by_identity(node.op)
             declared = {}
             for port in (*node.inputs, *node.outputs):
@@ -920,17 +1164,19 @@ class GraphModule(nn.Module):
         short = {path: name for name, path in _loop_aliases(defaults).items()}
         self._loop_paths = {}
         for node in plan.nodes:
-            if node.body is None:
+            if node.body is None and node.branches is None:
                 continue
             layer = self.nodes[f"n_{node.id}"]
             if node.op == LOOP_OP:
                 self._loop_paths[layer] = (node.id, node.id)
-                bodies = (layer.body,)
+                bodies = ((None, layer.body),)
+            elif node.op == MOE_BLOCK_OP:
+                bodies = tuple((None, exp) for exp in layer.experts)
             else:
-                bodies = layer.experts
-            for body in bodies:
+                bodies = tuple((f"branches.{idx}", br) for idx, br in enumerate(layer.branches))
+            for sub_prefix, body in bodies:
                 for module, (suffix, _) in body._loop_paths.items():
-                    path = f"{node.id}/{suffix}"
+                    path = f"{node.id}/{sub_prefix}/{suffix}" if sub_prefix is not None else f"{node.id}/{suffix}"
                     self._loop_paths[module] = (path, short.get(path, path))
         self._has_early_exit = any(m.halt_port is not None and m.halt_mode == "early_exit"
                                    for m in self._loop_paths)
@@ -1889,6 +2135,9 @@ class GraphModule(nn.Module):
                 all_plan_nodes.setdefault(n.id, alias)
                 if n.body is not None:
                     _index_nodes(n.body)
+                if n.branches is not None:
+                    for b in n.branches:
+                        _index_nodes(b)
 
         _index_nodes(self.plan)
 
@@ -1972,6 +2221,8 @@ class GraphModule(nn.Module):
             return "loop"
         if op == MOE_BLOCK_OP:
             return "moe_block"
+        if op == ROUTE_BLOCK_OP:
+            return "route_block"
         registry = self.plan.registry
         try:
             return registry.by_identity(op).alias if registry is not None else op.split("@")[0]
@@ -2178,6 +2429,28 @@ def parameter_counts(
                 num_experts = int(node.args["experts"])
                 router_params = rdim * num_experts + (num_experts if node.args.get("router_bias") else 0)
                 counts[node.id] = router_params + num_experts * sum(inner_counts.values())
+                continue
+            if node.op == ROUTE_BLOCK_OP:
+                if node.parameter_ties or node.id in sources:
+                    try:
+                        layer = RouteBlockModule(node, device="meta", registry=registry, _allow_meta=True)
+                        tied = _tie_parameters(layer, node, layers, compute_dtype=DTYPES[plan.dtype])
+                    except Exception:
+                        counts[node.id] = None
+                        continue
+                    if node.id in sources:
+                        layers[f"n_{node.id}"] = layer
+                    counts[node.id] = sum(p.numel() for p in layer.parameters() if not unique or p not in tied)
+                    continue
+                total_p = 0
+                failed = False
+                for branch in node.branches:
+                    inner_counts = parameter_counts(branch, registry=registry, unique=unique)
+                    if any(v is None for v in inner_counts.values()):
+                        failed = True
+                        break
+                    total_p += sum(inner_counts.values())
+                counts[node.id] = None if failed else total_p
                 continue
             spec = registry.by_identity(node.op)
             try:
@@ -2575,11 +2848,12 @@ def _depth_scaled_exit_weights(layer: nn.Module) -> list[torch.Tensor]:
             weights.append(down.weight)
         if weights:
             return weights
-    if isinstance(layer, MoEBlockModule):
+    if isinstance(layer, (MoEBlockModule, RouteBlockModule)):
         weights = []
-        for expert in layer.experts:
-            for sub_node in reversed(expert.plan.nodes):
-                sub_mod = expert.nodes[f"n_{sub_node.id}"]
+        subgraphs = layer.experts if isinstance(layer, MoEBlockModule) else layer.branches
+        for sub in subgraphs:
+            for sub_node in reversed(sub.plan.nodes):
+                sub_mod = sub.nodes[f"n_{sub_node.id}"]
                 sub_w = _depth_scaled_exit_weights(sub_mod)
                 if sub_w:
                     weights.extend(sub_w)
@@ -2775,6 +3049,8 @@ def _build(
             if node.op == LOOP_OP
             else ("x", *tuple(node.args["const_ports"]))
             if node.op == MOE_BLOCK_OP
+            else ("x", "route_ids", *tuple(node.args["const_ports"]))
+            if node.op == ROUTE_BLOCK_OP
             else specs[node.id].input_ports_for(node.args, node.inputs)
         )
         for node in plan.nodes
@@ -2831,6 +3107,14 @@ def _build(
                             _allow_meta=True,
                             _meta_single_expert=use_single,
                         )
+                    elif node.op == ROUTE_BLOCK_OP:
+                        probe = RouteBlockModule(
+                            node,
+                            device="meta",
+                            registry=registry,
+                            limits=bounds,
+                            _allow_meta=True,
+                        )
                     else:
                         probe = construct(specs[node.id], node, "meta", dtype)
                 except Exception:
@@ -2882,6 +3166,17 @@ def _build(
                 )
             elif node.op == MOE_BLOCK_OP:
                 layer = MoEBlockModule(
+                    node,
+                    device=device,
+                    registry=registry,
+                    limits=bounds,
+                    checkpoint=checkpoint if isinstance(checkpoint, bool) else False,
+                    init_policy=init_policy,
+                    _allow_meta=(device.type == "meta"),
+                    _inherit_seed_mode=seed_mode,
+                )
+            elif node.op == ROUTE_BLOCK_OP:
+                layer = RouteBlockModule(
                     node,
                     device=device,
                     registry=registry,

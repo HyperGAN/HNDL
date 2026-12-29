@@ -190,12 +190,13 @@ returns an `ExportModule` with:
   `{"node_id", "binding", "op", "folded", "input_shapes", "output_shapes"}`,
   making selective mixed-precision wrapping straightforward without triggering
   HNDL's runtime dtype guards.
-- **Static MoE lowering (`moe_dispatch="dense"`)**: lowers both token-level
-  `MixtureOfExperts` (pre-stacking expert weights to eliminate `aten.stack`)
-  and block-level `MoEBlockModule` (`top_k < experts`) to static dense-masked
-  execution with zero `sort`, `searchsorted`, `index_put_`, `index_add`,
-  `nonzero`, or `_grouped_mm` ops. `moe_dispatch="padded"` is supported for
-  token MoE only and raises `E_UNSUPPORTED` when sparse block-MoE is present.
+- **Static MoE & route lowering (`moe_dispatch="dense"`)**: lowers token-level
+  `MixtureOfExperts` (pre-stacking expert weights to eliminate `aten.stack`),
+  block-level `MoEBlockModule` (`top_k < experts`), and deterministic
+  `RouteBlockModule` to static dense-masked execution with zero `sort`,
+  `searchsorted`, `index_put_`, `index_add`, `nonzero`, `where`, or
+  `_grouped_mm` ops. `moe_dispatch="padded"` is supported for token MoE only
+  and raises `E_UNSUPPORTED` when sparse block-MoE is present.
 - **2-step separable 2D window attention (`window_2d_mode="local"`)**: lowers
   `attention(..., window_mode="2d")` (when `window_size < max(H, W)`) to two
   rank-<=4 `index_select`/`Gather` passes over compact `O(H*K + W*K)` buffers
@@ -223,7 +224,8 @@ returns an `ExportModule` with:
 
 Operator-level runtime controls are also available directly on live modules:
 `MixtureOfExperts.configure_dispatch("auto" | "sparse" | "padded" | "dense")`,
-`MoEBlockModule.configure_dispatch("auto" | "sparse" | "dense")`, and
+`MoEBlockModule.configure_dispatch("auto" | "sparse" | "dense")`,
+`RouteBlockModule.configure_dispatch("auto" | "sparse" | "dense")`, and
 `Attention.configure_window_2d("auto" | "dense" | "local")`.
 
 ## Exporting `ExportedProgram` and ONNX

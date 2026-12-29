@@ -284,6 +284,19 @@ def generate_pyi(registry=None):
         "        trainable: Mapping[str, bool] | bool | None = None,",
         "        tie: Mapping[str, str] | str | None = None,",
         "    ) -> Symbol: ...",
+        "    def route(",
+        "        self,",
+        "        branches: Sequence[Callable[..., Any]],",
+        "        x: Symbol | None = None,",
+        "        route_ids: Symbol | None = None,",
+        "        *,",
+        "        granularity: str = 'token',",
+        "        const: Mapping[str, Symbol] | None = None,",
+        "        name: str | None = None,",
+        "        init: Mapping[str, Any] | None = None,",
+        "        trainable: Mapping[str, bool] | bool | None = None,",
+        "        tie: Mapping[str, str] | str | None = None,",
+        "    ) -> Symbol | tuple[Symbol, ...]: ...",
     ]
 
     for alias, op in sorted(registry._aliases.items()):

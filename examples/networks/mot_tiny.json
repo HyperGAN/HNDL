@@ -1,0 +1,14 @@
+{
+  "title": "Tiny Mixture-of-Transformers (MoT) Multimodal Backbone",
+  "description": "A 2-layer interleaved 3-modality (text=0, image=1, speech=2) Mixture-of-Transformers backbone built with higher-order route(...) deterministic dispatch and shared global causal GQA sdpa(...). Decouples all non-embedding parameters (pre-RMSNorm, Q/K/V projections, O projections, heterogeneous SwiGLU/MLP FFNs, and final norms) per modality while skipping absent modalities with zero wasted FLOPs.",
+  "input_shape": {
+    "x": ["B", 32, 64],
+    "modality_ids": ["B", 32]
+  },
+  "output_shape": ["B", 32, 64],
+  "input_dtype": {
+    "modality_ids": "int64"
+  },
+  "parameters": 242624,
+  "reference": "Architecture follows Liang et al. 2024, \"Mixture-of-Transformers: A Sparse and Scalable Architecture for Multi-Modal Foundation Models\" (MoT, arXiv:2411.04996) and the MoT backbone of Deng et al. 2025 (BAGEL, arXiv:2505.14683); parameter count checked against plain PyTorch: 2 blocks x (3x QKV [64 + 4096 + 2048 + 2048] = 24,768 + 3x O [4096] = 12,288 + heterogeneous FFNs [text SwiGLU-192: 36,928 + image SwiGLU-160: 30,784 + speech GELU-MLP-128: 16,448 = 84,160] = 121,216) = 242,432, plus 3x final RMSNorm (192); total 242,624."
+}

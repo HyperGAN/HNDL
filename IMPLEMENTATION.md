@@ -20,11 +20,16 @@ and the [authored networks](docs/networks.md) are generated from the code.
   `network_from_callable`, with one capture per construction.
 - Implicit current tensor, explicit tensor arguments, assignments, comments,
   names, split/remainder, branches, explicit joins, structured recurrent
-  `loop(...)` subgraphs (`loop@1`), and structured higher-order block-level
+  `loop(...)` subgraphs (`loop@1`), structured higher-order block-level
   Mixture of Experts `moe(expert_macro, ...)` / `ops.moe_block(...)`
   (`moe_block@1`, composing freely with `loop()` and supporting sample/token
   routing, sparse expert skipping, and smooth `fwAD`-compatible dense routing
-  when `top_k == experts`).
+  when `top_k == experts`), and structured higher-order deterministic dispatch
+  `route((branch_0, ...), x, route_ids, ...)` / `ops.route(...)`
+  (`route_block@1`, supporting heterogeneous single- or multi-output branch
+  subgraphs, token/sample granularity, sparse skipping on absent modalities,
+  static dense-masked export/compile lowering, `InferenceCache` tokenwise
+  streaming, bidirectional shape inference, and composition with `loop()`).
 - Bidirectional inference for widths, reshape products, convolution and pooling
   arithmetic, split/concat extents, sequence lengths, and the exact `up2` and
   `down2` policies. Contradictions fail; the resolver does not choose arbitrary
