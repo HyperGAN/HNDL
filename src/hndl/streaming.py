@@ -22,8 +22,8 @@ _TOKENWISE = frozenset({
 
 
 def _axes_info(model, *, input_axes=None):
-    from .torch import LoopModule, MoEBlockModule, RouteBlockModule, TTTBlockModule
-    from .types import LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, TTT_BLOCK_OP
+    from .torch import FlowBlockModule, LoopModule, MoEBlockModule, RouteBlockModule, TTTBlockModule
+    from .types import FLOW_BLOCK_OP, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, TTT_BLOCK_OP
 
     if input_axes is None:
         axes = {}
@@ -115,6 +115,16 @@ def _axes_info(model, *, input_axes=None):
                     elif sub.op == ROUTE_BLOCK_OP and isinstance(sub_layer, RouteBlockModule):
                         for nested_br in sub_layer.branches:
                             _check_stateless_branch(nested_br)
+                    elif sub.op == TTT_BLOCK_OP and isinstance(sub_layer, TTTBlockModule):
+                        raise HNDLError(
+                            "E_UNSUPPORTED",
+                            f"route_block {node.id!r} containing ttt_block {sub.id!r} has no incremental sequence contract",
+                        )
+                    elif sub.op == FLOW_BLOCK_OP and isinstance(sub_layer, FlowBlockModule):
+                        raise HNDLError(
+                            "E_UNSUPPORTED",
+                            f"route_block {node.id!r} containing flow_block {sub.id!r} has no incremental sequence contract",
+                        )
 
             for branch in layer.branches:
                 _check_stateless_branch(branch)
@@ -140,6 +150,11 @@ def _axes_info(model, *, input_axes=None):
             stateful = True
             axes[f"node:{node.id}/out"] = 1
             continue
+        if node.op == FLOW_BLOCK_OP and isinstance(layer, FlowBlockModule):
+            raise HNDLError(
+                "E_UNSUPPORTED",
+                f"flow_block {node.id!r} has no incremental forward sequence contract; use block.inverse() or invert_flow() for KV-cached sampling",
+            )
         if getattr(layer, "_subgraph_plan", None) is not None and hasattr(layer, "submodel"):
             streaming = [port for port, ref in node.inputs.items() if ref in axes]
             sub_input_axes = {f"input:{port}": axes[node.inputs[port]] for port in streaming}

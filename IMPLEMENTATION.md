@@ -30,14 +30,22 @@ and the [authored networks](docs/networks.md) are generated from the code.
   subgraphs, token/sample granularity, sparse skipping on absent modalities,
   static dense-masked export/compile lowering, `InferenceCache` tokenwise
   streaming, bidirectional shape inference, and composition with `loop()`),
-  and structured higher-order fast-weight test-time training memory
+  structured higher-order fast-weight test-time training memory
   `ttt_memory(mem_macro, q, k, v, ...)` / `ops.ttt_memory(...)` (`ttt_block@1`,
   turning any pure-functional rank-2 HNDL subgraph into per-example fast weights
   updated chunkwise via outer-differentiable `torch.func.vmap(grad(...))` with
   L2/Huber associative losses, optional gradient clipping, surprise momentum and
   forgetting gates, exact chunk-aligned and token-by-token `InferenceCache`
   streaming, static fast-weight state profiling, IR alignment, and standalone
-  PyTorch codegen).
+  PyTorch codegen), and structured higher-order invertible autoregressive
+  normalizing flows `affine_flow(cond_macro, x, ...)` / `ops.affine_flow(...)`
+  (`flow_block@1` / `FlowBlockModule` / `invert_flow`, supporting arbitrary
+  causal conditioner subgraphs with single `[B, T, 2*D]` or 2-output
+  `(mu, log_scale)` outputs, alternating `reverse` scan directions, smooth
+  `scale_clamp`, fp32/fp64 Jacobian accumulation, fast `InferenceCache`
+  KV-cached and exact prefix-fallback `.inverse()` sampling, `const`
+  conditioning, `prepare_for_export`, and standalone PyTorch codegen with
+  both `forward` and `.inverse()`).
 - Bidirectional inference for widths, reshape products, convolution and pooling
   arithmetic, split/concat extents, sequence lengths, and the exact `up2` and
   `down2` policies. Contradictions fail; the resolver does not choose arbitrary

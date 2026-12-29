@@ -30,7 +30,7 @@ from .inference import InferenceCache, _get_kv_reuse, _kv_reuse_scope, _suspend_
 from .matching import _json_plain, align_plans
 from .operator import COMPUTE_DTYPES
 from .settings import MATRIX_SCHEMES, normalize_initialization
-from .types import (EXTERNAL_OUTPUT, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, STRUCTURED_OPS,
+from .types import (EXTERNAL_OUTPUT, FLOW_BLOCK_OP, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, STRUCTURED_OPS,
                     TTT_BLOCK_OP, _collect_loop_defaults, _is_chain, _loop_aliases, _resolve_loop_steps,
                     batch_multiple, contract_header, moe_block_router_dim)
 
@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ExportModule",
+    "FlowBlockModule",
     "GraphModule",
     "InferenceCache",
     "KeyMatch",
@@ -51,6 +52,7 @@ __all__ = [
     "WeightMatchReceipt",
     "build",
     "construct",
+    "invert_flow",
     "load_matched_state_dict",
     "load_weights",
     "match_state_dict",
@@ -1312,12 +1314,320 @@ class TTTBlockModule(nn.Module):
         return ", ".join(parts)
 
 
+class FlowBlockModule(nn.Module):
+    """Higher-order invertible autoregressive affine flow block (TarFlow / STARFlow / MAF)."""
+
+    def __init__(
+        self,
+        node,
+        *,
+        device,
+        registry=None,
+        limits=None,
+        checkpoint=False,
+        init_policy="default",
+        _allow_meta=False,
+        _inherit_seed_mode=False,
+    ):
+        super().__init__()
+        self.node_id = node.id
+        self.reverse = bool(node.args.get("reverse", False))
+        scale_clamp = node.args.get("scale_clamp", 5.0)
+        self.scale_clamp = None if scale_clamp is None else float(scale_clamp)
+        self.const_ports = tuple(node.args.get("const_ports", ()))
+        self._single_cond_out = len(node.body.outputs) == 1
+        self._stream_spec_cache = None
+        device_obj = device if isinstance(device, torch.device) else torch.device(device)
+        self.conditioner = _build(
+            node.body,
+            device=device_obj,
+            initialization_seed=None,
+            registry=registry,
+            facade=False,
+            limits=limits,
+            checkpoint=checkpoint,
+            init_policy=init_policy,
+            _allow_meta=_allow_meta,
+            _inherit_seed_mode=_inherit_seed_mode,
+        )
+
+    def _unpack_conditioner_output(self, raw):
+        if self._single_cond_out:
+            if isinstance(raw, Mapping):
+                raw = next(iter(raw.values()))
+            return raw.chunk(2, dim=-1)
+        if isinstance(raw, Mapping):
+            return raw["mu"], raw["log_scale"]
+        return raw[0], raw[1]
+
+    def _clamp_log_scale(self, log_scale: torch.Tensor) -> torch.Tensor:
+        if self.scale_clamp is None:
+            return log_scale
+        return self.scale_clamp * torch.tanh(log_scale / self.scale_clamp)
+
+    def _bind_inverse_consts(self, const_args, const, const_kwargs):
+        if not self.const_ports:
+            if const_args or const is not None or const_kwargs:
+                raise HNDLError(
+                    "E_BINDING",
+                    f"flow_block {self.node_id!r} accepts no const inputs",
+                    node=self.node_id,
+                )
+            return ()
+        bound: dict[str, torch.Tensor] = {}
+        if const is not None:
+            if not isinstance(const, Mapping):
+                raise HNDLError("E_ARGUMENT", "const must be a mapping of port name to tensor", node=self.node_id)
+            for key, val in const.items():
+                if key not in self.const_ports:
+                    raise HNDLError(
+                        "E_BINDING",
+                        f"Unknown const port {key!r} for flow_block {self.node_id!r}; expected {self.const_ports}",
+                        node=self.node_id,
+                    )
+                bound[key] = val
+        if len(const_args) > len(self.const_ports):
+            raise HNDLError(
+                "E_BINDING",
+                f"flow_block {self.node_id!r} expects at most {len(self.const_ports)} positional const inputs, got {len(const_args)}",
+                node=self.node_id,
+            )
+        for key, val in zip(self.const_ports, const_args):
+            if key in bound:
+                raise HNDLError("E_BINDING", f"Duplicate const input {key!r} for flow_block {self.node_id!r}", node=self.node_id)
+            bound[key] = val
+        for key, val in const_kwargs.items():
+            if key not in self.const_ports:
+                raise HNDLError(
+                    "E_BINDING",
+                    f"Unknown const port {key!r} for flow_block {self.node_id!r}; expected {self.const_ports}",
+                    node=self.node_id,
+                )
+            if key in bound:
+                raise HNDLError("E_BINDING", f"Duplicate const input {key!r} for flow_block {self.node_id!r}", node=self.node_id)
+            bound[key] = val
+        missing = [p for p in self.const_ports if p not in bound]
+        if missing:
+            raise HNDLError(
+                "E_BINDING",
+                f"Missing const input(s) for flow_block {self.node_id!r}: {', '.join(missing)}",
+                node=self.node_id,
+            )
+        return tuple(bound[p] for p in self.const_ports)
+
+    def _streaming_spec(self):
+        """Return tuple of per-const sequence flags if conditioner supports InferenceCache, else None."""
+        cond = self.conditioner
+        if not isinstance(cond, GraphModule):
+            return None
+        key = (id(cond), cond._preparation_epoch, _watch_generation)
+        cached = self._stream_spec_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        from .streaming import _axes_info
+        from .operators.attention import Attention
+        from .operators.latent_attention import LatentAttention
+        from .operators.shift import Shift
+
+        spec = None
+        try:
+            axes, stateful = _axes_info(cond)
+            if stateful and axes.get("input:x") == 1:
+                ok = True
+                x_len = cond.plan.inputs["x"]["shape"][1]
+                for c in self.const_ports:
+                    c_shape = cond.plan.inputs[c]["shape"]
+                    if len(c_shape) not in (2, 3):
+                        ok = False
+                        break
+                    if f"input:{c}" in axes and (axes[f"input:{c}"] != 1 or c_shape[1] != x_len):
+                        ok = False
+                        break
+                if ok:
+                    for sub in cond.modules():
+                        if isinstance(sub, Attention):
+                            if (not sub.causal or sub.relative_position_bias or sub.spatial_shape != (0, 0)
+                                    or (sub.rope and sub.rope_scaling == "yarn")):
+                                ok = False
+                                break
+                        elif isinstance(sub, LatentAttention):
+                            if (not sub.causal or sub.spatial_shape != (0, 0)
+                                    or (sub.qk_rope_head_dim and sub.rope_scaling == "yarn")):
+                                ok = False
+                                break
+                        elif isinstance(sub, Shift):
+                            if sub.steps < 0:
+                                ok = False
+                                break
+                if ok:
+                    spec = tuple((f"input:{c}" in axes) for c in self.const_ports)
+        except HNDLError:
+            spec = None
+        self._stream_spec_cache = (key, spec)
+        return spec
+
+    def forward(self, *inputs):
+        x = inputs[0]
+        const_vals = inputs[1:]
+        if x.shape[0] == 0:
+            z_empty = x + 0 if x.requires_grad else x.clone()
+            return z_empty, x.new_zeros((0, 1))
+        u = x.flip(1) if self.reverse else x
+        u_shift = torch.cat((torch.zeros_like(u[:, :1]), u[:, :-1]), dim=1)
+        cond_inputs = (u_shift, *const_vals)
+        raw = (
+            self.conditioner._execute(cond_inputs, single=self._single_cond_out)
+            if hasattr(self.conditioner, "_execute")
+            else self.conditioner(*cond_inputs)
+        )
+        mu_raw, ls_raw = self._unpack_conditioner_output(raw)
+        acc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+        u_acc = u.to(acc_dtype)
+        mu_tail = mu_raw[:, 1:].to(acc_dtype)
+        ls_tail = self._clamp_log_scale(ls_raw[:, 1:].to(acc_dtype))
+        z_tail = (u_acc[:, 1:] - mu_tail) * torch.exp(-ls_tail)
+        z_scan = torch.cat((u_acc[:, :1], z_tail), dim=1).to(x.dtype)
+        log_det = (-ls_tail.sum(dim=(1, 2))).unsqueeze(-1).to(x.dtype)
+        z = z_scan.flip(1) if self.reverse else z_scan
+        return z, log_det
+
+    def inverse(
+        self,
+        z: torch.Tensor,
+        *const_args: torch.Tensor,
+        const: Mapping[str, torch.Tensor] | None = None,
+        use_cache: bool | None = None,
+        **const_kwargs: torch.Tensor,
+    ) -> torch.Tensor:
+        """Exact sequential autoregressive inverse mapping latent ``z`` back to ``x``."""
+        if not isinstance(z, torch.Tensor) or z.ndim != 3:
+            raise HNDLError(
+                "E_RUNTIME",
+                f"flow_block {self.node_id!r} inverse expects a rank-3 tensor z[B, T, D]",
+                node=self.node_id,
+            )
+        const_vals = self._bind_inverse_consts(const_args, const, const_kwargs)
+        B, T, D = z.shape
+        if B == 0:
+            return z + 0 if z.requires_grad else z.clone()
+        z_scan = z.flip(1) if self.reverse else z
+        if T <= 1:
+            x_scan = z_scan + 0 if z_scan.requires_grad else z_scan.clone()
+            return x_scan.flip(1) if self.reverse else x_scan
+
+        if use_cache not in (None, True, False):
+            raise ValueError(f"use_cache must be None, True, or False, got {use_cache!r}")
+
+        stream_spec = self._streaming_spec()
+        if use_cache is True:
+            if self.training or torch.is_grad_enabled():
+                raise HNDLError(
+                    "E_RUNTIME",
+                    "KV-cached flow inverse requires eval() and torch.no_grad() or inference_mode()",
+                    node=self.node_id,
+                )
+            if _is_compiling():
+                raise HNDLError(
+                    "E_UNSUPPORTED",
+                    "KV-cached flow inverse is eager-only; use use_cache=False under torch.compile",
+                    node=self.node_id,
+                )
+            if stream_spec is None:
+                raise HNDLError(
+                    "E_UNSUPPORTED",
+                    f"flow_block {self.node_id!r} conditioner is not causally streamable with InferenceCache",
+                    node=self.node_id,
+                )
+            do_cache = True
+        elif use_cache is False:
+            do_cache = False
+        else:
+            do_cache = (
+                not self.training
+                and not torch.is_grad_enabled()
+                and not _is_compiling()
+                and stream_spec is not None
+            )
+
+        acc_dtype = torch.float64 if z.dtype == torch.float64 else torch.float32
+        if do_cache:
+            cache = InferenceCache(max_seq_len=T)
+            x_scan = torch.empty_like(z_scan)
+            x_scan[:, 0] = z_scan[:, 0]
+            step0_consts = tuple(c[:, 0:1] if is_seq else c for c, is_seq in zip(const_vals, stream_spec))
+            self.conditioner._execute(
+                (torch.zeros_like(z_scan[:, :1]), *step0_consts),
+                single=self._single_cond_out,
+                cache=cache,
+            )
+            for t in range(1, T):
+                step_consts = tuple(c[:, t:t + 1] if is_seq else c for c, is_seq in zip(const_vals, stream_spec))
+                raw_t = self.conditioner._execute(
+                    (x_scan[:, t - 1:t], *step_consts),
+                    single=self._single_cond_out,
+                    cache=cache,
+                )
+                mu_t, ls_t = self._unpack_conditioner_output(raw_t)
+                mu_acc = mu_t.to(acc_dtype)
+                ls_acc = self._clamp_log_scale(ls_t.to(acc_dtype))
+                x_t = (mu_acc + torch.exp(ls_acc) * z_scan[:, t:t + 1].to(acc_dtype)).to(z.dtype)
+                x_scan[:, t:t + 1] = x_t
+        elif not torch.is_grad_enabled():
+            x_scan = torch.empty_like(z_scan)
+            x_scan[:, 0] = z_scan[:, 0]
+            u_buf = torch.zeros_like(z_scan)
+            for t in range(1, T):
+                u_buf[:, t] = x_scan[:, t - 1]
+                cond_inputs = (u_buf, *const_vals)
+                raw = (
+                    self.conditioner._execute(cond_inputs, single=self._single_cond_out)
+                    if hasattr(self.conditioner, "_execute")
+                    else self.conditioner(*cond_inputs)
+                )
+                mu_all, ls_all = self._unpack_conditioner_output(raw)
+                mu_acc = mu_all[:, t].to(acc_dtype)
+                ls_acc = self._clamp_log_scale(ls_all[:, t].to(acc_dtype))
+                x_scan[:, t] = (mu_acc + torch.exp(ls_acc) * z_scan[:, t].to(acc_dtype)).to(z.dtype)
+        else:
+            recovered = [z_scan[:, :1]]
+            zeros_1 = torch.zeros_like(z_scan[:, :1])
+            for t in range(1, T):
+                parts = [zeros_1, *recovered]
+                if t < T - 1:
+                    parts.append(torch.zeros((B, T - 1 - t, D), device=z.device, dtype=z.dtype))
+                u_buf = torch.cat(parts, dim=1)
+                cond_inputs = (u_buf, *const_vals)
+                raw = (
+                    self.conditioner._execute(cond_inputs, single=self._single_cond_out)
+                    if hasattr(self.conditioner, "_execute")
+                    else self.conditioner(*cond_inputs)
+                )
+                mu_all, ls_all = self._unpack_conditioner_output(raw)
+                mu_acc = mu_all[:, t:t + 1].to(acc_dtype)
+                ls_acc = self._clamp_log_scale(ls_all[:, t:t + 1].to(acc_dtype))
+                x_t = (mu_acc + torch.exp(ls_acc) * z_scan[:, t:t + 1].to(acc_dtype)).to(z.dtype)
+                recovered.append(x_t)
+            x_scan = torch.cat(recovered, dim=1)
+
+        return x_scan.flip(1) if self.reverse else x_scan
+
+    def extra_repr(self):
+        parts = [f"reverse={self.reverse}"]
+        if self.scale_clamp is not None:
+            parts.append(f"scale_clamp={self.scale_clamp}")
+        else:
+            parts.append("scale_clamp=None")
+        if self.const_ports:
+            parts.append(f"const_ports={self.const_ports!r}")
+        return ", ".join(parts)
+
+
 def _checkpoint_node(module, *args):
     # Replaying only one participant cannot reconstruct a shared first-pass KV store.
     if _get_kv_reuse() is not None:
         return module(*args)
     runtime = _get_loop_runtime()
-    if runtime is None or not isinstance(module, (LoopModule, MoEBlockModule, RouteBlockModule, TTTBlockModule)):
+    if runtime is None or not isinstance(module, (LoopModule, MoEBlockModule, RouteBlockModule, TTTBlockModule, FlowBlockModule)):
         return _checkpoint(module, *args, use_reentrant=False)
 
     replay = dict(runtime, trace=None)
@@ -1476,6 +1786,21 @@ class GraphModule(nn.Module):
                 produced[ref] = plan.dtype
                 produced_is_compute[ref] = True
                 continue
+            if node.op == FLOW_BLOCK_OP:
+                declared = {}
+                for port, producer_ref in node.inputs.items():
+                    d = produced[producer_ref]
+                    declared[port] = d
+                    if produced_is_compute.get(producer_ref, False):
+                        self._symbolic_compute_ports.add((node.id, port))
+                for port in ("z", "log_det"):
+                    declared[port] = plan.dtype
+                    self._symbolic_compute_ports.add((node.id, port))
+                    ref = f"node:{node.id}/{port}"
+                    produced[ref] = plan.dtype
+                    produced_is_compute[ref] = True
+                self._port_dtypes[node.id] = {port: None if name == "any" else DTYPES[name] for port, name in declared.items()}
+                continue
             spec = plan.registry.by_identity(node.op)
             declared = {}
             for port in (*node.inputs, *node.outputs):
@@ -1523,6 +1848,8 @@ class GraphModule(nn.Module):
                 bodies = tuple((None, exp) for exp in layer.experts)
             elif node.op == TTT_BLOCK_OP:
                 bodies = ((None, layer.memory),)
+            elif node.op == FLOW_BLOCK_OP:
+                bodies = ((None, layer.conditioner),)
             else:
                 bodies = tuple((f"branches.{idx}", br) for idx, br in enumerate(layer.branches))
             for sub_prefix, body in bodies:
@@ -2594,6 +2921,8 @@ class GraphModule(nn.Module):
             return "route_block"
         if op == TTT_BLOCK_OP:
             return "ttt_block"
+        if op == FLOW_BLOCK_OP:
+            return "flow_block"
         registry = self.plan.registry
         try:
             return registry.by_identity(op).alias if registry is not None else op.split("@")[0]
@@ -2823,10 +3152,11 @@ def parameter_counts(
                     total_p += sum(inner_counts.values())
                 counts[node.id] = None if failed else total_p
                 continue
-            if node.op == TTT_BLOCK_OP:
+            if node.op in (TTT_BLOCK_OP, FLOW_BLOCK_OP):
                 if node.parameter_ties or node.id in sources:
                     try:
-                        layer = TTTBlockModule(node, device="meta", registry=registry, _allow_meta=True)
+                        cls = TTTBlockModule if node.op == TTT_BLOCK_OP else FlowBlockModule
+                        layer = cls(node, device="meta", registry=registry, _allow_meta=True)
                         tied = _tie_parameters(layer, node, layers, compute_dtype=DTYPES[plan.dtype])
                     except Exception:
                         counts[node.id] = None
@@ -3234,13 +3564,16 @@ def _depth_scaled_exit_weights(layer: nn.Module) -> list[torch.Tensor]:
             weights.append(down.weight)
         if weights:
             return weights
-    if isinstance(layer, (MoEBlockModule, RouteBlockModule, TTTBlockModule)):
+    if isinstance(layer, (MoEBlockModule, RouteBlockModule, TTTBlockModule, FlowBlockModule)):
         weights = []
-        subgraphs = (
-            layer.experts if isinstance(layer, MoEBlockModule)
-            else layer.branches if isinstance(layer, RouteBlockModule)
-            else (layer.memory,)
-        )
+        if isinstance(layer, MoEBlockModule):
+            subgraphs = layer.experts
+        elif isinstance(layer, RouteBlockModule):
+            subgraphs = layer.branches
+        elif isinstance(layer, TTTBlockModule):
+            subgraphs = (layer.memory,)
+        else:
+            subgraphs = (layer.conditioner,)
         for sub in subgraphs:
             for sub_node in reversed(sub.plan.nodes):
                 sub_mod = sub.nodes[f"n_{sub_node.id}"]
@@ -3443,6 +3776,8 @@ def _build(
             if node.op == ROUTE_BLOCK_OP
             else tuple(p for p in ("q", "k", "v", "lr", "decay", "momentum") if p in node.inputs)
             if node.op == TTT_BLOCK_OP
+            else ("x", *tuple(node.args["const_ports"]))
+            if node.op == FLOW_BLOCK_OP
             else specs[node.id].input_ports_for(node.args, node.inputs)
         )
         for node in plan.nodes
@@ -3509,6 +3844,14 @@ def _build(
                         )
                     elif node.op == TTT_BLOCK_OP:
                         probe = TTTBlockModule(
+                            node,
+                            device="meta",
+                            registry=registry,
+                            limits=bounds,
+                            _allow_meta=True,
+                        )
+                    elif node.op == FLOW_BLOCK_OP:
+                        probe = FlowBlockModule(
                             node,
                             device="meta",
                             registry=registry,
@@ -3588,6 +3931,17 @@ def _build(
                 )
             elif node.op == TTT_BLOCK_OP:
                 layer = TTTBlockModule(
+                    node,
+                    device=device,
+                    registry=registry,
+                    limits=bounds,
+                    checkpoint=checkpoint if isinstance(checkpoint, bool) else False,
+                    init_policy=init_policy,
+                    _allow_meta=(device.type == "meta"),
+                    _inherit_seed_mode=seed_mode,
+                )
+            elif node.op == FLOW_BLOCK_OP:
+                layer = FlowBlockModule(
                     node,
                     device=device,
                     registry=registry,
@@ -4506,6 +4860,253 @@ def load_matched_state_dict(
                 target_buf.copy_(src_buf.detach().to(device=target_buf.device, dtype=target_buf.dtype))
     _refresh_after_inplace_weight_load(model)
     return receipt
+
+
+def _find_flow_inverse_plan(plan: ResolvedPlan, *, input_name: str = "x"):
+    """Analyze a plan for an invertible chain of flow_block@1 layers.
+
+    Returns ``(x_port, other_inputs, cond_nodes, steps)`` where ``cond_nodes``
+    are the ``x``-independent conditioning nodes needed in forward order and
+    ``steps`` is a list of ``(kind, node, extra)`` tuples in reverse topological
+    order from latent ``z`` back to data ``x``.
+    """
+    if input_name in plan.inputs:
+        x_port = input_name
+    elif input_name == "x" and len(plan.inputs) == 1:
+        x_port = next(iter(plan.inputs))
+    else:
+        raise HNDLError(
+            "E_BINDING",
+            f"invert_flow input_name={input_name!r} is not an external input of the plan; "
+            f"available inputs are {tuple(plan.inputs)}",
+        )
+    other_inputs = tuple(p for p in plan.inputs if p != x_port)
+    x_ref = f"input:{x_port}"
+    nodes_by_id = {node.id: node for node in plan.nodes}
+
+    x_dependent_refs = {x_ref}
+    cond_nodes_all = []
+    for node in plan.nodes:
+        if any(ref in x_dependent_refs for ref in node.inputs.values()):
+            for port in node.outputs:
+                x_dependent_refs.add(f"node:{node.id}/{port}")
+        else:
+            cond_nodes_all.append(node)
+
+    if "z" in plan.outputs:
+        z_out_ref = plan.outputs["z"]["ref"]
+    elif len(plan.outputs) == 1:
+        z_out_ref = next(iter(plan.outputs.values()))["ref"]
+    else:
+        flow_z_candidates = []
+        for out_name, entry in plan.outputs.items():
+            ref = entry["ref"]
+            if ref.startswith("node:") and ref.endswith("/z"):
+                nid = ref.removeprefix("node:").split("/", 1)[0]
+                if nid in nodes_by_id and nodes_by_id[nid].op == FLOW_BLOCK_OP:
+                    flow_z_candidates.append(ref)
+        if len(flow_z_candidates) == 1:
+            z_out_ref = flow_z_candidates[0]
+        else:
+            rank3_candidates = [
+                entry["ref"]
+                for out_name, entry in plan.outputs.items()
+                if out_name != "log_det" and entry["ref"] in x_dependent_refs and len(entry["shape"]) == 3
+            ]
+            if len(rank3_candidates) == 1:
+                z_out_ref = rank3_candidates[0]
+            else:
+                raise HNDLError(
+                    "E_UNSUPPORTED",
+                    "invert_flow could not uniquely identify the latent output port; name it 'z' or return a single latent output",
+                )
+
+    steps = []
+    needed_cond_refs: set[str] = set()
+    cur_ref = z_out_ref
+    seen_refs: set[str] = set()
+    flow_count = 0
+    while cur_ref != x_ref:
+        if cur_ref in seen_refs:
+            raise HNDLError("E_UNSUPPORTED", "invert_flow encountered a cycle while tracing the latent path")
+        seen_refs.add(cur_ref)
+        if not cur_ref.startswith("node:") or "/" not in cur_ref:
+            raise HNDLError(
+                "E_UNSUPPORTED",
+                f"invert_flow latent path reached {cur_ref!r} instead of input {x_ref!r}",
+            )
+        nid, port = cur_ref.removeprefix("node:").split("/", 1)
+        node = nodes_by_id.get(nid)
+        if node is None:
+            raise HNDLError("E_UNSUPPORTED", f"invert_flow could not find node {nid!r}")
+        if node.op == FLOW_BLOCK_OP and port == "z":
+            for c in node.args["const_ports"]:
+                c_ref = node.inputs[c]
+                if c_ref in x_dependent_refs:
+                    raise HNDLError(
+                        "E_UNSUPPORTED",
+                        f"invert_flow cannot invert flow_block {node.id!r} whose const port {c!r} depends on {x_port!r}",
+                        node=node.id,
+                    )
+                needed_cond_refs.add(c_ref)
+            steps.append(("flow", node, None))
+            flow_count += 1
+            cur_ref = node.inputs["x"]
+        elif node.op == "identity@1":
+            cur_ref = node.inputs["x"]
+        elif node.op == "flip@1":
+            steps.append(("flip", node, int(node.args["dim"])))
+            cur_ref = node.inputs["x"]
+        elif node.op == "scale@1" and float(node.args["factor"]) != 0.0:
+            steps.append(("scale", node, float(node.args["factor"])))
+            cur_ref = node.inputs["x"]
+        elif node.op == "add@1":
+            a_ref, b_ref = node.inputs["a"], node.inputs["b"]
+            if a_ref in x_dependent_refs and b_ref not in x_dependent_refs:
+                steps.append(("add_const", node, b_ref))
+                needed_cond_refs.add(b_ref)
+                cur_ref = a_ref
+            elif b_ref in x_dependent_refs and a_ref not in x_dependent_refs:
+                steps.append(("add_const", node, a_ref))
+                needed_cond_refs.add(a_ref)
+                cur_ref = b_ref
+            else:
+                raise HNDLError(
+                    "E_UNSUPPORTED",
+                    f"invert_flow cannot invert add node {node.id!r} on the latent path",
+                    node=node.id,
+                )
+        elif node.op == "sub@1":
+            a_ref, b_ref = node.inputs["a"], node.inputs["b"]
+            if a_ref in x_dependent_refs and b_ref not in x_dependent_refs:
+                steps.append(("sub_const", node, b_ref))
+                needed_cond_refs.add(b_ref)
+                cur_ref = a_ref
+            else:
+                raise HNDLError(
+                    "E_UNSUPPORTED",
+                    f"invert_flow cannot invert sub node {node.id!r} on the latent path",
+                    node=node.id,
+                )
+        else:
+            raise HNDLError(
+                "E_UNSUPPORTED",
+                f"invert_flow cannot invert node {node.id!r} ({node.op}) on the latent path",
+                node=node.id,
+            )
+
+    if flow_count == 0:
+        raise HNDLError("E_UNSUPPORTED", "invert_flow requires at least one flow_block@1 node on the latent path")
+
+    # Keep only the x-independent conditioning nodes transitively needed by steps.
+    needed_ids: set[str] = set()
+    stack = list(needed_cond_refs)
+    while stack:
+        ref = stack.pop()
+        if ref.startswith("node:") and "/" in ref:
+            nid = ref.removeprefix("node:").split("/", 1)[0]
+            if nid not in needed_ids and nid in nodes_by_id:
+                needed_ids.add(nid)
+                stack.extend(nodes_by_id[nid].inputs.values())
+    needed_cond_nodes = tuple(node for node in cond_nodes_all if node.id in needed_ids)
+    return x_port, other_inputs, needed_cond_nodes, tuple(steps)
+
+
+def _node_port_order(plan: ResolvedPlan, node) -> tuple[str, ...]:
+    if node.op == LOOP_OP:
+        return tuple(node.args["state_ports"]) + tuple(node.args["const_ports"])
+    if node.op == MOE_BLOCK_OP:
+        return ("x", *tuple(node.args["const_ports"]))
+    if node.op == ROUTE_BLOCK_OP:
+        return ("x", "route_ids", *tuple(node.args["const_ports"]))
+    if node.op == TTT_BLOCK_OP:
+        return tuple(p for p in ("q", "k", "v", "lr", "decay", "momentum") if p in node.inputs)
+    if node.op == FLOW_BLOCK_OP:
+        return ("x", *tuple(node.args["const_ports"]))
+    registry = plan.registry
+    if registry is None:
+        from .registry import Registry
+        registry = Registry.builtins()
+    return registry.by_identity(node.op).input_ports_for(node.args, node.inputs)
+
+
+def invert_flow(
+    model: nn.Module,
+    z: torch.Tensor,
+    *,
+    input_name: str = "x",
+    use_cache: bool | None = None,
+    **extra_inputs: torch.Tensor,
+) -> torch.Tensor:
+    """Invert a single ``FlowBlockModule`` or a multi-block flow ``GraphModule`` from latent ``z`` to data ``x``.
+
+    Walks the chain of ``flow_block@1`` layers in reverse topological order,
+    evaluating any ``x``-independent conditioning stem on ``extra_inputs`` first
+    and passing each flow block's ``const`` tensors into ``block.inverse(...)``.
+    Accepts ``FlowBlockModule``, ``GraphModule``/``Network``, ``PreparedNetwork``,
+    and ``ExportModule``.
+    """
+    if isinstance(model, FlowBlockModule):
+        return model.inverse(z, use_cache=use_cache, **extra_inputs)
+    if hasattr(model, "source") and isinstance(model.source, GraphModule):
+        model = model.source
+    if not hasattr(model, "plan") or not hasattr(model, "nodes"):
+        raise HNDLError(
+            "E_ARGUMENT",
+            f"invert_flow expects a FlowBlockModule, GraphModule, Network, PreparedNetwork, or ExportModule; got {type(model).__name__}",
+        )
+    plan = model.plan
+    _, other_inputs, cond_nodes, steps = _find_flow_inverse_plan(plan, input_name=input_name)
+
+    extra_set = set(extra_inputs)
+    expected_set = set(other_inputs)
+    if extra_set != expected_set:
+        missing = sorted(expected_set - extra_set)
+        unexpected = sorted(extra_set - expected_set)
+        parts = []
+        if missing:
+            parts.append("missing " + ", ".join(missing))
+        if unexpected:
+            parts.append("unexpected " + ", ".join(unexpected))
+        raise HNDLError("E_BINDING", f"invert_flow conditioning inputs mismatch: {'; '.join(parts)}")
+
+    values: dict[str, torch.Tensor] = {f"input:{name}": extra_inputs[name] for name in other_inputs}
+    port_orders = getattr(model, "_port_orders", None)
+    for node in cond_nodes:
+        layer = model.nodes[f"n_{node.id}"]
+        order = port_orders[node.id] if port_orders is not None else _node_port_order(plan, node)
+        bound = tuple(values[node.inputs[p]] for p in order)
+        result = layer(*bound)
+        if len(node.outputs) == 1:
+            if isinstance(result, Mapping):
+                values[f"node:{node.id}/{node.outputs[0]}"] = result[node.outputs[0]]
+            elif isinstance(result, (tuple, list)):
+                values[f"node:{node.id}/{node.outputs[0]}"] = result[0]
+            else:
+                values[f"node:{node.id}/{node.outputs[0]}"] = result
+        else:
+            if isinstance(result, Mapping):
+                for port in node.outputs:
+                    values[f"node:{node.id}/{port}"] = result[port]
+            else:
+                for port, val in zip(node.outputs, result):
+                    values[f"node:{node.id}/{port}"] = val
+
+    cur = z
+    for kind, node, extra in steps:
+        if kind == "flow":
+            layer = model.nodes[f"n_{node.id}"]
+            const_vals = {c: values[node.inputs[c]] for c in node.args["const_ports"]}
+            cur = layer.inverse(cur, const=const_vals if const_vals else None, use_cache=use_cache)
+        elif kind == "flip":
+            cur = cur.flip(dims=(extra,))
+        elif kind == "scale":
+            cur = cur / extra
+        elif kind == "add_const":
+            cur = cur - values[extra]
+        elif kind == "sub_const":
+            cur = cur + values[extra]
+    return cur
 
 
 from .export import ExportModule, prepare_for_export  # noqa: E402

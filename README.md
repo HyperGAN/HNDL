@@ -525,6 +525,38 @@ titans = network(
 
 `loss="huber"` (with `huber_delta`) and optional `grad_clip` enable MIRAS/Yaad robust attentional bias; `InferenceCache` streams both chunk-aligned and token-by-token identically to full-sequence execution, `plan.profile()` reports exact per-example fast-weight + momentum state bytes, and `plan.to_python_source()` emits standalone zero-dependency PyTorch code. See [examples/networks/titans_mag_tiny.hndl](https://github.com/HyperGAN/HNDL/blob/master/examples/networks/titans_mag_tiny.hndl) for a full Google Titans-MAG recipe.
 
+### Invertible autoregressive normalizing flows (`affine_flow(...)`)
+
+For exact-likelihood normalizing flows such as Apple TarFlow (`arXiv:2412.06329`), STARFlow (`arXiv:2506.06276`), and MAF, `affine_flow(cond_macro, x, reverse=False, scale_clamp=5.0, const=...)` (or `ops.affine_flow(...)` in Python) wraps any causal HNDL conditioner subgraph into a dual forward/inverse autoregressive affine block returning `(z[B, T, D], log_det[B, 1])`:
+
+```python
+from hndl import invert_flow
+from hndl.torch import network
+
+flow = network(
+    """
+    def cond_block(h, c):
+        h = linear(h, 64, name="in_proj")
+        h, g = adaln_zero(h, c, name="adaln")
+        h = add(h, mul(h, g))
+        h = transformer_block(h, 4, causal=True, norm="rms_norm", rope=True, name="tf")
+        return linear(h, 32, name="out_proj")
+
+    z1, ld1 = affine_flow(cond_block, x, const={"c": cond}, reverse=False, name="f0")
+    z, ld2 = affine_flow(cond_block, z1, const={"c": cond}, reverse=True, name="f1")
+    log_det = add(ld1, ld2)
+    """,
+    input_shape={"x": ("B", 16, 16), "cond": ("B", 32)},
+    output_shape={"z": ("B", 16, 16), "log_det": ("B", 1)},
+    device="cpu",
+).eval()
+
+out = flow(x=x, cond=cond)              # parallel O(1) forward -> {"z": ..., "log_det": ...}
+x_rec = invert_flow(flow, out["z"], cond=cond)  # exact KV-cached sequential inverse!
+```
+
+`FlowBlockModule.inverse(...)` and `invert_flow(model, z, ...)` automatically accelerate causal streamable conditioners (`transformer_block`, `attention`, `sdpa`, `pos_embed`, `mamba2`, `mamba3`, `gated_delta_attention`) with `InferenceCache` KV/state caching and fall back cleanly to exact prefix evaluation for non-streamable or differentiable paths. Standalone codegen (`plan.to_python_source()`) emits both `forward` and `.inverse()` with zero HNDL dependency. See [examples/networks/tarflow_tiny.hndl](https://github.com/HyperGAN/HNDL/blob/master/examples/networks/tarflow_tiny.hndl) for a 4-block alternating deep-shallow TarFlow/STARFlow recipe.
+
 ## Load a config file
 
 Save declarative operation calls and optional assignments in a file such as `generator.hndl`, using the same syntax as `generator_config` above. Load it with constraints from your application:
