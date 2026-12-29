@@ -3184,6 +3184,136 @@ to_pixels    patch_fold        x=node:unpatchify/out:[B, 64, 48]                
 
 Parameters: 152,304. Architecture follows Xie et al. 2024, "SANA: Efficient High-Resolution Image Synthesis with Linear Diffusion Transformers" (arXiv:2410.10629); parameter count checked against plain PyTorch: patch_stem 64·3·4·4+64 = 3,136, 2 SANA blocks each (attn_adaln 64·192+192 = 12,480, lin_attn 4·64·64+64 = 16,448, ffn_adaln 12,480, mix_up 64·256+256 = 16,640, mix_dwconv 256·3·3+256 = 2,560, mix_down 128·64+64 = 8,256; block total 68,864) = 137,728, final_adaln 64·128+128 = 8,320, unpatchify 64·48+48 = 3,120, patch_fold 0; total 3,136 + 137,728 + 8,320 + 3,120 = 152,304.
 
+## Tiny Google Titans-MAG Neural Memory Backbone
+
+A 2-layer Titans-MAG (Memory as a Gate) sequence model pairing short-term causal sliding-window SDPA (window_size=8) with a 2-layer SiLU residual MLP neural long-term memory trained at test time via higher-order ttt_memory(..., chunk_size=4) using data-dependent sigmoid gates for surprise learning rate, forgetting, and momentum, fused by a learned sigmoid gate.
+
+`examples/networks/titans_mag_tiny.hndl`
+
+```python
+# Tiny Google Titans-MAG (Memory as a Gate, arXiv:2501.00663) sequence model
+# combining short-term causal sliding-window SDPA with a 2-layer SiLU residual
+# MLP neural long-term memory trained at test time via higher-order `ttt_memory(...)`.
+# Per-token sigmoid gates control surprise learning rate (theta_t), forgetting
+# (alpha_t), and surprise momentum (eta_t), and a learned sigmoid gate fuses
+# the long-term neural memory branch with the short-term attention branch.
+
+D = 32
+HEADS = 4
+WINDOW = 8
+CHUNK = 4
+MEM_HIDDEN = 64
+FFN_HIDDEN = 96
+
+def neural_mem(z):
+    m = linear(z, MEM_HIDDEN, name="w1")
+    m = silu(m)
+    m = linear(m, D, name="w2")
+    return add(z, m)
+
+def titans_mag_block(h):
+    u = rms_norm(h, name="norm1")
+    q = linear(u, D, bias=False, name="q_proj")
+    k = linear(u, D, bias=False, name="k_proj")
+    v = linear(u, D, bias=False, name="v_proj")
+
+    # Short-term sliding-window causal attention branch
+    y_short = sdpa(q, k, v, HEADS, causal=True, window_size=WINDOW, name="sw_attn")
+
+    # Long-term neural memory branch trained at test time with surprise momentum & forgetting
+    q_mem = l2_norm(q, name="q_mem_norm")
+    k_mem = l2_norm(k, name="k_mem_norm")
+    lr_t = sigmoid(linear(u, 1, name="lr_proj"))
+    decay_t = sigmoid(linear(u, 1, name="decay_proj"))
+    mom_t = sigmoid(linear(u, 1, name="mom_proj"))
+    y_mem = ttt_memory(
+        neural_mem,
+        q_mem,
+        k_mem,
+        v,
+        lr=lr_t,
+        decay=decay_t,
+        momentum=mom_t,
+        chunk_size=CHUNK,
+        loss="l2",
+        name="ltm",
+    )
+    y_mem = rms_norm(y_mem, name="mem_norm")
+
+    # Memory-as-a-Gate (MAG) branch fusion
+    gate = sigmoid(linear(u, D, name="mag_gate"))
+    fused = add(y_short, mul(gate, y_mem))
+    h = add(h, linear(fused, D, bias=False, name="o_proj"))
+
+    # Feed-forward SwiGLU sublayer
+    ffn_in = rms_norm(h, name="norm2")
+    return add(h, swiglu(ffn_in, FFN_HIDDEN, bias=False, name="ffn"))
+
+h = x
+for _ in range(2):
+    h = titans_mag_block(h, name="block")
+
+out = rms_norm(h, name="final_norm")
+```
+
+Input `['B', 16, 32]` → output `['B', 16, 32]`.
+
+```text
+Network: [B, 16, 32] -> [B, 16, 32]  dtype=float32
+name                operation                    input shapes                                                                                                                                                                                                                                      output shapes
+block_0_norm1       rms_norm                     x=input:x:[B, 16, 32]                                                                                                                                                                                                                             out=[B, 16, 32]
+block_0_q_proj      linear                       x=node:block_0_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 32]
+block_0_k_proj      linear                       x=node:block_0_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 32]
+block_0_v_proj      linear                       x=node:block_0_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 32]
+block_0_sw_attn     sdpa                         q=node:block_0_q_proj/out:[B, 16, 32], k=node:block_0_k_proj/out:[B, 16, 32], v=node:block_0_v_proj/out:[B, 16, 32]                                                                                                                               out=[B, 16, 32]
+block_0_q_mem_norm  l2_norm                      x=node:block_0_q_proj/out:[B, 16, 32]                                                                                                                                                                                                             out=[B, 16, 32]
+block_0_k_mem_norm  l2_norm                      x=node:block_0_k_proj/out:[B, 16, 32]                                                                                                                                                                                                             out=[B, 16, 32]
+block_0_lr_proj     linear                       x=node:block_0_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 1]
+block_0_n8          sigmoid                      x=node:block_0_lr_proj/out:[B, 16, 1]                                                                                                                                                                                                             out=[B, 16, 1]
+block_0_decay_proj  linear                       x=node:block_0_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 1]
+block_0_n10         sigmoid                      x=node:block_0_decay_proj/out:[B, 16, 1]                                                                                                                                                                                                          out=[B, 16, 1]
+block_0_mom_proj    linear                       x=node:block_0_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 1]
+block_0_n12         sigmoid                      x=node:block_0_mom_proj/out:[B, 16, 1]                                                                                                                                                                                                            out=[B, 16, 1]
+block_0_ltm         ttt_block(chunk=4, loss=l2)  q=node:block_0_q_mem_norm/out:[B, 16, 32], k=node:block_0_k_mem_norm/out:[B, 16, 32], v=node:block_0_v_proj/out:[B, 16, 32], lr=node:block_0_n8/out:[B, 16, 1], decay=node:block_0_n10/out:[B, 16, 1], momentum=node:block_0_n12/out:[B, 16, 1]   out=[B, 16, 32]
+block_0_mem_norm    rms_norm                     x=node:block_0_ltm/out:[B, 16, 32]                                                                                                                                                                                                                out=[B, 16, 32]
+block_0_mag_gate    linear                       x=node:block_0_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 32]
+block_0_n16         sigmoid                      x=node:block_0_mag_gate/out:[B, 16, 32]                                                                                                                                                                                                           out=[B, 16, 32]
+block_0_n17         mul                          a=node:block_0_n16/out:[B, 16, 32], b=node:block_0_mem_norm/out:[B, 16, 32]                                                                                                                                                                       out=[B, 16, 32]
+block_0_n18         add                          a=node:block_0_sw_attn/out:[B, 16, 32], b=node:block_0_n17/out:[B, 16, 32]                                                                                                                                                                        out=[B, 16, 32]
+block_0_o_proj      linear                       x=node:block_0_n18/out:[B, 16, 32]                                                                                                                                                                                                                out=[B, 16, 32]
+block_0_n20         add                          a=input:x:[B, 16, 32], b=node:block_0_o_proj/out:[B, 16, 32]                                                                                                                                                                                      out=[B, 16, 32]
+block_0_norm2       rms_norm                     x=node:block_0_n20/out:[B, 16, 32]                                                                                                                                                                                                                out=[B, 16, 32]
+block_0_ffn         swiglu                       x=node:block_0_norm2/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 32]
+block_0_n23         add                          a=node:block_0_n20/out:[B, 16, 32], b=node:block_0_ffn/out:[B, 16, 32]                                                                                                                                                                            out=[B, 16, 32]
+block_1_norm1       rms_norm                     x=node:block_0_n23/out:[B, 16, 32]                                                                                                                                                                                                                out=[B, 16, 32]
+block_1_q_proj      linear                       x=node:block_1_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 32]
+block_1_k_proj      linear                       x=node:block_1_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 32]
+block_1_v_proj      linear                       x=node:block_1_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 32]
+block_1_sw_attn     sdpa                         q=node:block_1_q_proj/out:[B, 16, 32], k=node:block_1_k_proj/out:[B, 16, 32], v=node:block_1_v_proj/out:[B, 16, 32]                                                                                                                               out=[B, 16, 32]
+block_1_q_mem_norm  l2_norm                      x=node:block_1_q_proj/out:[B, 16, 32]                                                                                                                                                                                                             out=[B, 16, 32]
+block_1_k_mem_norm  l2_norm                      x=node:block_1_k_proj/out:[B, 16, 32]                                                                                                                                                                                                             out=[B, 16, 32]
+block_1_lr_proj     linear                       x=node:block_1_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 1]
+block_1_n32         sigmoid                      x=node:block_1_lr_proj/out:[B, 16, 1]                                                                                                                                                                                                             out=[B, 16, 1]
+block_1_decay_proj  linear                       x=node:block_1_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 1]
+block_1_n34         sigmoid                      x=node:block_1_decay_proj/out:[B, 16, 1]                                                                                                                                                                                                          out=[B, 16, 1]
+block_1_mom_proj    linear                       x=node:block_1_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 1]
+block_1_n36         sigmoid                      x=node:block_1_mom_proj/out:[B, 16, 1]                                                                                                                                                                                                            out=[B, 16, 1]
+block_1_ltm         ttt_block(chunk=4, loss=l2)  q=node:block_1_q_mem_norm/out:[B, 16, 32], k=node:block_1_k_mem_norm/out:[B, 16, 32], v=node:block_1_v_proj/out:[B, 16, 32], lr=node:block_1_n32/out:[B, 16, 1], decay=node:block_1_n34/out:[B, 16, 1], momentum=node:block_1_n36/out:[B, 16, 1]  out=[B, 16, 32]
+block_1_mem_norm    rms_norm                     x=node:block_1_ltm/out:[B, 16, 32]                                                                                                                                                                                                                out=[B, 16, 32]
+block_1_mag_gate    linear                       x=node:block_1_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 32]
+block_1_n40         sigmoid                      x=node:block_1_mag_gate/out:[B, 16, 32]                                                                                                                                                                                                           out=[B, 16, 32]
+block_1_n41         mul                          a=node:block_1_n40/out:[B, 16, 32], b=node:block_1_mem_norm/out:[B, 16, 32]                                                                                                                                                                       out=[B, 16, 32]
+block_1_n42         add                          a=node:block_1_sw_attn/out:[B, 16, 32], b=node:block_1_n41/out:[B, 16, 32]                                                                                                                                                                        out=[B, 16, 32]
+block_1_o_proj      linear                       x=node:block_1_n42/out:[B, 16, 32]                                                                                                                                                                                                                out=[B, 16, 32]
+block_1_n44         add                          a=node:block_0_n23/out:[B, 16, 32], b=node:block_1_o_proj/out:[B, 16, 32]                                                                                                                                                                         out=[B, 16, 32]
+block_1_norm2       rms_norm                     x=node:block_1_n44/out:[B, 16, 32]                                                                                                                                                                                                                out=[B, 16, 32]
+block_1_ffn         swiglu                       x=node:block_1_norm2/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 32]
+block_1_n47         add                          a=node:block_1_n44/out:[B, 16, 32], b=node:block_1_ffn/out:[B, 16, 32]                                                                                                                                                                            out=[B, 16, 32]
+final_norm          rms_norm                     x=node:block_1_n47/out:[B, 16, 32]                                                                                                                                                                                                                out=[B, 16, 32]
+```
+
+Parameters: 37,542. Architecture follows Behrouz, Zhong, and Mirrokni 2025, "Titans: Learning to Memorize at Test Time" (arXiv:2501.00663, NeurIPS 2025, Section 4.2 Memory as a Gate); parameter count checked against plain PyTorch: 2 blocks x (norm1 [32] + q/k/v_proj [3x 1,024 = 3,072] + lr/decay/mom_proj [3x 33 = 99] + 2-layer neural_mem [w1 2,112 + w2 2,080 = 4,192] + mem_norm [32] + mag_gate [1,056] + o_proj [1,024] + norm2 [32] + SwiGLU-96 [9,216] = 18,755) = 37,510, plus final_norm (32); total 37,542.
+
 ## Small U-Net
 
 An encoder–decoder with skip connections for 32×32 segmentation: two 16- and 32-channel down stages, a 64-channel bottleneck, and two up stages that concatenate the matching encoder tensor before convolving. The single output channel of the 1×1 head is inferred from the output contract.

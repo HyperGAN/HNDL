@@ -94,6 +94,28 @@ class OperatorNamespace:
         trainable: Mapping[str, bool] | bool | None = None,
         tie: Mapping[str, str] | str | None = None,
     ) -> Symbol | tuple[Symbol, ...]: ...
+    def ttt_memory(
+        self,
+        body: Callable[..., Any],
+        q: Symbol,
+        k: Symbol,
+        v: Symbol,
+        *,
+        lr: Symbol | None = None,
+        decay: Symbol | None = None,
+        momentum: Symbol | None = None,
+        chunk_size: int = 16,
+        loss: str = 'l2',
+        huber_delta: float = 1.0,
+        grad_clip: float | None = None,
+        default_lr: float = 0.1,
+        default_decay: float = 0.0,
+        default_momentum: float = 0.0,
+        name: str | None = None,
+        init: Mapping[str, Any] | None = None,
+        trainable: Mapping[str, bool] | bool | None = None,
+        tie: Mapping[str, str] | str | None = None,
+    ) -> Symbol: ...
     def adaln_zero(self, x: Symbol, cond: Symbol, *, eps: float = 1e-06, gate: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
         """Rank-3 adaptive LayerNorm-Zero conditioning modulation for Diffusion Transformers.
 

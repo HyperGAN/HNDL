@@ -1,0 +1,8 @@
+{
+  "title": "Tiny Google Titans-MAG Neural Memory Backbone",
+  "description": "A 2-layer Titans-MAG (Memory as a Gate) sequence model pairing short-term causal sliding-window SDPA (window_size=8) with a 2-layer SiLU residual MLP neural long-term memory trained at test time via higher-order ttt_memory(..., chunk_size=4) using data-dependent sigmoid gates for surprise learning rate, forgetting, and momentum, fused by a learned sigmoid gate.",
+  "input_shape": ["B", 16, 32],
+  "output_shape": ["B", 16, 32],
+  "parameters": 37542,
+  "reference": "Architecture follows Behrouz, Zhong, and Mirrokni 2025, \"Titans: Learning to Memorize at Test Time\" (arXiv:2501.00663, NeurIPS 2025, Section 4.2 Memory as a Gate); parameter count checked against plain PyTorch: 2 blocks x (norm1 [32] + q/k/v_proj [3x 1,024 = 3,072] + lr/decay/mom_proj [3x 33 = 99] + 2-layer neural_mem [w1 2,112 + w2 2,080 = 4,192] + mem_norm [32] + mag_gate [1,056] + o_proj [1,024] + norm2 [32] + SwiGLU-96 [9,216] = 18,755) = 37,510, plus final_norm (32); total 37,542."
+}

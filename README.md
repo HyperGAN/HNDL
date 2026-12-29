@@ -497,6 +497,34 @@ mot = network(
 
 Empty branches are skipped with zero wasted FLOPs in eager mode; `prepare_for_export` and `torch.compile(fullgraph=True)` lower `RouteBlockModule` automatically to static dense-masked dispatch. See [examples/networks/mot_tiny.hndl](https://github.com/HyperGAN/HNDL/blob/master/examples/networks/mot_tiny.hndl) for a full 3-modality MoT recipe.
 
+### Fast-weight test-time training memory (`ttt_memory(...)`)
+
+For neural long-term memory architectures such as Google Titans, MIRAS/Yaad, ATLAS, LaCT, and TTT-Linear/MLP, `ttt_memory(mem_macro, q, k, v, ...)` (or `ops.ttt_memory(...)` in Python) turns **any** user-defined pure-functional rank-2 HNDL subgraph (linear, 2-layer MLP, residual MLP, SwiGLU) into per-example fast weights trained online across chunks via surprise-driven gradient descent, fully differentiable through outer BPTT:
+
+```python
+titans = network(
+    """
+    def neural_mem(z):
+        m = linear(z, 64)
+        m = silu(m)
+        return add(z, linear(m, 32))
+
+    q = l2_norm(linear(x, 32, bias=False))
+    k = l2_norm(linear(x, 32, bias=False))
+    v = linear(x, 32, bias=False)
+    lr = sigmoid(linear(x, 1))
+    decay = sigmoid(linear(x, 1))
+    mom = sigmoid(linear(x, 1))
+    out = ttt_memory(neural_mem, q, k, v, lr=lr, decay=decay, momentum=mom, chunk_size=4, loss="l2")
+    """,
+    input_shape=("B", 16, 32),
+    output_shape=("B", 16, 32),
+    device="cpu",
+)
+```
+
+`loss="huber"` (with `huber_delta`) and optional `grad_clip` enable MIRAS/Yaad robust attentional bias; `InferenceCache` streams both chunk-aligned and token-by-token identically to full-sequence execution, `plan.profile()` reports exact per-example fast-weight + momentum state bytes, and `plan.to_python_source()` emits standalone zero-dependency PyTorch code. See [examples/networks/titans_mag_tiny.hndl](https://github.com/HyperGAN/HNDL/blob/master/examples/networks/titans_mag_tiny.hndl) for a full Google Titans-MAG recipe.
+
 ## Load a config file
 
 Save declarative operation calls and optional assignments in a file such as `generator.hndl`, using the same syntax as `generator_config` above. Load it with constraints from your application:
