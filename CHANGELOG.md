@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add `linear_attention` (`linear_attention@1`) for associative $O(N)$ kernelized self-attention (`feature_map` in `"relu"`, `"elu_plus_one"`, `"silu"`, GQA `kv_heads`, `head_dim`, fp32 accumulation, optional `causal=True` chunkwise prefix sums with constant-size `InferenceCache` streaming, `profile`, `matching`, `prepare(pack=True)`, and standalone PyTorch export).
+- Add stateless lossless spatial patch operators `patch_unfold` (`patch_unfold@1`) and `patch_fold` (`patch_fold@1`) with square/rectangular `patch_size`, bidirectional shape inference, ambiguity checks, `fwAD`, `torch.compile`, and standalone export parity.
+- Extend `adaln_zero` to accept rank-3 per-token conditioning `cond[B, T, D_cond]` alongside global rank-2 `cond[B, D_cond]` with updated per-token profiler FLOPs, streaming validation, and zero digest change for existing rank-2 plans.
+- Extend `fourier_features` with opt-in `basis="dct"` (`since="0.20.0"`) producing separable N-D DCT-Basis cosine harmonics (`cos(k * pi * x)`, output width `num_frequencies ** D`) with backward dimension inference while keeping default `basis="fourier"` plans byte-identical.
+- Add bundled diffusion/vision network recipes `sana_dit_tiny` (SANA `arXiv:2410.10629`), `ddt_tiny` (DDT / RAE `DiT^DH`, `arXiv:2504.05741` / `arXiv:2510.11690`), and `pixeldit_tiny` (PixelDiT `arXiv:2511.20645`), plus reference-PyTorch forward/backward parity tests covering SANA, DDT/RAE, PixelDiT, and PixNerd (`arXiv:2507.23268`).
 - Support optional input ports (`port?`) in `@operator` shape declarations, capture, resolver, standalone PyTorch codegen, docs, and type stubs.
 - Add standalone composable `sdpa` (`sdpa@1`) operator on pre-projected `q, k, v` sequences supporting GQA/MQA, decoupled `head_dim`/`v_head_dim`, self- and cross-attention lengths, `causal`, 1D `window_size`, explicit `qk_scale`, `logit_softcap`, `dropout`, optional `attn_bias`, optional causal `log_decay` (`D[i, j] = c[i] - c[j]`), FlexAttention/SDPA dispatch, `InferenceCache` (KV cache plus running log-decay accumulator), static profiling, static export cache freezing, and standalone PyTorch codegen.
 - Add `cumsum` (`cumsum@1`) cumulative-sum operator (ranks 2–5, positive and negative non-batch axes) with `InferenceCache` running accumulator streaming along axis 1.

@@ -1,0 +1,11 @@
+{
+  "title": "Tiny Decoupled Diffusion Transformer (DDT / RAE DiT^DH)",
+  "description": "A 32×32 Decoupled Diffusion Transformer (DDT / RAE DiT^DH): 4×4 patch_unfold feeds a 3-block semantic encoder (width 64) producing per-token semantic features z_t[B, 64, 64], fused with global conditioning to modulate a wider 2-block velocity decoder (width 96) via rank-3 per-token AdaLN-Zero, then folded back to pixels with patch_fold.",
+  "input_shape": {
+    "x": ["B", 3, 32, 32],
+    "cond": ["B", 64]
+  },
+  "output_shape": ["B", 3, 32, 32],
+  "parameters": 567632,
+  "reference": "Architecture follows Wang et al. 2025, \"DDT: Decoupled Diffusion Transformers\" (arXiv:2504.05741) and Zheng et al. 2025, \"Diffusion Transformers with Representation Autoencoders\" (RAE / DiT^DH, arXiv:2510.11690); parameter count checked against plain PyTorch: enc_stem 48·64+64 = 3,136, enc_pos 64·64 = 4,096, 3 encoder blocks each (2·12,480 + 16,672 + 36,864 = 78,496) = 235,488, dec_stem 48·96+96 = 4,704, dec_pos 64·96 = 6,144, 2 decoder blocks each (2·18,720 + 37,296 + 73,728 = 148,464) = 296,928, final_adaln 64·192+192 = 12,480, vel_head 96·48+48 = 4,656, patch_unfold/patch_fold 0; total = 567,632."
+}

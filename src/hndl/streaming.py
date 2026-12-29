@@ -147,6 +147,12 @@ def _axes_info(model, *, input_axes=None):
         elif alias == "learned_scale":
             if layer.gamma.ndim >= 2 and layer.gamma.shape[1] != 1:
                 raise HNDLError("E_UNSUPPORTED", "incremental learned_scale cannot depend on sequence length")
+        elif alias == "adaln_zero":
+            if len(node.input_shapes["cond"]) == 3 and len(streaming) != 2:
+                raise HNDLError(
+                    "E_UNSUPPORTED",
+                    f"adaln_zero {node.id!r} with rank-3 cond requires both x and cond to stream along the sequence axis",
+                )
         if cached:
             stateful = True
         for port, shape in node.output_shapes.items():

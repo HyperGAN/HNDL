@@ -332,6 +332,22 @@ def _compute_node_parameters(
         total = q_proj + k_proj + v_proj + o_proj + qk_params + rpb_params + gate_params
         return total, total
 
+    if alias == "linear_attention":
+        d = in_shapes["x"][-1]
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (d // heads))
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        qkv_bias = bool(args.get("qkv_bias", False))
+        out_bias = bool(args.get("out_bias", True))
+        q_dim = heads * head_dim
+        kv_dim = kv_heads * head_dim
+        q_proj = d * q_dim + (q_dim if qkv_bias else 0)
+        k_proj = d * kv_dim + (kv_dim if qkv_bias else 0)
+        v_proj = d * kv_dim + (kv_dim if qkv_bias else 0)
+        o_proj = q_dim * d + (d if out_bias else 0)
+        total = q_proj + k_proj + v_proj + o_proj
+        return total, total
+
     if alias == "masked_attention":
         d = in_shapes["x"][-1]
         heads = int(args["heads"])
@@ -764,6 +780,22 @@ def _compute_node_flops(
         bias_flops = (b * heads * t * t_kv) if ("attn_bias" in in_shapes or "log_decay" in in_shapes) else 0
         return qk_matmul + softmax_flops + attn_v_matmul + bias_flops
 
+    if alias == "linear_attention":
+        b, t, d = in_shapes["x"]
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (d // heads))
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        q_dim = heads * head_dim
+        kv_dim = kv_heads * head_dim
+
+        qkv_projs = 2 * b * t * d * (q_dim + 2 * kv_dim)
+        feature_flops = 2 * b * t * (q_dim + kv_dim)
+        # Associative O(T * D_h^2): K^T V + sum(K) + Q @ S + Q @ z + norm division
+        kv_assoc = 2 * b * kv_heads * t * head_dim * head_dim + b * kv_heads * t * head_dim
+        q_readout = 2 * b * heads * t * head_dim * head_dim + 3 * b * heads * t * head_dim
+        out_proj = 2 * b * t * q_dim * d
+        return qkv_projs + feature_flops + kv_assoc + q_readout + out_proj
+
     if alias == "ark_attention":
         b, t, d = in_shapes["x"]
         heads = int(args["heads"])
@@ -881,13 +913,25 @@ def _compute_node_flops(
 
     if alias == "adaln_zero":
         b, t, d = in_shapes["x"]
-        d_cond = in_shapes["cond"][-1]
+        cond_s = in_shapes["cond"]
+        d_cond = cond_s[-1]
+        cond_tokens = math.prod(cond_s[:-1])
         gate = bool(args.get("gate", True))
         dim_mult = 3 if gate else 2
-        cond_proj = 2 * b * d_cond * (dim_mult * d) + 8 * b * d_cond
+        cond_proj = 2 * cond_tokens * d_cond * (dim_mult * d) + 8 * cond_tokens * d_cond
         norm_flops = 8 * b * t * d
         modulate = 2 * b * t * d
         return cond_proj + norm_flops + modulate
+
+    if alias == "fourier_features":
+        x_s = in_shapes["x"]
+        tokens = math.prod(x_s[:-1])
+        d_in = x_s[-1]
+        k = int(args["num_frequencies"])
+        if args.get("basis", "fourier") == "dct":
+            # k * pi * x + cos + separable outer products across D axes
+            return tokens * (2 * d_in * k + out_s[-1])
+        return 2 * tokens * d_in * k + 2 * tokens * k
 
     if alias == "hopfield":
         tokens = math.prod(in_shapes["x"][:-1])
@@ -974,7 +1018,7 @@ def _compute_node_flops(
     if alias == "pixel_shuffle" and args.get("blur", False):
         return 4 * out_elements
 
-    if alias in ("stop_grad", "shift"):
+    if alias in ("stop_grad", "shift", "patch_unfold", "patch_fold"):
         return 0
 
     if alias in ("zeros_like", "cumsum"):
@@ -1092,6 +1136,18 @@ def _compute_kv_cache_bytes(
         kv_pos = batch * kv_heads * kv_cap * 4
         kv_len = batch * kv_heads * 4
         return v_mean + log_z + cum_log_f + kv_k + kv_v + kv_log_f + kv_pos + kv_len
+
+    if alias == "linear_attention":
+        if not args.get("causal", False):
+            return 0
+        batch, _, width = in_shapes["x"]
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (width // heads))
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        calc_size = max(4, dtype_size)
+        s_bytes = batch * kv_heads * head_dim * head_dim * calc_size
+        z_bytes = batch * kv_heads * head_dim * calc_size
+        return s_bytes + z_bytes
 
     if alias == "gated_delta_attention":
         batch, _, width = in_shapes["x"]

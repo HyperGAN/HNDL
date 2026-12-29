@@ -103,11 +103,12 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`cross_attention`](cross_attention.md) | Multi-head attention with queries from one sequence and keys and values from another. |
 | [`embedding`](embedding.md) | Look up a learned vector for every integer token id. |
 | [`feed_forward`](feed_forward.md) | Transformer feed-forward block: widen, activate, project back. |
-| [`fourier_features`](fourier_features.md) | Encode coordinates with a fixed random Fourier frequency table. |
+| [`fourier_features`](fourier_features.md) | Encode coordinates with random Fourier features or separable N-D DCT cosine harmonics. |
 | [`gated_delta_attention`](gated_delta_attention.md) | Kimi Delta Attention (KDA) and Gated DeltaNet with chunkwise parallel WY evaluation. |
 | [`gather_token`](gather_token.md) | Select the token of a sequence at the position holding the largest id. |
 | [`joint_attention`](joint_attention.md) | Dual-stream MMDiT joint self-attention across image and context streams. |
 | [`latent_attention`](latent_attention.md) | Multi-Head Latent Attention (MLA) with compressed KV cache and decoupled RoPE. |
+| [`linear_attention`](linear_attention.md) | Associative O(N) kernelized linear self-attention over a [B, T, D] sequence. |
 | [`mamba2`](mamba2.md) | State Space Duality (SSD) block from Mamba-2. |
 | [`masked_attention`](masked_attention.md) | Multi-head self-attention with an explicit per-example [B, T] or pairwise [B, T, T] boolean mask. |
 | [`moe`](moe.md) | Sparse mixture of experts: route every token to its top-k feed-forward experts. |
@@ -147,6 +148,8 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`global_avg_pool`](global_avg_pool.md) | Average each channel over height and width, producing one value per channel. |
 | [`grid_sample`](grid_sample.md) | Sample an image using a per-example normalized coordinate grid. |
 | [`max_pool`](max_pool.md) | Two-dimensional max pooling over [B, C, H, W] images. |
+| [`patch_fold`](patch_fold.md) | Fold [B, T, C*p_h*p_w] patch tokens back into a [B, C, H, W] image. |
+| [`patch_unfold`](patch_unfold.md) | Unfold a [B, C, H, W] image into non-overlapping [B, T, C*p_h*p_w] patch tokens. |
 | [`pixel_shuffle`](pixel_shuffle.md) | Trade channels for resolution: rearrange C*r^2 channels into an r-times larger image. |
 | [`spatial_attention`](spatial_attention.md) | SAGAN self-attention over every position of a [B, C, H, W] feature map. |
 | [`upsample`](upsample.md) | Enlarge height and width by an integer factor with a fixed interpolation kernel. |
