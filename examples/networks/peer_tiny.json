@@ -1,0 +1,9 @@
+{
+  "title": "Tiny DeepMind PEER Product-Key Expert Transformer",
+  "description": "A 2-layer causal RoPE Transformer replacing dense feed-forward blocks with DeepMind PEER product_key_experts memory layers (subkeys=32 yielding 1,024 singleton rank-1 experts per layer, heads=4, top_k=8, key_dim=32, LayerNorm queries, GELU experts) for O(sqrt(N)) product-key routing and sparse F.embedding evaluation with full InferenceCache tokenwise streaming support.",
+  "input_shape": ["B", 16],
+  "input_dtype": "int64",
+  "output_shape": ["B", 16, 256],
+  "parameters": 352704,
+  "reference": "He, \"Mixture of A Million Experts\" (Google DeepMind, arXiv:2407.04153, 2024); tok_emb 16,384 + 2*(attn_norm 64 + attn 16,384 + peer_norm 64 + peer [query_proj 8,192 + q_norm 64 + subkeys 4,096 + u/v tables 131,072 = 143,424]) + final_norm 64 + lm_head 16,384 = 352,704 total stored parameters (98,752 active per token)."
+}

@@ -80,6 +80,8 @@ _ALWAYS_STATELESS_OPS: frozenset[str] = frozenset({
     "sub@1",
     "sum@1",
     "tanh@1",
+    "token_scatter@1",
+    "token_select@1",
     "transpose@1",
     "unfold_batch@1",
     "upsample@1",
@@ -270,6 +272,14 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
 
     if op == "hopfield@1":
         return (op, int(args.get("patterns", 1)), int(in_s["x"][-1]))
+
+    if op == "product_key_experts@1":
+        d = int(in_s["x"][-1])
+        subkeys = int(args["subkeys"])
+        heads = int(args.get("heads", 4))
+        key_dim = int(args.get("key_dim", 32))
+        query_norm = str(args.get("query_norm", "layer_norm"))
+        return (op, d, subkeys, heads, key_dim, query_norm)
 
     if op == "spatial_attention@1":
         return (op, int(in_s["x"][1]), int(args.get("reduction", 8)))

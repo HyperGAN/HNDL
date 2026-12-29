@@ -299,6 +299,28 @@ def _compute_node_parameters(
         params = patterns * d
         return params, params
 
+    if alias == "product_key_experts":
+        d = in_shapes["x"][-1]
+        subkeys = int(args["subkeys"])
+        heads = int(args.get("heads", 4))
+        top_k = int(args.get("top_k", 8))
+        key_dim = int(args.get("key_dim", 32))
+        query_norm = str(args.get("query_norm", "layer_norm"))
+        num_experts = subkeys * subkeys
+        query_proj = d * (heads * key_dim)
+        if query_norm == "layer_norm":
+            q_norm = 2 * key_dim
+        elif query_norm == "rms_norm":
+            q_norm = key_dim
+        else:
+            q_norm = 0
+        subkey_banks = heads * subkeys * key_dim
+        router_params = query_proj + q_norm + subkey_banks
+        total = router_params + 2 * num_experts * d
+        active_experts = min(num_experts, heads * top_k)
+        active = router_params + 2 * active_experts * d
+        return total, active
+
     if alias == "spatial_attention":
         c = in_shapes["x"][1]
         reduction = int(args.get("reduction", 8))
@@ -1153,6 +1175,44 @@ def _compute_node_flops(
         norm_flops = (8 * tokens * d) if normalize else 0
         per_step = 4 * tokens * d * patterns + 4 * tokens * patterns
         return norm_flops + steps * per_step
+
+    if alias == "product_key_experts":
+        tokens = math.prod(in_shapes["x"][:-1])
+        d = in_shapes["x"][-1]
+        subkeys = int(args["subkeys"])
+        heads = int(args.get("heads", 4))
+        top_k = int(args.get("top_k", 8))
+        key_dim = int(args.get("key_dim", 32))
+        query_norm = str(args.get("query_norm", "layer_norm"))
+        k_sub = min(top_k, subkeys)
+        q_proj_flops = 2 * tokens * d * (heads * key_dim)
+        norm_mult = 8 if query_norm == "layer_norm" else (5 if query_norm == "rms_norm" else 0)
+        q_norm_flops = norm_mult * tokens * heads * key_dim
+        subkey_flops = 2 * tokens * heads * subkeys * key_dim
+        cartesian_and_softmax = tokens * heads * (k_sub * k_sub + 3 * top_k)
+        expert_flops = 4 * tokens * heads * top_k * d + 2 * tokens * heads * top_k
+        return q_proj_flops + q_norm_flops + subkey_flops + cartesian_and_softmax + expert_flops
+
+    if alias == "token_select":
+        b, t, _ = in_shapes["x"]
+        k = int(args["k"])
+        gate = str(args.get("gate", "sigmoid"))
+        select_flops = b * t * max(1, math.ceil(math.log2(max(2, t))))
+        if gate == "sigmoid":
+            gate_flops = 4 * b * k
+        elif gate == "softmax":
+            gate_flops = 3 * b * t
+        else:
+            gate_flops = 0
+        return select_flops + gate_flops
+
+    if alias == "token_scatter":
+        b, k, d = in_shapes["update"]
+        has_weights = "weights" in in_shapes
+        mode = str(args.get("mode", "add"))
+        scale_flops = (b * k * d) if has_weights else 0
+        add_flops = (b * k * d) if mode == "add" else 0
+        return scale_flops + add_flops
 
     if alias == "spatial_attention":
         b, c, h, w = in_shapes["x"]
