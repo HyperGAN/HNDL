@@ -9,6 +9,7 @@ import torch
 
 from hndl.docs import contract_value
 from hndl.torch import DTYPES
+from hndl.types import ROUTE_BLOCK_OP
 
 NETWORKS = Path(__file__).resolve().parents[1] / "examples" / "networks"
 DEVICES = ["cpu"] + (["cuda:0"] if torch.cuda.is_available() else [])
@@ -27,6 +28,40 @@ def load(name):
 
 def names():
     return sorted(path.stem for path in NETWORKS.glob("*.hndl"))
+
+
+def route_id_limits(plan: Any) -> dict[str, int]:
+    """Return the upper bound (branch count) for external integer inputs feeding route_ids."""
+    limits: dict[str, int] = {}
+
+    def _walk(subplan: Any, input_map: dict[str, str]) -> None:
+        for node in subplan.nodes:
+            if node.op == ROUTE_BLOCK_OP and node.branches:
+                ref = node.inputs.get("route_ids", "")
+                if ref.startswith("input:"):
+                    ext = input_map.get(ref.removeprefix("input:"))
+                    if ext is not None:
+                        n_br = len(node.branches)
+                        limits[ext] = min(limits.get(ext, n_br), n_br)
+                sub_map = {}
+                for port, p_ref in node.inputs.items():
+                    if port != "route_ids" and p_ref.startswith("input:"):
+                        ext = input_map.get(p_ref.removeprefix("input:"))
+                        if ext is not None:
+                            sub_map[port] = ext
+                for branch in node.branches:
+                    _walk(branch, sub_map)
+            elif node.body is not None:
+                sub_map = {}
+                for port, p_ref in node.inputs.items():
+                    if p_ref.startswith("input:"):
+                        ext = input_map.get(p_ref.removeprefix("input:"))
+                        if ext is not None:
+                            sub_map[port] = ext
+                _walk(node.body, sub_map)
+
+    _walk(plan, {name: name for name in plan.inputs})
+    return limits
 
 
 def random_inputs(
@@ -58,6 +93,7 @@ def random_inputs(
     }
 
     gen_kw = {"generator": generator} if generator is not None else {}
+    id_limits = route_id_limits(plan)
     inputs: dict[str, torch.Tensor] = {}
     for name, entry in plan.inputs.items():
         shape = (batch_size, *entry["shape"][1:])
@@ -69,7 +105,17 @@ def random_inputs(
             torch_dtype = getattr(torch, dtype_str, torch.float32)
 
         if torch_dtype in (torch.int64, torch.int32):
-            inputs[name] = torch.randint(0, 8, shape, device=device, dtype=torch_dtype, **gen_kw)
+            upper = id_limits.get(name, 8)
+            if name in id_limits and upper > 0:
+                numel = 1
+                for dim in shape:
+                    numel *= dim
+                vals = torch.randint(0, upper, (numel,), device=device, dtype=torch_dtype, **gen_kw)
+                if numel >= upper:
+                    vals[:upper] = torch.arange(upper, device=device, dtype=torch_dtype)
+                inputs[name] = vals.reshape(shape)
+            else:
+                inputs[name] = torch.randint(0, upper, shape, device=device, dtype=torch_dtype, **gen_kw)
         elif torch_dtype == torch.bool:
             inputs[name] = torch.randint(0, 2, shape, device=device, dtype=torch.bool, **gen_kw)
         else:

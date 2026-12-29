@@ -44,7 +44,7 @@ from .operators.sdpa import (
 from .operators.sinusoidal_embed import SinusoidalEmbed
 from .operators.stop_grad import StopGrad
 from .operators.transformer_block import TransformerBlock
-from .types import LOOP_OP, MOE_BLOCK_OP
+from .types import LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP
 
 __all__ = ["ExportModule", "prepare_for_export"]
 
@@ -841,7 +841,7 @@ def _configure_and_lower_graph(
     runtime_dtype: torch.dtype,
     metadata: dict[str, dict[str, Any]],
 ) -> tuple[nn.ModuleDict, dict[str, bool]]:
-    from .torch import GraphModule, LoopModule, MoEBlockModule
+    from .torch import GraphModule, LoopModule, MoEBlockModule, RouteBlockModule
 
     plan = graph_mod.plan
     node_modules: OrderedDict[str, nn.Module] = OrderedDict()
@@ -969,6 +969,46 @@ def _configure_and_lower_graph(
             layer.experts = lowered_experts
             continue
 
+        if node.op == ROUTE_BLOCK_OP and isinstance(layer, RouteBlockModule):
+            layer.configure_dispatch("dense")
+            if strip_checks:
+                layer._skip_bounds_check = True
+            lowered_branches = nn.ModuleList()
+            for idx, branch in enumerate(layer.branches):
+                br_nodes, _ = _configure_and_lower_graph(
+                    branch,
+                    path_prefix=f"{node_path}.branches.{idx}.",
+                    loop_paths=loop_paths,
+                    resolved_loop_steps=resolved_loop_steps,
+                    moe_dispatch=moe_dispatch,
+                    window_2d_mode=window_2d_mode,
+                    unroll_loops=unroll_loops,
+                    fold_weights=fold_weights,
+                    strip_training_ops=strip_training_ops,
+                    strip_checks=strip_checks,
+                    freeze_caches=freeze_caches,
+                    runtime_device=runtime_device,
+                    runtime_dtype=runtime_dtype,
+                    metadata=metadata,
+                )
+                if strip_checks:
+                    br_arg_names = _valid_arg_names(branch._input_names)
+                    br_src = _emit_straight_line_forward(
+                        branch.plan,
+                        branch._port_orders,
+                        branch._input_names,
+                        br_arg_names,
+                        multi_output_as_tuple=not layer._single_out,
+                    )
+                    br_cls = _compile_export_class(_ExportSubgraph, "ExportSubgraph", br_src)
+                    lowered_branches.append(br_cls(br_nodes, branch.plan, runtime_dtype, br_src))
+                else:
+                    _replace_locked_nodes(branch, br_nodes)
+                    branch.rebind_state()
+                    lowered_branches.append(branch)
+            layer.branches = lowered_branches
+            continue
+
         if isinstance(layer, GraphModule):
             sub_nodes, _ = _configure_and_lower_graph(
                 layer,
@@ -1014,7 +1054,7 @@ def _configure_and_lower_graph(
         for node in plan.nodes:
             key = f"n_{node.id}"
             layer = node_modules[key]
-            if isinstance(layer, (_UnrolledLoopModule, MoEBlockModule, _ExportSubgraph, GraphModule)):
+            if isinstance(layer, (_UnrolledLoopModule, MoEBlockModule, RouteBlockModule, _ExportSubgraph, GraphModule)):
                 continue
             if _fold_parametrizations_recursive(layer):
                 folded_flags[node.id] = True
@@ -1073,7 +1113,7 @@ def _configure_and_lower_graph(
         for node in plan.nodes:
             key = f"n_{node.id}"
             layer = node_modules[key]
-            if isinstance(layer, (_UnrolledLoopModule, MoEBlockModule, _ExportSubgraph, GraphModule)):
+            if isinstance(layer, (_UnrolledLoopModule, MoEBlockModule, RouteBlockModule, _ExportSubgraph, GraphModule)):
                 continue
             new_layer, stripped = _strip_training_ops_recursive(layer)
             if stripped:
@@ -1084,7 +1124,7 @@ def _configure_and_lower_graph(
     for node in plan.nodes:
         key = f"n_{node.id}"
         layer = node_modules[key]
-        if isinstance(layer, (_UnrolledLoopModule, MoEBlockModule, _ExportSubgraph, GraphModule)):
+        if isinstance(layer, (_UnrolledLoopModule, MoEBlockModule, RouteBlockModule, _ExportSubgraph, GraphModule)):
             continue
         if moe_dispatch == "dense":
             for child in layer.modules():

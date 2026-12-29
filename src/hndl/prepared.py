@@ -479,7 +479,7 @@ class PreparedNetwork(nn.Module):
         return entry
 
     def _capture_supported(self, inputs):
-        from .types import LOOP_OP, MOE_BLOCK_OP
+        from .types import LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP
 
         def _check_graph(graph_mod):
             for node in graph_mod.plan.nodes:
@@ -497,6 +497,15 @@ class PreparedNetwork(nn.Module):
                         )
                     for expert in layer.experts:
                         _check_graph(expert)
+                    continue
+                if node.op == ROUTE_BLOCK_OP:
+                    if layer._dispatch != "dense" and layer.num_branches > 1:
+                        raise HNDLError(
+                            "E_UNSUPPORTED",
+                            f"CUDA capture does not support sparse route_block {node.id!r}",
+                        )
+                    for branch in layer.branches:
+                        _check_graph(branch)
                     continue
                 builtin = type(layer).__module__.startswith(("hndl.operators.", "torch.nn."))
                 pretrained = graph_mod.plan.registry.by_identity(node.op).alias == "pretrained"

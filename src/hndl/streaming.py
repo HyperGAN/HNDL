@@ -22,8 +22,8 @@ _TOKENWISE = frozenset({
 
 
 def _axes_info(model, *, input_axes=None):
-    from .torch import LoopModule, MoEBlockModule
-    from .types import LOOP_OP, MOE_BLOCK_OP
+    from .torch import LoopModule, MoEBlockModule, RouteBlockModule
+    from .types import LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP
 
     if input_axes is None:
         axes = {}
@@ -75,6 +75,43 @@ def _axes_info(model, *, input_axes=None):
             if len(out_shape) != 3 or out_shape[1] != input_shape[1]:
                 raise HNDLError("E_UNSUPPORTED", f"moe_block {node.id!r} must preserve the sequence axis")
             axes[f"node:{node.id}/out"] = 1
+            continue
+        if node.op == ROUTE_BLOCK_OP and isinstance(layer, RouteBlockModule):
+            streaming = [port for port, ref in node.inputs.items() if ref in axes]
+            if not streaming:
+                continue
+            if layer.granularity != "token":
+                raise HNDLError(
+                    "E_UNSUPPORTED",
+                    f"route_block {node.id!r} with granularity={layer.granularity!r} has no verified incremental sequence contract",
+                )
+            if "x" not in streaming or "route_ids" not in streaming:
+                raise HNDLError(
+                    "E_UNSUPPORTED",
+                    f"route_block {node.id!r} requires sequence inputs on both 'x' and 'route_ids'",
+                )
+
+            def _check_stateless_branch(graph_mod):
+                for sub in graph_mod.plan.nodes:
+                    sub_layer = graph_mod.nodes["n_" + sub.id]
+                    if getattr(sub_layer, "_supports_inference_cache", False) or sub.op == LOOP_OP:
+                        raise HNDLError(
+                            "E_UNSUPPORTED",
+                            f"route_block {node.id!r} containing stateful or looped branch ops has no incremental sequence contract",
+                        )
+                    if sub.op == MOE_BLOCK_OP and isinstance(sub_layer, MoEBlockModule):
+                        _check_stateless_branch(sub_layer.experts[0])
+                    elif sub.op == ROUTE_BLOCK_OP and isinstance(sub_layer, RouteBlockModule):
+                        for nested_br in sub_layer.branches:
+                            _check_stateless_branch(nested_br)
+
+            for branch in layer.branches:
+                _check_stateless_branch(branch)
+            x_shape = node.input_shapes["x"]
+            for port, out_shape in node.output_shapes.items():
+                if len(out_shape) != 3 or out_shape[1] != x_shape[1]:
+                    raise HNDLError("E_UNSUPPORTED", f"route_block {node.id!r} must preserve the sequence axis")
+                axes[f"node:{node.id}/{port}"] = 1
             continue
         if getattr(layer, "_subgraph_plan", None) is not None and hasattr(layer, "submodel"):
             streaming = [port for port, ref in node.inputs.items() if ref in axes]

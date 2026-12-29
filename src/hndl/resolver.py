@@ -17,8 +17,8 @@ from .operator import (COMPUTE_DTYPES, ELLIPSIS, INDEX_DTYPES, MAX_DIMENSION_LIT
 from .registry import Registry, normalize_arguments
 from .settings import (DEFAULT_INITIALIZATION, DEFAULT_TRAINABILITY, SCHEME_NAMES,
                       validate_initialization, validate_trainability)
-from .types import (BATCH, EXTERNAL_INPUT, EXTERNAL_OUTPUT, LOOP_OP, MOE_BLOCK_OP,
-                    STRUCTURED_OPS, Graph, Node, ResolvedNode, ResolvedPlan,
+from .types import (BATCH, EXTERNAL_INPUT, EXTERNAL_OUTPUT, LOOP_OP, MAX_EXTERNAL_PORTS,
+                    MOE_BLOCK_OP, ROUTE_BLOCK_OP, STRUCTURED_OPS, Graph, Node, ResolvedNode, ResolvedPlan,
                     _has_structured_node, _validate_port_name, batch_multiple, format_shape)
 
 
@@ -53,6 +53,19 @@ _MOE_BLOCK_ARG_DEFAULTS = {
     "const_ports": (),
 }
 _MOE_BLOCK_ARG_KEYS = frozenset({"experts", *_MOE_BLOCK_ARG_DEFAULTS})
+_ROUTE_BLOCK_ARG_DEFAULTS = {
+    "granularity": "token",
+    "const_ports": (),
+}
+_ROUTE_BLOCK_ARG_KEYS = frozenset(_ROUTE_BLOCK_ARG_DEFAULTS)
+
+
+def _branch_out_port(node_outputs: tuple[str, ...], branch_outputs: Mapping[str, object], port: str) -> str:
+    if port in branch_outputs:
+        return port
+    if node_outputs == ("out",) and EXTERNAL_OUTPUT in branch_outputs:
+        return EXTERNAL_OUTPUT
+    return port
 
 
 def _limits(overrides):
@@ -75,6 +88,8 @@ def _validate_port_reservations(ports, registry):
         raise HNDLError("E_NAME", "External port names collide with reserved loop iterator: range")
     if "loop" in ports:
         raise HNDLError("E_NAME", "External port names collide with reserved construct: loop")
+    if "route" in ports:
+        raise HNDLError("E_NAME", "External port names collide with reserved construct: route")
     schemes = sorted(ports & SCHEME_NAMES)
     if schemes:
         raise HNDLError("E_NAME", f"External port names collide with initializer schemes: {', '.join(schemes)}")
@@ -288,6 +303,102 @@ def _normalize_moe_block_node(
     return replace(node, args=args, source=source)
 
 
+def _normalize_route_block_node(
+    node: Node,
+    graph: Graph,
+    registry: Registry,
+    limits: dict[str, int],
+    depth: int,
+    nodes_by_id,
+    nodes_by_binding,
+    binding_entries,
+):
+    if depth >= _MAX_LOOP_DEPTH:
+        raise HNDLError("E_RESOURCE", f"Nested structured block depth exceeds limit ({_MAX_LOOP_DEPTH})", node=node.id)
+    if node.body is not None:
+        raise HNDLError("E_SCHEMA", "Route block node must not specify body; use branches", node=node.id)
+    if not node.branches or not all(isinstance(branch, Graph) for branch in node.branches):
+        raise HNDLError("E_SCHEMA", "Route block node requires a non-empty tuple of Graph branches", node=node.id)
+    if len(node.branches) > limits["max_dimension"]:
+        raise HNDLError("E_RESOURCE", f"Route block branch count {len(node.branches)} exceeds max_dimension", node=node.id)
+    for idx, branch in enumerate(node.branches):
+        if not branch.nodes:
+            raise HNDLError("E_SCHEMA", f"Route block branch[{idx}] must contain at least one node", node=node.id)
+        if branch.dtype != graph.dtype:
+            raise HNDLError(
+                "E_DTYPE",
+                f"Route block branch[{idx}] dtype {branch.dtype!r} must match plan dtype {graph.dtype!r}",
+                node=node.id,
+            )
+    raw_args = dict(node.args)
+    unknown = sorted(set(raw_args) - _ROUTE_BLOCK_ARG_KEYS)
+    if unknown:
+        raise HNDLError("E_ARGUMENT", f"Unknown route_block arguments: {', '.join(unknown)}", node=node.id)
+    args = {**_ROUTE_BLOCK_ARG_DEFAULTS, **raw_args}
+    granularity = args["granularity"]
+    if granularity not in ("sample", "token"):
+        raise HNDLError("E_ARGUMENT", f"Route granularity must be 'token' or 'sample', got {granularity!r}", node=node.id)
+    raw_const = args["const_ports"]
+    if isinstance(raw_const, str) or not isinstance(raw_const, (tuple, list)):
+        raise HNDLError("E_SCHEMA", "Route const_ports must be a sequence of port names", node=node.id)
+    const_ports = tuple(raw_const)
+    for port in const_ports:
+        _validate_port_name(port, "route_block const port")
+        if port in (EXTERNAL_INPUT, "route_ids"):
+            raise HNDLError("E_BINDING", f"Route const_ports cannot contain {port!r}", node=node.id)
+    if len(set(const_ports)) != len(const_ports):
+        raise HNDLError("E_SCHEMA", "Route const_ports must be distinct", node=node.id)
+    if const_ports:
+        _validate_port_reservations(set(const_ports), registry)
+
+    expected_inputs = (EXTERNAL_INPUT, "route_ids", *const_ports)
+    if set(node.inputs) != set(expected_inputs):
+        raise HNDLError(
+            "E_BINDING",
+            f"Route block {node.id!r} inputs must be {expected_inputs}, got {tuple(node.inputs)}",
+            node=node.id,
+        )
+    if not node.outputs or len(node.outputs) > MAX_EXTERNAL_PORTS:
+        raise HNDLError(
+            "E_BINDING",
+            f"Route block {node.id!r} must declare 1 to {MAX_EXTERNAL_PORTS} output ports",
+            node=node.id,
+        )
+    for port in node.outputs:
+        _validate_port_name(port, "route_block output port")
+    if len(set(node.outputs)) != len(node.outputs):
+        raise HNDLError("E_BINDING", f"Route block {node.id!r} output ports must be distinct", node=node.id)
+
+    expected_branch_inputs = (EXTERNAL_INPUT, *const_ports)
+    single_default_out = (tuple(node.outputs) == ("out",))
+    for idx, branch in enumerate(node.branches):
+        if set(branch.inputs) != set(expected_branch_inputs):
+            raise HNDLError(
+                "E_BINDING",
+                f"Route block {node.id!r} branch[{idx}] inputs must be {expected_branch_inputs}, got {tuple(branch.inputs)}",
+                node=node.id,
+            )
+        b_outs = tuple(branch.outputs)
+        if single_default_out and b_outs == (EXTERNAL_OUTPUT,):
+            continue
+        if b_outs != tuple(node.outputs):
+            raise HNDLError(
+                "E_BINDING",
+                f"Route block {node.id!r} branch[{idx}] outputs {b_outs} do not match node outputs {tuple(node.outputs)}",
+                node=node.id,
+            )
+
+    args["const_ports"] = const_ports
+    source = dict(node.source or {})
+    tie_scope = source.pop("tie_scope", None)
+    if "tie" in source:
+        _resolve_node_ties(source, node.id, tie_scope, nodes_by_id, nodes_by_binding, binding_entries)
+    origins = {key: "explicit" if key in raw_args else "operator default" for key in args}
+    origins.update(source.get("argument_origins", {}))
+    source["argument_origins"] = origins
+    return replace(node, args=args, source=source)
+
+
 def _normalize_loop_node(node: Node, graph: Graph, registry: Registry, limits: dict[str, int], depth: int):
     if depth >= _MAX_LOOP_DEPTH:
         raise HNDLError("E_RESOURCE", f"Nested loop depth exceeds limit ({_MAX_LOOP_DEPTH})", node=node.id)
@@ -428,6 +539,14 @@ def _normalize_graph_nodes(graph, registry, limits, *, depth=0, node_budget=None
             continue
         if node.op == MOE_BLOCK_OP:
             normalized_node = _normalize_moe_block_node(
+                node, graph, registry, limits, depth, nodes_by_id, nodes_by_binding, binding_entries,
+            )
+            lookup[node.id] = normalized_node
+            specs[node.id] = None
+            declarations[node.id] = index
+            continue
+        if node.op == ROUTE_BLOCK_OP:
+            normalized_node = _normalize_route_block_node(
                 node, graph, registry, limits, depth, nodes_by_id, nodes_by_binding, binding_entries,
             )
             lookup[node.id] = normalized_node
@@ -634,6 +753,64 @@ def _propagate_dtypes(
                     )
             dtypes[f"node:{node.id}/out"] = graph.dtype
             continue
+        if node.op == ROUTE_BLOCK_OP:
+            ids_ref = node.inputs["route_ids"]
+            ids_dt = dtypes[ids_ref]
+            if ids_dt not in INDEX_DTYPES:
+                raise HNDLError(
+                    "E_DTYPE",
+                    f"Route block input 'route_ids' expects int64 or int32 but {ids_ref} carries {ids_dt}",
+                    node=node.id,
+                    **source_location(node.source),
+                )
+            const_ports = node.args["const_ports"]
+            body_in_dtypes = {port: dtypes[node.inputs[port]] for port in (EXTERNAL_INPUT, *const_ports)}
+            if registry is not None and limits is not None:
+                branch_entries = []
+                agreed_out_dtypes: dict[str, str] = {}
+                for idx, branch in enumerate(node.branches):
+                    b_ordered, b_specs, b_dtypes, b_sub_loops = _ordered_nodes(
+                        branch,
+                        registry,
+                        limits,
+                        input_dtypes=body_in_dtypes,
+                        depth=depth + 1,
+                        node_budget=node_budget,
+                    )
+                    branch_entries.append((branch, b_ordered, b_specs, b_dtypes, body_in_dtypes, b_sub_loops))
+                    for port in node.outputs:
+                        b_port = _branch_out_port(node.outputs, branch.outputs, port)
+                        out_dt = b_dtypes[branch.outputs[b_port]["ref"]]
+                        if idx == 0:
+                            agreed_out_dtypes[port] = out_dt
+                        elif out_dt != agreed_out_dtypes[port]:
+                            raise HNDLError(
+                                "E_DTYPE",
+                                f"Route block branch[{idx}] output {port!r} carries {out_dt}, "
+                                f"conflicting with branch[0] dtype {agreed_out_dtypes[port]}",
+                                node=node.id,
+                                **source_location(node.source),
+                            )
+                if loop_bodies is not None:
+                    loop_bodies[node.id] = branch_entries
+                for port in node.outputs:
+                    dtypes[f"node:{node.id}/{port}"] = agreed_out_dtypes[port]
+            else:
+                branch0 = node.branches[0]
+                eff_reg = getattr(branch0, "registry", None) or getattr(graph, "registry", None)
+                if eff_reg is not None:
+                    b0_specs = {
+                        bn.id: (None if bn.op in STRUCTURED_OPS else eff_reg.by_identity(bn.op))
+                        for bn in branch0.nodes
+                    }
+                    b0_dtypes = _propagate_dtypes(branch0, branch0.nodes, b0_specs, input_dtypes=body_in_dtypes)
+                    for port in node.outputs:
+                        b_port = _branch_out_port(node.outputs, branch0.outputs, port)
+                        dtypes[f"node:{node.id}/{port}"] = b0_dtypes[branch0.outputs[b_port]["ref"]]
+                else:
+                    for port in node.outputs:
+                        dtypes[f"node:{node.id}/{port}"] = graph.dtype
+            continue
         spec = specs[node.id]
         for port, ref in node.inputs.items():
             expected = spec.port_dtype(port, graph.dtype)
@@ -742,6 +919,7 @@ class _Solver:
             node.id: (
                 "loop" if node.op == LOOP_OP
                 else "moe_block" if node.op == MOE_BLOCK_OP
+                else "route_block" if node.op == ROUTE_BLOCK_OP
                 else specs[node.id].alias
             )
             for node in nodes
@@ -756,6 +934,7 @@ class _Solver:
         }
         self.loop_solvers = {}
         self.moe_solvers = {}
+        self.route_solvers = {}
         loop_bodies = loop_bodies or {}
         for node in nodes:
             if node.op == LOOP_OP:
@@ -788,6 +967,22 @@ class _Solver:
                     allow_open_contracts=True,
                 )
                 self.moe_solvers[node.id] = (inner, body_graph, body_in_dtypes)
+            elif node.op == ROUTE_BLOCK_OP:
+                branch_solvers = []
+                for body_graph, body_ordered, body_specs, body_dtypes, body_in_dtypes, body_sub_loops in loop_bodies[node.id]:
+                    inner = _Solver(
+                        body_graph,
+                        body_ordered,
+                        body_specs,
+                        limits,
+                        body_dtypes,
+                        loop_bodies=body_sub_loops,
+                        registry=registry,
+                        batch_override=BATCH,
+                        allow_open_contracts=True,
+                    )
+                    branch_solvers.append((inner, body_graph, body_in_dtypes))
+                self.route_solvers[node.id] = branch_solvers
 
     def error(self, code, message):
         source = self.node.source if self.node and self.node.source else {}
@@ -1155,12 +1350,198 @@ class _Solver:
                         self.set_shape(node.inputs[c], [effective_batch, *bc[1:]])
         self.share_batch(refs)
 
+    def _apply_route_block(self, node):
+        self.node = node
+        branch_solvers = self.route_solvers[node.id]
+        granularity = node.args["granularity"]
+        const_ports = node.args["const_ports"]
+        refs = self.node_refs[node.id]
+        x_ref = node.inputs[EXTERNAL_INPUT]
+        ids_ref = node.inputs["route_ids"]
+        out_ports = tuple(node.outputs)
+        out_refs = tuple(f"node:{node.id}/{port}" for port in out_ports)
+
+        self.node_batch = None
+        self.share_batch(refs)
+        effective_batch = self.node_batch if self.node_batch is not None else self.batch
+
+        if granularity == "sample":
+            self.set_shape(ids_ref, [effective_batch, 1])
+            x_shape = self.shapes.get(x_ref)
+            for inner, branch_graph, _ in branch_solvers:
+                if x_shape is not None:
+                    inner.set_shape(f"input:{EXTERNAL_INPUT}", [BATCH, *x_shape[1:]])
+                for port, out_ref in zip(out_ports, out_refs):
+                    out_shape = self.shapes.get(out_ref)
+                    if out_shape is not None:
+                        b_port = _branch_out_port(out_ports, branch_graph.outputs, port)
+                        inner.set_shape(branch_graph.outputs[b_port]["ref"], [BATCH, *out_shape[1:]])
+                for c in const_ports:
+                    c_shape = self.shapes.get(node.inputs[c])
+                    if c_shape is not None:
+                        inner.set_shape(f"input:{c}", [BATCH, *c_shape[1:]])
+        else:
+            self.rank(ids_ref, 2)
+            ids_shape = self.shapes.get(ids_ref)
+            x_shape = self.shapes.get(x_ref)
+            if x_shape is not None and len(x_shape) not in (2, 3):
+                self.error(
+                    "E_CONSTRAINT",
+                    f"Route granularity='token' requires rank-2 [B, D] or rank-3 [B, T, D] input, got rank {len(x_shape)}",
+                )
+            for out_ref in out_refs:
+                out_shape = self.shapes.get(out_ref)
+                if out_shape is not None and len(out_shape) not in (2, 3):
+                    self.error(
+                        "E_CONSTRAINT",
+                        f"Route granularity='token' requires rank-2 [B, D] or rank-3 [B, T, D] output, got rank {len(out_shape)}",
+                    )
+            known_rank = len(x_shape) if x_shape is not None else None
+            if known_rank is None:
+                for out_ref in out_refs:
+                    os = self.shapes.get(out_ref)
+                    if os is not None:
+                        known_rank = len(os)
+                        break
+            if known_rank is None and ids_shape is not None and ids_shape[1] is not None and ids_shape[1] > 1:
+                known_rank = 3
+            if known_rank is not None:
+                self.rank(x_ref, known_rank)
+                for out_ref in out_refs:
+                    self.rank(out_ref, known_rank)
+                if known_rank == 2:
+                    self.axis(ids_ref, 1, 1)
+                else:
+                    seq_len = None
+                    x_s = self.shapes.get(x_ref)
+                    if x_s is not None and x_s[1] is not None:
+                        seq_len = x_s[1]
+                    if seq_len is None and ids_shape is not None and ids_shape[1] is not None:
+                        seq_len = ids_shape[1]
+                    if seq_len is None:
+                        for out_ref in out_refs:
+                            os = self.shapes.get(out_ref)
+                            if os is not None and os[1] is not None:
+                                seq_len = os[1]
+                                break
+                    if seq_len is not None:
+                        self.axis(x_ref, 1, seq_len)
+                        self.axis(ids_ref, 1, seq_len)
+                        for out_ref in out_refs:
+                            self.axis(out_ref, 1, seq_len)
+            x_shape = self.shapes.get(x_ref)
+            for inner, branch_graph, _ in branch_solvers:
+                if x_shape is not None:
+                    inner.set_shape(f"input:{EXTERNAL_INPUT}", [BATCH, x_shape[-1]])
+                for port, out_ref in zip(out_ports, out_refs):
+                    out_shape = self.shapes.get(out_ref)
+                    if out_shape is not None:
+                        b_port = _branch_out_port(out_ports, branch_graph.outputs, port)
+                        inner.set_shape(branch_graph.outputs[b_port]["ref"], [BATCH, out_shape[-1]])
+                for c in const_ports:
+                    c_shape = self.shapes.get(node.inputs[c])
+                    if c_shape is None:
+                        continue
+                    if x_shape is not None and len(x_shape) == 3:
+                        if len(c_shape) == 2:
+                            inner.set_shape(f"input:{c}", [BATCH, c_shape[1]])
+                        elif len(c_shape) == 3:
+                            if x_shape[1] is not None:
+                                self.axis(node.inputs[c], 1, x_shape[1])
+                            elif c_shape[1] is not None:
+                                self.axis(x_ref, 1, c_shape[1])
+                                self.axis(ids_ref, 1, c_shape[1])
+                                for out_ref in out_refs:
+                                    self.axis(out_ref, 1, c_shape[1])
+                            inner.set_shape(f"input:{c}", [BATCH, c_shape[2]])
+                        else:
+                            self.error(
+                                "E_CONSTRAINT",
+                                f"Route granularity='token' const port {c!r} must be rank 2 or 3 for rank-3 input, got rank {len(c_shape)}",
+                            )
+                    elif x_shape is not None and len(x_shape) == 2:
+                        inner.set_shape(f"input:{c}", [BATCH, *c_shape[1:]])
+
+        for idx, (inner, _, _) in enumerate(branch_solvers):
+            for inner_iter in range(self.limits["max_iterations"]):
+                inner.changed = False
+                for sub_node in inner.nodes:
+                    inner.apply(sub_node)
+                if inner_iter > 0 and not inner.changed:
+                    break
+                inner.changed = False
+                for sub_node in reversed(inner.nodes):
+                    inner.apply(sub_node)
+                if not inner.changed:
+                    break
+            else:
+                self.error("E_RESOURCE", f"Shape rules inside route branch[{idx}] exceeded max_iterations")
+
+        self.share_batch(refs)
+        effective_batch = self.node_batch if self.node_batch is not None else self.batch
+        if granularity == "sample":
+            for inner, branch_graph, _ in branch_solvers:
+                bx = inner.shapes.get(f"input:{EXTERNAL_INPUT}")
+                if bx is not None:
+                    self.set_shape(x_ref, [effective_batch, *bx[1:]])
+                for port, out_ref in zip(out_ports, out_refs):
+                    b_port = _branch_out_port(out_ports, branch_graph.outputs, port)
+                    bo = inner.shapes.get(branch_graph.outputs[b_port]["ref"])
+                    if bo is not None:
+                        self.set_shape(out_ref, [effective_batch, *bo[1:]])
+                for c in const_ports:
+                    bc = inner.shapes.get(f"input:{c}")
+                    if bc is not None:
+                        self.set_shape(node.inputs[c], [effective_batch, *bc[1:]])
+        else:
+            x_shape = self.shapes.get(x_ref)
+            for idx, (inner, branch_graph, _) in enumerate(branch_solvers):
+                bx = inner.shapes.get(f"input:{EXTERNAL_INPUT}")
+                if bx is not None:
+                    if len(bx) != 2:
+                        self.error(
+                            "E_CONSTRAINT",
+                            f"Route granularity='token' branch[{idx}] input must be rank 2 [B, D], got rank {len(bx)}",
+                        )
+                    if x_shape is not None and bx[1] is not None:
+                        self.axis(x_ref, len(x_shape) - 1, bx[1])
+                for port, out_ref in zip(out_ports, out_refs):
+                    b_port = _branch_out_port(out_ports, branch_graph.outputs, port)
+                    bo = inner.shapes.get(branch_graph.outputs[b_port]["ref"])
+                    out_shape = self.shapes.get(out_ref)
+                    if bo is not None:
+                        if len(bo) != 2:
+                            self.error(
+                                "E_CONSTRAINT",
+                                f"Route granularity='token' branch[{idx}] output {port!r} must be rank 2 [B, D], got rank {len(bo)}",
+                            )
+                        if out_shape is not None and bo[1] is not None:
+                            self.axis(out_ref, len(out_shape) - 1, bo[1])
+                for c in const_ports:
+                    c_shape = self.shapes.get(node.inputs[c])
+                    bc = inner.shapes.get(f"input:{c}")
+                    if c_shape is not None and bc is not None:
+                        if x_shape is not None and len(x_shape) == 3:
+                            if len(bc) != 2:
+                                self.error(
+                                    "E_CONSTRAINT",
+                                    f"Route granularity='token' const port {c!r} branch[{idx}] shape must be rank 2, got rank {len(bc)}",
+                                )
+                            if bc[1] is not None:
+                                self.axis(node.inputs[c], len(c_shape) - 1, bc[1])
+                        elif x_shape is not None and len(x_shape) == 2:
+                            self.set_shape(node.inputs[c], [effective_batch, *bc[1:]])
+        self.share_batch(refs)
+
     def apply(self, node):
         if node.op == LOOP_OP:
             self._apply_loop(node)
             return
         if node.op == MOE_BLOCK_OP:
             self._apply_moe_block(node)
+            return
+        if node.op == ROUTE_BLOCK_OP:
+            self._apply_route_block(node)
             return
         self.node = node
         spec = self.specs[node.id]
@@ -1447,6 +1828,146 @@ class _Solver:
                     body=body_plan,
                 ))
                 continue
+            if node.op == ROUTE_BLOCK_OP:
+                branch_solvers = self.route_solvers[node.id]
+                granularity = args["granularity"]
+                const_ports = args["const_ports"]
+                out_ports = tuple(node.outputs)
+                x_s = input_shapes[EXTERNAL_INPUT]
+                ids_s = input_shapes["route_ids"]
+                if granularity == "sample":
+                    if ids_s != (x_s[0], 1):
+                        self.error(
+                            "E_CONSTRAINT",
+                            f"Route granularity='sample' requires route_ids shape [{x_s[0]}, 1], got {format_shape(ids_s)}",
+                        )
+                else:
+                    if len(x_s) not in (2, 3):
+                        self.error(
+                            "E_CONSTRAINT",
+                            f"Route granularity='token' requires rank-2 or rank-3 input, got {format_shape(x_s)}",
+                        )
+                    expected_ids = (x_s[0], x_s[1]) if len(x_s) == 3 else (x_s[0], 1)
+                    if ids_s != expected_ids:
+                        self.error(
+                            "E_CONSTRAINT",
+                            f"Route granularity='token' requires route_ids shape {format_shape(expected_ids)}, got {format_shape(ids_s)}",
+                        )
+                    for port in out_ports:
+                        out_s = output_shapes[port]
+                        if len(out_s) != len(x_s):
+                            self.error(
+                                "E_CONSTRAINT",
+                                f"Route granularity='token' output {port!r} rank conflicts with input {format_shape(x_s)} -> {format_shape(out_s)}",
+                            )
+                        if len(x_s) == 3 and out_s[1] != x_s[1]:
+                            self.error(
+                                "E_CONSTRAINT",
+                                f"Route granularity='token' output {port!r} must preserve sequence length {x_s[1]}, got {out_s[1]}",
+                            )
+                branch_plans: list[ResolvedPlan] = []
+                for idx, (inner, branch_graph, body_in_dtypes) in enumerate(branch_solvers):
+                    b_resolved = inner._finalize_nodes()
+                    b_inputs = {}
+                    for port in branch_graph.inputs:
+                        b_shape = inner.shapes.get(f"input:{port}")
+                        if b_shape is None or any(v is None for v in b_shape):
+                            self.error("E_AMBIGUOUS", f"Route branch[{idx}] input {port!r} shape remains ambiguous")
+                        b_inputs[port] = {
+                            "shape": _contract(tuple(b_shape), f"{node.id} branch[{idx}] input[{port}]", self.limits, multiples=True),
+                            "dtype": body_in_dtypes[port],
+                        }
+                    b_outputs = {}
+                    for port, entry in branch_graph.outputs.items():
+                        b_shape = inner.shapes.get(entry["ref"])
+                        if b_shape is None or any(v is None for v in b_shape):
+                            self.error("E_AMBIGUOUS", f"Route branch[{idx}] output {port!r} shape remains ambiguous")
+                        b_outputs[port] = {
+                            "ref": entry["ref"],
+                            "shape": _contract(tuple(b_shape), f"{node.id} branch[{idx}] output[{port}]", self.limits, multiples=True),
+                        }
+                    bx_s = b_inputs[EXTERNAL_INPUT]["shape"]
+                    if granularity == "sample":
+                        if bx_s != (BATCH, *x_s[1:]):
+                            self.error(
+                                "E_CONSTRAINT",
+                                f"Route branch[{idx}] input 'x' shape {format_shape(bx_s)} conflicts with outer {format_shape(x_s)}",
+                            )
+                        for port in out_ports:
+                            b_port = _branch_out_port(out_ports, branch_graph.outputs, port)
+                            bo_s = b_outputs[b_port]["shape"]
+                            out_s = output_shapes[port]
+                            if bo_s != (BATCH, *out_s[1:]):
+                                self.error(
+                                    "E_CONSTRAINT",
+                                    f"Route branch[{idx}] output {port!r} shape {format_shape(bo_s)} conflicts with outer {format_shape(out_s)}",
+                                )
+                        for c in const_ports:
+                            if b_inputs[c]["shape"] != (BATCH, *input_shapes[c][1:]):
+                                self.error(
+                                    "E_CONSTRAINT",
+                                    f"Route branch[{idx}] const port {c!r} shape must match outer input shape",
+                                )
+                    else:
+                        if bx_s != (BATCH, x_s[-1]):
+                            self.error(
+                                "E_CONSTRAINT",
+                                f"Route granularity='token' branch[{idx}] input shape {format_shape(bx_s)} conflicts with outer {format_shape(x_s)}",
+                            )
+                        for port in out_ports:
+                            b_port = _branch_out_port(out_ports, branch_graph.outputs, port)
+                            bo_s = b_outputs[b_port]["shape"]
+                            out_s = output_shapes[port]
+                            if bo_s != (BATCH, out_s[-1]):
+                                self.error(
+                                    "E_CONSTRAINT",
+                                    f"Route granularity='token' branch[{idx}] output {port!r} shape {format_shape(bo_s)} conflicts with outer {format_shape(out_s)}",
+                                )
+                        for c in const_ports:
+                            cs = input_shapes[c]
+                            bcs = b_inputs[c]["shape"]
+                            if len(x_s) == 3:
+                                ok = (len(cs) == 2 and bcs == (BATCH, cs[1])) or (
+                                    len(cs) == 3 and cs[1] == x_s[1] and bcs == (BATCH, cs[2])
+                                )
+                                if not ok:
+                                    self.error(
+                                        "E_CONSTRAINT",
+                                        f"Route granularity='token' branch[{idx}] const port {c!r} shape {format_shape(cs)} conflicts with body {format_shape(bcs)}",
+                                    )
+                            elif bcs != (BATCH, *cs[1:]):
+                                self.error(
+                                    "E_CONSTRAINT",
+                                    f"Route branch[{idx}] const port {c!r} shape must match outer input shape",
+                                )
+                    leading_in = next(iter(b_inputs.values()))
+                    leading_out = next(iter(b_outputs.values()))
+                    b_named_out = None if tuple(b_outputs) == (EXTERNAL_OUTPUT,) else b_outputs
+                    b_plan = ResolvedPlan(
+                        b_resolved,
+                        leading_in["shape"],
+                        leading_out["shape"],
+                        leading_out["ref"],
+                        branch_graph.dtype,
+                        branch_graph.frontend,
+                        self.registry,
+                        schema_version=2 if _has_structured_node(b_resolved) else 1,
+                        input_dtype=leading_in["dtype"],
+                        named_inputs=b_inputs if const_ports else None,
+                        named_outputs=b_named_out,
+                    )
+                    object.__setattr__(b_plan, "_validated_stamp", (id(self.registry), tuple(sorted(self.limits.items()))))
+                    branch_plans.append(b_plan)
+                source = node.source
+                source_origins = source.get("argument_origins", {}) if source else {}
+                origins = {name: source_origins.get(name, "explicit" if name in node.args else "operator default") for name in args}
+                resolved.append(ResolvedNode(
+                    id=node.id, op=node.op, args=args, inputs=node.inputs, outputs=node.outputs, source=source,
+                    input_shapes=input_shapes, output_shapes=output_shapes, provenance=origins,
+                    initialization=node.initialization, trainability=node.trainability,
+                    branches=tuple(branch_plans),
+                ))
+                continue
             spec = self.specs[node.id]
             missing = [name for name, arg in spec.args.items() if arg.inferable and name not in args]
             if missing:
@@ -1543,6 +2064,7 @@ def _plan_to_graph(plan: ResolvedPlan) -> Graph:
                 node.id, node.op, node.args, node.inputs, node.outputs, node.source,
                 initialization=node.initialization, trainability=node.trainability,
                 body=_plan_to_graph(node.body) if node.body is not None else None,
+                branches=(tuple(_plan_to_graph(b) for b in node.branches) if node.branches is not None else None),
             )
             for node in plan.nodes
         ),
@@ -1583,6 +2105,17 @@ def _plan_differences(plan, verified, registry):
                 sub_benign, sub_conflicts = _plan_differences(saved.body, node.body, registry)
                 benign.extend(f"node {saved.id} body: {msg}" for msg in sub_benign)
                 conflicts.extend(f"node {saved.id} body: {msg}" for msg in sub_conflicts)
+            if saved.branches is not None and node.branches is not None:
+                if len(saved.branches) != len(node.branches):
+                    conflicts.append(
+                        f"node {saved.id}: branch count is saved as {len(saved.branches)} "
+                        f"but the equations give {len(node.branches)}"
+                    )
+                else:
+                    for idx, (sb, nb) in enumerate(zip(saved.branches, node.branches)):
+                        sub_benign, sub_conflicts = _plan_differences(sb, nb, registry)
+                        benign.extend(f"node {saved.id} branch[{idx}]: {msg}" for msg in sub_benign)
+                        conflicts.extend(f"node {saved.id} branch[{idx}]: {msg}" for msg in sub_conflicts)
             continue
         spec = registry.by_identity(saved.op)
         for name in sorted(set(saved.args) | set(node.args)):
@@ -1623,7 +2156,12 @@ def _completed(plan, verified, registry):
         node = resolved[saved.id]
         if saved.op in STRUCTURED_OPS:
             body = _completed(saved.body, node.body, registry) if saved.body is not None and node.body is not None else saved.body
-            nodes.append(replace(saved, body=body))
+            branches = (
+                tuple(_completed(sb, nb, registry) for sb, nb in zip(saved.branches, node.branches))
+                if saved.branches is not None and node.branches is not None
+                else saved.branches
+            )
+            nodes.append(replace(saved, body=body, branches=branches))
             continue
         changed = set(saved.args) ^ set(node.args)
         provenance = {name: saved.provenance.get(name, node.provenance.get(name)) for name in node.args}
@@ -1665,10 +2203,15 @@ def validate_concrete_plan(
             raise HNDLError("E_STATE_VERSION", "Expected plan schema 1 and resolution version 1")
         raise HNDLError(
             "E_STATE_VERSION",
-            "Expected plan schema 2 for plans containing structured (loop/moe_block) nodes and resolution version 1",
+            "Expected plan schema 2 for plans containing structured (loop/moe_block/route_block) nodes and resolution version 1",
         )
     for node in plan.nodes:
-        if node.op in STRUCTURED_OPS:
+        if node.op == ROUTE_BLOCK_OP:
+            if not node.branches or not all(isinstance(b, ResolvedPlan) for b in node.branches):
+                raise HNDLError("E_SCHEMA", "Route block node requires resolved branch plans", node=node.id)
+            for branch in node.branches:
+                validate_concrete_plan(branch, registry=registry, limits=bounds)
+        elif node.op in STRUCTURED_OPS:
             if not isinstance(node.body, ResolvedPlan):
                 raise HNDLError("E_SCHEMA", "Structured node requires a resolved body plan", node=node.id)
             validate_concrete_plan(node.body, registry=registry, limits=bounds)

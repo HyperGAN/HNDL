@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING
 
 from .errors import HNDLError
 from ._source_bundle import SourceBundle
-from .types import (LOOP_OP, MOE_BLOCK_OP, STRUCTURED_OPS, _collect_loop_defaults,
-                    _has_loop, _resolve_loop_steps, moe_block_router_dim, plain)
+from .types import (EXTERNAL_OUTPUT, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, STRUCTURED_OPS,
+                    _collect_loop_defaults, _has_loop, _resolve_loop_steps, moe_block_router_dim, plain)
 from ._version import __version__
 
 if TYPE_CHECKING:
@@ -266,6 +266,150 @@ def _moe_block_source(bundle) -> str:
     ])
 
 
+def _route_block_source(bundle) -> str:
+    from .inference import _suspend_kv_reuse
+    suspend = bundle.include(_suspend_kv_reuse)
+    return "\n".join([
+        "class _RouteBlock(torch.nn.Module):",
+        "    def __init__(",
+        "        self,",
+        "        branch_classes,",
+        "        granularity: str,",
+        "        const_per_token: tuple[bool, ...],",
+        "        branch_output_shapes: tuple[tuple[int, ...], ...],",
+        "        num_outputs: int,",
+        "        branch_has_loop: tuple[bool, ...],",
+        "        node_id: str,",
+        "    ):",
+        "        super().__init__()",
+        "        self.node_id = node_id",
+        "        self.num_branches = len(branch_classes)",
+        "        self.granularity = granularity",
+        "        self.const_per_token = const_per_token",
+        "        self.branch_output_shapes = branch_output_shapes",
+        "        self._single_out = num_outputs == 1",
+        "        self.branch_has_loop = branch_has_loop",
+        "        self._dispatch = 'auto'",
+        "        self.branches = nn.ModuleList([cls() for cls in branch_classes])",
+        "",
+        "    def configure_dispatch(self, mode: str = 'auto'):",
+        "        if mode not in ('auto', 'sparse', 'dense'):",
+        "            raise ValueError(\"_RouteBlock dispatch must be 'auto', 'sparse', or 'dense'\")",
+        "        self._dispatch = mode",
+        "        return self",
+        "",
+        "    def forward(self, *inputs, loop_steps=None):",
+        "        x = inputs[0]",
+        "        route_ids = inputs[1]",
+        "        const_vals = inputs[2:]",
+        "        if self.granularity == 'token':",
+        "            if x.ndim == 3:",
+        "                B, T, D = x.shape",
+        "                N = B * T",
+        "                flat_x = x.reshape(N, D)",
+        "                flat_ids = route_ids.reshape(N)",
+        "            else:",
+        "                B = x.shape[0]",
+        "                T = None",
+        "                N = B",
+        "                flat_x = x",
+        "                flat_ids = route_ids.reshape(N)",
+        "        else:",
+        "            N = x.shape[0]",
+        "            T = None",
+        "            flat_x = x",
+        "            flat_ids = route_ids.reshape(N)",
+        "        if N == 0:",
+        "            prefix = x.shape[:2] if T is not None else x.shape[:1]",
+        "            outs = [x.reshape(*prefix, *s) if x.is_floating_point() else torch.empty((*prefix, *s), device=x.device) for s in self.branch_output_shapes]",
+        "            return outs[0] if self._single_out else tuple(outs)",
+        "        compiling = torch.compiler.is_compiling()",
+        "        use_dense = (self._dispatch == 'dense') or (self._dispatch == 'auto' and compiling)",
+        "        if not compiling:",
+        "            min_id = int(flat_ids.min().item())",
+        "            max_id = int(flat_ids.max().item())",
+        "            if min_id < 0 or max_id >= self.num_branches:",
+        "                raise RuntimeError(f'route_block {self.node_id!r} route_ids values must lie in [0, {self.num_branches}), got range [{min_id}, {max_id}]')",
+        "        if use_dense:",
+        "            if self.granularity == 'token' and T is not None:",
+        "                dense_consts = tuple(",
+        "                    c.reshape(N, c.shape[-1])",
+        "                    if per_tok",
+        "                    else c.unsqueeze(1).expand(B, T, c.shape[-1]).reshape(N, c.shape[-1])",
+        "                    for c, per_tok in zip(const_vals, self.const_per_token)",
+        "                )",
+        "            else:",
+        "                dense_consts = const_vals",
+        "            outs = None",
+        f"            with {suspend}():",
+        "                for m, branch in enumerate(self.branches):",
+        "                    if self.branch_has_loop[m]:",
+        "                        raw_m = branch(flat_x, *dense_consts, loop_steps=loop_steps)",
+        "                    else:",
+        "                        raw_m = branch(flat_x, *dense_consts)",
+        "                    b_outs = (raw_m,) if self._single_out else tuple(raw_m)",
+        "                    mask_bool = flat_ids == m",
+        "                    if outs is None:",
+        "                        outs = []",
+        "                        for y_m in b_outs:",
+        "                            mask_k = mask_bool.reshape((N,) + (1,) * (y_m.ndim - 1))",
+        "                            outs.append((y_m & mask_k) if y_m.dtype == torch.bool else (y_m * mask_k.to(y_m.dtype)))",
+        "                    else:",
+        "                        for k, y_m in enumerate(b_outs):",
+        "                            mask_k = mask_bool.reshape((N,) + (1,) * (y_m.ndim - 1))",
+        "                            if y_m.dtype == torch.bool:",
+        "                                outs[k] = outs[k] | (y_m & mask_k)",
+        "                            else:",
+        "                                outs[k] = outs[k] + y_m * mask_k.to(y_m.dtype)",
+        "        else:",
+        "            if self.granularity == 'token' and T is not None:",
+        "                flat_consts = tuple(",
+        "                    c.reshape(N, c.shape[-1]) if per_tok else c",
+        "                    for c, per_tok in zip(const_vals, self.const_per_token)",
+        "                )",
+        "            else:",
+        "                flat_consts = const_vals",
+        "            outs = None",
+        "            for m, branch in enumerate(self.branches):",
+        "                item_idx = torch.nonzero(flat_ids == m, as_tuple=False).squeeze(-1)",
+        "                if item_idx.numel() == 0:",
+        "                    continue",
+        "                x_m = flat_x[item_idx]",
+        "                if flat_consts:",
+        "                    if self.granularity == 'token' and T is not None:",
+        "                        sample_idx = None",
+        "                        c_list = []",
+        "                        for c, per_tok in zip(flat_consts, self.const_per_token):",
+        "                            if per_tok:",
+        "                                c_list.append(c[item_idx])",
+        "                            else:",
+        "                                if sample_idx is None:",
+        "                                    sample_idx = torch.div(item_idx, T, rounding_mode='floor')",
+        "                                c_list.append(c[sample_idx])",
+        "                        branch_inputs = (x_m, *c_list)",
+        "                    else:",
+        "                        branch_inputs = (x_m, *(c[item_idx] for c in flat_consts))",
+        "                else:",
+        "                    branch_inputs = (x_m,)",
+        f"                with {suspend}():",
+        "                    if self.branch_has_loop[m]:",
+        "                        raw_m = branch(*branch_inputs, loop_steps=loop_steps)",
+        "                    else:",
+        "                        raw_m = branch(*branch_inputs)",
+        "                b_outs = (raw_m,) if self._single_out else tuple(raw_m)",
+        "                if outs is None:",
+        "                    outs = [y_m.new_zeros((N, *y_m.shape[1:])) for y_m in b_outs]",
+        "                for k, y_m in enumerate(b_outs):",
+        "                    if y_m.dtype != outs[k].dtype:",
+        "                        y_m = y_m.to(outs[k].dtype)",
+        "                    outs[k] = outs[k].index_copy(0, item_idx, y_m)",
+        "        if T is not None:",
+        "            outs = [o.reshape(B, T, *o.shape[1:]) for o in outs]",
+        "        return outs[0] if self._single_out else tuple(outs)",
+        "",
+    ])
+
+
 def _emit_loop_forward(node, output_lines, path, bundle, ref_expr):
     nid = node.id
     state_ports = tuple(node.args["state_ports"])
@@ -445,6 +589,32 @@ def _model_source(plan, class_name, bundle, submodels, is_submodule, prefix=""):
                 f"{const_per_token!r}, {tuple(node.body.output_shape[1:])!r}, {nested_loop!r})"
             )
             continue
+        if node.op == ROUTE_BLOCK_OP:
+            if "_RouteBlock" not in submodels:
+                submodels["_RouteBlock"] = _route_block_source(bundle)
+            gran = str(node.args["granularity"])
+            x_s = tuple(node.input_shapes["x"])
+            const_ports = tuple(node.args["const_ports"])
+            const_per_token = tuple(
+                (gran == "token" and len(x_s) == 3 and len(node.input_shapes[c]) == 3)
+                for c in const_ports
+            )
+            branch_cls_names = [
+                _submodel(branch, f"{node.id}_b{idx}", bundle, submodels, f"{prefix}{node.id}/branches.{idx}/")
+                for idx, branch in enumerate(node.branches)
+            ]
+            branch_has_loop = tuple(_has_loop(branch.nodes) for branch in node.branches)
+            b0_outs = node.branches[0].outputs
+            branch_out_shapes = tuple(
+                tuple(b0_outs[port if port in b0_outs else EXTERNAL_OUTPUT]["shape"][1:])
+                for port in node.outputs
+            )
+            cls_tuple = "(" + ", ".join(branch_cls_names) + (",)" if len(branch_cls_names) == 1 else ")")
+            node_calls[node.id] = (
+                f"_RouteBlock({cls_tuple}, {gran!r}, {const_per_token!r}, "
+                f"{branch_out_shapes!r}, {len(node.outputs)}, {branch_has_loop!r}, {node.id!r})"
+            )
+            continue
         spec = specs[node.id]
         kwargs = {name: arg.default for name, arg in spec.args.items() if arg.since is not None}
         kwargs.update(node.args)
@@ -572,6 +742,22 @@ def _model_source(plan, class_name, bundle, submodels, is_submodule, prefix=""):
                 f"        # [{node.id}] moe_block({node.args['experts']}x, top_k={node.args['top_k']}) -> shape {', '.join(out_shapes)}"
             )
             output_lines.append(f"        {ref_expr(f'node:{node.id}/out')} = self.nodes['n_{node.id}']({', '.join(call_parts)})")
+            continue
+        if node.op == ROUTE_BLOCK_OP:
+            const_ports = tuple(node.args["const_ports"])
+            call_parts = [
+                ref_expr(node.inputs["x"]),
+                ref_expr(node.inputs["route_ids"]),
+                *(ref_expr(node.inputs[c]) for c in const_ports),
+            ]
+            if any(_has_loop(branch.nodes) for branch in node.branches):
+                call_parts.append("loop_steps=loop_steps")
+            out_shapes = [str(list(s)) for s in node.output_shapes.values()]
+            output_lines.append(
+                f"        # [{node.id}] route_block({len(node.branches)}x, {node.args['granularity']}) -> shape {', '.join(out_shapes)}"
+            )
+            out_vars = ", ".join(ref_expr(f"node:{node.id}/{port}") for port in node.outputs)
+            output_lines.append(f"        {out_vars} = self.nodes['n_{node.id}']({', '.join(call_parts)})")
             continue
         spec = specs[node.id]
         port_order = spec.input_ports_for(node.args, node.inputs)

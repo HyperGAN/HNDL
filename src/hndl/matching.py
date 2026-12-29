@@ -311,6 +311,21 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
             body_sig,
         )
 
+    if op == "route_block@1":
+        gran = str(args.get("granularity", "token"))
+        branch_sigs = tuple(
+            tuple((n.op, _param_shape_signature(n)) for n in branch.nodes)
+            for branch in (node.branches or ())
+        )
+        return (
+            op,
+            len(branch_sigs),
+            gran,
+            tuple(args.get("const_ports", ())),
+            tuple(node.outputs),
+            branch_sigs,
+        )
+
     if op == "cross_attention@1":
         d = int(in_s["x"][-1])
         d_ctx = int(in_s["context"][-1])

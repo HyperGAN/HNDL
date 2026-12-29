@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from .registry import Registry
 from .resolver import _propagate_dtypes
-from .types import (LOOP_OP, MOE_BLOCK_OP, STRUCTURED_OPS, _collect_loop_defaults,
+from .types import (LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, STRUCTURED_OPS, _collect_loop_defaults,
                     _has_loop, _resolve_loop_steps, batch_multiple, moe_block_router_dim)
 
 if TYPE_CHECKING:
@@ -1211,7 +1211,7 @@ def _tied_parameter_counts(plan, registry, specs):
     if not involved:
         return {}, 0, 0
 
-    from .torch import DTYPES, MoEBlockModule, construct, _tie_parameters
+    from .torch import DTYPES, MoEBlockModule, RouteBlockModule, construct, _tie_parameters
 
     counts = {}
     layers = {}
@@ -1224,6 +1224,8 @@ def _tied_parameter_counts(plan, registry, specs):
             spec = specs[node.id]
             if node.op == MOE_BLOCK_OP:
                 layer = MoEBlockModule(node, device="meta", registry=registry, _allow_meta=True)
+            elif node.op == ROUTE_BLOCK_OP:
+                layer = RouteBlockModule(node, device="meta", registry=registry, _allow_meta=True)
             else:
                 layer = construct(spec, node, "meta", DTYPES[plan.dtype])
             _tie_parameters(layer, node, layers, compute_dtype=DTYPES[plan.dtype])
@@ -1234,12 +1236,18 @@ def _tied_parameter_counts(plan, registry, specs):
                 if p in seen:
                     shared += p.numel()
                 seen.add(p)
-                # A routed expert can be inactive at one site and active at
+                # A routed expert or branch can be inactive at one site and active at
                 # another. Only subtract duplicates guaranteed to participate.
                 if (
                     (node.op == MOE_BLOCK_OP or (spec is not None and spec.alias == "moe"))
                     and name.startswith("experts.")
                     and node.args["top_k"] < node.args["experts"]
+                ):
+                    continue
+                if (
+                    node.op == ROUTE_BLOCK_OP
+                    and name.startswith("branches.")
+                    and len(node.branches) > 1
                 ):
                     continue
                 if p in always_active:
@@ -1353,6 +1361,42 @@ def profile_plan(
             if top_k == num_experts:
                 reusable += num_experts * body_prof._reusable_kv_bytes
             peak = max(peak, live + body_prof.peak_activation_bytes)
+        elif node.op == ROUTE_BLOCK_OP:
+            alias = "route_block"
+            granularity = str(node.args["granularity"])
+            x_shape = ins["x"]
+            routed_items = math.prod(x_shape[:-1]) if granularity == "token" else x_shape[0]
+            num_branches = len(node.branches)
+            branch_profs = [
+                profile_plan(
+                    branch,
+                    batch_size=routed_items,
+                    sequence_lengths=seq_lens,
+                    cache_capacity=cache_capacity,
+                    absorbed_mla=absorbed_mla if isinstance(absorbed_mla, bool) else False,
+                    _resolved_loop_steps=loop_step_map,
+                    _prefix=f"{_prefix}{node.id}/branches.{idx}/",
+                )
+                for idx, branch in enumerate(node.branches)
+            ]
+            # Total parameters sum all branches; active parameters and forward FLOPs
+            # report expected per-item cost under balanced 1-of-M dispatch (mean across branches).
+            total = sum(bp.total_parameters for bp in branch_profs)
+            active = round(sum(bp.active_parameters for bp in branch_profs) / num_branches)
+            if node.id in counts:
+                inactive = total - active
+                total = counts[node.id]
+                active = max(0, total - inactive)
+            applied_branches = [
+                bp.applied_parameters if bp.applied_parameters is not None else bp.active_parameters
+                for bp in branch_profs
+            ]
+            applied_total += round(sum(applied_branches) / num_branches)
+            flops = round(sum(bp.forward_flops for bp in branch_profs) / num_branches)
+            state = sum(bp.kv_cache_bytes for bp in branch_profs)
+            if num_branches == 1:
+                reusable += branch_profs[0]._reusable_kv_bytes
+            peak = max(peak, live + max(bp.peak_activation_bytes for bp in branch_profs))
         else:
             spec = specs[node.id]
             alias = spec.alias

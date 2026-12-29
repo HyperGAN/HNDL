@@ -26,7 +26,8 @@ EXTERNAL_INPUT = "x"
 EXTERNAL_OUTPUT = "output"
 LOOP_OP = "loop@1"
 MOE_BLOCK_OP = "moe_block@1"
-STRUCTURED_OPS = frozenset({LOOP_OP, MOE_BLOCK_OP})
+ROUTE_BLOCK_OP = "route_block@1"
+STRUCTURED_OPS = frozenset({LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP})
 MAX_EXTERNAL_PORTS = 32
 BATCH = "B"
 MAX_BATCH_MULTIPLE = 1024
@@ -268,6 +269,9 @@ def _collect_loop_defaults(plan: ResolvedPlan) -> dict[str, int]:
                 resolved[prefix + node.id] = int(node.args["steps"])
             if node.body is not None:
                 _walk(node.body, prefix + node.id + "/")
+            if node.branches is not None:
+                for idx, branch in enumerate(node.branches):
+                    _walk(branch, f"{prefix}{node.id}/branches.{idx}/")
 
     _walk(plan)
     return resolved
@@ -315,6 +319,8 @@ def _has_loop(nodes: Collection[Any]) -> bool:
             return True
         if node.body is not None and _has_loop(node.body.nodes):
             return True
+        if node.branches is not None and any(_has_loop(b.nodes) for b in node.branches):
+            return True
     return False
 
 
@@ -328,6 +334,11 @@ def _has_loop_serialized(nodes: Any) -> bool:
             body = item.get("body")
             if isinstance(body, dict) and _has_loop_serialized(body.get("nodes")):
                 return True
+            branches = item.get("branches")
+            if isinstance(branches, list) and any(
+                isinstance(b, dict) and _has_loop_serialized(b.get("nodes")) for b in branches
+            ):
+                return True
     return False
 
 
@@ -336,6 +347,8 @@ def _has_structured_node(nodes: Collection[Any]) -> bool:
         if node.op in STRUCTURED_OPS:
             return True
         if node.body is not None and _has_structured_node(node.body.nodes):
+            return True
+        if node.branches is not None and any(_has_structured_node(b.nodes) for b in node.branches):
             return True
     return False
 
@@ -349,6 +362,11 @@ def _has_structured_node_serialized(nodes: Any) -> bool:
                 return True
             body = item.get("body")
             if isinstance(body, dict) and _has_structured_node_serialized(body.get("nodes")):
+                return True
+            branches = item.get("branches")
+            if isinstance(branches, list) and any(
+                isinstance(b, dict) and _has_structured_node_serialized(b.get("nodes")) for b in branches
+            ):
                 return True
     return False
 
@@ -404,6 +422,7 @@ class Node(Immutable):
     initialization: Mapping[str, Any] = field(default_factory=lambda: DEFAULT_INITIALIZATION, kw_only=True)
     trainability: Mapping[str, Any] = field(default_factory=lambda: DEFAULT_TRAINABILITY, kw_only=True)
     body: Graph | None = field(default=None, kw_only=True)
+    branches: tuple[Graph, ...] | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if not isinstance(self.args, Mapping):
@@ -414,10 +433,19 @@ class Node(Immutable):
             raise TypeError(f"Node outputs must be a sequence of strings, got {type(self.outputs).__name__}")
         if not all(isinstance(port, str) for port in self.outputs):
             raise TypeError("All output ports must be strings")
+        if self.body is not None and self.branches is not None:
+            raise TypeError("Node cannot specify both body and branches")
         if self.body is not None:
             expected_body = ResolvedPlan if isinstance(self, ResolvedNode) else Graph
             if not isinstance(self.body, expected_body):
                 raise TypeError(f"Node body must be {expected_body.__name__} or None, got {type(self.body).__name__}")
+        if self.branches is not None:
+            expected_branch = ResolvedPlan if isinstance(self, ResolvedNode) else Graph
+            if isinstance(self.branches, (str, Mapping)) or not isinstance(self.branches, (tuple, list)) or not self.branches:
+                raise TypeError(f"Node branches must be a non-empty sequence of {expected_branch.__name__} or None")
+            if not all(isinstance(branch, expected_branch) for branch in self.branches):
+                raise TypeError(f"All node branches must be {expected_branch.__name__}")
+            object.__setattr__(self, "branches", tuple(self.branches))
         object.__setattr__(self, "args", freeze(self.args))
         object.__setattr__(self, "inputs", freeze(self.inputs))
         object.__setattr__(self, "outputs", tuple(self.outputs))
@@ -458,6 +486,7 @@ class ResolvedNode(Node):
     output_shapes: Mapping[str, tuple[int | str, ...]] = field(default_factory=dict)
     provenance: Mapping[str, Any] = field(default_factory=dict)
     body: ResolvedPlan | None = field(default=None, kw_only=True)
+    branches: tuple[ResolvedPlan, ...] | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -477,6 +506,8 @@ class ResolvedNode(Node):
         )}
         if self.body is not None:
             result["body"] = self.body._data(semantic=semantic)
+        if self.branches is not None:
+            result["branches"] = [branch._data(semantic=semantic) for branch in self.branches]
         if semantic and self.parameter_ties:
             result["tie"] = plain(self.parameter_ties)
         if not semantic:
@@ -562,7 +593,7 @@ class ResolvedPlan(Immutable):
                 raise HNDLError("E_STATE_VERSION", "Expected plan schema 1 and resolution version 1")
             raise HNDLError(
                 "E_STATE_VERSION",
-                "Expected plan schema 2 for plans containing structured (loop/moe_block) nodes and resolution version 1",
+                "Expected plan schema 2 for plans containing structured (loop/moe_block/route_block) nodes and resolution version 1",
             )
         data = dict(data)
         serialized_nodes = data.pop("nodes")
@@ -573,7 +604,18 @@ class ResolvedPlan(Immutable):
             if type(item) is not dict:
                 raise HNDLError("E_SCHEMA", "Saved schema 1 nodes require all canonical fields, including initialization and trainability")
             is_structured_node = item.get("op") in STRUCTURED_OPS
-            if is_structured_node:
+            if item.get("op") == ROUTE_BLOCK_OP:
+                if data["schema_version"] != 2 or set(item) != (required_node_fields | {"branches"}):
+                    raise HNDLError("E_SCHEMA", "Saved route_block nodes require all canonical fields plus branches")
+                item_copy = dict(item)
+                branches_data = item_copy.pop("branches")
+                if type(branches_data) is not list or not branches_data or not all(type(b) is dict for b in branches_data):
+                    raise HNDLError("E_SCHEMA", "Saved route_block branches must be a non-empty list of plan objects")
+                item_copy["branches"] = tuple(
+                    cls._from_data(b, effective_registry, is_body=True) for b in branches_data
+                )
+                restored_nodes.append(ResolvedNode(**item_copy))
+            elif is_structured_node:
                 if data["schema_version"] != 2 or set(item) != (required_node_fields | {"body"}):
                     raise HNDLError("E_SCHEMA", "Saved structured nodes require all canonical fields plus body")
                 item_copy = dict(item)
@@ -625,7 +667,7 @@ class ResolvedPlan(Immutable):
                     raise HNDLError("E_STATE_VERSION", "Expected plan schema 1 and resolution version 1")
                 raise HNDLError(
                     "E_STATE_VERSION",
-                    "Expected plan schema 2 for plans containing structured (loop/moe_block) nodes and resolution version 1",
+                    "Expected plan schema 2 for plans containing structured (loop/moe_block/route_block) nodes and resolution version 1",
                 )
             # The digests detect corruption and hand edits; they are not a
             # signature. Consistency with the operators is checked below.
@@ -658,6 +700,8 @@ class ResolvedPlan(Immutable):
             return "loop"
         if op == MOE_BLOCK_OP:
             return "moe_block"
+        if op == ROUTE_BLOCK_OP:
+            return "route_block"
         if self.registry is not None:
             try:
                 return self.registry.by_identity(op).alias
@@ -689,6 +733,15 @@ class ResolvedPlan(Immutable):
                     lines.append(f"  loop body (steps={node.args.get('steps')}):")
                 for sub_line in node.body.describe().splitlines():
                     lines.append("    " + sub_line)
+            if node.branches is not None:
+                lines.append(
+                    f"  route_block branches (count={len(node.branches)}, "
+                    f"granularity={node.args.get('granularity')!r}):"
+                )
+                for idx, branch in enumerate(node.branches):
+                    lines.append(f"    branch[{idx}]:")
+                    for sub_line in branch.describe().splitlines():
+                        lines.append("      " + sub_line)
         return "\n".join(lines)
 
     def to_python_source(self, class_name: str = "Model", *args: Any, **kwargs: Any) -> str:
@@ -725,6 +778,9 @@ class ResolvedPlan(Immutable):
                 op_name = f"loop(x{node.args.get('steps', '?')})"
             elif node.op == MOE_BLOCK_OP:
                 op_name = f"moe_block({node.args.get('experts', '?')}x, top_k={node.args.get('top_k', '?')})"
+            elif node.op == ROUTE_BLOCK_OP:
+                n_br = len(node.branches) if node.branches is not None else "?"
+                op_name = f"route_block({n_br}x, {node.args.get('granularity', 'token')})"
             sanitized = node.id.replace("-", "_").replace(".", "_")
             in_s = ", ".join(f"{p}:{format_shape(s)}" for p, s in node.input_shapes.items()) if len(node.input_shapes) > 1 else (format_shape(next(iter(node.input_shapes.values()))) if node.input_shapes else "")
             out_s = ", ".join(f"{p}:{format_shape(s)}" for p, s in node.output_shapes.items()) if len(node.output_shapes) > 1 else (format_shape(next(iter(node.output_shapes.values()))) if node.output_shapes else "")
@@ -860,6 +916,10 @@ def diff_plans(plan1: ResolvedPlan, plan2: ResolvedPlan) -> PlanDiff:
                     n1.body.semantic_digest if n1.body is not None else None,
                     n2.body.semantic_digest if n2.body is not None else None,
                 )
+            b1 = tuple(b.semantic_digest for b in n1.branches) if n1.branches is not None else None
+            b2 = tuple(b.semantic_digest for b in n2.branches) if n2.branches is not None else None
+            if b1 != b2:
+                changes["branches"] = (b1, b2)
             if changes:
                 modified[nid] = changes
 
@@ -891,6 +951,10 @@ def diff_plans(plan1: ResolvedPlan, plan2: ResolvedPlan) -> PlanDiff:
                     r_params = rdim * num_experts + (num_experts if node.args.get("router_bias") else 0)
                     params += r_params + num_experts * bp
                     flops += 2 * rdim * num_experts + top_k * bf
+                elif node.op == ROUTE_BLOCK_OP and node.branches:
+                    b_profs = [_safe_profile(branch) for branch in node.branches]
+                    params += sum(bp for bp, _ in b_profs)
+                    flops += round(sum(bf for _, bf in b_profs) / len(b_profs))
             return params, flops
 
     p1, f1 = _safe_profile(plan1)
@@ -921,6 +985,9 @@ def format_plan_table(plan: ResolvedPlan, label: str) -> str:
             op_name = f"loop(x{node.args.get('steps', '?')})"
         elif node.op == MOE_BLOCK_OP:
             op_name = f"moe_block({node.args.get('experts', '?')}x, top_k={node.args.get('top_k', '?')})"
+        elif node.op == ROUTE_BLOCK_OP:
+            n_br = len(node.branches) if node.branches is not None else "?"
+            op_name = f"route_block({n_br}x, {node.args.get('granularity', 'token')})"
         if chain:
             rows.append((str(index), node.id, op_name,
                          format_shape(next(iter(node.input_shapes.values()))),
