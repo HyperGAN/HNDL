@@ -2554,6 +2554,158 @@ s_z                    learned_scale  x=node:lm_head/out:[B, 32, 256]           
 
 Parameters: 248,064. Architecture follows Loshchilov et al. 2024 (NVIDIA, ICLR 2025), "nGPT: Normalized Transformer with Representation Learning on the Hypersphere" (arXiv:2410.01131); parameter count: tok_emb 256·64 = 16,384, 4 blocks (each 4·64·64 attention + 64 alpha_a + 64·192 mlp_u + 192 s_u + 64·192 mlp_v + 192 s_v + 192·64 mlp_o + 64 alpha_m = 53,760 -> 215,040), lm_head 64·256 = 16,384, s_z 256; total 248,064.
 
+## Tiny DeepSeek Native Sparse Attention (NSA) 3-Branch Transformer
+
+A 32-token GQA transformer (4 query heads, 2 KV heads) implementing DeepSeek Native Sparse Attention (NSA): each block fuses (1) a block-compressed coarse attention branch (strided conv1d -> sdpa), (2) a fine causal top-k block-selection branch (block_sparse_attention with pattern='topk', block_size=4, top_k=2) routed by GQA-averaged compressed-branch importance probabilities p_slc, and (3) a local causal sliding-window branch (sdpa with window_size=8) via learned per-token sigmoid branch gates.
+
+`examples/networks/nsa_tiny.hndl`
+
+```python
+# Tiny DeepSeek Native Sparse Attention (NSA, arXiv:2502.11089, ACL '25 Best Paper)
+# 3-branch hierarchical sparse attention decoder composing:
+#   1. Compressed coarse branch: block-strided conv1d -> sdpa
+#   2. Fine block selection branch: GQA-aligned block_sparse_attention(pattern="topk")
+#      driven by compressed-branch block importance probabilities p_slc
+#   3. Local sliding-window branch: sdpa(causal=True, window_size=8)
+# fused per token by learned sigmoid branch gates before o_proj.
+
+VOCAB = 256
+T = 32
+D = 64
+HEADS = 4
+KV_HEADS = 2
+HEAD_DIM = 16
+KV_DIM = 32
+BLK = 4
+N_BLK = 8
+TOP_K = 2
+WIN = 8
+FFN = 192
+
+def nsa_block(x):
+    h = rms_norm(x, name="attn_norm")
+    q = linear(h, D, bias=False, name="q_proj")
+    k = linear(h, KV_DIM, bias=False, name="k_proj")
+    v = linear(h, KV_DIM, bias=False, name="v_proj")
+
+    # Branch 1: compressed coarse KV blocks [B, N_BLK, KV_DIM]
+    k_cmp = conv1d(k, KV_DIM, kernel_size=BLK, stride=BLK, channels_last=True, bias=False, name="k_cmp")
+    v_cmp = conv1d(v, KV_DIM, kernel_size=BLK, stride=BLK, channels_last=True, bias=False, name="v_cmp")
+    y_cmp = sdpa(q, k_cmp, v_cmp, HEADS, kv_heads=KV_HEADS, name="cmp_attn")
+
+    # Derive GQA-group-averaged compressed importance probabilities [B, KV_HEADS, T, N_BLK]
+    q_grp = transpose(mean(reshape(q, T, KV_HEADS, 2, HEAD_DIM), 3), 1, 2)
+    k_cmp_t = permute(reshape(k_cmp, N_BLK, KV_HEADS, HEAD_DIM), 2, 3, 1)
+    p_slc = softmax(scale(matmul(q_grp, k_cmp_t), 0.25), -1)
+
+    # Branch 2: fine causal top-k block-selected attention using p_slc
+    y_slc = block_sparse_attention(
+        q,
+        k,
+        v,
+        HEADS,
+        kv_heads=KV_HEADS,
+        pattern="topk",
+        block_size=BLK,
+        top_k=TOP_K,
+        causal=True,
+        block_scores=p_slc,
+        name="slc_attn",
+    )
+
+    # Branch 3: local causal sliding-window attention
+    y_swa = sdpa(q, k, v, HEADS, kv_heads=KV_HEADS, causal=True, window_size=WIN, name="swa_attn")
+
+    # Learned sigmoid branch gates: o_t = g_cmp * y_cmp + g_slc * y_slc + g_swa * y_swa
+    g_cmp, g_slc, g_swa = chunk(sigmoid(linear(h, 3, bias=True, name="gate_proj")), 3, dim=2)
+    y_fused = add(
+        add(broadcast_mul(y_cmp, g_cmp), broadcast_mul(y_slc, g_slc)),
+        broadcast_mul(y_swa, g_swa),
+    )
+    x = add(x, linear(y_fused, D, bias=False, name="o_proj"))
+    return add(x, swiglu(rms_norm(x, name="ffn_norm"), FFN, bias=False, name="ffn"))
+
+x = embedding(VOCAB, D, name="tok_emb")
+
+for _ in range(2):
+    x = nsa_block(x, name="block")
+
+rms_norm(x, name="final_norm")
+linear(bias=False, name="lm_head")
+```
+
+Input `['B', 32]` (`input_dtype="int64"`) → output `['B', 32, 256]`.
+
+```text
+Network: [B, 32] -> [B, 32, 256]  dtype=float32  input_dtype=int64
+name               operation               input shapes                                                                                                                                                          output shapes
+tok_emb            embedding               ids=input:x:[B, 32]                                                                                                                                                   out=[B, 32, 64]
+block_0_attn_norm  rms_norm                x=node:tok_emb/out:[B, 32, 64]                                                                                                                                        out=[B, 32, 64]
+block_0_q_proj     linear                  x=node:block_0_attn_norm/out:[B, 32, 64]                                                                                                                              out=[B, 32, 64]
+block_0_k_proj     linear                  x=node:block_0_attn_norm/out:[B, 32, 64]                                                                                                                              out=[B, 32, 32]
+block_0_v_proj     linear                  x=node:block_0_attn_norm/out:[B, 32, 64]                                                                                                                              out=[B, 32, 32]
+block_0_k_cmp      conv1d                  x=node:block_0_k_proj/out:[B, 32, 32]                                                                                                                                 out=[B, 8, 32]
+block_0_v_cmp      conv1d                  x=node:block_0_v_proj/out:[B, 32, 32]                                                                                                                                 out=[B, 8, 32]
+block_0_cmp_attn   sdpa                    q=node:block_0_q_proj/out:[B, 32, 64], k=node:block_0_k_cmp/out:[B, 8, 32], v=node:block_0_v_cmp/out:[B, 8, 32]                                                       out=[B, 32, 64]
+block_0_n8         reshape                 x=node:block_0_q_proj/out:[B, 32, 64]                                                                                                                                 out=[B, 32, 2, 2, 16]
+block_0_n9         mean                    x=node:block_0_n8/out:[B, 32, 2, 2, 16]                                                                                                                               out=[B, 32, 2, 16]
+block_0_n10        transpose               x=node:block_0_n9/out:[B, 32, 2, 16]                                                                                                                                  out=[B, 2, 32, 16]
+block_0_n11        reshape                 x=node:block_0_k_cmp/out:[B, 8, 32]                                                                                                                                   out=[B, 8, 2, 16]
+block_0_n12        permute                 x=node:block_0_n11/out:[B, 8, 2, 16]                                                                                                                                  out=[B, 2, 16, 8]
+block_0_n13        matmul                  a=node:block_0_n10/out:[B, 2, 32, 16], b=node:block_0_n12/out:[B, 2, 16, 8]                                                                                           out=[B, 2, 32, 8]
+block_0_n14        scale                   x=node:block_0_n13/out:[B, 2, 32, 8]                                                                                                                                  out=[B, 2, 32, 8]
+block_0_n15        softmax                 x=node:block_0_n14/out:[B, 2, 32, 8]                                                                                                                                  out=[B, 2, 32, 8]
+block_0_slc_attn   block_sparse_attention  q=node:block_0_q_proj/out:[B, 32, 64], k=node:block_0_k_proj/out:[B, 32, 32], v=node:block_0_v_proj/out:[B, 32, 32], block_scores=node:block_0_n15/out:[B, 2, 32, 8]  out=[B, 32, 64]
+block_0_swa_attn   sdpa                    q=node:block_0_q_proj/out:[B, 32, 64], k=node:block_0_k_proj/out:[B, 32, 32], v=node:block_0_v_proj/out:[B, 32, 32]                                                   out=[B, 32, 64]
+block_0_gate_proj  linear                  x=node:block_0_attn_norm/out:[B, 32, 64]                                                                                                                              out=[B, 32, 3]
+block_0_n19        sigmoid                 x=node:block_0_gate_proj/out:[B, 32, 3]                                                                                                                               out=[B, 32, 3]
+block_0_n20        chunk                   x=node:block_0_n19/out:[B, 32, 3]                                                                                                                                     out0=[B, 32, 1], out1=[B, 32, 1], out2=[B, 32, 1]
+block_0_n21        broadcast_mul           a=node:block_0_cmp_attn/out:[B, 32, 64], b=node:block_0_n20/out0:[B, 32, 1]                                                                                           out=[B, 32, 64]
+block_0_n22        broadcast_mul           a=node:block_0_slc_attn/out:[B, 32, 64], b=node:block_0_n20/out1:[B, 32, 1]                                                                                           out=[B, 32, 64]
+block_0_n23        add                     a=node:block_0_n21/out:[B, 32, 64], b=node:block_0_n22/out:[B, 32, 64]                                                                                                out=[B, 32, 64]
+block_0_n24        broadcast_mul           a=node:block_0_swa_attn/out:[B, 32, 64], b=node:block_0_n20/out2:[B, 32, 1]                                                                                           out=[B, 32, 64]
+block_0_n25        add                     a=node:block_0_n23/out:[B, 32, 64], b=node:block_0_n24/out:[B, 32, 64]                                                                                                out=[B, 32, 64]
+block_0_o_proj     linear                  x=node:block_0_n25/out:[B, 32, 64]                                                                                                                                    out=[B, 32, 64]
+block_0_n27        add                     a=node:tok_emb/out:[B, 32, 64], b=node:block_0_o_proj/out:[B, 32, 64]                                                                                                 out=[B, 32, 64]
+block_0_ffn_norm   rms_norm                x=node:block_0_n27/out:[B, 32, 64]                                                                                                                                    out=[B, 32, 64]
+block_0_ffn        swiglu                  x=node:block_0_ffn_norm/out:[B, 32, 64]                                                                                                                               out=[B, 32, 64]
+block_0_n30        add                     a=node:block_0_n27/out:[B, 32, 64], b=node:block_0_ffn/out:[B, 32, 64]                                                                                                out=[B, 32, 64]
+block_1_attn_norm  rms_norm                x=node:block_0_n30/out:[B, 32, 64]                                                                                                                                    out=[B, 32, 64]
+block_1_q_proj     linear                  x=node:block_1_attn_norm/out:[B, 32, 64]                                                                                                                              out=[B, 32, 64]
+block_1_k_proj     linear                  x=node:block_1_attn_norm/out:[B, 32, 64]                                                                                                                              out=[B, 32, 32]
+block_1_v_proj     linear                  x=node:block_1_attn_norm/out:[B, 32, 64]                                                                                                                              out=[B, 32, 32]
+block_1_k_cmp      conv1d                  x=node:block_1_k_proj/out:[B, 32, 32]                                                                                                                                 out=[B, 8, 32]
+block_1_v_cmp      conv1d                  x=node:block_1_v_proj/out:[B, 32, 32]                                                                                                                                 out=[B, 8, 32]
+block_1_cmp_attn   sdpa                    q=node:block_1_q_proj/out:[B, 32, 64], k=node:block_1_k_cmp/out:[B, 8, 32], v=node:block_1_v_cmp/out:[B, 8, 32]                                                       out=[B, 32, 64]
+block_1_n38        reshape                 x=node:block_1_q_proj/out:[B, 32, 64]                                                                                                                                 out=[B, 32, 2, 2, 16]
+block_1_n39        mean                    x=node:block_1_n38/out:[B, 32, 2, 2, 16]                                                                                                                              out=[B, 32, 2, 16]
+block_1_n40        transpose               x=node:block_1_n39/out:[B, 32, 2, 16]                                                                                                                                 out=[B, 2, 32, 16]
+block_1_n41        reshape                 x=node:block_1_k_cmp/out:[B, 8, 32]                                                                                                                                   out=[B, 8, 2, 16]
+block_1_n42        permute                 x=node:block_1_n41/out:[B, 8, 2, 16]                                                                                                                                  out=[B, 2, 16, 8]
+block_1_n43        matmul                  a=node:block_1_n40/out:[B, 2, 32, 16], b=node:block_1_n42/out:[B, 2, 16, 8]                                                                                           out=[B, 2, 32, 8]
+block_1_n44        scale                   x=node:block_1_n43/out:[B, 2, 32, 8]                                                                                                                                  out=[B, 2, 32, 8]
+block_1_n45        softmax                 x=node:block_1_n44/out:[B, 2, 32, 8]                                                                                                                                  out=[B, 2, 32, 8]
+block_1_slc_attn   block_sparse_attention  q=node:block_1_q_proj/out:[B, 32, 64], k=node:block_1_k_proj/out:[B, 32, 32], v=node:block_1_v_proj/out:[B, 32, 32], block_scores=node:block_1_n45/out:[B, 2, 32, 8]  out=[B, 32, 64]
+block_1_swa_attn   sdpa                    q=node:block_1_q_proj/out:[B, 32, 64], k=node:block_1_k_proj/out:[B, 32, 32], v=node:block_1_v_proj/out:[B, 32, 32]                                                   out=[B, 32, 64]
+block_1_gate_proj  linear                  x=node:block_1_attn_norm/out:[B, 32, 64]                                                                                                                              out=[B, 32, 3]
+block_1_n49        sigmoid                 x=node:block_1_gate_proj/out:[B, 32, 3]                                                                                                                               out=[B, 32, 3]
+block_1_n50        chunk                   x=node:block_1_n49/out:[B, 32, 3]                                                                                                                                     out0=[B, 32, 1], out1=[B, 32, 1], out2=[B, 32, 1]
+block_1_n51        broadcast_mul           a=node:block_1_cmp_attn/out:[B, 32, 64], b=node:block_1_n50/out0:[B, 32, 1]                                                                                           out=[B, 32, 64]
+block_1_n52        broadcast_mul           a=node:block_1_slc_attn/out:[B, 32, 64], b=node:block_1_n50/out1:[B, 32, 1]                                                                                           out=[B, 32, 64]
+block_1_n53        add                     a=node:block_1_n51/out:[B, 32, 64], b=node:block_1_n52/out:[B, 32, 64]                                                                                                out=[B, 32, 64]
+block_1_n54        broadcast_mul           a=node:block_1_swa_attn/out:[B, 32, 64], b=node:block_1_n50/out2:[B, 32, 1]                                                                                           out=[B, 32, 64]
+block_1_n55        add                     a=node:block_1_n53/out:[B, 32, 64], b=node:block_1_n54/out:[B, 32, 64]                                                                                                out=[B, 32, 64]
+block_1_o_proj     linear                  x=node:block_1_n55/out:[B, 32, 64]                                                                                                                                    out=[B, 32, 64]
+block_1_n57        add                     a=node:block_0_n30/out:[B, 32, 64], b=node:block_1_o_proj/out:[B, 32, 64]                                                                                             out=[B, 32, 64]
+block_1_ffn_norm   rms_norm                x=node:block_1_n57/out:[B, 32, 64]                                                                                                                                    out=[B, 32, 64]
+block_1_ffn        swiglu                  x=node:block_1_ffn_norm/out:[B, 32, 64]                                                                                                                               out=[B, 32, 64]
+block_1_n60        add                     a=node:block_1_n57/out:[B, 32, 64], b=node:block_1_ffn/out:[B, 32, 64]                                                                                                out=[B, 32, 64]
+final_norm         rms_norm                x=node:block_1_n60/out:[B, 32, 64]                                                                                                                                    out=[B, 32, 64]
+lm_head            linear                  x=node:final_norm/out:[B, 32, 64]                                                                                                                                     out=[B, 32, 256]
+```
+
+Parameters: 148,166. Architecture follows Yuan et al. 2025, "Native Sparse Attention: Hardware-Aligned and Natively Trainable Sparse Attention" (DeepSeek-AI, arXiv:2502.11089, ACL 2025 Best Paper); parameter count checked against plain PyTorch: tok_emb 256·64 = 16,384, 2 blocks with (attn_norm 64 + q_proj 4,096 + k_proj 2,048 + v_proj 2,048 + k_cmp 4·32·32 = 4,096 + v_cmp 4·32·32 = 4,096 + gate_proj 64·3+3 = 195 + o_proj 4,096 + ffn_norm 64 + SwiGLU 3·64·192 = 36,864) = 2·57,667 = 115,334, final_norm 64, lm_head 16,384; total 148,166.
+
 ## Tiny PixelDiT Dual-Level Diffusion Transformer
 
 A 16×16 VAE-free PixelDiT dual-level Diffusion Transformer: 2 patch-level semantic DiT blocks over 4×4 patches expand into per-pixel conditioning tokens modulating 2 pixel-level DiT blocks via rank-3 per-token AdaLN-Zero and Pixel Token Compaction (PTC), reconstructed with patch_fold.
@@ -3126,6 +3278,95 @@ logits   conv       x=node:n29/out:[B, 16, 32, 32]                              
 ```
 
 Parameters: 129,841. Ronneberger, Fischer & Brox, "U-Net: Convolutional Networks for Biomedical Image Segmentation" (MICCAI 2015), scaled down to 16/32/64 channels with padded 3×3 convolutions and nearest-neighbour up-convolutions; the count was checked against the same architecture written as a plain torch.nn.Module (448 + 2320 + 4640 + 9248 + 18496 + 36928 + 18464 + 18464 + 9248 + 4624 + 4624 + 2320 + 17 = 129,841 over its 13 convolutions).
+
+## Tiny VAR / Infinity Multi-Scale Bitwise Visual Autoregressive Transformer
+
+A 4-scale (1x1, 2x2, 3x3, 4x4 -> T=30 tokens) visual autoregressive transformer combining Binary Spherical Quantization (quantize with mode='bsq', zero parameters), multi-scale block-causal attention (block_sparse_attention with pattern='block_causal', block_sizes=(1, 4, 9, 16)), pre-RMSNorm SwiGLU blocks, and a Bitwise Infinite-Vocabulary Classifier (IVC) head predicting 16 parallel 2-way bit logits [B, 30, 16, 2].
+
+`examples/networks/var_infinity_tiny.hndl`
+
+```python
+# Tiny VAR / Infinity Multi-Scale Visual Autoregressive Transformer
+# (VAR arXiv:2404.02905, NeurIPS '24 Best Paper; Infinity arXiv:2412.04431, CVPR '25 Oral)
+# Composes:
+#   1. Binary Spherical Quantization: quantize("bsq") onto the unit hypersphere
+#   2. Multi-scale block-causal attention over scales 1x1, 2x2, 3x3, 4x4 (T = 30)
+#      via block_sparse_attention(pattern="block_causal", block_sizes=(1, 4, 9, 16))
+#   3. Bitwise Infinite-Vocabulary Classifier (IVC) head predicting 16 parallel
+#      binary bit logits [B, 30, 16, 2] (effective vocabulary 2^16 = 65,536).
+
+T = 30
+BITS = 16
+D = 64
+HEADS = 4
+FFN = 192
+
+def var_block(h):
+    u = rms_norm(h, name="attn_norm")
+    q = linear(u, D, bias=False, name="q_proj")
+    k = linear(u, D, bias=False, name="k_proj")
+    v = linear(u, D, bias=False, name="v_proj")
+    attn = block_sparse_attention(
+        q,
+        k,
+        v,
+        HEADS,
+        pattern="block_causal",
+        block_sizes=(1, 4, 9, 16),
+        causal=True,
+        name="scale_attn",
+    )
+    h = add(h, linear(attn, D, bias=False, name="o_proj"))
+    return add(h, swiglu(rms_norm(h, name="ffn_norm"), FFN, bias=False, name="ffn"))
+
+# Quantize multi-scale continuous latents [B, 30, 16] via Binary Spherical Quantization
+q_bits = quantize(x, "bsq", name="bsq")
+h = linear(q_bits, D, bias=True, name="in_proj")
+h = pos_embed(h, T, name="scale_pos")
+
+for _ in range(2):
+    h = var_block(h, name="block")
+
+h = rms_norm(h, name="final_norm")
+# Bitwise Infinite-Vocabulary Classifier (IVC): 16 independent 2-class bit logits per token
+logits = linear(h, 2 * BITS, bias=True, name="ivc_head")
+reshape(logits, T, BITS, 2)
+```
+
+Input `['B', 30, 16]` → output `['B', 30, 16, 2]`.
+
+```text
+Network: [B, 30, 16] -> [B, 30, 16, 2]  dtype=float32
+name                operation               input shapes                                                                                                         output shapes
+bsq                 quantize                x=input:x:[B, 30, 16]                                                                                                out=[B, 30, 16]
+in_proj             linear                  x=node:bsq/out:[B, 30, 16]                                                                                           out=[B, 30, 64]
+scale_pos           pos_embed               x=node:in_proj/out:[B, 30, 64]                                                                                       out=[B, 30, 64]
+block_0_attn_norm   rms_norm                x=node:scale_pos/out:[B, 30, 64]                                                                                     out=[B, 30, 64]
+block_0_q_proj      linear                  x=node:block_0_attn_norm/out:[B, 30, 64]                                                                             out=[B, 30, 64]
+block_0_k_proj      linear                  x=node:block_0_attn_norm/out:[B, 30, 64]                                                                             out=[B, 30, 64]
+block_0_v_proj      linear                  x=node:block_0_attn_norm/out:[B, 30, 64]                                                                             out=[B, 30, 64]
+block_0_scale_attn  block_sparse_attention  q=node:block_0_q_proj/out:[B, 30, 64], k=node:block_0_k_proj/out:[B, 30, 64], v=node:block_0_v_proj/out:[B, 30, 64]  out=[B, 30, 64]
+block_0_o_proj      linear                  x=node:block_0_scale_attn/out:[B, 30, 64]                                                                            out=[B, 30, 64]
+block_0_n9          add                     a=node:scale_pos/out:[B, 30, 64], b=node:block_0_o_proj/out:[B, 30, 64]                                              out=[B, 30, 64]
+block_0_ffn_norm    rms_norm                x=node:block_0_n9/out:[B, 30, 64]                                                                                    out=[B, 30, 64]
+block_0_ffn         swiglu                  x=node:block_0_ffn_norm/out:[B, 30, 64]                                                                              out=[B, 30, 64]
+block_0_n12         add                     a=node:block_0_n9/out:[B, 30, 64], b=node:block_0_ffn/out:[B, 30, 64]                                                out=[B, 30, 64]
+block_1_attn_norm   rms_norm                x=node:block_0_n12/out:[B, 30, 64]                                                                                   out=[B, 30, 64]
+block_1_q_proj      linear                  x=node:block_1_attn_norm/out:[B, 30, 64]                                                                             out=[B, 30, 64]
+block_1_k_proj      linear                  x=node:block_1_attn_norm/out:[B, 30, 64]                                                                             out=[B, 30, 64]
+block_1_v_proj      linear                  x=node:block_1_attn_norm/out:[B, 30, 64]                                                                             out=[B, 30, 64]
+block_1_scale_attn  block_sparse_attention  q=node:block_1_q_proj/out:[B, 30, 64], k=node:block_1_k_proj/out:[B, 30, 64], v=node:block_1_v_proj/out:[B, 30, 64]  out=[B, 30, 64]
+block_1_o_proj      linear                  x=node:block_1_scale_attn/out:[B, 30, 64]                                                                            out=[B, 30, 64]
+block_1_n19         add                     a=node:block_0_n12/out:[B, 30, 64], b=node:block_1_o_proj/out:[B, 30, 64]                                            out=[B, 30, 64]
+block_1_ffn_norm    rms_norm                x=node:block_1_n19/out:[B, 30, 64]                                                                                   out=[B, 30, 64]
+block_1_ffn         swiglu                  x=node:block_1_ffn_norm/out:[B, 30, 64]                                                                              out=[B, 30, 64]
+block_1_n22         add                     a=node:block_1_n19/out:[B, 30, 64], b=node:block_1_ffn/out:[B, 30, 64]                                               out=[B, 30, 64]
+final_norm          rms_norm                x=node:block_1_n22/out:[B, 30, 64]                                                                                   out=[B, 30, 64]
+ivc_head            linear                  x=node:final_norm/out:[B, 30, 64]                                                                                    out=[B, 30, 32]
+n25                 reshape                 x=node:ivc_head/out:[B, 30, 32]                                                                                      out=[B, 30, 16, 2]
+```
+
+Parameters: 111,904. Architecture combines Tian et al. 2024, "Visual Autoregressive Modeling: Scalable Image Generation via Next-Scale Prediction" (VAR, arXiv:2404.02905, NeurIPS 2024 Best Paper) and Han et al. 2024, "Infinity: Scaling Bitwise AutoRegressive Modeling for High-Resolution Image Synthesis" (ByteDance, arXiv:2412.04431, CVPR 2025 Oral); parameter count checked against plain PyTorch: bsq 0, in_proj 16·64+64 = 1,088, scale_pos 30·64 = 1,920, 2 blocks with (attn_norm 64 + q/k/v/o 4·4,096 = 16,384 + ffn_norm 64 + SwiGLU 3·64·192 = 36,864) = 2·53,376 = 106,752, final_norm 64, ivc_head 64·32+32 = 2,080; total 111,904.
 
 ## Tiny VGGT Alternating-Attention Multi-View Geometry Transformer
 
