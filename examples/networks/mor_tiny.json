@@ -1,0 +1,9 @@
+{
+  "title": "Tiny Mixture-of-Recursions (MoR) Transformer",
+  "description": "A causal language model implementing Mixture-of-Recursions (MoR) with a Prelude -> Shared Recursive Core -> Coda topology. Inside loop(), an expert-choice router selects the top k=8 of T=16 tokens (50% static capacity) via token_select(preserve_order=True, gate=\"sigmoid\"), executes the shared causal RoPE+SwiGLU transformer_block exclusively on the packed active subset, and merges gated residual deltas back into the full stream via token_scatter(mode=\"add\").",
+  "input_shape": ["B", 16],
+  "input_dtype": "int64",
+  "output_shape": ["B", 16, 256],
+  "parameters": 193024,
+  "reference": "Bae et al., \"Mixture-of-Recursions: Learning Dynamic Recursive Depths for Adaptive Token-Level Computation\" (arXiv:2507.10524, NeurIPS 2025); embedding 256*64=16,384 + prelude 53,376 + shared core (router 64 + block 53,376 = 53,440, executed 3 times on 50% active tokens) + coda 53,376 + final_norm 64 + lm_head 16,384 = 193,024 stored parameters."
+}

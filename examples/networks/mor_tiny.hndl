@@ -1,0 +1,31 @@
+# Tiny Mixture-of-Recursions (MoR, arXiv:2507.10524) causal language model.
+# Composes Prelude -> Shared Recursive Core via loop() with expert-choice
+# token capacity routing (token_select / token_scatter) -> Coda.
+# At each recursion step, only the top k=8 of T=16 tokens (50% capacity) enter
+# the shared transformer_block in ascending temporal order (strictly causal!),
+# while unselected tokens bypass untouched on the residual highway.
+
+def mor_step(h):
+    scores = linear(h, 1, bias=False, name="router")
+    active, idx, weights = token_select(
+        h, scores, 8, preserve_order=True, gate="sigmoid", name="select",
+    )
+    y = transformer_block(
+        active, 4, hidden=192, ffn_kind="swiglu", norm="rms_norm",
+        causal=True, rope=True, bias=False, name="block",
+    )
+    delta = sub(y, active, name="delta")
+    return token_scatter(h, delta, idx, weights=weights, mode="add", name="scatter")
+
+tok_emb = embedding(256, 64, name="tok_emb")
+h0 = transformer_block(
+    tok_emb, 4, hidden=192, ffn_kind="swiglu", norm="rms_norm",
+    causal=True, rope=True, bias=False, name="prelude",
+)
+h = loop(mor_step, h0, steps=3, name="mor_core")
+h = transformer_block(
+    h, 4, hidden=192, ffn_kind="swiglu", norm="rms_norm",
+    causal=True, rope=True, bias=False, name="coda",
+)
+rms_norm(h, name="final_norm")
+linear(bias=False, name="lm_head")

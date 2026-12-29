@@ -2193,6 +2193,61 @@ lm_head               linear      x=node:final_norm/out:[B, 32, 64]             
 
 Parameters: 181,888. Top-k expert routing follows Shazeer et al. 2017 ("Outrageously Large Neural Networks") and the Switch Transformer (Fedus et al. 2021); the count was checked against an equivalent plain-PyTorch build: embedding 100·64 = 6,400, positions 32·64 = 2,048, five layer norms 5·128 = 640, two attentions 2·4·(64·64+64) = 33,280, two MoE layers 2·(4·64 + 4·(128·64+128 + 64·128+64)) = 133,120, head 100·64 = 6,400, total 181,888.
 
+## Tiny Mixture-of-Recursions (MoR) Transformer
+
+A causal language model implementing Mixture-of-Recursions (MoR) with a Prelude -> Shared Recursive Core -> Coda topology. Inside loop(), an expert-choice router selects the top k=8 of T=16 tokens (50% static capacity) via token_select(preserve_order=True, gate="sigmoid"), executes the shared causal RoPE+SwiGLU transformer_block exclusively on the packed active subset, and merges gated residual deltas back into the full stream via token_scatter(mode="add").
+
+`examples/networks/mor_tiny.hndl`
+
+```python
+# Tiny Mixture-of-Recursions (MoR, arXiv:2507.10524) causal language model.
+# Composes Prelude -> Shared Recursive Core via loop() with expert-choice
+# token capacity routing (token_select / token_scatter) -> Coda.
+# At each recursion step, only the top k=8 of T=16 tokens (50% capacity) enter
+# the shared transformer_block in ascending temporal order (strictly causal!),
+# while unselected tokens bypass untouched on the residual highway.
+
+def mor_step(h):
+    scores = linear(h, 1, bias=False, name="router")
+    active, idx, weights = token_select(
+        h, scores, 8, preserve_order=True, gate="sigmoid", name="select",
+    )
+    y = transformer_block(
+        active, 4, hidden=192, ffn_kind="swiglu", norm="rms_norm",
+        causal=True, rope=True, bias=False, name="block",
+    )
+    delta = sub(y, active, name="delta")
+    return token_scatter(h, delta, idx, weights=weights, mode="add", name="scatter")
+
+tok_emb = embedding(256, 64, name="tok_emb")
+h0 = transformer_block(
+    tok_emb, 4, hidden=192, ffn_kind="swiglu", norm="rms_norm",
+    causal=True, rope=True, bias=False, name="prelude",
+)
+h = loop(mor_step, h0, steps=3, name="mor_core")
+h = transformer_block(
+    h, 4, hidden=192, ffn_kind="swiglu", norm="rms_norm",
+    causal=True, rope=True, bias=False, name="coda",
+)
+rms_norm(h, name="final_norm")
+linear(bias=False, name="lm_head")
+```
+
+Input `['B', 16]` (`input_dtype="int64"`) → output `['B', 16, 256]`.
+
+```text
+Network: [B, 16] -> [B, 16, 256]  dtype=float32  input_dtype=int64
+index  name        operation          input shape  output shape
+0      tok_emb     embedding          [B, 16]      [B, 16, 64]
+1      prelude     transformer_block  [B, 16, 64]  [B, 16, 64]
+2      mor_core    loop(x3)           [B, 16, 64]  [B, 16, 64]
+3      coda        transformer_block  [B, 16, 64]  [B, 16, 64]
+4      final_norm  rms_norm           [B, 16, 64]  [B, 16, 64]
+5      lm_head     linear             [B, 16, 64]  [B, 16, 256]
+```
+
+Parameters: 193,024. Bae et al., "Mixture-of-Recursions: Learning Dynamic Recursive Depths for Adaptive Token-Level Computation" (arXiv:2507.10524, NeurIPS 2025); embedding 256*64=16,384 + prelude 53,376 + shared core (router 64 + block 53,376 = 53,440, executed 3 times on 50% active tokens) + coda 53,376 + final_norm 64 + lm_head 16,384 = 193,024 stored parameters.
+
 ## Tiny Moshi Hierarchical Temporal + Depth Audio Transformer
 
 A Moshi-style hierarchical audio foundation backbone over [B, T=8 frames, K=4 codebooks, D=32]: sums per-frame embeddings across depth for a causal Temporal Transformer, shifts previous codebooks and folds T into batch via fold_batch(1) for a frame-parallel causal Depth Transformer over K codebooks, then unfolds to [B, 8, 4, 16] codebook logits.
@@ -2705,6 +2760,60 @@ lm_head            linear                  x=node:final_norm/out:[B, 32, 64]    
 ```
 
 Parameters: 148,166. Architecture follows Yuan et al. 2025, "Native Sparse Attention: Hardware-Aligned and Natively Trainable Sparse Attention" (DeepSeek-AI, arXiv:2502.11089, ACL 2025 Best Paper); parameter count checked against plain PyTorch: tok_emb 256·64 = 16,384, 2 blocks with (attn_norm 64 + q_proj 4,096 + k_proj 2,048 + v_proj 2,048 + k_cmp 4·32·32 = 4,096 + v_cmp 4·32·32 = 4,096 + gate_proj 64·3+3 = 195 + o_proj 4,096 + ffn_norm 64 + SwiGLU 3·64·192 = 36,864) = 2·57,667 = 115,334, final_norm 64, lm_head 16,384; total 148,166.
+
+## Tiny DeepMind PEER Product-Key Expert Transformer
+
+A 2-layer causal RoPE Transformer replacing dense feed-forward blocks with DeepMind PEER product_key_experts memory layers (subkeys=32 yielding 1,024 singleton rank-1 experts per layer, heads=4, top_k=8, key_dim=32, LayerNorm queries, GELU experts) for O(sqrt(N)) product-key routing and sparse F.embedding evaluation with full InferenceCache tokenwise streaming support.
+
+`examples/networks/peer_tiny.hndl`
+
+```python
+# Tiny DeepMind PEER (Mixture of A Million Experts, arXiv:2407.04153) causal
+# Transformer replacing dense FFN blocks with O(sqrt(N)) 2D product-key
+# singleton rank-1 expert memory layers (subkeys=32 -> 1,024 singleton experts
+# per layer, heads=4, top_k=8 -> 32 sparse active experts per token).
+
+def peer_block(x):
+    h = rms_norm(x, name="attn_norm")
+    a = attention(h, 4, causal=True, rope=True, bias=False, name="attn")
+    r = add(x, a, name="attn_res")
+    h2 = rms_norm(r, name="peer_norm")
+    p = product_key_experts(
+        h2, 32, heads=4, top_k=8, key_dim=32,
+        activation="gelu", query_norm="layer_norm", name="peer",
+    )
+    return add(r, p, name="peer_res")
+
+h = embedding(256, 64, name="tok_emb")
+for _ in range(2):
+    h = peer_block(h)
+rms_norm(h, name="final_norm")
+linear(bias=False, name="lm_head")
+```
+
+Input `['B', 16]` (`input_dtype="int64"`) → output `['B', 16, 256]`.
+
+```text
+Network: [B, 16] -> [B, 16, 256]  dtype=float32  input_dtype=int64
+name                     operation            input shapes                                                                              output shapes
+tok_emb                  embedding            ids=input:x:[B, 16]                                                                       out=[B, 16, 64]
+peer_block_0_attn_norm0  rms_norm             x=node:tok_emb/out:[B, 16, 64]                                                            out=[B, 16, 64]
+peer_block_0_attn0       attention            x=node:peer_block_0_attn_norm0/out:[B, 16, 64]                                            out=[B, 16, 64]
+peer_block_0_attn_res0   add                  a=node:tok_emb/out:[B, 16, 64], b=node:peer_block_0_attn0/out:[B, 16, 64]                 out=[B, 16, 64]
+peer_block_0_peer_norm0  rms_norm             x=node:peer_block_0_attn_res0/out:[B, 16, 64]                                             out=[B, 16, 64]
+peer_block_0_peer0       product_key_experts  x=node:peer_block_0_peer_norm0/out:[B, 16, 64]                                            out=[B, 16, 64]
+peer_block_0_peer_res0   add                  a=node:peer_block_0_attn_res0/out:[B, 16, 64], b=node:peer_block_0_peer0/out:[B, 16, 64]  out=[B, 16, 64]
+peer_block_1_attn_norm1  rms_norm             x=node:peer_block_0_peer_res0/out:[B, 16, 64]                                             out=[B, 16, 64]
+peer_block_1_attn1       attention            x=node:peer_block_1_attn_norm1/out:[B, 16, 64]                                            out=[B, 16, 64]
+peer_block_1_attn_res1   add                  a=node:peer_block_0_peer_res0/out:[B, 16, 64], b=node:peer_block_1_attn1/out:[B, 16, 64]  out=[B, 16, 64]
+peer_block_1_peer_norm1  rms_norm             x=node:peer_block_1_attn_res1/out:[B, 16, 64]                                             out=[B, 16, 64]
+peer_block_1_peer1       product_key_experts  x=node:peer_block_1_peer_norm1/out:[B, 16, 64]                                            out=[B, 16, 64]
+peer_block_1_peer_res1   add                  a=node:peer_block_1_attn_res1/out:[B, 16, 64], b=node:peer_block_1_peer1/out:[B, 16, 64]  out=[B, 16, 64]
+final_norm               rms_norm             x=node:peer_block_1_peer_res1/out:[B, 16, 64]                                             out=[B, 16, 64]
+lm_head                  linear               x=node:final_norm/out:[B, 16, 64]                                                         out=[B, 16, 256]
+```
+
+Parameters: 352,704. He, "Mixture of A Million Experts" (Google DeepMind, arXiv:2407.04153, 2024); tok_emb 16,384 + 2*(attn_norm 64 + attn 16,384 + peer_norm 64 + peer [query_proj 8,192 + q_norm 64 + subkeys 4,096 + u/v tables 131,072 = 143,424]) + final_norm 64 + lm_head 16,384 = 352,704 total stored parameters (98,752 active per token).
 
 ## Tiny PixelDiT Dual-Level Diffusion Transformer
 
