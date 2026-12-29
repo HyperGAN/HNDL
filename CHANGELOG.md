@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add [Architectural Breakthroughs & Emergent-Architecture Roadmap](reports/arxiv-architectural-breakthroughs-2026-12-28.md) cataloging 24 verified 2024–2026 arXiv architectures, cross-cutting composable abstractions vs. justified kernels, a prioritized multi-PR roadmap, and the reference-PyTorch parity verification protocol for HNDL 0.19.3.
+
 ## 0.19.3 (2026-12-28)
 
 - Reject NaN, infinite and out-of-range values in `ArkBudgetController` settings, `step()` and `load_state_dict()` with `ValueError`, and leave the controller unchanged when a step or load is rejected. An infinite `eta` or `lambda_max` is no longer accepted, and a state without `lambda_budget` or `ema_deficit` raises `ValueError` instead of `KeyError` (#151).
