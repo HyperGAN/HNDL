@@ -17,7 +17,7 @@ _TOKENWISE = frozenset({
     "scale", "cast", "add", "sub", "mul", "broadcast_mul", "broadcast_add", "where",
     "zeros_like", "stop_grad", "birkhoff_mix", "matmul", "transpose", "sum", "mean",
     "swiglu", "feed_forward", "moe", "adaptive_norm", "adaln_zero", "split",
-    "chunk", "concat", "stack", "query_merge", "sinusoidal_embed", "cumsum", "shift",
+    "chunk", "concat", "stack", "flip", "query_merge", "sinusoidal_embed", "cumsum", "shift",
 })
 
 
@@ -160,6 +160,21 @@ def _axes_info(model, *, input_axes=None):
         elif alias in {"cumsum", "shift"}:
             if not cached and (layer.dim % len(input_shape)) in {0, 1}:
                 raise HNDLError("E_UNSUPPORTED", f"incremental {alias} cannot mix the batch or sequence axis")
+        elif alias == "flip":
+            if (layer.dim % len(input_shape)) in {0, 1}:
+                raise HNDLError("E_UNSUPPORTED", "incremental flip cannot mix the batch or sequence axis")
+        elif alias == "rope":
+            if (
+                getattr(layer, "spatial_shape", (0, 0)) != (0, 0)
+                or getattr(layer, "grid_shape", ())
+                or getattr(layer, "mode", "axial") != "axial"
+                or getattr(layer, "rope_scaling", "none") == "yarn"
+                or "coords" in node.inputs
+            ):
+                raise HNDLError(
+                    "E_UNSUPPORTED",
+                    f"incremental rope {node.id!r} requires a length-independent, one-dimensional axial frequency schedule",
+                )
         elif alias in {"split", "chunk", "concat", "softmax", "l2_norm"}:
             axis = getattr(layer, "dim", getattr(layer, "axis", -1))
             rank = len(input_shape)

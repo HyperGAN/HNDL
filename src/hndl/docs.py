@@ -344,8 +344,13 @@ def generate_pyi(registry=None):
             "tie: Mapping[str, str] | str | None = None",
         ]
 
-        is_unary = len(op.inputs) == 1 and not op.inputs[0].variadic and op.inputs[0].name == "x"
+        is_unary = (
+            len(op.required_input_ports) == 1
+            and not op.inputs[0].variadic
+            and op.required_input_ports[0] == "x"
+        )
         is_variadic = bool(op.inputs and op.inputs[0].variadic)
+        opt_ports = [f"{port.name}: Symbol | None = None" for port in op.inputs if port.optional]
 
         all_kw = kw_args + common_kw
 
@@ -374,12 +379,13 @@ def generate_pyi(registry=None):
                     '        """Block-level Mixture of Experts routing inputs across independent copies of an expert subgraph."""'
                 )
                 lines.append("        ...")
+            unary_kw = [*kw_args, *opt_ports, *common_kw]
             p1 = ["self", "x: Symbol", *pos_args]
-            if all_kw:
-                p1 += ["*", *all_kw]
+            if unary_kw:
+                p1 += ["*", *unary_kw]
             p2 = ["self", *pos_args]
-            if all_kw:
-                p2 += ["*", *all_kw]
+            if unary_kw:
+                p2 += ["*", *unary_kw]
 
             lines.append("    @overload")
             lines.append(f"    def {alias}(" + ", ".join(p1) + f") -> {ret_type}:")

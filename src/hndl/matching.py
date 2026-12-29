@@ -39,6 +39,8 @@ _ALWAYS_STATELESS_OPS: frozenset[str] = frozenset({
     "dropout@1",
     "elu@1",
     "flatten@1",
+    "flip@1",
+    "fold_batch@1",
     "gather_token@1",
     "gelu@1",
     "global_avg_pool@1",
@@ -62,7 +64,6 @@ _ALWAYS_STATELESS_OPS: frozenset[str] = frozenset({
     "quick_gelu@1",
     "relu@1",
     "reshape@1",
-    "rope@1",
     "scale@1",
     "sdpa@1",
     "shift@1",
@@ -79,6 +80,7 @@ _ALWAYS_STATELESS_OPS: frozenset[str] = frozenset({
     "sum@1",
     "tanh@1",
     "transpose@1",
+    "unfold_batch@1",
     "upsample@1",
     "where@1",
     "zeros_like@1",
@@ -153,6 +155,8 @@ def _is_stateful_node(node: ResolvedNode) -> bool:
         return bool(node.args.get("affine", False))
     if op == "batch_norm@1":
         return bool(node.args.get("affine", True) or node.args.get("track_running_stats", True))
+    if op == "rope@1":
+        return str(node.args.get("mode", "axial")) != "axial"
     return True
 
 
@@ -205,6 +209,22 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
         max_len = int(args.get("max_len") or in_s["x"][1])
         dim = int(in_s["x"][-1])
         return (op, max_len, dim)
+
+    if op == "rope@1":
+        mode = str(args.get("mode", "axial"))
+        x_s = in_s["x"]
+        heads = int(args.get("heads", 1))
+        head_dim = int(x_s[3]) if len(x_s) == 4 else (int(x_s[2]) // heads)
+        if "coords" in in_s:
+            coord_dim = int(in_s["coords"][2])
+        elif args.get("grid_shape"):
+            coord_dim = len(args["grid_shape"])
+        elif tuple(args.get("spatial_shape", (0, 0))) != (0, 0):
+            coord_dim = 2
+        else:
+            coord_dim = 1
+        block_size = int(args.get("block_size", 2))
+        return (op, mode, heads, head_dim, coord_dim, block_size)
 
     if op == "cls_token@1":
         return (op, int(in_s["x"][-1]))

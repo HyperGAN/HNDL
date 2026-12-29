@@ -56,7 +56,7 @@ from .config import capture_config, resolve
 from .capture import resolve_callable
 from .operator import Example, Operator
 from .registry import Registry
-from .types import ResolvedPlan
+from .types import ResolvedPlan, batch_extent
 
 __all__ = ["REDUCED_PRECISION", "available_devices", "check_build_and_run", "check_declaration",
            "check_operator", "check_reference", "check_round_trip", "example_cases", "example_contract",
@@ -171,9 +171,10 @@ def _port_input(spec, port, shape, compute, device):
     declared = spec.port_dtype(port, compute)
     # A port that accepts any dtype is fed the plan's compute dtype.
     dtype = _torch_dtype(compute if declared == "any" else declared)
+    batch = batch_extent(shape[0], 2)
     if not dtype.is_floating_point:
-        return torch.randint(0, 8, (2, *shape[1:]), device=device).to(dtype)
-    return torch.randn(2, *shape[1:], device=device, dtype=dtype, requires_grad=True)
+        return torch.randint(0, 8, (batch, *shape[1:]), device=device).to(dtype)
+    return torch.randn(batch, *shape[1:], device=device, dtype=dtype, requires_grad=True)
 
 
 def _replay(graph, registry):
