@@ -1839,29 +1839,47 @@ no randomness and gradients flow smoothly to the coordinates.
         """
         ...
     @overload
-    def gated_delta_attention(self, x: Symbol, heads: int, *, head_dim: int = 0, decay_kind: str = "channel", gate_rank: int = 0, conv_size: int = 4, chunk_size: int = 64, bias: bool = False, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def gated_delta_attention(self, x: Symbol, heads: int, *, head_dim: int = 0, decay_kind: str = "channel", gate_rank: int = 0, conv_size: int = 4, chunk_size: int = 64, bias: bool = False, eps: float = 1e-06, rule: str = "delta", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Kimi Delta Attention (KDA) and Gated DeltaNet with chunkwise parallel WY evaluation.
 
-        Kimi Delta Attention (KDA) and Gated DeltaNet associative memory attention.
+        Kimi Delta Attention (KDA), Gated DeltaNet, and RWKV-7 DPLR associative memory.
 
-Evaluates associative memory updates with error-correction delta rule:
-residual error ``e_t = v_t - S_{t-1}^T k_t`` is written into memory state ``S_t``.
-In ``forward()``, native PyTorch Tensor Core chunkwise parallel WY representation
-evaluates intra-chunk dependencies via ``torch.linalg.solve_triangular``, while
-inter-chunk states are propagated across chunks.
+Under ``rule="delta"`` (default), evaluates associative memory updates with
+error-correction delta rule: residual error ``e_t = v_t - S_{t-1}^T k_t`` is
+written into memory state ``S_t``. Under ``rule="dplr"`` (RWKV-7 "Goose",
+arXiv:2503.14456), evaluates generalized diagonal-plus-low-rank state
+evolution with separate L2-normalized removal key ``kappa_t``, replacement
+key ``k_t``, bounded decay ``w_t = exp(-exp(A_log) * softplus(...))``, and
+per-channel vector in-context learning rate ``a_t = sigmoid(...)``:
+
+``S_t = S_{t-1} (diag(w_t) - kappa_t^T (a_t * kappa_t)) + v_t^T k_t``
+
+In ``forward()``, native PyTorch Tensor Core chunkwise parallel WY
+representation evaluates intra-chunk dependencies via
+``torch.linalg.solve_triangular``, while inter-chunk states are propagated
+across chunks.
         """
         ...
     @overload
-    def gated_delta_attention(self, heads: int, *, head_dim: int = 0, decay_kind: str = "channel", gate_rank: int = 0, conv_size: int = 4, chunk_size: int = 64, bias: bool = False, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def gated_delta_attention(self, heads: int, *, head_dim: int = 0, decay_kind: str = "channel", gate_rank: int = 0, conv_size: int = 4, chunk_size: int = 64, bias: bool = False, eps: float = 1e-06, rule: str = "delta", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Kimi Delta Attention (KDA) and Gated DeltaNet with chunkwise parallel WY evaluation.
 
-        Kimi Delta Attention (KDA) and Gated DeltaNet associative memory attention.
+        Kimi Delta Attention (KDA), Gated DeltaNet, and RWKV-7 DPLR associative memory.
 
-Evaluates associative memory updates with error-correction delta rule:
-residual error ``e_t = v_t - S_{t-1}^T k_t`` is written into memory state ``S_t``.
-In ``forward()``, native PyTorch Tensor Core chunkwise parallel WY representation
-evaluates intra-chunk dependencies via ``torch.linalg.solve_triangular``, while
-inter-chunk states are propagated across chunks.
+Under ``rule="delta"`` (default), evaluates associative memory updates with
+error-correction delta rule: residual error ``e_t = v_t - S_{t-1}^T k_t`` is
+written into memory state ``S_t``. Under ``rule="dplr"`` (RWKV-7 "Goose",
+arXiv:2503.14456), evaluates generalized diagonal-plus-low-rank state
+evolution with separate L2-normalized removal key ``kappa_t``, replacement
+key ``k_t``, bounded decay ``w_t = exp(-exp(A_log) * softplus(...))``, and
+per-channel vector in-context learning rate ``a_t = sigmoid(...)``:
+
+``S_t = S_{t-1} (diag(w_t) - kappa_t^T (a_t * kappa_t)) + v_t^T k_t``
+
+In ``forward()``, native PyTorch Tensor Core chunkwise parallel WY
+representation evaluates intra-chunk dependencies via
+``torch.linalg.solve_triangular``, while inter-chunk states are propagated
+across chunks.
         """
         ...
     def gather_token(self, x: Symbol, ids: Symbol, *, mode: str = "argmax", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
@@ -2723,6 +2741,68 @@ stores constant-size running ``S[B, kv_heads, head_dim, head_dim]`` and
         """State Space Duality (SSD) block from Mamba-2.
 
         Mamba-2 State Space Duality (SSD) layer.
+        """
+        ...
+    @overload
+    def mamba3(self, x: Symbol, d_model: int | None = None, *, d_state: int = 16, expand: int = 2, heads: int = 4, head_dim: int = 0, mimo_rank: int = 1, rotary_state: bool = True, chunk_size: int = 64, bias: bool = False, eps: float = 1e-05, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Mamba-3 SSM with exponential-trapezoidal discretization, 2x2 rotational state, and rank-R MIMO updates.
+
+        Mamba-3 state-space layer (arXiv:2603.15569).
+
+Combines three architectural advances over Mamba-2 in pure real arithmetic:
+
+1. **Exponential-trapezoidal discretization** with data-dependent blending
+   ``lambda_t = sigmoid(...)`` in ``(0, 1)``, replacing an external short
+   depthwise convolution:
+
+   ``h_t = alpha_t * R(phi_t) h_{t-1} + beta_t * R(phi_t) (X_{t-1} B_{t-1}^T) + gamma_t * (X_t B_t^T)``
+
+   with ``alpha_t = exp(dt_t * A)``, ``beta_t = (1 - lambda_t) * dt_t * alpha_t``,
+   and ``gamma_t = lambda_t * dt_t``.
+2. **2x2 rotational complex state transitions ("RoPE trick")** when
+   ``rotary_state=True``: data-dependent angle increments ``phi_t = dt_t * theta_t``
+   are absorbed into ``B_t`` and ``C_t`` via cumulative phase ``Phi_t = sum_{tau<=t} phi_tau``
+   so the chunked parallel SSD scan remains purely scalar real decay while
+   matching the explicit step-by-step 2x2 rotational recurrence identically.
+3. **Rank-R MIMO updates** (``mimo_rank >= 1``) projecting ``X_t[P, R]``,
+   ``B_t[N, R]``, ``C_t[N, R]`` to update the same constant-size ``[P, N]``
+   recurrent state and combine rank outputs back to ``P`` before RMSNorm +
+   SiLU gating and ``out_proj``.
+
+Supports O(1) incremental decoding via ``InferenceCache`` retaining
+``recurrent [B, H, P, N]``, ``bx_prev [B, H, P, N]``, and (when
+``rotary_state=True``) ``theta_acc [B, H, N // 2]`` in fp32/fp64.
+        """
+        ...
+    @overload
+    def mamba3(self, d_model: int | None = None, *, d_state: int = 16, expand: int = 2, heads: int = 4, head_dim: int = 0, mimo_rank: int = 1, rotary_state: bool = True, chunk_size: int = 64, bias: bool = False, eps: float = 1e-05, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Mamba-3 SSM with exponential-trapezoidal discretization, 2x2 rotational state, and rank-R MIMO updates.
+
+        Mamba-3 state-space layer (arXiv:2603.15569).
+
+Combines three architectural advances over Mamba-2 in pure real arithmetic:
+
+1. **Exponential-trapezoidal discretization** with data-dependent blending
+   ``lambda_t = sigmoid(...)`` in ``(0, 1)``, replacing an external short
+   depthwise convolution:
+
+   ``h_t = alpha_t * R(phi_t) h_{t-1} + beta_t * R(phi_t) (X_{t-1} B_{t-1}^T) + gamma_t * (X_t B_t^T)``
+
+   with ``alpha_t = exp(dt_t * A)``, ``beta_t = (1 - lambda_t) * dt_t * alpha_t``,
+   and ``gamma_t = lambda_t * dt_t``.
+2. **2x2 rotational complex state transitions ("RoPE trick")** when
+   ``rotary_state=True``: data-dependent angle increments ``phi_t = dt_t * theta_t``
+   are absorbed into ``B_t`` and ``C_t`` via cumulative phase ``Phi_t = sum_{tau<=t} phi_tau``
+   so the chunked parallel SSD scan remains purely scalar real decay while
+   matching the explicit step-by-step 2x2 rotational recurrence identically.
+3. **Rank-R MIMO updates** (``mimo_rank >= 1``) projecting ``X_t[P, R]``,
+   ``B_t[N, R]``, ``C_t[N, R]`` to update the same constant-size ``[P, N]``
+   recurrent state and combine rank outputs back to ``P`` before RMSNorm +
+   SiLU gating and ``out_proj``.
+
+Supports O(1) incremental decoding via ``InferenceCache`` retaining
+``recurrent [B, H, P, N]``, ``bx_prev [B, H, P, N]``, and (when
+``rotary_state=True``) ``theta_acc [B, H, N // 2]`` in fp32/fp64.
         """
         ...
     def masked_attention(self, x: Symbol, mask: Symbol, heads: int, *, kv_heads: int = 0, head_dim: int = 0, causal: bool = False, dropout: float = 0.0, bias: bool = True, qk_norm: str = "none", eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:

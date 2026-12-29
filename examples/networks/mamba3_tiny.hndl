@@ -1,0 +1,14 @@
+# Mamba-3 (arXiv:2603.15569) causal language model combining exponential-trapezoidal
+# discretization, 2x2 rotational complex state transitions, and rank-2 MIMO updates
+# with SwiGLU feed-forward blocks (zero attention, O(1) recurrent InferenceCache).
+
+def mamba3_block(h):
+    h = add(h, mamba3(rms_norm(h, name="ssm_norm"), d_state=16, expand=2, heads=4, mimo_rank=2, rotary_state=True, chunk_size=16, name="ssm"))
+    h = add(h, swiglu(rms_norm(h, name="ffn_norm"), 192, bias=False, name="ffn"))
+    return h
+
+h = embedding(256, 64, name="tok_emb")
+for _ in range(4):
+    h = mamba3_block(h)
+rms_norm(h, name="final_norm")
+linear(bias=False, name="lm_head")

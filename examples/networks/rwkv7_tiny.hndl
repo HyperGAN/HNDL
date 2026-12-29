@@ -1,0 +1,35 @@
+# RWKV-7 "Goose" (arXiv:2503.14456) pure attention-free causal language model
+# composing causal token-shift mixing (shift + learned per-channel lerp),
+# cross-layer v_first residual gating from layer 0, generalized diagonal-plus-
+# low-rank (DPLR) time-mixing via gated_delta_attention(..., rule="dplr"),
+# and token-shifted Squared-ReLU channel-mixing blocks.
+
+def token_shift(x):
+    return add(x, learned_scale(sub(shift(x, steps=1, name="lag"), x), per_channel=True, init_value=0.5, name="mu"))
+
+def channel_mix(h):
+    x = rms_norm(h, name="cm_norm")
+    xm = token_shift(x, name="cm_shift")
+    k = relu(linear(xm, 192, bias=False, name="cm_key"))
+    return add(h, linear(mul(k, k), 64, bias=False, name="cm_val"))
+
+h = embedding(256, 64, name="tok_emb")
+
+# Layer 0 establishes the cross-layer v_first anchor
+x0 = rms_norm(h, name="l0_tm_norm")
+x0_mix = token_shift(x0, name="l0_tm_shift")
+v_first = linear(x0_mix, 64, bias=False, name="v_first_proj")
+h = add(h, gated_delta_attention(x0_mix, 4, decay_kind="channel", rule="dplr", conv_size=0, chunk_size=16, name="l0_tm"))
+h = channel_mix(h, name="l0_cm")
+
+# Layers 1..3 gate the cross-layer v_first residual into DPLR time-mixing
+for _ in range(3):
+    xl = rms_norm(h, name="tm_norm")
+    xl_mix = token_shift(xl, name="tm_shift")
+    v_gate = sigmoid(linear(xl_mix, 64, bias=False, name="v_first_gate"))
+    xl_in = add(xl_mix, mul(v_gate, sub(v_first, xl_mix)))
+    h = add(h, gated_delta_attention(xl_in, 4, decay_kind="channel", rule="dplr", conv_size=0, chunk_size=16, name="tm"))
+    h = channel_mix(h, name="cm")
+
+rms_norm(h, name="final_norm")
+linear(bias=False, name="lm_head")

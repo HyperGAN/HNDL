@@ -378,6 +378,9 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
         conv_size = int(args.get("conv_size", 4))
         decay_kind = str(args.get("decay_kind", "channel"))
         gate_rank = int(args.get("gate_rank", 0) or max(head_dim, max(1, d // 16)))
+        rule = str(args.get("rule", "delta"))
+        if rule != "delta":
+            return (op, d, heads, head_dim, conv_size, decay_kind, gate_rank, rule)
         return (op, d, heads, head_dim, conv_size, decay_kind, gate_rank)
 
     if op == "ssd@1":
@@ -387,6 +390,16 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
         heads = int(args.get("heads", 8))
         head_dim = int(args.get("head_dim", 64))
         return (op, d_model, d_state, d_conv, heads, head_dim)
+
+    if op == "mamba3@1":
+        d_model = int(args.get("d_model", 0) or in_s["x"][-1])
+        d_state = int(args.get("d_state", 16))
+        expand = int(args.get("expand", 2))
+        heads = int(args.get("heads", 4))
+        head_dim = int(args.get("head_dim", 0) or ((expand * d_model) // heads))
+        mimo_rank = int(args.get("mimo_rank", 1))
+        rotary_state = bool(args.get("rotary_state", True))
+        return (op, d_model, d_state, heads, head_dim, mimo_rank, rotary_state)
 
     if op == "moe@1":
         d = int(in_s["x"][-1])

@@ -3059,7 +3059,7 @@ def _build(
     if checkpoint is True:
         HEAVY_BLOCKS = {
             "transformer_block", "moe", "attention", "masked_attention", "cross_attention",
-            "latent_attention", "gated_delta_attention", "ark_attention", "joint_attention", "mamba2", "sdpa",
+            "latent_attention", "gated_delta_attention", "ark_attention", "joint_attention", "mamba2", "mamba3", "sdpa",
         }
         checkpoint_nodes = {
             node.id for node in plan.nodes
