@@ -348,8 +348,10 @@ def check_reference(registry, operator, example, *, device="cpu", plan=None):
             continue
         if not any(tensor.requires_grad for tensor in expected):
             _fail(f"{node.id}: the module carries a gradient the reference does not")
-        sum(a.square().mean() for a in actual).backward()
-        sum(e.square().mean() for e in expected).backward()
+        if [tensor.requires_grad for tensor in actual] != [tensor.requires_grad for tensor in expected]:
+            _fail(f"{node.id}: output requires_grad flags differ between module and reference")
+        sum(a.square().mean() for a in actual if a.requires_grad).backward()
+        sum(e.square().mean() for e in expected if e.requires_grad).backward()
         for a, e in zip(inputs, mirrors):
             if a.grad is not None or e.grad is not None:
                 if a.grad is None or e.grad is None:

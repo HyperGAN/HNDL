@@ -1,0 +1,8 @@
+{
+  "title": "Tiny VAR / Infinity Multi-Scale Bitwise Visual Autoregressive Transformer",
+  "description": "A 4-scale (1x1, 2x2, 3x3, 4x4 -> T=30 tokens) visual autoregressive transformer combining Binary Spherical Quantization (quantize with mode='bsq', zero parameters), multi-scale block-causal attention (block_sparse_attention with pattern='block_causal', block_sizes=(1, 4, 9, 16)), pre-RMSNorm SwiGLU blocks, and a Bitwise Infinite-Vocabulary Classifier (IVC) head predicting 16 parallel 2-way bit logits [B, 30, 16, 2].",
+  "input_shape": ["B", 30, 16],
+  "output_shape": ["B", 30, 16, 2],
+  "parameters": 111904,
+  "reference": "Architecture combines Tian et al. 2024, \"Visual Autoregressive Modeling: Scalable Image Generation via Next-Scale Prediction\" (VAR, arXiv:2404.02905, NeurIPS 2024 Best Paper) and Han et al. 2024, \"Infinity: Scaling Bitwise AutoRegressive Modeling for High-Resolution Image Synthesis\" (ByteDance, arXiv:2412.04431, CVPR 2025 Oral); parameter count checked against plain PyTorch: bsq 0, in_proj 16·64+64 = 1,088, scale_pos 30·64 = 1,920, 2 blocks with (attn_norm 64 + q/k/v/o 4·4,096 = 16,384 + ffn_norm 64 + SwiGLU 3·64·192 = 36,864) = 2·53,376 = 106,752, final_norm 64, ivc_head 64·32+32 = 2,080; total 111,904."
+}

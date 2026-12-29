@@ -213,3 +213,61 @@ def specialized_attention(q, k, v, *, causal=False, window_size=0,
         owner._hndl_attention_backend = "flex"
         owner.__dict__.pop("_hndl_attention_fallback_reason", None)
     return result
+
+
+def custom_block_attention(q, k, v, *, mask_mod, mask_key, softcap=0.0, dropout_p=0.0, owner=None):
+    """Try FlexAttention with a caller-supplied static ``mask_mod``; return None on fallback."""
+    if owner is not None and not getattr(owner, "_hndl_flex_attention", False):
+        return None
+    if torch.compiler.is_compiling():
+        return None
+    if dropout_p != 0.0:
+        return _fallback(owner, "attention dropout")
+    if q.device.type != "cuda" or q.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return _fallback(owner, "device or dtype")
+    if (q.shape[-1] < 16 or q.shape[-1] > 128 or q.shape[-1] % 8 or q.shape[-1] != v.shape[-1]
+            or q.shape[-2] == 0 or k.shape[-2] == 0):
+        return _fallback(owner, "head dimensions or empty sequence")
+    if _UNSAFE_FLEX_BACKWARD and torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v)):
+        return _fallback(owner, "PyTorch 2.6 FlexAttention backward can return incorrect key/value gradients")
+    if torch.cuda.get_device_capability(q.device)[0] < 8:
+        return _fallback(owner, "CUDA capability below SM80")
+    try:
+        api = importlib.import_module("torch.nn.attention.flex_attention")
+    except ImportError:
+        return _fallback(owner, "PyTorch has no FlexAttention")
+
+    failure_key = (q.shape, k.shape, v.shape, q.dtype, q.device, mask_key, softcap,
+                   torch.is_grad_enabled(), q.requires_grad, k.requires_grad, v.requires_grad)
+    failures = None if owner is None else owner.__dict__.setdefault("_hndl_attention_failures", OrderedDict())
+    if failures is not None and failure_key in failures:
+        return _fallback(owner, failures[failure_key])
+
+    key = (q.shape[-2], k.shape[-2], str(q.device), mask_key)
+    cache = None if owner is None else owner.__dict__.setdefault("_hndl_attention_masks", OrderedDict())
+    if cache is not None and key in cache:
+        block_mask = cache[key]
+        cache.move_to_end(key)
+    else:
+        try:
+            with torch.inference_mode(False), torch.no_grad():
+                block_mask = api.create_block_mask(mask_mod, None, None, q.shape[-2], k.shape[-2],
+                                                   device=str(q.device), _compile=True)
+        except Exception as error:
+            return _failed(owner, failures, failure_key, error)
+        if cache is not None:
+            cache[key] = block_mask
+            while len(cache) > _MAX_MASKS:
+                cache.popitem(last=False)
+
+    score_mod = _capped_score(owner, softcap, q.device) if softcap > 0.0 else None
+    try:
+        fixed_mask = () if _ISOLATED_FLEX else (mask_key,)
+        result = _compiled_flex(q, k, v, score_mod=score_mod, block_mask=block_mask,
+                                enable_gqa=q.shape[1] != k.shape[1], fixed_mask=fixed_mask)
+    except Exception as error:
+        return _failed(owner, failures, failure_key, error)
+    if owner is not None:
+        owner._hndl_attention_backend = "flex"
+        owner.__dict__.pop("_hndl_attention_fallback_reason", None)
+    return result

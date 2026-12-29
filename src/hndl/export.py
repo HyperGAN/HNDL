@@ -27,6 +27,11 @@ from .operators.attention import (
     _window_bias,
     _window_bias_2d,
 )
+from .operators.block_sparse_attention import (
+    BlockSparseAttention,
+    _block_causal_bias as _bsa_block_causal_bias,
+    _radial_bias as _bsa_radial_bias,
+)
 from .operators.drop_path import DropPath
 from .operators.dropout import Dropout
 from .operators.embedding import Embedding
@@ -760,6 +765,18 @@ def _freeze_leaf_caches(
                     module.register_buffer("_frozen_attn_mask", mask.detach().clone())
         module._mask_cache.clear()
         module._causal_cache.clear()
+        return
+    if isinstance(module, BlockSparseAttention):
+        q_shape = input_shapes.get("q") if input_shapes else None
+        q_len = q_shape[1] if (q_shape is not None and len(q_shape) >= 2 and isinstance(q_shape[1], int)) else None
+        if q_len is not None and module.pattern in ("block_causal", "radial"):
+            with torch.no_grad():
+                if module.pattern == "block_causal":
+                    mask = _bsa_block_causal_bias(module.block_sizes, device, dtype)
+                else:
+                    mask = _bsa_radial_bias(module.grid_shape, module.sink_frames, module.causal, device, dtype)
+                module.register_buffer("_frozen_attn_mask", mask.detach().clone())
+        module._mask_cache.clear()
         return
     if isinstance(module, Attention):
         _freeze_attention_caches(module, seq_len, device, dtype)
