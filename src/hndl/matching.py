@@ -375,6 +375,17 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
             body_sig,
         )
 
+    if op == "flow_block@1":
+        body_sig = tuple((n.op, _param_shape_signature(n)) for n in node.body.nodes) if node.body is not None else ()
+        return (
+            op,
+            bool(args.get("reverse", False)),
+            args.get("scale_clamp"),
+            tuple(args.get("const_ports", ())),
+            tuple(node.body.outputs) if node.body is not None else (),
+            body_sig,
+        )
+
     if op == "cross_attention@1":
         d = int(in_s["x"][-1])
         d_ctx = int(in_s["context"][-1])

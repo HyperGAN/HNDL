@@ -28,7 +28,8 @@ LOOP_OP = "loop@1"
 MOE_BLOCK_OP = "moe_block@1"
 ROUTE_BLOCK_OP = "route_block@1"
 TTT_BLOCK_OP = "ttt_block@1"
-STRUCTURED_OPS = frozenset({LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, TTT_BLOCK_OP})
+FLOW_BLOCK_OP = "flow_block@1"
+STRUCTURED_OPS = frozenset({LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, TTT_BLOCK_OP, FLOW_BLOCK_OP})
 MAX_EXTERNAL_PORTS = 32
 BATCH = "B"
 MAX_BATCH_MULTIPLE = 1024
@@ -594,7 +595,7 @@ class ResolvedPlan(Immutable):
                 raise HNDLError("E_STATE_VERSION", "Expected plan schema 1 and resolution version 1")
             raise HNDLError(
                 "E_STATE_VERSION",
-                "Expected plan schema 2 for plans containing structured (loop/moe_block/route_block/ttt_block) nodes and resolution version 1",
+                "Expected plan schema 2 for plans containing structured (loop/moe_block/route_block/ttt_block/flow_block) nodes and resolution version 1",
             )
         data = dict(data)
         serialized_nodes = data.pop("nodes")
@@ -705,6 +706,8 @@ class ResolvedPlan(Immutable):
             return "route_block"
         if op == TTT_BLOCK_OP:
             return "ttt_block"
+        if op == FLOW_BLOCK_OP:
+            return "flow_block"
         if self.registry is not None:
             try:
                 return self.registry.by_identity(op).alias
@@ -736,6 +739,11 @@ class ResolvedPlan(Immutable):
                     lines.append(
                         f"  ttt_block body (chunk_size={node.args.get('chunk_size')}, "
                         f"loss={node.args.get('loss')!r}):"
+                    )
+                elif node.op == FLOW_BLOCK_OP:
+                    lines.append(
+                        f"  flow_block conditioner (reverse={node.args.get('reverse')!r}, "
+                        f"scale_clamp={node.args.get('scale_clamp')!r}):"
                     )
                 else:
                     lines.append(f"  loop body (steps={node.args.get('steps')}):")
@@ -791,6 +799,8 @@ class ResolvedPlan(Immutable):
                 op_name = f"route_block({n_br}x, {node.args.get('granularity', 'token')})"
             elif node.op == TTT_BLOCK_OP:
                 op_name = f"ttt_block(chunk={node.args.get('chunk_size', '?')}, loss={node.args.get('loss', 'l2')})"
+            elif node.op == FLOW_BLOCK_OP:
+                op_name = f"flow_block(reverse={bool(node.args.get('reverse', False))})"
             sanitized = node.id.replace("-", "_").replace(".", "_")
             in_s = ", ".join(f"{p}:{format_shape(s)}" for p, s in node.input_shapes.items()) if len(node.input_shapes) > 1 else (format_shape(next(iter(node.input_shapes.values()))) if node.input_shapes else "")
             out_s = ", ".join(f"{p}:{format_shape(s)}" for p, s in node.output_shapes.items()) if len(node.output_shapes) > 1 else (format_shape(next(iter(node.output_shapes.values()))) if node.output_shapes else "")
@@ -969,6 +979,13 @@ def diff_plans(plan1: ResolvedPlan, plan2: ResolvedPlan) -> PlanDiff:
                     bp, bf = _safe_profile(node.body)
                     params += bp
                     flops += 3 * bf
+                elif node.op == FLOW_BLOCK_OP and node.body is not None:
+                    bp, bf = _safe_profile(node.body)
+                    params += bp
+                    x_s = node.input_shapes.get("x")
+                    active = (max(0, int(x_s[1]) - 1) * int(x_s[2])) if (x_s and len(x_s) == 3 and type(x_s[1]) is int and type(x_s[2]) is int) else 0
+                    per_elem = 8 if node.args.get("scale_clamp") is not None else 5
+                    flops += bf + per_elem * active
             return params, flops
 
     p1, f1 = _safe_profile(plan1)
@@ -1004,6 +1021,8 @@ def format_plan_table(plan: ResolvedPlan, label: str) -> str:
             op_name = f"route_block({n_br}x, {node.args.get('granularity', 'token')})"
         elif node.op == TTT_BLOCK_OP:
             op_name = f"ttt_block(chunk={node.args.get('chunk_size', '?')}, loss={node.args.get('loss', 'l2')})"
+        elif node.op == FLOW_BLOCK_OP:
+            op_name = f"flow_block(reverse={bool(node.args.get('reverse', False))})"
         if chain:
             rows.append((str(index), node.id, op_name,
                          format_shape(next(iter(node.input_shapes.values()))),

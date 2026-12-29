@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from .errors import HNDLError
 from ._source_bundle import SourceBundle
-from .types import (EXTERNAL_OUTPUT, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, STRUCTURED_OPS,
+from .types import (EXTERNAL_OUTPUT, FLOW_BLOCK_OP, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, STRUCTURED_OPS,
                     TTT_BLOCK_OP, _collect_loop_defaults, _has_loop, _resolve_loop_steps,
                     moe_block_router_dim, plain)
 from ._version import __version__
@@ -556,6 +556,130 @@ def _ttt_block_source() -> str:
     ])
 
 
+def _flow_block_source(bundle) -> str:
+    return "\n".join([
+        "class _FlowBlock(torch.nn.Module):",
+        "    def __init__(",
+        "        self,",
+        "        cond_cls,",
+        "        reverse: bool,",
+        "        scale_clamp: float | None,",
+        "        const_ports: tuple[str, ...],",
+        "        single_cond_out: bool,",
+        "        has_loop: bool,",
+        "    ):",
+        "        super().__init__()",
+        "        self.reverse = bool(reverse)",
+        "        self.scale_clamp = None if scale_clamp is None else float(scale_clamp)",
+        "        self.const_ports = tuple(const_ports)",
+        "        self._single_cond_out = bool(single_cond_out)",
+        "        self._has_loop = bool(has_loop)",
+        "        self.conditioner = cond_cls()",
+        "",
+        "    def _unpack_cond(self, raw):",
+        "        if self._single_cond_out:",
+        "            return raw.chunk(2, dim=-1)",
+        "        if isinstance(raw, dict):",
+        "            return raw['mu'], raw['log_scale']",
+        "        return raw[0], raw[1]",
+        "",
+        "    def _clamp_log_scale(self, ls: torch.Tensor) -> torch.Tensor:",
+        "        if self.scale_clamp is None:",
+        "            return ls",
+        "        return self.scale_clamp * torch.tanh(ls / self.scale_clamp)",
+        "",
+        "    def _bind_inverse_consts(self, const_args, const, const_kwargs):",
+        "        if not self.const_ports:",
+        "            if const_args or const is not None or const_kwargs:",
+        "                raise ValueError('FlowBlock accepts no const inputs')",
+        "            return ()",
+        "        bound = {}",
+        "        if const is not None:",
+        "            for key, val in const.items():",
+        "                if key not in self.const_ports:",
+        "                    raise ValueError(f'Unknown const port {key!r}; expected {self.const_ports}')",
+        "                bound[key] = val",
+        "        if len(const_args) > len(self.const_ports):",
+        "            raise ValueError(f'Too many positional const inputs: expected {len(self.const_ports)}, got {len(const_args)}')",
+        "        for key, val in zip(self.const_ports, const_args):",
+        "            if key in bound:",
+        "                raise ValueError(f'Duplicate const input {key!r}')",
+        "            bound[key] = val",
+        "        for key, val in const_kwargs.items():",
+        "            if key not in self.const_ports:",
+        "                raise ValueError(f'Unknown const port {key!r}; expected {self.const_ports}')",
+        "            if key in bound:",
+        "                raise ValueError(f'Duplicate const input {key!r}')",
+        "            bound[key] = val",
+        "        missing = [p for p in self.const_ports if p not in bound]",
+        "        if missing:",
+        "            raise ValueError(f'Missing const input(s): {missing}')",
+        "        return tuple(bound[p] for p in self.const_ports)",
+        "",
+        "    def _run_cond(self, u_in, const_vals, loop_steps):",
+        "        if self._has_loop:",
+        "            return self.conditioner(u_in, *const_vals, loop_steps=loop_steps)",
+        "        return self.conditioner(u_in, *const_vals)",
+        "",
+        "    def forward(self, x, *const_vals, loop_steps=None):",
+        "        if x.shape[0] == 0:",
+        "            z_empty = x + 0 if x.requires_grad else x.clone()",
+        "            return z_empty, x.new_zeros((0, 1))",
+        "        u = x.flip(1) if self.reverse else x",
+        "        u_shift = torch.cat((torch.zeros_like(u[:, :1]), u[:, :-1]), dim=1)",
+        "        raw = self._run_cond(u_shift, const_vals, loop_steps)",
+        "        mu_raw, ls_raw = self._unpack_cond(raw)",
+        "        acc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32",
+        "        u_acc = u.to(acc_dtype)",
+        "        mu_tail = mu_raw[:, 1:].to(acc_dtype)",
+        "        ls_tail = self._clamp_log_scale(ls_raw[:, 1:].to(acc_dtype))",
+        "        z_tail = (u_acc[:, 1:] - mu_tail) * torch.exp(-ls_tail)",
+        "        z_scan = torch.cat((u_acc[:, :1], z_tail), dim=1).to(x.dtype)",
+        "        log_det = (-ls_tail.sum(dim=(1, 2))).unsqueeze(-1).to(x.dtype)",
+        "        z = z_scan.flip(1) if self.reverse else z_scan",
+        "        return z, log_det",
+        "",
+        "    def inverse(self, z, *const_args, const=None, loop_steps=None, **const_kwargs):",
+        "        const_vals = self._bind_inverse_consts(const_args, const, const_kwargs)",
+        "        B, T, D = z.shape",
+        "        if B == 0:",
+        "            return z + 0 if z.requires_grad else z.clone()",
+        "        z_scan = z.flip(1) if self.reverse else z",
+        "        if T <= 1:",
+        "            x_scan = z_scan + 0 if z_scan.requires_grad else z_scan.clone()",
+        "            return x_scan.flip(1) if self.reverse else x_scan",
+        "        acc_dtype = torch.float64 if z.dtype == torch.float64 else torch.float32",
+        "        if not torch.is_grad_enabled():",
+        "            x_scan = torch.empty_like(z_scan)",
+        "            x_scan[:, 0] = z_scan[:, 0]",
+        "            u_buf = torch.zeros_like(z_scan)",
+        "            for t in range(1, T):",
+        "                u_buf[:, t] = x_scan[:, t - 1]",
+        "                raw = self._run_cond(u_buf, const_vals, loop_steps)",
+        "                mu_all, ls_all = self._unpack_cond(raw)",
+        "                mu_acc = mu_all[:, t].to(acc_dtype)",
+        "                ls_acc = self._clamp_log_scale(ls_all[:, t].to(acc_dtype))",
+        "                x_scan[:, t] = (mu_acc + torch.exp(ls_acc) * z_scan[:, t].to(acc_dtype)).to(z.dtype)",
+        "        else:",
+        "            recovered = [z_scan[:, :1]]",
+        "            zeros_1 = torch.zeros_like(z_scan[:, :1])",
+        "            for t in range(1, T):",
+        "                parts = [zeros_1, *recovered]",
+        "                if t < T - 1:",
+        "                    parts.append(torch.zeros((B, T - 1 - t, D), device=z.device, dtype=z.dtype))",
+        "                u_buf = torch.cat(parts, dim=1)",
+        "                raw = self._run_cond(u_buf, const_vals, loop_steps)",
+        "                mu_all, ls_all = self._unpack_cond(raw)",
+        "                mu_acc = mu_all[:, t:t + 1].to(acc_dtype)",
+        "                ls_acc = self._clamp_log_scale(ls_all[:, t:t + 1].to(acc_dtype))",
+        "                x_t = (mu_acc + torch.exp(ls_acc) * z_scan[:, t:t + 1].to(acc_dtype)).to(z.dtype)",
+        "                recovered.append(x_t)",
+        "            x_scan = torch.cat(recovered, dim=1)",
+        "        return x_scan.flip(1) if self.reverse else x_scan",
+        "",
+    ])
+
+
 def _emit_loop_forward(node, output_lines, path, bundle, ref_expr):
     nid = node.id
     state_ports = tuple(node.args["state_ports"])
@@ -782,6 +906,18 @@ def _model_source(plan, class_name, bundle, submodels, is_submodule, prefix=""):
                 f"{float(node.args['default_momentum'])!r}, {bound_ports!r}, {out_features})"
             )
             continue
+        if node.op == FLOW_BLOCK_OP:
+            if "_FlowBlock" not in submodels:
+                submodels["_FlowBlock"] = _flow_block_source(bundle)
+            sub_cls_name = _submodel(node.body, node.id, bundle, submodels, prefix + node.id + "/")
+            const_ports = tuple(node.args["const_ports"])
+            single_cond_out = len(node.body.outputs) == 1
+            nested_loop = _has_loop(node.body.nodes)
+            node_calls[node.id] = (
+                f"_FlowBlock({sub_cls_name}, {bool(node.args['reverse'])!r}, "
+                f"{node.args['scale_clamp']!r}, {const_ports!r}, {single_cond_out!r}, {nested_loop!r})"
+            )
+            continue
         spec = specs[node.id]
         kwargs = {name: arg.default for name, arg in spec.args.items() if arg.since is not None}
         kwargs.update(node.args)
@@ -935,6 +1071,18 @@ def _model_source(plan, class_name, bundle, submodels, is_submodule, prefix=""):
             )
             output_lines.append(f"        {ref_expr(f'node:{node.id}/out')} = self.nodes['n_{node.id}']({', '.join(call_parts)})")
             continue
+        if node.op == FLOW_BLOCK_OP:
+            const_ports = tuple(node.args["const_ports"])
+            call_parts = [ref_expr(node.inputs["x"]), *(ref_expr(node.inputs[c]) for c in const_ports)]
+            if _has_loop(node.body.nodes):
+                call_parts.append("loop_steps=loop_steps")
+            out_shapes = [str(list(s)) for s in node.output_shapes.values()]
+            output_lines.append(
+                f"        # [{node.id}] flow_block(reverse={bool(node.args['reverse'])}) -> shape {', '.join(out_shapes)}"
+            )
+            out_vars = ", ".join(ref_expr(f"node:{node.id}/{port}") for port in node.outputs)
+            output_lines.append(f"        {out_vars} = self.nodes['n_{node.id}']({', '.join(call_parts)})")
+            continue
         spec = specs[node.id]
         port_order = spec.input_ports_for(node.args, node.inputs)
         call_args = ", ".join(ref_expr(node.inputs[port]) for port in port_order)
@@ -963,6 +1111,90 @@ def _model_source(plan, class_name, bundle, submodels, is_submodule, prefix=""):
     output_lines.append(f"        return {result}")
 
     output_lines.append("")
+
+    if not is_submodule and any(n.op == FLOW_BLOCK_OP for n in plan.nodes):
+        from .torch import _find_flow_inverse_plan
+        try:
+            _, inv_other_inputs, inv_cond_nodes, inv_steps = _find_flow_inverse_plan(plan)
+        except HNDLError:
+            inv_steps = None
+        if inv_steps is not None:
+            inv_reserved = {"self", "torch", "z", "_cur", "loop_steps"}
+            inv_refs = {
+                f"input:{name}": f"_input_{name}" if name in inv_reserved else name
+                for name in inv_other_inputs
+            }
+            inv_sig_parts = ["z", *(inv_refs[f"input:{name}"] for name in inv_other_inputs)]
+            if plan_has_loop:
+                output_lines.append(f"    def inverse(self, {', '.join(inv_sig_parts)}, *, loop_steps=None):")
+                if not prefix:
+                    resolve = bundle.include(_resolve_loop_steps)
+                    output_lines.append(f"        loop_steps = {resolve}({_collect_loop_defaults(plan)!r}, loop_steps)")
+            else:
+                output_lines.append(f"    def inverse(self, {', '.join(inv_sig_parts)}):")
+            for ci, cnode in enumerate(inv_cond_nodes):
+                for cj, cport in enumerate(cnode.outputs):
+                    inv_refs[f"node:{cnode.id}/{cport}"] = f"_c{ci}_{cj}"
+            inv_ref_expr = inv_refs.__getitem__
+            for cnode in inv_cond_nodes:
+                if cnode.op == LOOP_OP:
+                    _emit_loop_forward(cnode, output_lines, prefix + cnode.id, bundle, inv_ref_expr)
+                    continue
+                if cnode.op == MOE_BLOCK_OP:
+                    c_consts = tuple(cnode.args["const_ports"])
+                    c_parts = [inv_ref_expr(cnode.inputs["x"]), *(inv_ref_expr(cnode.inputs[c]) for c in c_consts)]
+                    if _has_loop(cnode.body.nodes):
+                        c_parts.append("loop_steps=loop_steps")
+                    output_lines.append(f"        {inv_ref_expr(f'node:{cnode.id}/out')} = self.nodes['n_{cnode.id}']({', '.join(c_parts)})")
+                    continue
+                if cnode.op == ROUTE_BLOCK_OP:
+                    c_consts = tuple(cnode.args["const_ports"])
+                    c_parts = [
+                        inv_ref_expr(cnode.inputs["x"]),
+                        inv_ref_expr(cnode.inputs["route_ids"]),
+                        *(inv_ref_expr(cnode.inputs[c]) for c in c_consts),
+                    ]
+                    if any(_has_loop(branch.nodes) for branch in cnode.branches):
+                        c_parts.append("loop_steps=loop_steps")
+                    c_outs = ", ".join(inv_ref_expr(f"node:{cnode.id}/{port}") for port in cnode.outputs)
+                    output_lines.append(f"        {c_outs} = self.nodes['n_{cnode.id}']({', '.join(c_parts)})")
+                    continue
+                if cnode.op == TTT_BLOCK_OP:
+                    c_ports = tuple(p for p in ("q", "k", "v", "lr", "decay", "momentum") if p in cnode.inputs)
+                    c_parts = [inv_ref_expr(cnode.inputs[p]) for p in c_ports]
+                    output_lines.append(f"        {inv_ref_expr(f'node:{cnode.id}/out')} = self.nodes['n_{cnode.id}']({', '.join(c_parts)})")
+                    continue
+                cspec = specs[cnode.id]
+                c_order = cspec.input_ports_for(cnode.args, cnode.inputs)
+                c_args = ", ".join(inv_ref_expr(cnode.inputs[p]) for p in c_order)
+                c_call = f"self.nodes['n_{cnode.id}']({c_args})"
+                c_outs = ", ".join(inv_ref_expr(f"node:{cnode.id}/{p}") for p in cnode.outputs)
+                if cspec.module.__module__.startswith("hndl.operators.") or getattr(cspec.module, "_subgraph_plan", None):
+                    if len(cnode.outputs) == 1 and cspec.returns_tuple(cnode.args):
+                        c_outs += ","
+                    output_lines.append(f"        {c_outs} = {c_call}")
+                else:
+                    split = bundle.include(_custom_outputs)
+                    output_lines.append(f"        {c_outs}, = {split}({c_call}, {tuple(cnode.outputs)!r})")
+            output_lines.append("        _cur = z")
+            for kind, snode, extra in inv_steps:
+                if kind == "flow":
+                    f_consts = tuple(snode.args["const_ports"])
+                    f_parts = ["_cur", *(inv_ref_expr(snode.inputs[c]) for c in f_consts)]
+                    if _has_loop(snode.body.nodes):
+                        f_parts.append("loop_steps=loop_steps")
+                    output_lines.append(f"        _cur = self.nodes['n_{snode.id}'].inverse({', '.join(f_parts)})")
+                elif kind == "flip":
+                    output_lines.append(f"        _cur = _cur.flip(dims=({extra},))")
+                elif kind == "scale":
+                    output_lines.append(f"        _cur = _cur / {extra!r}")
+                elif kind == "add_const":
+                    output_lines.append(f"        _cur = _cur - {inv_ref_expr(extra)}")
+                elif kind == "sub_const":
+                    output_lines.append(f"        _cur = _cur + {inv_ref_expr(extra)}")
+            output_lines.append("        return _cur")
+            output_lines.append("")
+
     return "\n".join(output_lines)
 
 

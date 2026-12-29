@@ -17,7 +17,7 @@ from .operator import (COMPUTE_DTYPES, ELLIPSIS, INDEX_DTYPES, MAX_DIMENSION_LIT
 from .registry import Registry, normalize_arguments
 from .settings import (DEFAULT_INITIALIZATION, DEFAULT_TRAINABILITY, SCHEME_NAMES,
                       validate_initialization, validate_trainability)
-from .types import (BATCH, EXTERNAL_INPUT, EXTERNAL_OUTPUT, LOOP_OP, MAX_EXTERNAL_PORTS,
+from .types import (BATCH, EXTERNAL_INPUT, EXTERNAL_OUTPUT, FLOW_BLOCK_OP, LOOP_OP, MAX_EXTERNAL_PORTS,
                     MOE_BLOCK_OP, ROUTE_BLOCK_OP, STRUCTURED_OPS, TTT_BLOCK_OP, Graph, Node, ResolvedNode, ResolvedPlan,
                     _has_structured_node, _validate_port_name, batch_multiple, format_shape)
 
@@ -72,6 +72,12 @@ _TTT_REQUIRED_PORTS = ("q", "k", "v")
 _TTT_OPTIONAL_PORTS = ("lr", "decay", "momentum")
 _TTT_ALLOWED_PORTS = frozenset((*_TTT_REQUIRED_PORTS, *_TTT_OPTIONAL_PORTS))
 _TTT_FORBIDDEN_BODY_ALIASES = frozenset({"batch_norm", "dropout", "drop_path", "moe", "pretrained"})
+_FLOW_BLOCK_ARG_DEFAULTS = {
+    "reverse": False,
+    "scale_clamp": 5.0,
+    "const_ports": (),
+}
+_FLOW_BLOCK_ARG_KEYS = frozenset(_FLOW_BLOCK_ARG_DEFAULTS)
 
 
 def _branch_out_port(node_outputs: tuple[str, ...], branch_outputs: Mapping[str, object], port: str) -> str:
@@ -106,6 +112,8 @@ def _validate_port_reservations(ports, registry):
         raise HNDLError("E_NAME", "External port names collide with reserved construct: route")
     if "ttt_memory" in ports:
         raise HNDLError("E_NAME", "External port names collide with reserved construct: ttt_memory")
+    if "affine_flow" in ports:
+        raise HNDLError("E_NAME", "External port names collide with reserved construct: affine_flow")
     schemes = sorted(ports & SCHEME_NAMES)
     if schemes:
         raise HNDLError("E_NAME", f"External port names collide with initializer schemes: {', '.join(schemes)}")
@@ -527,6 +535,100 @@ def _normalize_ttt_block_node(
     return replace(node, args=args, source=source)
 
 
+def _normalize_flow_block_node(
+    node: Node,
+    graph: Graph,
+    registry: Registry,
+    limits: dict[str, int],
+    depth: int,
+    nodes_by_id,
+    nodes_by_binding,
+    binding_entries,
+):
+    if depth >= _MAX_LOOP_DEPTH:
+        raise HNDLError("E_RESOURCE", f"Nested structured block depth exceeds limit ({_MAX_LOOP_DEPTH})", node=node.id)
+    if node.branches is not None:
+        raise HNDLError("E_SCHEMA", "Flow block node must not specify branches; use body", node=node.id)
+    if not isinstance(node.body, Graph):
+        raise HNDLError("E_SCHEMA", "Flow block node requires a Graph body", node=node.id)
+    if not node.body.nodes:
+        raise HNDLError("E_SCHEMA", "Flow block conditioner body must contain at least one node", node=node.id)
+    if node.body.dtype != graph.dtype:
+        raise HNDLError(
+            "E_DTYPE",
+            f"Flow block conditioner body dtype {node.body.dtype!r} must match plan dtype {graph.dtype!r}",
+            node=node.id,
+        )
+    raw_args = dict(node.args)
+    unknown = sorted(set(raw_args) - _FLOW_BLOCK_ARG_KEYS)
+    if unknown:
+        raise HNDLError("E_ARGUMENT", f"Unknown flow_block arguments: {', '.join(unknown)}", node=node.id)
+    args = {**_FLOW_BLOCK_ARG_DEFAULTS, **raw_args}
+    reverse = args["reverse"]
+    if type(reverse) is not bool:
+        raise HNDLError("E_ARGUMENT", f"Flow block reverse must be a bool, got {reverse!r}", node=node.id)
+    scale_clamp = args["scale_clamp"]
+    if scale_clamp is not None:
+        if (type(scale_clamp) not in (int, float) or isinstance(scale_clamp, bool)
+                or not math.isfinite(scale_clamp) or float(scale_clamp) <= 0.0):
+            raise HNDLError(
+                "E_ARGUMENT",
+                f"Flow block scale_clamp must be None or a positive finite number, got {scale_clamp!r}",
+                node=node.id,
+            )
+        scale_clamp = float(scale_clamp)
+    raw_const = args["const_ports"]
+    if isinstance(raw_const, str) or not isinstance(raw_const, (tuple, list)):
+        raise HNDLError("E_SCHEMA", "Flow block const_ports must be a sequence of port names", node=node.id)
+    const_ports = tuple(raw_const)
+    for port in const_ports:
+        _validate_port_name(port, "flow_block const port")
+        if port == EXTERNAL_INPUT:
+            raise HNDLError("E_BINDING", "Flow block const_ports cannot contain 'x'", node=node.id)
+    if len(set(const_ports)) != len(const_ports):
+        raise HNDLError("E_SCHEMA", "Flow block const_ports must be distinct", node=node.id)
+    if const_ports:
+        _validate_port_reservations(set(const_ports), registry)
+
+    expected_inputs = (EXTERNAL_INPUT, *const_ports)
+    if set(node.inputs) != set(expected_inputs):
+        raise HNDLError(
+            "E_BINDING",
+            f"Flow block {node.id!r} inputs must be {expected_inputs}, got {tuple(node.inputs)}",
+            node=node.id,
+        )
+    if tuple(node.outputs) != ("z", "log_det"):
+        raise HNDLError(
+            "E_BINDING",
+            f"Flow block {node.id!r} outputs must be ('z', 'log_det'), got {tuple(node.outputs)}",
+            node=node.id,
+        )
+    if set(node.body.inputs) != set(expected_inputs):
+        raise HNDLError(
+            "E_BINDING",
+            f"Flow block {node.id!r} conditioner inputs must be {expected_inputs}, got {tuple(node.body.inputs)}",
+            node=node.id,
+        )
+    body_outs = tuple(node.body.outputs)
+    if body_outs not in ((EXTERNAL_OUTPUT,), ("mu", "log_scale")):
+        raise HNDLError(
+            "E_BINDING",
+            f"Flow block {node.id!r} conditioner outputs must be ({EXTERNAL_OUTPUT!r},) or ('mu', 'log_scale'), got {body_outs}",
+            node=node.id,
+        )
+
+    args["scale_clamp"] = scale_clamp
+    args["const_ports"] = const_ports
+    source = dict(node.source or {})
+    tie_scope = source.pop("tie_scope", None)
+    if "tie" in source:
+        _resolve_node_ties(source, node.id, tie_scope, nodes_by_id, nodes_by_binding, binding_entries)
+    origins = {key: "explicit" if key in raw_args else "operator default" for key in args}
+    origins.update(source.get("argument_origins", {}))
+    source["argument_origins"] = origins
+    return replace(node, args=args, source=source)
+
+
 def _normalize_loop_node(node: Node, graph: Graph, registry: Registry, limits: dict[str, int], depth: int):
     if depth >= _MAX_LOOP_DEPTH:
         raise HNDLError("E_RESOURCE", f"Nested loop depth exceeds limit ({_MAX_LOOP_DEPTH})", node=node.id)
@@ -683,6 +785,14 @@ def _normalize_graph_nodes(graph, registry, limits, *, depth=0, node_budget=None
             continue
         if node.op == TTT_BLOCK_OP:
             normalized_node = _normalize_ttt_block_node(
+                node, graph, registry, limits, depth, nodes_by_id, nodes_by_binding, binding_entries,
+            )
+            lookup[node.id] = normalized_node
+            specs[node.id] = None
+            declarations[node.id] = index
+            continue
+        if node.op == FLOW_BLOCK_OP:
+            normalized_node = _normalize_flow_block_node(
                 node, graph, registry, limits, depth, nodes_by_id, nodes_by_binding, binding_entries,
             )
             lookup[node.id] = normalized_node
@@ -1018,6 +1128,40 @@ def _propagate_dtypes(
                     )
             dtypes[f"node:{node.id}/out"] = graph.dtype
             continue
+        if node.op == FLOW_BLOCK_OP:
+            x_dt = dtypes[node.inputs[EXTERNAL_INPUT]]
+            if x_dt != graph.dtype:
+                raise HNDLError(
+                    "E_DTYPE",
+                    f"Flow block input 'x' expects compute dtype {graph.dtype} but {node.inputs[EXTERNAL_INPUT]} carries {x_dt}",
+                    node=node.id,
+                    **source_location(node.source),
+                )
+            const_ports = node.args["const_ports"]
+            body_in_dtypes = {port: dtypes[node.inputs[port]] for port in (EXTERNAL_INPUT, *const_ports)}
+            if registry is not None and limits is not None:
+                body_ordered, body_specs, body_dtypes, body_sub_loops = _ordered_nodes(
+                    node.body,
+                    registry,
+                    limits,
+                    input_dtypes=body_in_dtypes,
+                    depth=depth + 1,
+                    node_budget=node_budget,
+                )
+                if loop_bodies is not None:
+                    loop_bodies[node.id] = (node.body, body_ordered, body_specs, body_dtypes, body_in_dtypes, body_sub_loops)
+                for b_port, b_entry in node.body.outputs.items():
+                    out_dt = body_dtypes[b_entry["ref"]]
+                    if out_dt != graph.dtype:
+                        raise HNDLError(
+                            "E_DTYPE",
+                            f"Flow block conditioner output {b_port!r} must carry compute dtype {graph.dtype}, got {out_dt}",
+                            node=node.id,
+                            **source_location(node.source),
+                        )
+            dtypes[f"node:{node.id}/z"] = graph.dtype
+            dtypes[f"node:{node.id}/log_det"] = graph.dtype
+            continue
         spec = specs[node.id]
         for port, ref in node.inputs.items():
             expected = spec.port_dtype(port, graph.dtype)
@@ -1128,6 +1272,7 @@ class _Solver:
                 else "moe_block" if node.op == MOE_BLOCK_OP
                 else "route_block" if node.op == ROUTE_BLOCK_OP
                 else "ttt_block" if node.op == TTT_BLOCK_OP
+                else "flow_block" if node.op == FLOW_BLOCK_OP
                 else specs[node.id].alias
             )
             for node in nodes
@@ -1144,6 +1289,7 @@ class _Solver:
         self.moe_solvers = {}
         self.route_solvers = {}
         self.ttt_solvers = {}
+        self.flow_solvers = {}
         loop_bodies = loop_bodies or {}
         for node in nodes:
             if node.op == LOOP_OP:
@@ -1207,6 +1353,20 @@ class _Solver:
                     allow_open_contracts=True,
                 )
                 self.ttt_solvers[node.id] = (inner, body_graph, body_in_dtypes)
+            elif node.op == FLOW_BLOCK_OP:
+                body_graph, body_ordered, body_specs, body_dtypes, body_in_dtypes, body_sub_loops = loop_bodies[node.id]
+                inner = _Solver(
+                    body_graph,
+                    body_ordered,
+                    body_specs,
+                    limits,
+                    body_dtypes,
+                    loop_bodies=body_sub_loops,
+                    registry=registry,
+                    batch_override=self.batch,
+                    allow_open_contracts=True,
+                )
+                self.flow_solvers[node.id] = (inner, body_graph, body_in_dtypes)
 
     def error(self, code, message):
         source = self.node.source if self.node and self.node.source else {}
@@ -1842,6 +2002,115 @@ class _Solver:
                 self.axis(out_ref, 2, bo[1])
         self.share_batch(refs)
 
+    def _apply_flow_block(self, node):
+        self.node = node
+        inner, body_graph, _ = self.flow_solvers[node.id]
+        const_ports = node.args["const_ports"]
+        refs = self.node_refs[node.id]
+        x_ref = node.inputs[EXTERNAL_INPUT]
+        z_ref = f"node:{node.id}/z"
+        log_det_ref = f"node:{node.id}/log_det"
+        single_out = tuple(body_graph.outputs) == (EXTERNAL_OUTPUT,)
+
+        self.node_batch = None
+        self.share_batch(refs)
+        effective_batch = self.node_batch if self.node_batch is not None else self.batch
+        body_batch = self.node_batch if type(self.batch) is int else BATCH
+
+        self.rank(x_ref, 3)
+        self.rank(z_ref, 3)
+        self.equal(x_ref, z_ref)
+        self.set_shape(log_det_ref, [effective_batch, 1])
+        self.share_batch(refs)
+        effective_batch = self.node_batch if self.node_batch is not None else self.batch
+        body_batch = self.node_batch if type(self.batch) is int else BATCH
+
+        x_shape = self.shapes.get(x_ref)
+        if x_shape is not None:
+            inner.set_shape(f"input:{EXTERNAL_INPUT}", [body_batch, x_shape[1], x_shape[2]])
+            if single_out:
+                out_ref = body_graph.outputs[EXTERNAL_OUTPUT]["ref"]
+                inner.rank(out_ref, 3)
+                if x_shape[1] is not None:
+                    inner.axis(out_ref, 1, x_shape[1])
+                if x_shape[2] is not None:
+                    inner.axis(out_ref, 2, 2 * x_shape[2])
+            else:
+                mu_ref = body_graph.outputs["mu"]["ref"]
+                ls_ref = body_graph.outputs["log_scale"]["ref"]
+                inner.set_shape(mu_ref, [body_batch, x_shape[1], x_shape[2]])
+                inner.set_shape(ls_ref, [body_batch, x_shape[1], x_shape[2]])
+        for c in const_ports:
+            c_shape = self.shapes.get(node.inputs[c])
+            if c_shape is not None:
+                inner.set_shape(f"input:{c}", [body_batch, *c_shape[1:]])
+
+        for inner_iter in range(self.limits["max_iterations"]):
+            inner.changed = False
+            if not single_out:
+                inner.equal(body_graph.outputs["mu"]["ref"], body_graph.outputs["log_scale"]["ref"])
+            for sub_node in inner.nodes:
+                inner.apply(sub_node)
+            if inner_iter > 0 and not inner.changed:
+                break
+            inner.changed = False
+            if not single_out:
+                inner.equal(body_graph.outputs["mu"]["ref"], body_graph.outputs["log_scale"]["ref"])
+            for sub_node in reversed(inner.nodes):
+                inner.apply(sub_node)
+            if not inner.changed:
+                break
+        else:
+            self.error("E_RESOURCE", "Shape rules inside flow_block conditioner exceeded max_iterations")
+
+        self.share_batch(refs)
+        effective_batch = self.node_batch if self.node_batch is not None else self.batch
+        bx = inner.shapes.get(f"input:{EXTERNAL_INPUT}")
+        if bx is not None:
+            if len(bx) != 3:
+                self.error(
+                    "E_CONSTRAINT",
+                    f"Flow block conditioner input 'x' must be rank 3 [B, T, D], got rank {len(bx)}",
+                )
+            self.set_shape(x_ref, [effective_batch, bx[1], bx[2]])
+            self.set_shape(z_ref, [effective_batch, bx[1], bx[2]])
+        if single_out:
+            bo = inner.shapes.get(body_graph.outputs[EXTERNAL_OUTPUT]["ref"])
+            if bo is not None:
+                if len(bo) != 3:
+                    self.error(
+                        "E_CONSTRAINT",
+                        f"Flow block single-output conditioner must return rank 3 [B, T, 2*D], got rank {len(bo)}",
+                    )
+                if bo[1] is not None:
+                    self.axis(x_ref, 1, bo[1])
+                    self.axis(z_ref, 1, bo[1])
+                if bo[2] is not None:
+                    if bo[2] % 2 != 0:
+                        self.error(
+                            "E_CONSTRAINT",
+                            f"Flow block single-output conditioner width must be even (2*D), got {bo[2]}",
+                        )
+                    self.axis(x_ref, 2, bo[2] // 2)
+                    self.axis(z_ref, 2, bo[2] // 2)
+        else:
+            for port_name in ("mu", "log_scale"):
+                bo = inner.shapes.get(body_graph.outputs[port_name]["ref"])
+                if bo is not None:
+                    if len(bo) != 3:
+                        self.error(
+                            "E_CONSTRAINT",
+                            f"Flow block conditioner output {port_name!r} must be rank 3 [B, T, D], got rank {len(bo)}",
+                        )
+                    self.set_shape(x_ref, [effective_batch, bo[1], bo[2]])
+                    self.set_shape(z_ref, [effective_batch, bo[1], bo[2]])
+        for c in const_ports:
+            bc = inner.shapes.get(f"input:{c}")
+            if bc is not None:
+                self.set_shape(node.inputs[c], [effective_batch, *bc[1:]])
+        self.equal(x_ref, z_ref)
+        self.share_batch(refs)
+
     def apply(self, node):
         if node.op == LOOP_OP:
             self._apply_loop(node)
@@ -1854,6 +2123,9 @@ class _Solver:
             return
         if node.op == TTT_BLOCK_OP:
             self._apply_ttt_block(node)
+            return
+        if node.op == FLOW_BLOCK_OP:
+            self._apply_flow_block(node)
             return
         self.node = node
         spec = self.specs[node.id]
@@ -2342,6 +2614,95 @@ class _Solver:
                     body=body_plan,
                 ))
                 continue
+            if node.op == FLOW_BLOCK_OP:
+                inner, body_graph, body_in_dtypes = self.flow_solvers[node.id]
+                body_resolved = inner._finalize_nodes()
+                const_ports = args["const_ports"]
+                single_out = tuple(body_graph.outputs) == (EXTERNAL_OUTPUT,)
+                x_s = input_shapes[EXTERNAL_INPUT]
+                z_s = output_shapes["z"]
+                ld_s = output_shapes["log_det"]
+                if len(x_s) != 3:
+                    self.error("E_CONSTRAINT", f"Flow block input 'x' must be rank 3 [B, T, D], got {format_shape(x_s)}")
+                if z_s != x_s:
+                    self.error("E_CONSTRAINT", f"Flow block output 'z' shape {format_shape(z_s)} must match input 'x' {format_shape(x_s)}")
+                if ld_s != (x_s[0], 1):
+                    self.error("E_CONSTRAINT", f"Flow block output 'log_det' shape {format_shape(ld_s)} must be [{x_s[0]}, 1]")
+                body_batch = x_s[0] if type(self.batch) is int else BATCH
+                body_inputs = {}
+                for port in body_graph.inputs:
+                    b_shape = inner.shapes.get(f"input:{port}")
+                    if b_shape is None or any(v is None for v in b_shape):
+                        self.error("E_AMBIGUOUS", f"Flow block conditioner input {port!r} shape remains ambiguous")
+                    body_inputs[port] = {
+                        "shape": _contract(tuple(b_shape), f"{node.id} body input[{port}]", self.limits, multiples=True),
+                        "dtype": body_in_dtypes[port],
+                    }
+                body_outputs = {}
+                for port, entry in body_graph.outputs.items():
+                    b_shape = inner.shapes.get(entry["ref"])
+                    if b_shape is None or any(v is None for v in b_shape):
+                        self.error("E_AMBIGUOUS", f"Flow block conditioner output {port!r} shape remains ambiguous")
+                    body_outputs[port] = {
+                        "ref": entry["ref"],
+                        "shape": _contract(tuple(b_shape), f"{node.id} body output[{port}]", self.limits, multiples=True),
+                    }
+                bx_s = body_inputs[EXTERNAL_INPUT]["shape"]
+                if bx_s != (body_batch, x_s[1], x_s[2]):
+                    self.error(
+                        "E_CONSTRAINT",
+                        f"Flow block conditioner input 'x' shape {format_shape(bx_s)} conflicts with outer {format_shape(x_s)}",
+                    )
+                if single_out:
+                    bo_s = body_outputs[EXTERNAL_OUTPUT]["shape"]
+                    expected_bo = (body_batch, x_s[1], 2 * x_s[2])
+                    if bo_s != expected_bo:
+                        self.error(
+                            "E_CONSTRAINT",
+                            f"Flow block single-output conditioner shape {format_shape(bo_s)} must be {format_shape(expected_bo)}",
+                        )
+                else:
+                    expected_bo = (body_batch, x_s[1], x_s[2])
+                    for port_name in ("mu", "log_scale"):
+                        bo_s = body_outputs[port_name]["shape"]
+                        if bo_s != expected_bo:
+                            self.error(
+                                "E_CONSTRAINT",
+                                f"Flow block conditioner output {port_name!r} shape {format_shape(bo_s)} must be {format_shape(expected_bo)}",
+                            )
+                for c in const_ports:
+                    expected_c = (body_batch, *input_shapes[c][1:])
+                    if body_inputs[c]["shape"] != expected_c:
+                        self.error(
+                            "E_CONSTRAINT",
+                            f"Flow block const port {c!r} body shape {format_shape(body_inputs[c]['shape'])} must match {format_shape(expected_c)}",
+                        )
+                leading_in = next(iter(body_inputs.values()))
+                leading_out = next(iter(body_outputs.values()))
+                body_plan = ResolvedPlan(
+                    body_resolved,
+                    leading_in["shape"],
+                    leading_out["shape"],
+                    leading_out["ref"],
+                    body_graph.dtype,
+                    body_graph.frontend,
+                    self.registry,
+                    schema_version=2 if _has_structured_node(body_resolved) else 1,
+                    input_dtype=leading_in["dtype"],
+                    named_inputs=body_inputs if const_ports else None,
+                    named_outputs=None if single_out else body_outputs,
+                )
+                object.__setattr__(body_plan, "_validated_stamp", (id(self.registry), tuple(sorted(self.limits.items()))))
+                source = node.source
+                source_origins = source.get("argument_origins", {}) if source else {}
+                origins = {name: source_origins.get(name, "explicit" if name in node.args else "operator default") for name in args}
+                resolved.append(ResolvedNode(
+                    id=node.id, op=node.op, args=args, inputs=node.inputs, outputs=node.outputs, source=source,
+                    input_shapes=input_shapes, output_shapes=output_shapes, provenance=origins,
+                    initialization=node.initialization, trainability=node.trainability,
+                    body=body_plan,
+                ))
+                continue
             spec = self.specs[node.id]
             missing = [name for name, arg in spec.args.items() if arg.inferable and name not in args]
             if missing:
@@ -2577,7 +2938,7 @@ def validate_concrete_plan(
             raise HNDLError("E_STATE_VERSION", "Expected plan schema 1 and resolution version 1")
         raise HNDLError(
             "E_STATE_VERSION",
-            "Expected plan schema 2 for plans containing structured (loop/moe_block/route_block/ttt_block) nodes and resolution version 1",
+            "Expected plan schema 2 for plans containing structured (loop/moe_block/route_block/ttt_block/flow_block) nodes and resolution version 1",
         )
     for node in plan.nodes:
         if node.op == ROUTE_BLOCK_OP:

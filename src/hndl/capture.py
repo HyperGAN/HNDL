@@ -16,7 +16,7 @@ from .operator import MAX_DIMENSION_LITERAL, MAX_INTEGER_ARGUMENT
 from .registry import Registry, normalize_arguments
 from .resolver import _limits, _validate_port_reservations
 from .settings import normalize_settings
-from .types import (EXTERNAL_INPUT, EXTERNAL_OUTPUT, LOOP_OP, MAX_EXTERNAL_PORTS,
+from .types import (EXTERNAL_INPUT, EXTERNAL_OUTPUT, FLOW_BLOCK_OP, LOOP_OP, MAX_EXTERNAL_PORTS,
                     MOE_BLOCK_OP, ROUTE_BLOCK_OP, TTT_BLOCK_OP, Graph, Node,
                     _validate_port_name, named_contracts, named_dtypes)
 
@@ -1441,6 +1441,261 @@ class Capture:
         except TypeError as exc:
             raise _error("E_ARGUMENT", f"Failed to invoke ttt_memory callable: {exc}", source, node=node_name) from None
 
+    def emit_affine_flow(
+        self,
+        cond_fn: Callable[..., Any] | None,
+        x: Any = _DEFAULT,
+        *,
+        reverse: Any = False,
+        scale_clamp: Any = 5.0,
+        const: Mapping[str, Symbol] | None = None,
+        name: Any = _DEFAULT,
+        init: Any = _DEFAULT,
+        trainable: Any = _DEFAULT,
+        tie: Any = _DEFAULT,
+        source: Mapping[str, Any] | None = None,
+        _body_builder: Callable[..., Any] | None = None,
+    ) -> tuple[Symbol, Symbol]:
+        curr_scope = _SCOPE_PREFIX.get()
+        raw_name = _DEFAULT if name is None else name
+        node_context = (
+            f"{curr_scope}_{raw_name}" if curr_scope else raw_name
+        ) if (raw_name is not _DEFAULT and isinstance(raw_name, str) and _NODE_ID.fullmatch(raw_name)) else None
+
+        if _body_builder is None and not callable(cond_fn):
+            raise _error("E_ARGUMENT", "affine_flow() conditioner must be a callable", source, node=node_context)
+        normalized_tie = _normalize_tie(tie, source=source, node=node_context) if tie is not _DEFAULT else None
+        construction = {}
+        if init is not _DEFAULT:
+            construction["init"] = init
+        if trainable is not _DEFAULT:
+            construction["trainable"] = trainable
+        try:
+            initialization, trainability = normalize_settings(**construction)
+        except HNDLError as exc:
+            _rethrow_with_source(exc, source, node_context)
+
+        if x is _DEFAULT or x is None:
+            if self.current is None:
+                raise _error(
+                    "E_CURRENT",
+                    "No current tensor; supply an explicit input after a multi-output operation",
+                    source,
+                    node=node_context,
+                )
+            x_sym = self.current
+        else:
+            x_sym = self._symbol(x, source, node=node_context)
+
+        if type(reverse) is not bool:
+            raise _error("E_ARGUMENT", f"affine_flow() reverse must be a bool, got {reverse!r}", source, node=node_context)
+        if scale_clamp is not None:
+            if (type(scale_clamp) not in (int, float) or isinstance(scale_clamp, bool)
+                    or not math.isfinite(scale_clamp) or float(scale_clamp) <= 0.0):
+                raise _error(
+                    "E_ARGUMENT",
+                    f"affine_flow() scale_clamp must be None or a positive finite number, got {scale_clamp!r}",
+                    source,
+                    node=node_context,
+                )
+            scale_clamp = float(scale_clamp)
+
+        const_map: dict[str, Symbol] = {}
+        if const is not None:
+            if not isinstance(const, Mapping):
+                raise _error(
+                    "E_ARGUMENT",
+                    "affine_flow() const must be a mapping of port name to symbolic tensor",
+                    source,
+                    node=node_context,
+                )
+            for key, val in const.items():
+                try:
+                    _validate_port_name(key, "const port")
+                except HNDLError as exc:
+                    _rethrow_with_source(exc, source, node_context)
+                if key == EXTERNAL_INPUT:
+                    raise _error("E_BINDING", "affine_flow() const port cannot be named 'x'", source, node=node_context)
+                const_map[key] = self._symbol(val, source, node=node_context)
+        const_ports = tuple(const_map.keys())
+        if const_ports:
+            try:
+                _validate_port_reservations(set(const_ports), self.registry)
+            except HNDLError as exc:
+                _rethrow_with_source(exc, source, node=node_context)
+
+        if raw_name is _DEFAULT:
+            node_name = f"{curr_scope}_n{len(self.nodes)}" if curr_scope else f"n{len(self.nodes)}"
+        else:
+            if type(raw_name) is not str or _NODE_ID.fullmatch(raw_name) is None:
+                raise _error("E_NAME", "Node names must match [a-z][a-z0-9_]*", source)
+            node_name = f"{curr_scope}_{raw_name}" if curr_scope else raw_name
+        if node_name in self._ids:
+            raise _error("E_NAME", f"Duplicate node name {node_name!r}", source, node=node_name)
+        if len(self.nodes) >= self.max_nodes:
+            raise _error("E_RESOURCE", "Graph exceeds max_nodes", source, node=node_name)
+
+        body_in_ports = (EXTERNAL_INPUT, *const_ports)
+        body_input_shapes: tuple[Any, ...] | dict[str, tuple[Any, ...]] = (
+            {p: () for p in body_in_ports} if const_ports else ()
+        )
+        body_input_dtypes: str | dict[str, str] = (
+            {p: self.dtype for p in body_in_ports} if const_ports else self.dtype
+        )
+        body_capture = Capture(
+            input_shape=body_input_shapes,
+            output_shape=(),
+            dtype=self.dtype,
+            registry=self.registry,
+            frontend=self.frontend,
+            limits={"max_nodes": self.max_nodes},
+            input_dtype=body_input_dtypes,
+        )
+        scope_token = _SCOPE_PREFIX.set("")
+        try:
+            with body_capture:
+                if _body_builder is not None:
+                    raw_out = _body_builder(body_capture, const_ports)
+                else:
+                    raw_out = self._invoke_moe_callable(cond_fn, body_capture, const_ports, source, node_name)
+                if not body_capture.nodes:
+                    raise _error(
+                        "E_SCHEMA",
+                        "affine_flow() conditioner body must contain at least one operation",
+                        source,
+                        node=node_name,
+                    )
+                if raw_out is None:
+                    if body_capture.current is None:
+                        raise _error(
+                            "E_OUTPUT",
+                            "affine_flow() conditioner must return a tensor [B, T, 2*D] or a 2-output (mu, log_scale)",
+                            source,
+                            node=node_name,
+                        )
+                    body_graph = body_capture.finish(body_capture._symbol(body_capture.current, source, node=node_name))
+                elif isinstance(raw_out, Symbol):
+                    body_graph = body_capture.finish(body_capture._symbol(raw_out, source, node=node_name))
+                elif isinstance(raw_out, tuple):
+                    if len(raw_out) == 1 and isinstance(raw_out[0], Symbol):
+                        body_graph = body_capture.finish(body_capture._symbol(raw_out[0], source, node=node_name))
+                    elif len(raw_out) == 2 and all(isinstance(item, Symbol) for item in raw_out):
+                        mu_sym = body_capture._symbol(raw_out[0], source, node=node_name)
+                        ls_sym = body_capture._symbol(raw_out[1], source, node=node_name)
+                        out_entries = {
+                            "mu": {"ref": mu_sym.ref, "shape": ()},
+                            "log_scale": {"ref": ls_sym.ref, "shape": ()},
+                        }
+                        body_graph = Graph(
+                            nodes=tuple(body_capture.nodes),
+                            input_shape=body_capture.input_shape,
+                            output_shape=(),
+                            output_ref=mu_sym.ref,
+                            dtype=body_capture.dtype,
+                            frontend=body_capture.frontend,
+                            input_dtype=next(iter(body_capture.input_contracts.values()))["dtype"],
+                            named_inputs=body_capture.input_contracts,
+                            named_outputs=out_entries,
+                        )
+                    else:
+                        raise _error(
+                            "E_OUTPUT",
+                            "affine_flow() conditioner tuple return must be a single tensor or a 2-tuple (mu, log_scale)",
+                            source,
+                            node=node_name,
+                        )
+                elif isinstance(raw_out, Mapping):
+                    keys = set(raw_out.keys())
+                    if keys == {"mu", "log_scale"}:
+                        mu_raw, ls_raw = raw_out["mu"], raw_out["log_scale"]
+                    elif keys == {"mu", "raw_log_scale"}:
+                        mu_raw, ls_raw = raw_out["mu"], raw_out["raw_log_scale"]
+                    else:
+                        raise _error(
+                            "E_OUTPUT",
+                            "affine_flow() conditioner dict return must have keys ('mu', 'log_scale') or ('mu', 'raw_log_scale')",
+                            source,
+                            node=node_name,
+                        )
+                    if not isinstance(mu_raw, Symbol) or not isinstance(ls_raw, Symbol):
+                        raise _error(
+                            "E_OUTPUT",
+                            "affine_flow() conditioner dict outputs must be symbolic tensors",
+                            source,
+                            node=node_name,
+                        )
+                    mu_sym = body_capture._symbol(mu_raw, source, node=node_name)
+                    ls_sym = body_capture._symbol(ls_raw, source, node=node_name)
+                    out_entries = {
+                        "mu": {"ref": mu_sym.ref, "shape": ()},
+                        "log_scale": {"ref": ls_sym.ref, "shape": ()},
+                    }
+                    body_graph = Graph(
+                        nodes=tuple(body_capture.nodes),
+                        input_shape=body_capture.input_shape,
+                        output_shape=(),
+                        output_ref=mu_sym.ref,
+                        dtype=body_capture.dtype,
+                        frontend=body_capture.frontend,
+                        input_dtype=next(iter(body_capture.input_contracts.values()))["dtype"],
+                        named_inputs=body_capture.input_contracts,
+                        named_outputs=out_entries,
+                    )
+                else:
+                    raise _error(
+                        "E_OUTPUT",
+                        "affine_flow() conditioner must return a tensor [B, T, 2*D] or a 2-output (mu, log_scale)",
+                        source,
+                        node=node_name,
+                    )
+        finally:
+            _SCOPE_PREFIX.reset(scope_token)
+
+        flow_args = {
+            "reverse": reverse,
+            "scale_clamp": scale_clamp,
+            "const_ports": const_ports,
+        }
+        metadata = dict(source or {})
+        metadata["argument_origins"] = {
+            "reverse": "explicit" if reverse is not False else "operator default",
+            "scale_clamp": "explicit" if scale_clamp != 5.0 else "operator default",
+            "const_ports": "explicit" if const_ports else "operator default",
+        }
+        if normalized_tie is not None:
+            metadata["tie"] = normalized_tie
+            if curr_scope:
+                metadata["tie_scope"] = curr_scope
+        if "explicit_name" not in metadata:
+            if curr_scope:
+                metadata["explicit_name"] = raw_name is not _DEFAULT
+                metadata["local_name"] = raw_name if isinstance(raw_name, str) else None
+            elif isinstance(raw_name, str) and (
+                _AUTO_NODE_ID.fullmatch(raw_name) is not None
+                or _SCOPED_AUTO_ID.fullmatch(raw_name) is not None
+            ):
+                metadata["explicit_name"] = True
+                metadata["local_name"] = raw_name
+
+        outer_inputs = {EXTERNAL_INPUT: x_sym.ref, **{port: sym.ref for port, sym in const_map.items()}}
+        node = Node(
+            id=node_name,
+            op=FLOW_BLOCK_OP,
+            args=flow_args,
+            inputs=outer_inputs,
+            outputs=("z", "log_det"),
+            source=metadata,
+            initialization=initialization,
+            trainability=trainability,
+            body=body_graph,
+        )
+        self.nodes.append(node)
+        self._ids.add(node_name)
+        z_sym = Symbol(self, f"node:{node_name}/z")
+        ld_sym = Symbol(self, f"node:{node_name}/log_det")
+        self.current = None
+        return z_sym, ld_sym
+
     def finish(self, selected: Any = _DEFAULT) -> Graph:
         if self.named_outputs:
             if not isinstance(selected, Mapping):
@@ -1732,6 +1987,36 @@ class OperatorNamespace:
             default_lr=default_lr,
             default_decay=default_decay,
             default_momentum=default_momentum,
+            name=_DEFAULT if name is None else name,
+            init=init,
+            trainable=trainable,
+            tie=tie,
+            source={"line": lineno},
+        )
+
+    @staticmethod
+    def affine_flow(
+        cond_fn: Callable[..., Any],
+        x: Symbol | None = None,
+        *,
+        reverse: bool = False,
+        scale_clamp: float | None = 5.0,
+        const: Mapping[str, Symbol] | None = None,
+        name: str | None = None,
+        init: Any = _DEFAULT,
+        trainable: Any = _DEFAULT,
+        tie: Any = _DEFAULT,
+    ) -> tuple[Symbol, Symbol]:
+        capture = _ACTIVE.get()
+        if capture is None:
+            raise HNDLError("E_CAPTURE", "Symbolic operations require an active authoring capture")
+        lineno = sys._getframe(1).f_lineno
+        return capture.emit_affine_flow(
+            cond_fn,
+            _DEFAULT if x is None else x,
+            reverse=reverse,
+            scale_clamp=scale_clamp,
+            const=const,
             name=_DEFAULT if name is None else name,
             init=init,
             trainable=trainable,

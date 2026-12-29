@@ -319,6 +319,19 @@ def generate_pyi(registry=None):
         "        trainable: Mapping[str, bool] | bool | None = None,",
         "        tie: Mapping[str, str] | str | None = None,",
         "    ) -> Symbol: ...",
+        "    def affine_flow(",
+        "        self,",
+        "        cond_fn: Callable[..., Any],",
+        "        x: Symbol | None = None,",
+        "        *,",
+        "        reverse: bool = False,",
+        "        scale_clamp: float | None = 5.0,",
+        "        const: Mapping[str, Symbol] | None = None,",
+        "        name: str | None = None,",
+        "        init: Mapping[str, Any] | None = None,",
+        "        trainable: Mapping[str, bool] | bool | None = None,",
+        "        tie: Mapping[str, str] | str | None = None,",
+        "    ) -> tuple[Symbol, Symbol]: ...",
     ]
 
     for alias, op in sorted(registry._aliases.items()):

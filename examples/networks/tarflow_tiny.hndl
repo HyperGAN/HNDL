@@ -1,0 +1,39 @@
+# Apple TarFlow / STARFlow (arXiv:2412.06329 / 2506.06276):
+# 4-block alternating-direction autoregressive normalizing flow using the STARFlow
+# deep-shallow pattern (1 deep causal AdaLN-Zero Transformer flow block followed
+# by 3 lightweight shallow causal Transformer flow blocks) with class/context
+# conditioning and exact accumulated log-determinant.
+
+def deep_cond(h, c):
+    h = linear(h, 64, name="in_proj")
+    h = pos_embed(h, 16, name="pos_emb")
+    for _ in range(2):
+        h_a, g_a = adaln_zero(h, c, name="attn_adaln")
+        a = attention(h_a, 4, causal=True, rope=True, qk_norm="rms_norm", name="attn")
+        h = add(h, mul(a, g_a), name="attn_res")
+        h_f, g_f = adaln_zero(h, c, name="ffn_adaln")
+        f = swiglu(h_f, 128, bias=False, name="ffn")
+        h = add(h, mul(f, g_f), name="ffn_res")
+    h = adaln_zero(h, c, gate=False, name="out_adaln")
+    return linear(h, 64, name="out_proj")
+
+def shallow_cond(h, c):
+    h = linear(h, 48, name="in_proj")
+    h = pos_embed(h, 16, name="pos_emb")
+    h_a, g_a = adaln_zero(h, c, name="attn_adaln")
+    a = attention(h_a, 4, causal=True, rope=True, qk_norm="rms_norm", name="attn")
+    h = add(h, mul(a, g_a), name="attn_res")
+    h_f, g_f = adaln_zero(h, c, name="ffn_adaln")
+    f = swiglu(h_f, 96, bias=False, name="ffn")
+    h = add(h, mul(f, g_f), name="ffn_res")
+    h = adaln_zero(h, c, gate=False, name="out_adaln")
+    return linear(h, 64, name="out_proj")
+
+c = silu(linear(cond, 64, name="cond_proj"), name="cond_act")
+z1, ld1 = affine_flow(deep_cond, x, const={"c": c}, reverse=False, scale_clamp=5.0, name="flow_0")
+z2, ld2 = affine_flow(shallow_cond, z1, const={"c": c}, reverse=True, scale_clamp=5.0, name="flow_1")
+z3, ld3 = affine_flow(shallow_cond, z2, const={"c": c}, reverse=False, scale_clamp=5.0, name="flow_2")
+z, ld4 = affine_flow(shallow_cond, z3, const={"c": c}, reverse=True, scale_clamp=5.0, name="flow_3")
+ld01 = add(ld1, ld2, name="ld_01")
+ld23 = add(ld3, ld4, name="ld_23")
+log_det = add(ld01, ld23, name="log_det_total")

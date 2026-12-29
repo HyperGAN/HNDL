@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from .registry import Registry
 from .resolver import _propagate_dtypes
-from .types import (LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, STRUCTURED_OPS, TTT_BLOCK_OP,
+from .types import (FLOW_BLOCK_OP, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, STRUCTURED_OPS, TTT_BLOCK_OP,
                     _collect_loop_defaults, _has_loop, _resolve_loop_steps, batch_multiple,
                     moe_block_router_dim)
 
@@ -1514,7 +1514,7 @@ def _tied_parameter_counts(plan, registry, specs):
     if not involved:
         return {}, 0, 0
 
-    from .torch import DTYPES, MoEBlockModule, RouteBlockModule, TTTBlockModule, construct, _tie_parameters
+    from .torch import DTYPES, FlowBlockModule, MoEBlockModule, RouteBlockModule, TTTBlockModule, construct, _tie_parameters
 
     counts = {}
     layers = {}
@@ -1531,6 +1531,8 @@ def _tied_parameter_counts(plan, registry, specs):
                 layer = RouteBlockModule(node, device="meta", registry=registry, _allow_meta=True)
             elif node.op == TTT_BLOCK_OP:
                 layer = TTTBlockModule(node, device="meta", registry=registry, _allow_meta=True)
+            elif node.op == FLOW_BLOCK_OP:
+                layer = FlowBlockModule(node, device="meta", registry=registry, _allow_meta=True)
             else:
                 layer = construct(spec, node, "meta", DTYPES[plan.dtype])
             _tie_parameters(layer, node, layers, compute_dtype=DTYPES[plan.dtype])
@@ -1728,6 +1730,31 @@ def profile_plan(
             has_momentum = ("momentum" in node.inputs) or (float(node.args.get("default_momentum", 0.0)) > 0.0)
             state_copies = 2 if has_momentum else 1
             state = state_copies * b_size * body_prof.total_parameters * DTYPE_SIZES[plan.dtype]
+            peak = max(peak, live + body_prof.peak_activation_bytes)
+        elif node.op == FLOW_BLOCK_OP:
+            alias = "flow_block"
+            x_shape = ins["x"]
+            body_prof = profile_plan(
+                node.body,
+                batch_size=x_shape[0],
+                sequence_lengths=seq_lens,
+                cache_capacity=cache_capacity,
+                absorbed_mla=absorbed_mla if isinstance(absorbed_mla, bool) else False,
+                _resolved_loop_steps=loop_step_map,
+                _prefix=_prefix + node.id + "/",
+            )
+            total = body_prof.total_parameters
+            active = body_prof.active_parameters
+            if node.id in counts:
+                inactive = total - active
+                total = counts[node.id]
+                active = max(0, total - inactive)
+            body_applied = body_prof.applied_parameters if body_prof.applied_parameters is not None else body_prof.active_parameters
+            applied_total += body_applied
+            active_elems = x_shape[0] * max(0, x_shape[1] - 1) * x_shape[2]
+            affine_flops_per_elem = 8 if node.args.get("scale_clamp") is not None else 5
+            flops = body_prof.forward_flops + affine_flops_per_elem * active_elems
+            state = body_prof.kv_cache_bytes
             peak = max(peak, live + body_prof.peak_activation_bytes)
         else:
             spec = specs[node.id]
