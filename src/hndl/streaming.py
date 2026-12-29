@@ -10,7 +10,7 @@ from .errors import HNDLError
 _get_tracing_state = torch._C._get_tracing_state
 
 _TOKENWISE = frozenset({
-    "embedding", "linear", "relu", "gelu", "silu", "sigmoid", "tanh", "elu",
+    "embedding", "int_remap", "linear", "relu", "gelu", "silu", "sigmoid", "tanh", "elu",
     "leaky_relu", "quick_gelu", "hardswish", "mish", "softplus", "clamp",
     "identity", "dropout", "drop_path",
     "layer_norm", "rms_norm", "l2_norm", "softmax", "sinkhorn", "dy_tanh", "learned_scale",
@@ -153,11 +153,17 @@ def _axes_info(model, *, input_axes=None):
                     "E_UNSUPPORTED",
                     f"adaln_zero {node.id!r} with rank-3 cond requires both x and cond to stream along the sequence axis",
                 )
+        elif alias == "conv1d":
+            if not (layer.causal and layer.channels_last and layer.stride[0] == 1):
+                raise HNDLError(
+                    "E_UNSUPPORTED",
+                    "incremental conv1d requires causal=True, channels_last=True, and stride=1",
+                )
         if cached:
             stateful = True
         for port, shape in node.output_shapes.items():
             tokenwise_ids = (len(input_shape) == len(shape) == 2
-                             and alias in {"cast", "identity", "dropout"})
+                             and alias in {"cast", "identity", "dropout", "int_remap", "ngram_hash"})
             rank_ok = (len(shape) == 3) if alias == "adaptive_norm" else (len(shape) >= 3)
             if (not rank_ok and not tokenwise_ids) or shape[1] != input_shape[1]:
                 raise HNDLError("E_UNSUPPORTED", f"{alias} {node.id!r} must preserve the sequence axis")

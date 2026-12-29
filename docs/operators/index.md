@@ -55,6 +55,7 @@ are generated from those declarations by `python -m hndl.docs`.
 | Operator | Summary |
 | --- | --- |
 | [`cast`](cast.md) | Explicit dtype conversion across graph edges. |
+| [`int_remap`](int_remap.md) | Remap integer token IDs through a deterministic non-trainable lookup table. |
 | [`linear`](linear.md) | Fully connected layer: a learned affine map on the last axis. |
 | [`stop_grad`](stop_grad.md) | Pass values through unchanged while stopping gradient flow (explicit detach for truncated BPTT). |
 | [`where`](where.md) | Ternary conditional selection: out = where(cond, a, b). |
@@ -112,6 +113,7 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`mamba2`](mamba2.md) | State Space Duality (SSD) block from Mamba-2. |
 | [`masked_attention`](masked_attention.md) | Multi-head self-attention with an explicit per-example [B, T] or pairwise [B, T, T] boolean mask. |
 | [`moe`](moe.md) | Sparse mixture of experts: route every token to its top-k feed-forward experts. |
+| [`ngram_hash`](ngram_hash.md) | Causal deterministic multi-head suffix N-gram hashing over integer token IDs. |
 | [`pool_tokens`](pool_tokens.md) | Reduce a [B, T, D] sequence to one [B, D] vector per example. |
 | [`pos_embed`](pos_embed.md) | Add a learned position vector to every position of a sequence. |
 | [`query_merge`](query_merge.md) | Content-dependent softmax attention pooling across equal-shape branch or depth tensors. |

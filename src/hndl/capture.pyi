@@ -1574,7 +1574,7 @@ The operation is computed out of place in the activation dtype
 parameters, and behaves identically in train and eval mode.
         """
         ...
-    def embedding(self, ids: Symbol, num_embeddings: int, dim: int | None = None, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def embedding(self, ids: Symbol, num_embeddings: int, dim: int | None = None, *, weight_norm: str = "none", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Look up a learned vector for every integer token id.
 
         A learned lookup table: row ``i`` of ``weight`` is the vector for token
@@ -1599,9 +1599,12 @@ is the ``[B, T, D]`` sequence those tokens embed to. Every id must satisfy
 CPU-side indexing fault, not a shape error, because ids are data.
 
 The single parameter is ``weight`` of shape ``[num_embeddings, dim]``,
-initialized from the standard normal distribution. It is dense: the whole
-table receives a gradient contribution on every step. There is no padding
-index and no norm clipping; train and eval behave identically.
+initialized from the standard normal distribution. With
+``weight_norm="l2"``, every retrieved row is L2-normalized along ``dim=-1``
+(``eps=1e-12``, accumulated in ``float32`` for ``float16``/``bfloat16``
+stability) so all embeddings lie on the unit hypersphere without renaming
+``weight`` or requiring a custom optimizer hook. Train and eval behave
+identically.
         """
         ...
     @overload
@@ -2245,6 +2248,26 @@ Statistics are computed in the plan's compute dtype. A constant channel
 normalizes to zero, up to `eps`.
         """
         ...
+    def int_remap(self, ids: Symbol, vocab_size: int, target_size: int, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Remap integer token IDs through a deterministic non-trainable lookup table.
+
+        Deterministic integer vocabulary remapping / canonicalization lookup
+``out = table[ids]`` (for example tokenizer compression ``P: V -> V'`` in
+DeepSeek Engram, arXiv:2601.07372).
+
+Accepts ``int64`` tensors of rank 2, 3, or 4 with entries in
+``[0, vocab_size)`` and returns an ``int64`` tensor of identical shape with
+entries in ``[0, target_size)``.
+
+The mapping is stored in a persistent, non-trainable ``int64`` buffer
+``table`` of shape ``[vocab_size]``, deterministically initialized to
+``arange(vocab_size) % target_size``. Callers can install any custom
+tokenizer canonicalization table via ``module.set_table(mapping)`` or
+standard ``load_state_dict()``. The operator has zero trainable
+parameters, behaves identically in train and eval mode, and is tokenwise
+streaming-safe under ``InferenceCache``.
+        """
+        ...
     def joint_attention(self, x: Symbol, context: Symbol, heads: int, *, head_dim: int = 0, qk_norm: str = "none", bias: bool = True, dropout: float = 0.0, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
         """Dual-stream MMDiT joint self-attention across image and context streams.
 
@@ -2438,7 +2461,7 @@ not learned.
         """
         ...
     @overload
-    def linear(self, x: Symbol, out_features: int | None = None, *, in_features: int | None = None, bias: bool = True, spectral_norm: bool = False, equalized: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def linear(self, x: Symbol, out_features: int | None = None, *, in_features: int | None = None, bias: bool = True, spectral_norm: bool = False, equalized: bool = False, weight_norm: str = "none", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Fully connected layer: a learned affine map on the last axis.
 
         Computes ``out = x @ weight.T + bias`` with ``weight`` of shape
@@ -2453,7 +2476,20 @@ Every forward uses ``weight / sqrt(in_features)``; bias remains unscaled.
 Gain and learning-rate multiplier are both one; activations remain separate.
 Parameter names and shapes are unchanged, but checkpoints and ``init=``
 contain raw weights. Loading ordinary linear weights directly therefore
-changes their effective scale. This option cannot combine with spectral norm.
+changes their effective scale. This option cannot combine with spectral norm
+or ``weight_norm``.
+
+## Hyperspherical weight normalization
+
+``weight_norm="l2_in"`` normalizes every row of ``weight[out, in]`` along
+``dim=1`` (unit vectors in input space), and ``weight_norm="l2_out"``
+normalizes every column along ``dim=0`` (unit vectors in output space), via
+``F.normalize(weight, p=2, dim=..., eps=1e-12)`` at forward time (accumulated
+in ``float32`` for ``float16``/``bfloat16`` stability). Parameter names and
+shapes remain unchanged (``weight`` and optional ``bias``), preserving weight
+tying, optimizer independence, ``torch.autograd.forward_ad``, and
+``torch.compile(fullgraph=True)``. Cannot combine with ``spectral_norm=True``
+or ``equalized=True``.
 
 ## Spectral normalization
 
@@ -2475,7 +2511,7 @@ function of the stored state.
         """
         ...
     @overload
-    def linear(self, out_features: int | None = None, *, in_features: int | None = None, bias: bool = True, spectral_norm: bool = False, equalized: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def linear(self, out_features: int | None = None, *, in_features: int | None = None, bias: bool = True, spectral_norm: bool = False, equalized: bool = False, weight_norm: str = "none", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Fully connected layer: a learned affine map on the last axis.
 
         Computes ``out = x @ weight.T + bias`` with ``weight`` of shape
@@ -2490,7 +2526,20 @@ Every forward uses ``weight / sqrt(in_features)``; bias remains unscaled.
 Gain and learning-rate multiplier are both one; activations remain separate.
 Parameter names and shapes are unchanged, but checkpoints and ``init=``
 contain raw weights. Loading ordinary linear weights directly therefore
-changes their effective scale. This option cannot combine with spectral norm.
+changes their effective scale. This option cannot combine with spectral norm
+or ``weight_norm``.
+
+## Hyperspherical weight normalization
+
+``weight_norm="l2_in"`` normalizes every row of ``weight[out, in]`` along
+``dim=1`` (unit vectors in input space), and ``weight_norm="l2_out"``
+normalizes every column along ``dim=0`` (unit vectors in output space), via
+``F.normalize(weight, p=2, dim=..., eps=1e-12)`` at forward time (accumulated
+in ``float32`` for ``float16``/``bfloat16`` stability). Parameter names and
+shapes remain unchanged (``weight`` and optional ``bias``), preserving weight
+tying, optimizer independence, ``torch.autograd.forward_ad``, and
+``torch.compile(fullgraph=True)``. Cannot combine with ``spectral_norm=True``
+or ``equalized=True``.
 
 ## Spectral normalization
 
@@ -2853,6 +2902,38 @@ The experts live in an ``nn.ModuleList`` named ``experts``; the router is
 operands must agree on rank, every axis extent, and dtype, and the product
 is computed in the plan compute dtype. Both tensor inputs must be supplied
 explicitly. Use ``scale`` instead to multiply by a constant.
+        """
+        ...
+    def ngram_hash(self, ids: Symbol, ngram: int = 2, buckets: int = ..., *, heads: int = 1, pad_id: int = 0, mode: str = "xor", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
+        """Causal deterministic multi-head suffix N-gram hashing over integer token IDs.
+
+        Causal deterministic multi-head suffix N-gram hashing over ``int64``
+token IDs ``ids[B, T]`` (as used in DeepSeek Engram conditional memory,
+arXiv:2601.07372).
+
+At every sequence position ``t``, forms the causal suffix window
+``(x_t, x_{t-1}, ..., x_{t-n+1})`` left-padded with ``pad_id`` for
+``t < n - 1``. For each head ``m in [0, heads)``, mixes the window with
+distinct deterministic odd primes ``primes[m, k]`` and reduces modulo
+``buckets`` via non-negative remainder:
+
+```text
+xor:  out_m[b, t] = (XOR_{k=0}^{n-1} (x_{t-k} * primes[m, k])) mod buckets
+poly: out_m[b, t] = (SUM_{k=0}^{n-1} (x_{t-k} * primes[m, k])) mod buckets
+```
+
+Each of the ``heads`` outputs has shape ``[B, T]`` and dtype ``int64`` with
+values guaranteed in ``[0, buckets)``, plugging directly into per-head
+``embedding(buckets, d_head)`` layers. Like ``chunk``, ``ngram_hash``
+always returns a tuple of ``heads`` tensors (a 1-tuple when ``heads=1``)
+and clears the implicit current tensor.
+
+The module has zero trainable parameters; ``primes`` is registered as a
+non-persistent ``int64`` buffer so ``state_dict()`` stays empty while
+device transfers follow the module automatically. Under an
+``InferenceCache``, maintains a ``[B, ngram - 1]`` ``int64`` causal history
+buffer initialized with ``pad_id`` so incremental token-by-token decoding
+produces bit-identical indices to full-sequence prefill.
         """
         ...
     @overload

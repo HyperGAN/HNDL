@@ -100,3 +100,72 @@ def test_reduced_precision_build_on_cuda(dtype):
     assert output.dtype == torch_dtype and output.shape == (2, 5, 4)
     output.float().square().mean().backward()
     assert model["n0"].weight.grad is not None and model["n0"].weight.grad.isfinite().all()
+
+
+def test_embedding_weight_norm_none_omitted_from_plan():
+    plain = resolve("embedding(32, 8)", input_shape=("B", 4), output_shape=("B", 4, 8), input_dtype="int64")
+    explicit = resolve("embedding(32, 8, weight_norm='none')",
+                       input_shape=("B", 4), output_shape=("B", 4, 8), input_dtype="int64")
+    assert "weight_norm" not in plain.nodes[0].args
+    assert "weight_norm" not in explicit.nodes[0].args
+    assert plain.semantic_digest == explicit.semantic_digest
+
+
+def test_embedding_weight_norm_l2_parity_gradients_and_invariants(device):
+    plan = resolve("embedding(32, 12, weight_norm='l2')",
+                   input_shape=("B", 5), output_shape=("B", 5, 12), input_dtype="int64")
+    assert plan.nodes[0].args["weight_norm"] == "l2"
+    model = build(plan, device=device, initialization_seed=19)
+    layer = model["n0"]
+
+    eff = layer.effective_weight()
+    torch.testing.assert_close(eff.norm(p=2, dim=-1), torch.ones(32, device=device), atol=1e-6, rtol=1e-6)
+
+    ids = torch.tensor([[0, 3, 7, 3, 15], [1, 0, 2, 15, 4]], dtype=torch.int64, device=device)
+    w_ref = layer.weight.detach().clone().requires_grad_()
+    actual = model(ids)
+    expected = torch.nn.functional.embedding(ids, torch.nn.functional.normalize(w_ref, p=2.0, dim=-1, eps=1e-12))
+
+    torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(actual.norm(p=2, dim=-1), torch.ones(2, 5, device=device), atol=1e-6, rtol=1e-6)
+
+    g = torch.randn_like(actual)
+    actual.backward(g)
+    expected.backward(g)
+    torch.testing.assert_close(layer.weight.grad, w_ref.grad, atol=1e-6, rtol=1e-6)
+    # Unused rows receive zero gradient.
+    assert torch.equal(layer.weight.grad[20:], torch.zeros_like(layer.weight.grad[20:]))
+
+
+def test_embedding_weight_norm_tying_prepare_export_compile_standalone(device):
+    source = (
+        "embedding(24, 8, weight_norm='l2', name='tok')\n"
+        "linear(24, bias=False, weight_norm='l2_in', tie={'weight': 'tok.weight'}, name='head')"
+    )
+    plan = resolve(source, input_shape=("B", 4), output_shape=("B", 4, 24), input_dtype="int64")
+    model = build(plan, device=device, initialization_seed=13).eval()
+    assert model["tok"].weight is model["head"].weight
+
+    ids = torch.randint(0, 24, (2, 4), device=device, dtype=torch.int64)
+    with torch.no_grad():
+        expected = model(ids)
+        fast = model.prepare()
+        torch.testing.assert_close(fast(ids), expected)
+
+        exported = model.prepare_for_export(ids, fold_weights=True)
+        assert type(exported["tok"]) is nn.Embedding
+        assert type(exported["head"]) is nn.Linear
+        torch.testing.assert_close(exported(ids), expected, atol=1e-6, rtol=1e-6)
+
+        ns = {}
+        exec(plan.to_python_source(), ns)
+        standalone = ns["Model"]().to(device).eval()
+        standalone.load_state_dict(model.state_dict())
+        torch.testing.assert_close(standalone(ids), expected, atol=1e-6, rtol=1e-6)
+
+        compiled = torch.compile(model["tok"], fullgraph=True)
+        torch.testing.assert_close(compiled(ids), model["tok"](ids), atol=1e-6, rtol=1e-6)
+
+    with pytest.raises(HNDLError, match="E_ARGUMENT"):
+        resolve("embedding(16, 4, weight_norm='l2_out')",
+                input_shape=("B", 3), output_shape=("B", 3, 4), input_dtype="int64")

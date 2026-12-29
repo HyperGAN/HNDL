@@ -29,8 +29,10 @@ from .operators.attention import (
 )
 from .operators.drop_path import DropPath
 from .operators.dropout import Dropout
+from .operators.embedding import Embedding
 from .operators.feed_forward import FeedForward
 from .operators.latent_attention import LatentAttention
+from .operators.linear import Linear
 from .operators.moe import MixtureOfExperts
 from .operators.resblock import ResBlock
 from .operators.rope import RoPE, compute_rope_tables
@@ -445,6 +447,8 @@ def _can_fold_bn_into_producer(producer: nn.Module, bn: nn.Module, producer_out_
         return False
     if isinstance(producer, EqualLinear) and producer.equalized:
         return False
+    if getattr(producer, "weight_norm", "none") != "none":
+        return False
     if isinstance(producer, nn.Conv2d):
         return getattr(producer, "padding_mode", "zeros") == "zeros" and producer.out_channels == bn.num_features
     if isinstance(producer, nn.Conv1d):
@@ -567,6 +571,32 @@ def _fold_equal_linear_module(module: EqualLinear) -> nn.Linear:
 def _fold_equal_linear_recursive(module: nn.Module) -> tuple[nn.Module, bool]:
     if isinstance(module, EqualLinear) and module.equalized and not _has_forward_hooks(module):
         return _fold_equal_linear_module(module), True
+    if isinstance(module, Linear) and module.weight_norm != "none" and not _has_forward_hooks(module):
+        with torch.no_grad():
+            new_w = module.effective_weight().detach().clone().contiguous()
+            new_b = None if module.bias is None else module.bias.detach().clone().contiguous()
+        plain = nn.Linear(
+            module.in_features,
+            module.out_features,
+            bias=(new_b is not None),
+            device=new_w.device,
+            dtype=new_w.dtype,
+        )
+        plain.weight = nn.Parameter(new_w, requires_grad=False)
+        if new_b is not None:
+            plain.bias = nn.Parameter(new_b, requires_grad=False)
+        return plain, True
+    if isinstance(module, Embedding) and module.weight_norm != "none" and not _has_forward_hooks(module):
+        with torch.no_grad():
+            new_w = module.effective_weight().detach().clone().contiguous()
+        plain = nn.Embedding(
+            module.num_embeddings,
+            module.embedding_dim,
+            device=new_w.device,
+            dtype=new_w.dtype,
+        )
+        plain.weight = nn.Parameter(new_w, requires_grad=False)
+        return plain, True
     folded = False
     for name, child in list(module._modules.items()):
         if child is None:

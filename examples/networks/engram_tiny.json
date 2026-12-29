@@ -1,0 +1,9 @@
+{
+  "title": "Tiny DeepSeek Engram Conditional-Memory Transformer",
+  "description": "A 32-token causal language model implementing DeepSeek Engram conditional memory: raw token IDs are canonicalized with int_remap (256 -> 192) and hashed into 2-gram (131 buckets x 2 heads) and 3-gram (137 buckets x 2 heads) suffix indices via ngram_hash, retrieved through per-head embeddings, gated by context-aware RMSNorm dot-product sigmoid attention against the contextualized layer-0 hidden state, and smoothed by a causal depthwise conv1d + SiLU residual between two causal RoPE Transformer layers.",
+  "input_shape": ["B", 32],
+  "output_shape": ["B", 32, 256],
+  "input_dtype": "int64",
+  "parameters": 156800,
+  "reference": "Architecture follows Cheng et al. 2026 (DeepSeek-AI & Peking Univ.), \"Conditional Memory via Scalable Lookup: A New Axis of Sparsity for Large Language Models\" (arXiv:2601.07372); parameter count: tok_emb 256·64 = 16,384, 2 transformer layers (each 64 + 4·64·64 + 64 + 3·64·192 = 53,376 -> 106,752), Engram memory (2·131·16 + 2·137·16 + 2·64·64 + 3·64 + 64·4 = 17,216), final RMSNorm 64, lm_head 64·256 = 16,384; total 156,800."
+}

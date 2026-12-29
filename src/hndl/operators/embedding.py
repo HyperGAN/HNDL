@@ -1,14 +1,24 @@
 import torch
 from torch import nn
+from torch.nn import functional as F
 
+from ..errors import HNDLError
 from ..operator import Arg, Example, MAX_DIMENSION_LITERAL, operator
+
+
+def _normalize_l2_rows(tensor):
+    if tensor.dtype in (torch.float16, torch.bfloat16):
+        return F.normalize(tensor.float(), p=2.0, dim=-1, eps=1e-12).to(tensor.dtype)
+    return F.normalize(tensor, p=2.0, dim=-1, eps=1e-12)
 
 
 def _reference(module):
     weight = module.weight
+    weight_norm = getattr(module, "weight_norm", "none")
 
     def embed(ids):
-        return torch.nn.functional.embedding(ids, weight)
+        w = _normalize_l2_rows(weight) if weight_norm == "l2" else weight
+        return F.embedding(ids, w)
 
     return embed
 
@@ -22,6 +32,14 @@ def _reference(module):
                               help="Vocabulary size; ids must lie in [0, num_embeddings)."),
         "dim": Arg(int, inferable=True, dim="D", min=1, max=MAX_DIMENSION_LITERAL,
                    help="Width of each embedding vector. Omit it to infer the width from what follows."),
+        "weight_norm": Arg(
+            str,
+            "none",
+            choices=("none", "l2"),
+            positional=False,
+            since="0.20.0",
+            help="Forward-time L2 normalization of each embedding row along dim=-1: 'none' or 'l2'.",
+        ),
     },
     examples=[
         Example("embedding(1000, 32)\nlinear(8)", ("B", 16), ("B", 16, 8),
@@ -29,6 +47,10 @@ def _reference(module):
                 input_dtype="int64"),
         Example("embedding(64)\nrelu()", ("B", 8), ("B", 8, 5),
                 "The embedding width 5 is inferred from the output contract.",
+                input_dtype="int64"),
+        Example("embedding(128, 16, weight_norm='l2')\nlinear(8, bias=False, weight_norm='l2_in')",
+                ("B", 6), ("B", 6, 8),
+                "Hyperspherical unit-norm token embeddings paired with a unit-row linear projection.",
                 input_dtype="int64"),
         Example("embedding(128, 16)\ncls_token()\npos_embed(32)\nlinear(4)", ("B", 6), ("B", 7, 4),
                 "A token embedding followed by a class token and learned positions.",
@@ -60,10 +82,34 @@ class Embedding(nn.Embedding):
     CPU-side indexing fault, not a shape error, because ids are data.
 
     The single parameter is ``weight`` of shape ``[num_embeddings, dim]``,
-    initialized from the standard normal distribution. It is dense: the whole
-    table receives a gradient contribution on every step. There is no padding
-    index and no norm clipping; train and eval behave identically.
+    initialized from the standard normal distribution. With
+    ``weight_norm="l2"``, every retrieved row is L2-normalized along ``dim=-1``
+    (``eps=1e-12``, accumulated in ``float32`` for ``float16``/``bfloat16``
+    stability) so all embeddings lie on the unit hypersphere without renaming
+    ``weight`` or requiring a custom optimizer hook. Train and eval behave
+    identically.
     """
 
-    def __init__(self, num_embeddings, dim):
+    def __init__(self, num_embeddings, dim, weight_norm="none"):
+        if weight_norm not in ("none", "l2"):
+            raise HNDLError("E_ARGUMENT", f"embedding weight_norm must be 'none' or 'l2', got {weight_norm!r}")
+        self.weight_norm = str(weight_norm)
         super().__init__(num_embeddings, dim)
+
+    def effective_weight(self):
+        """Return the effective embedding table after any active row L2 normalization."""
+        if self.weight_norm == "l2":
+            return _normalize_l2_rows(self.weight)
+        return self.weight
+
+    def forward(self, ids):
+        out = super().forward(ids)
+        if self.weight_norm == "l2":
+            return _normalize_l2_rows(out)
+        return out
+
+    def extra_repr(self):
+        base = super().extra_repr()
+        if self.weight_norm != "none":
+            return f"{base}, weight_norm={self.weight_norm!r}"
+        return base

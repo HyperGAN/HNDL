@@ -640,7 +640,24 @@ def _compute_node_flops(
         din = in_shapes["x"][-1]
         dout = out_s[-1]
         num_tokens = math.prod(out_s[:-1])
-        return 2 * num_tokens * din * dout
+        flops = 2 * num_tokens * din * dout
+        if args.get("weight_norm", "none") != "none":
+            flops += 3 * din * dout
+        return flops
+
+    if alias == "embedding":
+        if args.get("weight_norm", "none") == "l2":
+            return 3 * out_elements
+        return out_elements
+
+    if alias == "int_remap":
+        return out_elements
+
+    if alias == "ngram_hash":
+        b, t = in_shapes["ids"]
+        heads = int(args.get("heads", 1))
+        ngram = int(args.get("ngram", 2))
+        return 2 * heads * b * t * ngram
 
     if alias == "conv1d":
         channels_last = args.get("channels_last", False)
@@ -1167,6 +1184,19 @@ def _compute_kv_cache_bytes(
         conv_channels = heads * (head_dim + 2 * d_state)
         history = max(0, args.get("d_conv", 4) - 1)
         return recurrent_state + batch * conv_channels * history * dtype_size
+
+    if alias == "ngram_hash":
+        batch = in_shapes["ids"][0]
+        history = max(0, int(args.get("ngram", 2)) - 1)
+        return batch * history * DTYPE_SIZES["int64"]
+
+    if alias == "conv1d":
+        if args.get("causal") and args.get("channels_last") and int(args.get("stride", 1)) == 1:
+            batch = in_shapes["x"][0]
+            in_ch = in_shapes["x"][-1]
+            left_pad = int(args.get("dilation", 1)) * (int(args.get("kernel_size", 1)) - 1)
+            return batch * in_ch * left_pad * dtype_size
+        return 0
 
     return 0
 

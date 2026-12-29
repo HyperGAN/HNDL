@@ -1017,6 +1017,114 @@ index  name       operation  input shape    output shape
 
 Parameters: 83,009. Architecture follows Défossez et al. 2022, "High Fidelity Neural Audio Compression" (EnCodec, arXiv:2210.13438) and Ziying et al. 2020, "Neural Additive Models / Snake" (arXiv:2006.08195); parameter count checked against plain PyTorch: encoder (enc_conv1 32·1·7+32 = 256, enc_act1 32, enc_conv2 64·32·4+64 = 8,256, enc_act2 64, enc_conv3 128·64·4+128 = 32,896, enc_act3 128) + decoder (dec_conv1 128·64·4+64 = 32,832, dec_act1 64, dec_conv2 64·32·4+32 = 8,224, dec_act2 32, dec_conv3 1·32·7+1 = 225); total = 256 + 32 + 8,256 + 64 + 32,896 + 128 + 32,832 + 64 + 8,224 + 32 + 225 = 83,009.
 
+## Tiny DeepSeek Engram Conditional-Memory Transformer
+
+A 32-token causal language model implementing DeepSeek Engram conditional memory: raw token IDs are canonicalized with int_remap (256 -> 192) and hashed into 2-gram (131 buckets x 2 heads) and 3-gram (137 buckets x 2 heads) suffix indices via ngram_hash, retrieved through per-head embeddings, gated by context-aware RMSNorm dot-product sigmoid attention against the contextualized layer-0 hidden state, and smoothed by a causal depthwise conv1d + SiLU residual between two causal RoPE Transformer layers.
+
+`examples/networks/engram_tiny.hndl`
+
+```python
+# DeepSeek Engram (Conditional Memory via Scalable Lookup, arXiv:2601.07372)
+# causal language model at toy scale: tokenizer vocabulary canonicalization
+# (int_remap 256 -> 192), multi-head causal suffix 2-gram and 3-gram XOR prime
+# hashing (ngram_hash), multi-head embedding retrieval, context-aware RMSNorm
+# dot-product sigmoid gating, and causal depthwise Conv1D + SiLU smoothing
+# residual inside a 2-layer causal RoPE Transformer.
+
+def transformer_layer(h):
+    h = add(h, attention(rms_norm(h, name="attn_norm"), 4, causal=True, rope=True, bias=False, name="attn"))
+    h = add(h, swiglu(rms_norm(h, name="ffn_norm"), 192, bias=False, name="ffn"))
+    return h
+
+
+def engram_memory(h, canon):
+    h2_0, h2_1 = ngram_hash(canon, 2, 131, heads=2, mode="xor", name="hash_2g")
+    h3_0, h3_1 = ngram_hash(canon, 3, 137, heads=2, mode="xor", name="hash_3g")
+    e2_0 = embedding(h2_0, 131, 16, name="emb_2g_0")
+    e2_1 = embedding(h2_1, 131, 16, name="emb_2g_1")
+    e3_0 = embedding(h3_0, 137, 16, name="emb_3g_0")
+    e3_1 = embedding(h3_1, 137, 16, name="emb_3g_1")
+    e = concat(e2_0, e2_1, e3_0, e3_1, axis=2)
+
+    k = linear(e, 64, bias=False, name="engram_k")
+    v = linear(e, 64, bias=False, name="engram_v")
+    h_n = rms_norm(h, name="engram_q_norm")
+    k_n = rms_norm(k, name="engram_k_norm")
+    alpha = sigmoid(scale(sum(mul(h_n, k_n), dim=2, keepdim=True), 0.125))
+    v_gated = broadcast_mul(v, alpha)
+
+    v_conv = silu(
+        conv1d(
+            rms_norm(v_gated, name="engram_conv_norm"),
+            64,
+            kernel_size=4,
+            groups=64,
+            causal=True,
+            channels_last=True,
+            bias=False,
+            name="engram_conv",
+        )
+    )
+    return add(h, add(v_conv, v_gated))
+
+
+canon = int_remap(x, 256, 192, name="vocab_remap")
+h = embedding(x, 256, 64, name="tok_emb")
+
+h = transformer_layer(h, name="layer0")
+h = engram_memory(h, canon, name="engram")
+h = transformer_layer(h, name="layer1")
+
+rms_norm(h, name="final_norm")
+linear(256, bias=False, name="lm_head")
+```
+
+Input `['B', 32]` (`input_dtype="int64"`) → output `['B', 32, 256]`.
+
+```text
+Network: [B, 32] -> [B, 32, 256]  dtype=float32  input_dtype=int64
+name                     operation      input shapes                                                                                                                                                        output shapes
+vocab_remap              int_remap      ids=input:x:[B, 32]                                                                                                                                                 out=[B, 32]
+tok_emb                  embedding      ids=input:x:[B, 32]                                                                                                                                                 out=[B, 32, 64]
+layer0_attn_norm         rms_norm       x=node:tok_emb/out:[B, 32, 64]                                                                                                                                      out=[B, 32, 64]
+layer0_attn              attention      x=node:layer0_attn_norm/out:[B, 32, 64]                                                                                                                             out=[B, 32, 64]
+layer0_n4                add            a=node:tok_emb/out:[B, 32, 64], b=node:layer0_attn/out:[B, 32, 64]                                                                                                  out=[B, 32, 64]
+layer0_ffn_norm          rms_norm       x=node:layer0_n4/out:[B, 32, 64]                                                                                                                                    out=[B, 32, 64]
+layer0_ffn               swiglu         x=node:layer0_ffn_norm/out:[B, 32, 64]                                                                                                                              out=[B, 32, 64]
+layer0_n7                add            a=node:layer0_n4/out:[B, 32, 64], b=node:layer0_ffn/out:[B, 32, 64]                                                                                                 out=[B, 32, 64]
+engram_hash_2g           ngram_hash     ids=node:vocab_remap/out:[B, 32]                                                                                                                                    out0=[B, 32], out1=[B, 32]
+engram_hash_3g           ngram_hash     ids=node:vocab_remap/out:[B, 32]                                                                                                                                    out0=[B, 32], out1=[B, 32]
+engram_emb_2g_0          embedding      ids=node:engram_hash_2g/out0:[B, 32]                                                                                                                                out=[B, 32, 16]
+engram_emb_2g_1          embedding      ids=node:engram_hash_2g/out1:[B, 32]                                                                                                                                out=[B, 32, 16]
+engram_emb_3g_0          embedding      ids=node:engram_hash_3g/out0:[B, 32]                                                                                                                                out=[B, 32, 16]
+engram_emb_3g_1          embedding      ids=node:engram_hash_3g/out1:[B, 32]                                                                                                                                out=[B, 32, 16]
+engram_n14               concat         x0=node:engram_emb_2g_0/out:[B, 32, 16], x1=node:engram_emb_2g_1/out:[B, 32, 16], x2=node:engram_emb_3g_0/out:[B, 32, 16], x3=node:engram_emb_3g_1/out:[B, 32, 16]  out=[B, 32, 64]
+engram_engram_k          linear         x=node:engram_n14/out:[B, 32, 64]                                                                                                                                   out=[B, 32, 64]
+engram_engram_v          linear         x=node:engram_n14/out:[B, 32, 64]                                                                                                                                   out=[B, 32, 64]
+engram_engram_q_norm     rms_norm       x=node:layer0_n7/out:[B, 32, 64]                                                                                                                                    out=[B, 32, 64]
+engram_engram_k_norm     rms_norm       x=node:engram_engram_k/out:[B, 32, 64]                                                                                                                              out=[B, 32, 64]
+engram_n19               mul            a=node:engram_engram_q_norm/out:[B, 32, 64], b=node:engram_engram_k_norm/out:[B, 32, 64]                                                                            out=[B, 32, 64]
+engram_n20               sum            x=node:engram_n19/out:[B, 32, 64]                                                                                                                                   out=[B, 32, 1]
+engram_n21               scale          x=node:engram_n20/out:[B, 32, 1]                                                                                                                                    out=[B, 32, 1]
+engram_n22               sigmoid        x=node:engram_n21/out:[B, 32, 1]                                                                                                                                    out=[B, 32, 1]
+engram_n23               broadcast_mul  a=node:engram_engram_v/out:[B, 32, 64], b=node:engram_n22/out:[B, 32, 1]                                                                                            out=[B, 32, 64]
+engram_engram_conv_norm  rms_norm       x=node:engram_n23/out:[B, 32, 64]                                                                                                                                   out=[B, 32, 64]
+engram_engram_conv       conv1d         x=node:engram_engram_conv_norm/out:[B, 32, 64]                                                                                                                      out=[B, 32, 64]
+engram_n26               silu           x=node:engram_engram_conv/out:[B, 32, 64]                                                                                                                           out=[B, 32, 64]
+engram_n27               add            a=node:engram_n26/out:[B, 32, 64], b=node:engram_n23/out:[B, 32, 64]                                                                                                out=[B, 32, 64]
+engram_n28               add            a=node:layer0_n7/out:[B, 32, 64], b=node:engram_n27/out:[B, 32, 64]                                                                                                 out=[B, 32, 64]
+layer1_attn_norm         rms_norm       x=node:engram_n28/out:[B, 32, 64]                                                                                                                                   out=[B, 32, 64]
+layer1_attn              attention      x=node:layer1_attn_norm/out:[B, 32, 64]                                                                                                                             out=[B, 32, 64]
+layer1_n31               add            a=node:engram_n28/out:[B, 32, 64], b=node:layer1_attn/out:[B, 32, 64]                                                                                               out=[B, 32, 64]
+layer1_ffn_norm          rms_norm       x=node:layer1_n31/out:[B, 32, 64]                                                                                                                                   out=[B, 32, 64]
+layer1_ffn               swiglu         x=node:layer1_ffn_norm/out:[B, 32, 64]                                                                                                                              out=[B, 32, 64]
+layer1_n34               add            a=node:layer1_n31/out:[B, 32, 64], b=node:layer1_ffn/out:[B, 32, 64]                                                                                                out=[B, 32, 64]
+final_norm               rms_norm       x=node:layer1_n34/out:[B, 32, 64]                                                                                                                                   out=[B, 32, 64]
+lm_head                  linear         x=node:final_norm/out:[B, 32, 64]                                                                                                                                   out=[B, 32, 256]
+```
+
+Parameters: 156,800. Architecture follows Cheng et al. 2026 (DeepSeek-AI & Peking Univ.), "Conditional Memory via Scalable Lookup: A New Axis of Sparsity for Large Language Models" (arXiv:2601.07372); parameter count: tok_emb 256·64 = 16,384, 2 transformer layers (each 64 + 4·64·64 + 64 + 3·64·192 = 53,376 -> 106,752), Engram memory (2·131·16 + 2·137·16 + 2·64·64 + 3·64 + 64·4 = 17,216), final RMSNorm 64, lm_head 64·256 = 16,384; total 156,800.
+
 ## ESPCN 2x Super-Resolution Network
 
 An Efficient Sub-Pixel Convolutional Neural Network for 2× image super-resolution: feature extraction convolutions at low resolution followed by a sub-pixel convolution layer with pixel_shuffle(2) where output channel width (12 = 3 × 2²) is automatically inferred backward by HNDL's constraint solver.
@@ -2075,6 +2183,143 @@ density_act  relu              x=node:n11/rest:[B, 1]                          o
 ```
 
 Parameters: 8,075. Architecture follows Mildenhall et al. 2020, "NeRF: Representing Scenes as Neural Radiance Fields for View Synthesis" (arXiv:2003.08934) and Tancik et al. 2020, "Fourier Features Let Networks Learn High Frequency Functions in Low Dimensional Domains" (NeurIPS 2020); parameter count checked against plain PyTorch: trunk1 56·64+64 = 3,648, trunk2 64·64+64 = 4,160, head 64·4+4 = 260, rgb_act dy_tanh(dim=3, affine=True) 1 + 3 + 3 = 7; total = 3,648 + 4,160 + 260 + 7 = 8,075.
+
+## Tiny NVIDIA nGPT Hyperspherical Normalized Transformer
+
+A 32-token, 4-layer hyperspherical causal language model with zero LayerNorm or RMSNorm layers: unit-norm token embeddings (embedding weight_norm="l2"), causal RoPE attention with L2-normalized Q/K (qk_norm="l2_norm"), unit-row/unit-column hyperspherical SwiGLU MLP projections (linear weight_norm="l2_in" and "l2_out") with sqrt(d_model) SiLU gate scaling, geodesic LERP residual updates l2_norm(h + alpha * (h_sub - h)) using per-channel eigen-learning-rates, and a unit-row LM head with per-token-class logit scaling.
+
+`examples/networks/ngpt_tiny.hndl`
+
+```python
+# NVIDIA nGPT (Normalized Transformer with Representation Learning on the
+# Hypersphere, arXiv:2410.01131, ICLR 2025) causal decoder at toy scale:
+# zero LayerNorm/RMSNorm layers, unit-hypersphere embeddings (weight_norm="l2"),
+# cosine QK RoPE attention (qk_norm="l2_norm"), unit-norm MLP and LM projections
+# (weight_norm="l2_in" / "l2_out"), geodesic LERP residual updates
+# l2_norm(h + alpha * (h_sub - h)), and learned output logit scaling.
+
+def ngpt_block(h):
+    h_a = l2_norm(attention(h, 4, causal=True, rope=True, qk_norm="l2_norm", bias=False, name="attn"))
+    h = l2_norm(add(h, learned_scale(sub(h_a, h), per_channel=True, init_value=0.05, name="alpha_a")))
+
+    u = learned_scale(
+        linear(h, 192, bias=False, weight_norm="l2_in", name="mlp_u"),
+        per_channel=True,
+        init_value=1.0,
+        name="s_u",
+    )
+    v = scale(
+        learned_scale(
+            linear(h, 192, bias=False, weight_norm="l2_in", name="mlp_v"),
+            per_channel=True,
+            init_value=1.0,
+            name="s_v",
+        ),
+        8.0,
+    )
+    h_m = l2_norm(linear(mul(u, silu(v)), 64, bias=False, weight_norm="l2_out", name="mlp_o"))
+    return l2_norm(add(h, learned_scale(sub(h_m, h), per_channel=True, init_value=0.05, name="alpha_m")))
+
+
+h = embedding(256, 64, weight_norm="l2", name="tok_emb")
+for _ in range(4):
+    h = ngpt_block(h)
+
+learned_scale(
+    linear(h, 256, bias=False, weight_norm="l2_in", name="lm_head"),
+    per_channel=True,
+    init_value=1.0,
+    name="s_z",
+)
+```
+
+Input `['B', 32]` (`input_dtype="int64"`) → output `['B', 32, 256]`.
+
+```text
+Network: [B, 32] -> [B, 32, 256]  dtype=float32  input_dtype=int64
+name                   operation      input shapes                                                                           output shapes
+tok_emb                embedding      ids=input:x:[B, 32]                                                                    out=[B, 32, 64]
+ngpt_block_0_attn0     attention      x=node:tok_emb/out:[B, 32, 64]                                                         out=[B, 32, 64]
+ngpt_block_0_n2        l2_norm        x=node:ngpt_block_0_attn0/out:[B, 32, 64]                                              out=[B, 32, 64]
+ngpt_block_0_n3        sub            a=node:ngpt_block_0_n2/out:[B, 32, 64], b=node:tok_emb/out:[B, 32, 64]                 out=[B, 32, 64]
+ngpt_block_0_alpha_a0  learned_scale  x=node:ngpt_block_0_n3/out:[B, 32, 64]                                                 out=[B, 32, 64]
+ngpt_block_0_n5        add            a=node:tok_emb/out:[B, 32, 64], b=node:ngpt_block_0_alpha_a0/out:[B, 32, 64]           out=[B, 32, 64]
+ngpt_block_0_n6        l2_norm        x=node:ngpt_block_0_n5/out:[B, 32, 64]                                                 out=[B, 32, 64]
+ngpt_block_0_mlp_u0    linear         x=node:ngpt_block_0_n6/out:[B, 32, 64]                                                 out=[B, 32, 192]
+ngpt_block_0_s_u0      learned_scale  x=node:ngpt_block_0_mlp_u0/out:[B, 32, 192]                                            out=[B, 32, 192]
+ngpt_block_0_mlp_v0    linear         x=node:ngpt_block_0_n6/out:[B, 32, 64]                                                 out=[B, 32, 192]
+ngpt_block_0_s_v0      learned_scale  x=node:ngpt_block_0_mlp_v0/out:[B, 32, 192]                                            out=[B, 32, 192]
+ngpt_block_0_n11       scale          x=node:ngpt_block_0_s_v0/out:[B, 32, 192]                                              out=[B, 32, 192]
+ngpt_block_0_n12       silu           x=node:ngpt_block_0_n11/out:[B, 32, 192]                                               out=[B, 32, 192]
+ngpt_block_0_n13       mul            a=node:ngpt_block_0_s_u0/out:[B, 32, 192], b=node:ngpt_block_0_n12/out:[B, 32, 192]    out=[B, 32, 192]
+ngpt_block_0_mlp_o0    linear         x=node:ngpt_block_0_n13/out:[B, 32, 192]                                               out=[B, 32, 64]
+ngpt_block_0_n15       l2_norm        x=node:ngpt_block_0_mlp_o0/out:[B, 32, 64]                                             out=[B, 32, 64]
+ngpt_block_0_n16       sub            a=node:ngpt_block_0_n15/out:[B, 32, 64], b=node:ngpt_block_0_n6/out:[B, 32, 64]        out=[B, 32, 64]
+ngpt_block_0_alpha_m0  learned_scale  x=node:ngpt_block_0_n16/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_0_n18       add            a=node:ngpt_block_0_n6/out:[B, 32, 64], b=node:ngpt_block_0_alpha_m0/out:[B, 32, 64]   out=[B, 32, 64]
+ngpt_block_0_n19       l2_norm        x=node:ngpt_block_0_n18/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_1_attn1     attention      x=node:ngpt_block_0_n19/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_1_n21       l2_norm        x=node:ngpt_block_1_attn1/out:[B, 32, 64]                                              out=[B, 32, 64]
+ngpt_block_1_n22       sub            a=node:ngpt_block_1_n21/out:[B, 32, 64], b=node:ngpt_block_0_n19/out:[B, 32, 64]       out=[B, 32, 64]
+ngpt_block_1_alpha_a1  learned_scale  x=node:ngpt_block_1_n22/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_1_n24       add            a=node:ngpt_block_0_n19/out:[B, 32, 64], b=node:ngpt_block_1_alpha_a1/out:[B, 32, 64]  out=[B, 32, 64]
+ngpt_block_1_n25       l2_norm        x=node:ngpt_block_1_n24/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_1_mlp_u1    linear         x=node:ngpt_block_1_n25/out:[B, 32, 64]                                                out=[B, 32, 192]
+ngpt_block_1_s_u1      learned_scale  x=node:ngpt_block_1_mlp_u1/out:[B, 32, 192]                                            out=[B, 32, 192]
+ngpt_block_1_mlp_v1    linear         x=node:ngpt_block_1_n25/out:[B, 32, 64]                                                out=[B, 32, 192]
+ngpt_block_1_s_v1      learned_scale  x=node:ngpt_block_1_mlp_v1/out:[B, 32, 192]                                            out=[B, 32, 192]
+ngpt_block_1_n30       scale          x=node:ngpt_block_1_s_v1/out:[B, 32, 192]                                              out=[B, 32, 192]
+ngpt_block_1_n31       silu           x=node:ngpt_block_1_n30/out:[B, 32, 192]                                               out=[B, 32, 192]
+ngpt_block_1_n32       mul            a=node:ngpt_block_1_s_u1/out:[B, 32, 192], b=node:ngpt_block_1_n31/out:[B, 32, 192]    out=[B, 32, 192]
+ngpt_block_1_mlp_o1    linear         x=node:ngpt_block_1_n32/out:[B, 32, 192]                                               out=[B, 32, 64]
+ngpt_block_1_n34       l2_norm        x=node:ngpt_block_1_mlp_o1/out:[B, 32, 64]                                             out=[B, 32, 64]
+ngpt_block_1_n35       sub            a=node:ngpt_block_1_n34/out:[B, 32, 64], b=node:ngpt_block_1_n25/out:[B, 32, 64]       out=[B, 32, 64]
+ngpt_block_1_alpha_m1  learned_scale  x=node:ngpt_block_1_n35/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_1_n37       add            a=node:ngpt_block_1_n25/out:[B, 32, 64], b=node:ngpt_block_1_alpha_m1/out:[B, 32, 64]  out=[B, 32, 64]
+ngpt_block_1_n38       l2_norm        x=node:ngpt_block_1_n37/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_2_attn2     attention      x=node:ngpt_block_1_n38/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_2_n40       l2_norm        x=node:ngpt_block_2_attn2/out:[B, 32, 64]                                              out=[B, 32, 64]
+ngpt_block_2_n41       sub            a=node:ngpt_block_2_n40/out:[B, 32, 64], b=node:ngpt_block_1_n38/out:[B, 32, 64]       out=[B, 32, 64]
+ngpt_block_2_alpha_a2  learned_scale  x=node:ngpt_block_2_n41/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_2_n43       add            a=node:ngpt_block_1_n38/out:[B, 32, 64], b=node:ngpt_block_2_alpha_a2/out:[B, 32, 64]  out=[B, 32, 64]
+ngpt_block_2_n44       l2_norm        x=node:ngpt_block_2_n43/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_2_mlp_u2    linear         x=node:ngpt_block_2_n44/out:[B, 32, 64]                                                out=[B, 32, 192]
+ngpt_block_2_s_u2      learned_scale  x=node:ngpt_block_2_mlp_u2/out:[B, 32, 192]                                            out=[B, 32, 192]
+ngpt_block_2_mlp_v2    linear         x=node:ngpt_block_2_n44/out:[B, 32, 64]                                                out=[B, 32, 192]
+ngpt_block_2_s_v2      learned_scale  x=node:ngpt_block_2_mlp_v2/out:[B, 32, 192]                                            out=[B, 32, 192]
+ngpt_block_2_n49       scale          x=node:ngpt_block_2_s_v2/out:[B, 32, 192]                                              out=[B, 32, 192]
+ngpt_block_2_n50       silu           x=node:ngpt_block_2_n49/out:[B, 32, 192]                                               out=[B, 32, 192]
+ngpt_block_2_n51       mul            a=node:ngpt_block_2_s_u2/out:[B, 32, 192], b=node:ngpt_block_2_n50/out:[B, 32, 192]    out=[B, 32, 192]
+ngpt_block_2_mlp_o2    linear         x=node:ngpt_block_2_n51/out:[B, 32, 192]                                               out=[B, 32, 64]
+ngpt_block_2_n53       l2_norm        x=node:ngpt_block_2_mlp_o2/out:[B, 32, 64]                                             out=[B, 32, 64]
+ngpt_block_2_n54       sub            a=node:ngpt_block_2_n53/out:[B, 32, 64], b=node:ngpt_block_2_n44/out:[B, 32, 64]       out=[B, 32, 64]
+ngpt_block_2_alpha_m2  learned_scale  x=node:ngpt_block_2_n54/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_2_n56       add            a=node:ngpt_block_2_n44/out:[B, 32, 64], b=node:ngpt_block_2_alpha_m2/out:[B, 32, 64]  out=[B, 32, 64]
+ngpt_block_2_n57       l2_norm        x=node:ngpt_block_2_n56/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_3_attn3     attention      x=node:ngpt_block_2_n57/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_3_n59       l2_norm        x=node:ngpt_block_3_attn3/out:[B, 32, 64]                                              out=[B, 32, 64]
+ngpt_block_3_n60       sub            a=node:ngpt_block_3_n59/out:[B, 32, 64], b=node:ngpt_block_2_n57/out:[B, 32, 64]       out=[B, 32, 64]
+ngpt_block_3_alpha_a3  learned_scale  x=node:ngpt_block_3_n60/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_3_n62       add            a=node:ngpt_block_2_n57/out:[B, 32, 64], b=node:ngpt_block_3_alpha_a3/out:[B, 32, 64]  out=[B, 32, 64]
+ngpt_block_3_n63       l2_norm        x=node:ngpt_block_3_n62/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_3_mlp_u3    linear         x=node:ngpt_block_3_n63/out:[B, 32, 64]                                                out=[B, 32, 192]
+ngpt_block_3_s_u3      learned_scale  x=node:ngpt_block_3_mlp_u3/out:[B, 32, 192]                                            out=[B, 32, 192]
+ngpt_block_3_mlp_v3    linear         x=node:ngpt_block_3_n63/out:[B, 32, 64]                                                out=[B, 32, 192]
+ngpt_block_3_s_v3      learned_scale  x=node:ngpt_block_3_mlp_v3/out:[B, 32, 192]                                            out=[B, 32, 192]
+ngpt_block_3_n68       scale          x=node:ngpt_block_3_s_v3/out:[B, 32, 192]                                              out=[B, 32, 192]
+ngpt_block_3_n69       silu           x=node:ngpt_block_3_n68/out:[B, 32, 192]                                               out=[B, 32, 192]
+ngpt_block_3_n70       mul            a=node:ngpt_block_3_s_u3/out:[B, 32, 192], b=node:ngpt_block_3_n69/out:[B, 32, 192]    out=[B, 32, 192]
+ngpt_block_3_mlp_o3    linear         x=node:ngpt_block_3_n70/out:[B, 32, 192]                                               out=[B, 32, 64]
+ngpt_block_3_n72       l2_norm        x=node:ngpt_block_3_mlp_o3/out:[B, 32, 64]                                             out=[B, 32, 64]
+ngpt_block_3_n73       sub            a=node:ngpt_block_3_n72/out:[B, 32, 64], b=node:ngpt_block_3_n63/out:[B, 32, 64]       out=[B, 32, 64]
+ngpt_block_3_alpha_m3  learned_scale  x=node:ngpt_block_3_n73/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_3_n75       add            a=node:ngpt_block_3_n63/out:[B, 32, 64], b=node:ngpt_block_3_alpha_m3/out:[B, 32, 64]  out=[B, 32, 64]
+ngpt_block_3_n76       l2_norm        x=node:ngpt_block_3_n75/out:[B, 32, 64]                                                out=[B, 32, 64]
+lm_head                linear         x=node:ngpt_block_3_n76/out:[B, 32, 64]                                                out=[B, 32, 256]
+s_z                    learned_scale  x=node:lm_head/out:[B, 32, 256]                                                        out=[B, 32, 256]
+```
+
+Parameters: 248,064. Architecture follows Loshchilov et al. 2024 (NVIDIA, ICLR 2025), "nGPT: Normalized Transformer with Representation Learning on the Hypersphere" (arXiv:2410.01131); parameter count: tok_emb 256·64 = 16,384, 4 blocks (each 4·64·64 attention + 64 alpha_a + 64·192 mlp_u + 192 s_u + 64·192 mlp_v + 192 s_v + 192·64 mlp_o + 64 alpha_m = 53,760 -> 215,040), lm_head 64·256 = 16,384, s_z 256; total 248,064.
 
 ## Tiny PixelDiT Dual-Level Diffusion Transformer
 

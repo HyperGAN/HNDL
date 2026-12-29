@@ -1,0 +1,53 @@
+# DeepSeek Engram (Conditional Memory via Scalable Lookup, arXiv:2601.07372)
+# causal language model at toy scale: tokenizer vocabulary canonicalization
+# (int_remap 256 -> 192), multi-head causal suffix 2-gram and 3-gram XOR prime
+# hashing (ngram_hash), multi-head embedding retrieval, context-aware RMSNorm
+# dot-product sigmoid gating, and causal depthwise Conv1D + SiLU smoothing
+# residual inside a 2-layer causal RoPE Transformer.
+
+def transformer_layer(h):
+    h = add(h, attention(rms_norm(h, name="attn_norm"), 4, causal=True, rope=True, bias=False, name="attn"))
+    h = add(h, swiglu(rms_norm(h, name="ffn_norm"), 192, bias=False, name="ffn"))
+    return h
+
+
+def engram_memory(h, canon):
+    h2_0, h2_1 = ngram_hash(canon, 2, 131, heads=2, mode="xor", name="hash_2g")
+    h3_0, h3_1 = ngram_hash(canon, 3, 137, heads=2, mode="xor", name="hash_3g")
+    e2_0 = embedding(h2_0, 131, 16, name="emb_2g_0")
+    e2_1 = embedding(h2_1, 131, 16, name="emb_2g_1")
+    e3_0 = embedding(h3_0, 137, 16, name="emb_3g_0")
+    e3_1 = embedding(h3_1, 137, 16, name="emb_3g_1")
+    e = concat(e2_0, e2_1, e3_0, e3_1, axis=2)
+
+    k = linear(e, 64, bias=False, name="engram_k")
+    v = linear(e, 64, bias=False, name="engram_v")
+    h_n = rms_norm(h, name="engram_q_norm")
+    k_n = rms_norm(k, name="engram_k_norm")
+    alpha = sigmoid(scale(sum(mul(h_n, k_n), dim=2, keepdim=True), 0.125))
+    v_gated = broadcast_mul(v, alpha)
+
+    v_conv = silu(
+        conv1d(
+            rms_norm(v_gated, name="engram_conv_norm"),
+            64,
+            kernel_size=4,
+            groups=64,
+            causal=True,
+            channels_last=True,
+            bias=False,
+            name="engram_conv",
+        )
+    )
+    return add(h, add(v_conv, v_gated))
+
+
+canon = int_remap(x, 256, 192, name="vocab_remap")
+h = embedding(x, 256, 64, name="tok_emb")
+
+h = transformer_layer(h, name="layer0")
+h = engram_memory(h, canon, name="engram")
+h = transformer_layer(h, name="layer1")
+
+rms_norm(h, name="final_norm")
+linear(256, bias=False, name="lm_head")
