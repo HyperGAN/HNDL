@@ -1,0 +1,40 @@
+# VGGT (arXiv:2503.11651, CVPR 2025 Best Paper) Alternating-Attention multi-view
+# 3D geometry transformer over [B, S=4 views, M=16 tokens, D=32]:
+# 2 stages interleaving Frame-wise self-attention (fold_batch(1) -> transformer_block ->
+# unfold_batch(4, 1)) and Global cross-view self-attention (reshape -> transformer_block -> reshape).
+
+h = x
+
+for _ in range(2):
+    f_in = fold_batch(h, 1, name="frame_fold")
+    f_out = transformer_block(
+        f_in,
+        4,
+        mlp_ratio=2,
+        norm="rms_norm",
+        ffn_kind="swiglu",
+        rope=True,
+        qk_norm="rms_norm",
+        bias=False,
+        name="frame_block",
+    )
+    h = unfold_batch(f_out, 4, 1, name="frame_unfold")
+
+    g_in = reshape(h, 64, 32, name="global_flat")
+    g_out = transformer_block(
+        g_in,
+        4,
+        mlp_ratio=2,
+        norm="rms_norm",
+        ffn_kind="swiglu",
+        rope=True,
+        qk_norm="rms_norm",
+        bias=False,
+        name="global_block",
+    )
+    h = reshape(g_out, 4, 16, 32, name="global_unflat")
+
+h = fold_batch(h, 1, name="head_fold")
+h = rms_norm(h, name="final_norm")
+h = linear(h, 32, bias=False, name="head")
+unfold_batch(h, 4, 1, name="head_unfold")

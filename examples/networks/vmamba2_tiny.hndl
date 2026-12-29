@@ -1,0 +1,44 @@
+# VMamba / 2D-Mamba2 (arXiv:2401.10166, NeurIPS 2024; SSD from arXiv:2405.21060)
+# 4-way Cross-Scan visual state-space backbone over 16x16 images (4x4 patch stem -> 4x4 grid):
+# Composes flip + permute + concat(axis=0) + shared mamba2 + chunk(dim=0) with zero monolithic SS2D op.
+
+h = conv(x, 32, kernel_size=4, stride=4, name="stem")
+h = reshape(permute(h, 2, 3, 1, name="to_hwc"), 16, 32, name="to_tokens")
+
+for _ in range(2):
+    u = rms_norm(h, name="scan_norm")
+    s1 = u
+    s2 = flip(u, 1, name="scan_row_bwd")
+    u_2d = reshape(u, 4, 4, 32, name="scan_to_2d")
+    u_t = permute(u_2d, 2, 1, 3, name="scan_transpose")
+    s3 = reshape(u_t, 16, 32, name="scan_col_fwd")
+    s4 = flip(s3, 1, name="scan_col_bwd")
+
+    scans = concat(s1, s2, s3, s4, axis=0, name="scan_batch")
+    y_all = mamba2(
+        scans,
+        d_model=32,
+        d_state=8,
+        d_conv=4,
+        expand=2,
+        heads=4,
+        head_dim=16,
+        chunk_size=8,
+        name="ss2d",
+    )
+    y1, y2, y3, y4 = chunk(y_all, 4, dim=0, name="scan_unbatch")
+
+    m1 = y1
+    m2 = flip(y2, 1, name="unflip_row")
+    m3 = reshape(permute(reshape(y3, 4, 4, 32, name="col_fwd_2d"), 2, 1, 3, name="untranspose_col_fwd"), 16, 32, name="merge_col_fwd")
+    m4 = reshape(permute(reshape(flip(y4, 1, name="unflip_col"), 4, 4, 32, name="col_bwd_2d"), 2, 1, 3, name="untranspose_col_bwd"), 16, 32, name="merge_col_bwd")
+
+    y_merge = add(add(m1, m2, name="merge_rows"), add(m3, m4, name="merge_cols"), name="merge_all")
+    h = add(h, y_merge, name="scan_res")
+
+    f = swiglu(rms_norm(h, name="ffn_norm"), 64, bias=False, name="ffn")
+    h = add(h, f, name="ffn_res")
+
+h = rms_norm(h, name="final_norm")
+pooled = pool_tokens(h, "mean", name="pool")
+linear(pooled, 10, name="head")

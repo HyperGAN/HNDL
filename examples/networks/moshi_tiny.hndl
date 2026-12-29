@@ -1,0 +1,47 @@
+# Moshi (arXiv:2410.00037, Kyutai) hierarchical Temporal Transformer + Depth Transformer
+# over multi-codebook audio frames [B, T=8 frames, K=4 codebooks, D=32]:
+# Sums embeddings across depth for a causal Temporal Transformer, then folds T into batch
+# via fold_batch(1) for a frame-parallel causal Depth Transformer over the K codebooks,
+# unfolding back to [B, T, K, V=16] logits with unfold_batch(8, 1).
+
+frame_emb = sum(x, 2, name="frame_sum")
+
+h_temp = frame_emb
+for _ in range(2):
+    h_temp = transformer_block(
+        h_temp,
+        4,
+        mlp_ratio=2,
+        norm="rms_norm",
+        ffn_kind="swiglu",
+        causal=True,
+        rope=True,
+        qk_norm="rms_norm",
+        bias=False,
+        name="temporal_block",
+    )
+h_temp = rms_norm(h_temp, name="temporal_norm")
+
+h_cond = reshape(linear(h_temp, 32, bias=False, name="depth_cond_proj"), 8, 1, 32, name="depth_cond_view")
+prev_cb = shift(x, 1, dim=2, name="depth_shift")
+depth_in = broadcast_add(prev_cb, h_cond, name="depth_fuse")
+
+d = fold_batch(depth_in, 1, name="depth_fold")
+d = pos_embed(d, 4, name="depth_pos")
+
+for _ in range(2):
+    d = transformer_block(
+        d,
+        4,
+        mlp_ratio=2,
+        norm="rms_norm",
+        ffn_kind="swiglu",
+        causal=True,
+        qk_norm="rms_norm",
+        bias=False,
+        name="depth_block",
+    )
+
+d = rms_norm(d, name="depth_norm")
+logits = linear(d, 16, name="codebook_head")
+unfold_batch(logits, 8, 1, name="depth_unfold")

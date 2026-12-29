@@ -117,7 +117,7 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`pool_tokens`](pool_tokens.md) | Reduce a [B, T, D] sequence to one [B, D] vector per example. |
 | [`pos_embed`](pos_embed.md) | Add a learned position vector to every position of a sequence. |
 | [`query_merge`](query_merge.md) | Content-dependent softmax attention pooling across equal-shape branch or depth tensors. |
-| [`rope`](rope.md) | Standalone rotary position embedding over a [B, T, D] or [B, H, T, D_h] sequence. |
+| [`rope`](rope.md) | Standalone rotary position embedding supporting 1D, N-D axial, RoPE-ViT Mixed, and ComRoPE Lie-group modes. |
 | [`sdpa`](sdpa.md) | Standalone scaled dot-product attention on pre-projected Q, K, V sequences with optional bias and causal log-decay. |
 | [`shift`](shift.md) | Causal right-shift (lag) along a non-batch axis by steps positions, zero-padding the leading entries. |
 | [`sinusoidal_embed`](sinusoidal_embed.md) | Deterministic log-spaced sinusoidal timestep embeddings. |
@@ -131,6 +131,8 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`chunk`](chunk.md) | Cut one axis into a fixed number of equal sections. |
 | [`concat`](concat.md) | Join two or more tensors along one axis. |
 | [`flatten`](flatten.md) | Collapse every non-batch axis into one feature axis. |
+| [`flip`](flip.md) | Reverse the order of elements along one non-batch axis. |
+| [`fold_batch`](fold_batch.md) | Fold one static non-batch axis into the batch axis (axis 0). |
 | [`mean`](mean.md) | Average one non-batch axis away. |
 | [`pad`](pad.md) | Enlarge trailing axes with constant, reflected, or replicated borders. |
 | [`permute`](permute.md) | Reorder the non-batch axes, keeping the batch axis first. |
@@ -139,6 +141,7 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`stack`](stack.md) | Stack two or more equal-shape tensors along a new non-batch axis. |
 | [`sum`](sum.md) | Add up one non-batch axis. |
 | [`transpose`](transpose.md) | Swap two non-batch axes of the tensor. |
+| [`unfold_batch`](unfold_batch.md) | Unfold a static factor out of the batch axis (axis 0) into a new non-batch axis. |
 
 ## spatial
 

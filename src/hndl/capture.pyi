@@ -1725,6 +1725,80 @@ backward only through the element count when the other axes are known.
         """
         ...
     @overload
+    def flip(self, x: Symbol, dim: int = 1, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Reverse the order of elements along one non-batch axis.
+
+        ``torch.flip(x, dims=(dim,))`` along one non-batch axis ``dim``.
+
+Supports ranks 2 through 5 and negative axis indexing, while rejecting the
+batch axis (``dim=0`` or a negative index resolving to 0). Stateless with
+zero parameters and zero FLOPs; exact self-inverse (``flip(flip(x, d), d) == x``).
+
+Composes with ``permute``, ``reshape``, ``concat(axis=0)``, ``mamba2``, and
+``chunk(dim=0)`` to express multi-directional 2D cross-scans (VMamba,
+Vision-LSTM) and alternating scan reversals (TarFlow / STARFlow) without
+monolithic scan operators.
+        """
+        ...
+    @overload
+    def flip(self, dim: int = 1, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Reverse the order of elements along one non-batch axis.
+
+        ``torch.flip(x, dims=(dim,))`` along one non-batch axis ``dim``.
+
+Supports ranks 2 through 5 and negative axis indexing, while rejecting the
+batch axis (``dim=0`` or a negative index resolving to 0). Stateless with
+zero parameters and zero FLOPs; exact self-inverse (``flip(flip(x, d), d) == x``).
+
+Composes with ``permute``, ``reshape``, ``concat(axis=0)``, ``mamba2``, and
+``chunk(dim=0)`` to express multi-directional 2D cross-scans (VMamba,
+Vision-LSTM) and alternating scan reversals (TarFlow / STARFlow) without
+monolithic scan operators.
+        """
+        ...
+    @overload
+    def fold_batch(self, x: Symbol, axis: int = 1, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Fold one static non-batch axis into the batch axis (axis 0).
+
+        Folds a static non-batch axis ``axis`` of extent ``k`` into axis 0,
+multiplying the symbolic batch dimension (e.g. ``[B, S, M, D]`` with
+``axis=1`` becomes ``[S*B, M, D]``).
+
+Moves ``axis`` adjacent to axis 0 via ``movedim(axis, 1)`` before merging
+axes 0 and 1, so ``unfold_batch(k, axis)`` is its exact lossless inverse
+while preserving the relative order of all remaining axes. Supports stacking
+already-multiplied batches (``[m*B, S, ...] -> [(m*S)*B, ...]``) up to
+HNDL's batch multiple limit and trivially squeezes unit axes (``S == 1``).
+
+Pairing ``fold_batch`` with ``unfold_batch`` lets any existing 1D HNDL
+sequence operator (``attention``, ``transformer_block``, ``mamba2``,
+``gated_delta_attention``, ``sdpa``, ``linear_attention``) execute over any
+axis of rank-4 or rank-5 multi-view, video, audio-codebook, or
+time-frequency tensors.
+        """
+        ...
+    @overload
+    def fold_batch(self, axis: int = 1, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Fold one static non-batch axis into the batch axis (axis 0).
+
+        Folds a static non-batch axis ``axis`` of extent ``k`` into axis 0,
+multiplying the symbolic batch dimension (e.g. ``[B, S, M, D]`` with
+``axis=1`` becomes ``[S*B, M, D]``).
+
+Moves ``axis`` adjacent to axis 0 via ``movedim(axis, 1)`` before merging
+axes 0 and 1, so ``unfold_batch(k, axis)`` is its exact lossless inverse
+while preserving the relative order of all remaining axes. Supports stacking
+already-multiplied batches (``[m*B, S, ...] -> [(m*S)*B, ...]``) up to
+HNDL's batch multiple limit and trivially squeezes unit axes (``S == 1``).
+
+Pairing ``fold_batch`` with ``unfold_batch`` lets any existing 1D HNDL
+sequence operator (``attention``, ``transformer_block``, ``mamba2``,
+``gated_delta_attention``, ``sdpa``, ``linear_attention``) execute over any
+axis of rank-4 or rank-5 multi-view, video, audio-codebook, or
+time-frequency tensors.
+        """
+        ...
+    @overload
     def fourier_features(self, x: Symbol, num_frequencies: int, *, scale: float = 8.0, basis: str = "fourier", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Encode coordinates with random Fourier features or separable N-D DCT cosine harmonics.
 
@@ -3853,25 +3927,59 @@ true. There are no running statistics, so train and eval behave identically.
         """
         ...
     @overload
-    def rope(self, x: Symbol, heads: int = 1, *, theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, spatial_shape: int | tuple[int, int] = (0, 0), name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
-        """Standalone rotary position embedding over a [B, T, D] or [B, H, T, D_h] sequence.
+    def rope(self, x: Symbol, heads: int = 1, *, theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, spatial_shape: int | tuple[int, int] = (0, 0), grid_shape: int | Sequence[int] = (), mode: str = "axial", block_size: int = 2, coords: Symbol | None = None, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Standalone rotary position embedding supporting 1D, N-D axial, RoPE-ViT Mixed, and ComRoPE Lie-group modes.
 
-        Standalone rotary position embedding (RoPE) for [B, T, D] or [B, H, T, D_h] sequences.
+        Standalone rotary position embedding (RoPE) for ``[B, T, D]`` or
+``[B, H, T, D_h]`` sequences, supporting 1D, N-D static ``grid_shape``,
+dynamic N-D ``coords[B, T, N]``, and four rotary parameterizations:
 
-Applies rotary position embeddings independently to each head of dimension
-``head_dim = D // heads`` along the sequence length axis:
-``out = x * cos + rotate_half(x) * sin``.
+- ``mode="axial"`` (default): fixed 1D/2D/N-D axial rotary embeddings
+  splitting feature pairs evenly across the ``N`` coordinate axes (exact
+  generalization to 3D M-RoPE / Wan2.1 / arbitrary N-D).
+- ``mode="mixed"`` (RoPE-ViT Mixed, arXiv:2403.13298): learnable per-head
+  N-D frequency vectors ``freqs[H, D_h // 2, N]`` computing angle
+  ``sum_i x_i * theta_{h, k, i}`` for each 2D rotation plane.
+- ``mode="commuting_ap"`` (ComRoPE-AP, arXiv:2506.03737): trainable
+  commuting block-diagonal skew-symmetric Lie-algebra generators
+  ``R(x) = exp(sum_i x_i A_i)`` with ``B_{ij} = P_j - P_j^T`` for
+  ``j == i (mod N)`` and ``0`` otherwise, using ``b x b`` blocks
+  (``block_size`` even, dividing ``head_dim``).
+- ``mode="commuting_ld"`` (ComRoPE-LD, arXiv:2506.03737): trainable
+  linearly-dependent commuting generators ``B_{ij} = theta_{ij} (P_j - P_j^T)``
+  with shared skew base per block so ``[A_i, A_k] = 0`` and exact relative
+  invariance ``R(x)^T R(y) = R(y - x)`` hold identically.
+
+Matrix exponentials for commuting modes execute in float32 (float64 for
+float64 inputs) and cast back to the compute dtype.
         """
         ...
     @overload
-    def rope(self, heads: int = 1, *, theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, spatial_shape: int | tuple[int, int] = (0, 0), name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
-        """Standalone rotary position embedding over a [B, T, D] or [B, H, T, D_h] sequence.
+    def rope(self, heads: int = 1, *, theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, spatial_shape: int | tuple[int, int] = (0, 0), grid_shape: int | Sequence[int] = (), mode: str = "axial", block_size: int = 2, coords: Symbol | None = None, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Standalone rotary position embedding supporting 1D, N-D axial, RoPE-ViT Mixed, and ComRoPE Lie-group modes.
 
-        Standalone rotary position embedding (RoPE) for [B, T, D] or [B, H, T, D_h] sequences.
+        Standalone rotary position embedding (RoPE) for ``[B, T, D]`` or
+``[B, H, T, D_h]`` sequences, supporting 1D, N-D static ``grid_shape``,
+dynamic N-D ``coords[B, T, N]``, and four rotary parameterizations:
 
-Applies rotary position embeddings independently to each head of dimension
-``head_dim = D // heads`` along the sequence length axis:
-``out = x * cos + rotate_half(x) * sin``.
+- ``mode="axial"`` (default): fixed 1D/2D/N-D axial rotary embeddings
+  splitting feature pairs evenly across the ``N`` coordinate axes (exact
+  generalization to 3D M-RoPE / Wan2.1 / arbitrary N-D).
+- ``mode="mixed"`` (RoPE-ViT Mixed, arXiv:2403.13298): learnable per-head
+  N-D frequency vectors ``freqs[H, D_h // 2, N]`` computing angle
+  ``sum_i x_i * theta_{h, k, i}`` for each 2D rotation plane.
+- ``mode="commuting_ap"`` (ComRoPE-AP, arXiv:2506.03737): trainable
+  commuting block-diagonal skew-symmetric Lie-algebra generators
+  ``R(x) = exp(sum_i x_i A_i)`` with ``B_{ij} = P_j - P_j^T`` for
+  ``j == i (mod N)`` and ``0`` otherwise, using ``b x b`` blocks
+  (``block_size`` even, dividing ``head_dim``).
+- ``mode="commuting_ld"`` (ComRoPE-LD, arXiv:2506.03737): trainable
+  linearly-dependent commuting generators ``B_{ij} = theta_{ij} (P_j - P_j^T)``
+  with shared skew base per block so ``[A_i, A_k] = 0`` and exact relative
+  invariance ``R(x)^T R(y) = R(y - x)`` hold identically.
+
+Matrix exponentials for commuting modes execute in float32 (float64 for
+float64 inputs) and cast back to the compute dtype.
         """
         ...
     @overload
@@ -4827,6 +4935,34 @@ non-contiguous inputs; ``reshape`` and ``flatten`` copy when they must.
 There are no parameters, no buffers, and no difference between train and
 eval mode. The computation is a stride permutation, so it is exact in
 every compute dtype.
+        """
+        ...
+    @overload
+    def unfold_batch(self, x: Symbol, size: int, axis: int = 1, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Unfold a static factor out of the batch axis (axis 0) into a new non-batch axis.
+
+        Exact inverse of ``fold_batch``: splits a static factor ``size`` out of
+symbolic axis 0 (``(size*m)*B -> m*B`` or ``size*B -> B``) into a new
+non-batch axis at ``axis``.
+
+Implemented as ``x.reshape(x.shape[0] // size, size, *x.shape[1:])``
+followed by ``movedim(1, axis)`` when ``axis != 1``. Shape inference is
+fully bidirectional: a known output shape ``[B, S, M, D]`` propagates
+``[S*B, M, D]`` backward to upstream layers.
+        """
+        ...
+    @overload
+    def unfold_batch(self, size: int, axis: int = 1, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Unfold a static factor out of the batch axis (axis 0) into a new non-batch axis.
+
+        Exact inverse of ``fold_batch``: splits a static factor ``size`` out of
+symbolic axis 0 (``(size*m)*B -> m*B`` or ``size*B -> B``) into a new
+non-batch axis at ``axis``.
+
+Implemented as ``x.reshape(x.shape[0] // size, size, *x.shape[1:])``
+followed by ``movedim(1, axis)`` when ``axis != 1``. Shape inference is
+fully bidirectional: a known output shape ``[B, S, M, D]`` propagates
+``[S*B, M, D]`` backward to upstream layers.
         """
         ...
     @overload

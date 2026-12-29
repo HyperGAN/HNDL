@@ -189,7 +189,6 @@ class Capture:
         source: Mapping[str, Any] | None,
         node_context: str | None,
     ) -> dict[str, Symbol]:
-        ports = tuple(op.input_ports)
         bindings = {}
 
         if op.variadic is not None:
@@ -209,18 +208,31 @@ class Capture:
                                              or kwargs["input_count"] != len(bindings)):
                 raise _error("E_BINDING", "input_count does not match supplied tensors", source, node=node_context)
             kwargs["input_count"] = len(bindings)
-        elif len(ports) == 1:
-            port = ports[0]
+        elif len(op.required_input_ports) == 1:
+            req_port = op.required_input_ports[0]
             if args and isinstance(args[0], Symbol):
-                bindings[port] = self._symbol(args.pop(0), source, node=node_context)
-            if port in kwargs:
-                if port in bindings:
-                    raise _error("E_BINDING", f"Duplicate input binding {port}", source, node=node_context)
-                bindings[port] = self._symbol(kwargs.pop(port), source, node=node_context)
-            if port not in bindings:
+                bindings[req_port] = self._symbol(args.pop(0), source, node=node_context)
+            if req_port in kwargs:
+                if req_port in bindings:
+                    raise _error("E_BINDING", f"Duplicate input binding {req_port}", source, node=node_context)
+                bindings[req_port] = self._symbol(kwargs.pop(req_port), source, node=node_context)
+            if req_port not in bindings:
                 if self.current is None:
                     raise _error("E_CURRENT", "No current tensor; supply an explicit input after a multi-output operation", source, node=node_context)
-                bindings[port] = self.current
+                bindings[req_port] = self.current
+            for port_obj in op.inputs:
+                if not port_obj.optional:
+                    continue
+                port = port_obj.name
+                if args and isinstance(args[0], Symbol):
+                    bindings[port] = self._symbol(args.pop(0), source, node=node_context)
+                if port in kwargs:
+                    if port in bindings:
+                        raise _error("E_BINDING", f"Duplicate input binding {port}", source, node=node_context)
+                    value = kwargs.pop(port)
+                    if value is None:
+                        continue
+                    bindings[port] = self._symbol(value, source, node=node_context)
         else:
             for port_obj in op.inputs:
                 port = port_obj.name
@@ -1254,7 +1266,7 @@ def build_operator_signature(op: Operator) -> inspect.Signature:
         a.positional and not a.has_default and not a.inferable for a in op.args.values()
     )
 
-    if len(op.inputs) == 1 and not op.inputs[0].variadic and op.inputs[0].name == "x":
+    if len(op.required_input_ports) == 1 and not op.inputs[0].variadic and op.required_input_ports[0] == "x":
         def_val = inspect.Parameter.empty if has_required_pos_arg else None
         ann = Symbol if has_required_pos_arg else (Symbol | None)
         params.append(

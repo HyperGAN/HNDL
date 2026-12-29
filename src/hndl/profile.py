@@ -210,6 +210,32 @@ def _compute_node_parameters(
         params = max_len * dim
         return params, params
 
+    if alias == "rope":
+        mode = str(args.get("mode", "axial"))
+        if mode == "axial":
+            return 0, 0
+        x_s = in_shapes["x"]
+        heads = int(args.get("heads", 1))
+        head_dim = x_s[3] if len(x_s) == 4 else (x_s[2] // heads)
+        if "coords" in in_shapes:
+            coord_dim = in_shapes["coords"][2]
+        elif args.get("grid_shape"):
+            coord_dim = len(args["grid_shape"])
+        elif tuple(args.get("spatial_shape", (0, 0))) != (0, 0):
+            coord_dim = 2
+        else:
+            coord_dim = 1
+        if mode == "mixed":
+            params = heads * (head_dim // 2) * coord_dim
+            return params, params
+        block_size = int(args.get("block_size", 2))
+        num_blocks = head_dim // block_size
+        if mode == "commuting_ap":
+            params = heads * num_blocks * block_size * block_size
+            return params, params
+        params = heads * num_blocks * (block_size * block_size + coord_dim)
+        return params, params
+
     if alias == "rms_norm":
         dim = in_shapes["x"][-1]
         affine = args.get("affine", True)
@@ -1035,7 +1061,42 @@ def _compute_node_flops(
     if alias == "pixel_shuffle" and args.get("blur", False):
         return 4 * out_elements
 
-    if alias in ("stop_grad", "shift", "patch_unfold", "patch_fold"):
+    if alias == "rope":
+        mode = str(args.get("mode", "axial"))
+        if mode == "axial":
+            return 2 * out_elements
+        x_s = in_shapes["x"]
+        heads = int(args.get("heads", 1))
+        if len(x_s) == 4:
+            b, h_eff, t, head_dim = x_s
+        else:
+            b, t, d = x_s
+            h_eff = heads
+            head_dim = d // heads
+        if "coords" in in_shapes:
+            coord_dim = in_shapes["coords"][2]
+            b_c = b
+        elif args.get("grid_shape"):
+            coord_dim = len(args["grid_shape"])
+            b_c = 1
+        elif tuple(args.get("spatial_shape", (0, 0))) != (0, 0):
+            coord_dim = 2
+            b_c = 1
+        else:
+            coord_dim = 1
+            b_c = 1
+        if mode == "mixed":
+            angle_flops = 2 * b_c * heads * t * (head_dim // 2) * coord_dim
+            return angle_flops + 4 * out_elements
+        block_size = int(args.get("block_size", 2))
+        num_blocks = head_dim // block_size
+        # Matrix exponential per block (~20 * b^3) + block matmul (2 * b^2 per token-block)
+        gen_flops = (2 * b_c * heads * t * num_blocks * coord_dim) if mode == "commuting_ld" else 0
+        exp_flops = b_c * heads * t * num_blocks * (20 * block_size**3)
+        apply_flops = 2 * b * h_eff * t * num_blocks * block_size * block_size
+        return gen_flops + exp_flops + apply_flops
+
+    if alias in ("stop_grad", "shift", "patch_unfold", "patch_fold", "fold_batch", "unfold_batch", "flip"):
         return 0
 
     if alias in ("zeros_like", "cumsum"):

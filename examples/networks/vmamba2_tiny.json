@@ -1,0 +1,8 @@
+{
+  "title": "Tiny VMamba / 2D-Mamba2 4-Way Cross-Scan Vision Backbone",
+  "description": "A 16×16 VMamba / 2D-Mamba2 visual state-space classifier composing flip, permute, reshape, concat(axis=0), shared mamba2 SSD, and chunk(dim=0) into a 4-way 2D Cross-Scan (row-fwd, row-bwd, col-fwd, col-bwd) with zero monolithic SS2D operator.",
+  "input_shape": ["B", 3, 16, 16],
+  "output_shape": ["B", 10],
+  "parameters": 32418,
+  "reference": "Architecture follows Liu et al. 2024, \"VMamba: Visual State Space Model\" (arXiv:2401.10166, NeurIPS 2024) with Mamba-2 SSD (Dao & Gu 2024, arXiv:2405.21060); parameter count checked against plain PyTorch: stem 3·32·4·4+32 = 1,568, 2 blocks × (32 scan_norm + 9,036 mamba2 + 32 ffn_norm + 6,144 SwiGLU = 15,244) = 30,488, final_norm 32, head 32·10+10 = 330; total = 32,418."
+}
