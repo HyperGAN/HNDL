@@ -1504,7 +1504,544 @@ def _compute_kv_cache_bytes(
     return 0
 
 
-def _tied_parameter_counts(plan, registry, specs):
+def _is_builtin_spec(spec) -> bool:
+    """True when ``spec`` comes from HNDL's built-in operator catalog (eager or inspection)."""
+    if spec is None:
+        return False
+    module = getattr(spec, "module", None)
+    if module is None or getattr(module, "_subgraph_plan", None) is not None:
+        return False
+    return getattr(module, "__module__", "").startswith("hndl.operators.")
+
+
+def _add_linear_params(
+    params: dict[str, tuple[int, ...]], prefix: str, din: int, dout: int, bias: bool
+) -> None:
+    params[f"{prefix}weight"] = (dout, din)
+    if bias:
+        params[f"{prefix}bias"] = (dout,)
+
+
+def _static_node_state(
+    alias: str,
+    args: Mapping[str, Any],
+    in_shapes: dict[str, tuple[int, ...]],
+    out_shapes: dict[str, tuple[int, ...]],
+) -> tuple[dict[str, tuple[int, ...]], dict[str, tuple[tuple[int, ...], str]]] | None:
+    """Return exact ``(params, persistent_buffers)`` shapes for flat built-in ops without torch.
+
+    Returns ``None`` when the operator uses parametrizations (e.g. ``spectral_norm``) or is not
+    covered statically, signaling ``_tied_parameter_counts`` to fall back to meta-device ``torch``.
+    """
+    params: dict[str, tuple[int, ...]] = {}
+    buffers: dict[str, tuple[tuple[int, ...], str]] = {}
+
+    if alias == "linear":
+        if args.get("spectral_norm", False):
+            return None
+        din = in_shapes["x"][-1]
+        dout = int(args.get("out_features") or out_shapes["out"][-1])
+        _add_linear_params(params, "", din, dout, bool(args.get("bias", True)))
+        return params, buffers
+
+    if alias == "embedding":
+        num_emb = int(args["num_embeddings"])
+        emb_dim = int(args.get("dim") or out_shapes["out"][-1])
+        params["weight"] = (num_emb, emb_dim)
+        return params, buffers
+
+    if alias in ("conv", "conv2d"):
+        if args.get("spectral_norm", False):
+            return None
+        cin = in_shapes["x"][1]
+        cout = int(args.get("out_channels") or out_shapes["out"][1])
+        k = args.get("kernel_size", 1)
+        kh, kw = (k, k) if isinstance(k, int) else (int(k[0]), int(k[1]))
+        groups = int(args.get("groups", 1))
+        params["weight"] = (cout, cin // groups, kh, kw)
+        if args.get("bias", True):
+            params["bias"] = (cout,)
+        return params, buffers
+
+    if alias == "conv1d":
+        if args.get("spectral_norm", False):
+            return None
+        channels_last = bool(args.get("channels_last", False))
+        cin = in_shapes["x"][-1] if channels_last else in_shapes["x"][1]
+        cout = int(args.get("out_channels") or (out_shapes["out"][-1] if channels_last else out_shapes["out"][1]))
+        k = int(args.get("kernel_size", 1))
+        groups = int(args.get("groups", 1))
+        params["weight"] = (cout, cin // groups, k)
+        if args.get("bias", True):
+            params["bias"] = (cout,)
+        return params, buffers
+
+    if alias in ("deconv", "deconv2d", "conv_transpose2d"):
+        if args.get("spectral_norm", False):
+            return None
+        cin = in_shapes["x"][1]
+        cout = int(args.get("out_channels") or out_shapes["out"][1])
+        k = args.get("kernel_size", 1)
+        kh, kw = (k, k) if isinstance(k, int) else (int(k[0]), int(k[1]))
+        groups = int(args.get("groups", 1))
+        params["weight"] = (cin, cout // groups, kh, kw)
+        if args.get("bias", True):
+            params["bias"] = (cout,)
+        return params, buffers
+
+    if alias in ("deconv1d", "conv_transpose1d"):
+        if args.get("spectral_norm", False):
+            return None
+        channels_last = bool(args.get("channels_last", False))
+        cin = in_shapes["x"][-1] if channels_last else in_shapes["x"][1]
+        cout = int(args.get("out_channels") or (out_shapes["out"][-1] if channels_last else out_shapes["out"][1]))
+        k = int(args.get("kernel_size", 1))
+        groups = int(args.get("groups", 1))
+        params["weight"] = (cin, cout // groups, k)
+        if args.get("bias", True):
+            params["bias"] = (cout,)
+        return params, buffers
+
+    if alias == "rms_norm":
+        if args.get("affine", True):
+            params["weight"] = (in_shapes["x"][-1],)
+        return params, buffers
+
+    if alias == "layer_norm":
+        dim = in_shapes["x"][-1]
+        if args.get("affine", True):
+            params["weight"] = (dim,)
+            if args.get("bias", True):
+                params["bias"] = (dim,)
+        return params, buffers
+
+    if alias == "group_norm":
+        c = in_shapes["x"][1]
+        if args.get("affine", True):
+            params["weight"] = (c,)
+            params["bias"] = (c,)
+        return params, buffers
+
+    if alias == "batch_norm":
+        c = in_shapes["x"][1]
+        if args.get("affine", True):
+            params["weight"] = (c,)
+            params["bias"] = (c,)
+        if args.get("track_running_stats", True):
+            buffers["running_mean"] = ((c,), "float")
+            buffers["running_var"] = ((c,), "float")
+            buffers["num_batches_tracked"] = ((), "int64")
+        return params, buffers
+
+    if alias == "instance_norm":
+        c = in_shapes["x"][1]
+        if args.get("affine", False):
+            params["weight"] = (c,)
+            params["bias"] = (c,)
+        return params, buffers
+
+    if alias == "adaln_zero":
+        d = in_shapes["x"][-1]
+        d_cond = in_shapes["cond"][-1]
+        dim_mult = 3 if args.get("gate", True) else 2
+        _add_linear_params(params, "modulation.", d_cond, dim_mult * d, True)
+        return params, buffers
+
+    if alias == "grn":
+        c = in_shapes["x"][1]
+        params["gamma"] = (1, c, 1, 1)
+        params["beta"] = (1, c, 1, 1)
+        return params, buffers
+
+    if alias == "dy_tanh":
+        dim = int(args.get("dim") or in_shapes["x"][-1])
+        params["alpha"] = ()
+        if args.get("affine", True):
+            params["gamma"] = (dim,)
+            params["beta"] = (dim,)
+        return params, buffers
+
+    if alias == "snake":
+        c = int(args.get("channels") or args.get("dim") or 0)
+        if c <= 0:
+            x_shape = in_shapes["x"]
+            c = x_shape[1] if len(x_shape) == 4 else x_shape[-1]
+        params["alpha"] = (c,)
+        return params, buffers
+
+    if alias == "learned_scale":
+        if args.get("per_channel", False):
+            x_s = in_shapes["x"]
+            axis = 1 if len(x_s) >= 4 else len(x_s) - 1
+            params["gamma"] = tuple(width if i == axis else 1 for i, width in enumerate(x_s))
+        else:
+            params["gamma"] = (1,)
+        return params, buffers
+
+    if alias == "cls_token":
+        params["token"] = (1, 1, in_shapes["x"][-1])
+        return params, buffers
+
+    if alias == "pos_embed":
+        max_len = int(args.get("max_len") or in_shapes["x"][1])
+        params["weight"] = (max_len, in_shapes["x"][-1])
+        return params, buffers
+
+    if alias == "hopfield":
+        params["stored"] = (int(args.get("patterns", 1)), in_shapes["x"][-1])
+        return params, buffers
+
+    if alias == "query_merge":
+        params["query"] = (in_shapes["x0"][-1],)
+        return params, buffers
+
+    if alias == "quantize":
+        if str(args.get("mode", "bsq")) == "vq":
+            params["codebooks"] = (int(args.get("stages", 1)), int(args.get("num_codes", 256)), in_shapes["x"][-1])
+        return params, buffers
+
+    if alias == "rope":
+        mode = str(args.get("mode", "axial"))
+        if mode == "axial":
+            return params, buffers
+        x_s = in_shapes["x"]
+        heads = int(args.get("heads", 1))
+        head_dim = x_s[3] if len(x_s) == 4 else (x_s[2] // heads)
+        if "coords" in in_shapes:
+            coord_dim = in_shapes["coords"][2]
+        elif args.get("grid_shape"):
+            coord_dim = len(args["grid_shape"])
+        elif tuple(args.get("spatial_shape", (0, 0))) != (0, 0):
+            coord_dim = 2
+        else:
+            coord_dim = 1
+        if mode == "mixed":
+            params["freqs"] = (heads, head_dim // 2, coord_dim)
+            return params, buffers
+        block_size = int(args.get("block_size", 2))
+        num_blocks = head_dim // block_size
+        params["skew_bases"] = (heads, num_blocks, block_size, block_size)
+        if mode == "commuting_ld":
+            params["axis_scales"] = (heads, num_blocks, coord_dim)
+        return params, buffers
+
+    if alias == "patch_embed":
+        cin = in_shapes["x"][1]
+        cout = out_shapes["out"][-1]
+        p = args.get("patch_size", 16)
+        ph, pw = (p, p) if isinstance(p, int) else (int(p[0]), int(p[1]))
+        params["proj.weight"] = (cout, cin, ph, pw)
+        params["proj.bias"] = (cout,)
+        return params, buffers
+
+    if alias == "feed_forward":
+        din = in_shapes["x"][-1]
+        hidden = int(args.get("hidden") or args.get("hidden_features") or (din * args.get("expansion", 4)))
+        dout = int(args.get("out_features") or din)
+        bias = bool(args.get("bias", True))
+        _add_linear_params(params, "up.", din, hidden, bias)
+        _add_linear_params(params, "down.", hidden, dout, bias)
+        return params, buffers
+
+    if alias == "swiglu":
+        din = in_shapes["x"][-1]
+        hidden = int(args.get("hidden") or args.get("hidden_features") or (din * args.get("expansion", 4)))
+        dout = int(args.get("out_features") or din)
+        bias = bool(args.get("bias", False))
+        _add_linear_params(params, "gate.", din, hidden, bias)
+        _add_linear_params(params, "up.", din, hidden, bias)
+        _add_linear_params(params, "down.", hidden, dout, bias)
+        return params, buffers
+
+    if alias == "attention":
+        d = in_shapes["x"][-1]
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (d // heads))
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        bias = bool(args.get("bias", True))
+        qkv_bias = bias and bool(args.get("qkv_bias", True))
+        out_bias = bias and bool(args.get("out_bias", True))
+        q_dim = heads * head_dim
+        kv_dim = kv_heads * head_dim
+        if args.get("relative_position_bias", False):
+            sh = args.get("spatial_shape", (0, 0))
+            h, w = (sh, sh) if isinstance(sh, int) else (int(sh[0]), int(sh[1]))
+            params["relative_position_bias_table"] = ((2 * h - 1) * (2 * w - 1), heads)
+        _add_linear_params(params, "q_proj.", d, q_dim, qkv_bias)
+        _add_linear_params(params, "k_proj.", d, kv_dim, qkv_bias)
+        _add_linear_params(params, "v_proj.", d, kv_dim, qkv_bias)
+        _add_linear_params(params, "o_proj.", q_dim, d, out_bias)
+        output_gate = str(args.get("output_gate", "none"))
+        if output_gate == "head":
+            _add_linear_params(params, "gate_proj.", d, heads, qkv_bias)
+        elif output_gate == "elementwise":
+            _add_linear_params(params, "gate_proj.", d, q_dim, qkv_bias)
+        if str(args.get("qk_norm", "none")) == "rms_norm":
+            params["q_norm.weight"] = (head_dim,)
+            params["k_norm.weight"] = (head_dim,)
+        return params, buffers
+
+    if alias == "linear_attention":
+        d = in_shapes["x"][-1]
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (d // heads))
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        qkv_bias = bool(args.get("qkv_bias", False))
+        out_bias = bool(args.get("out_bias", True))
+        q_dim = heads * head_dim
+        kv_dim = kv_heads * head_dim
+        _add_linear_params(params, "q_proj.", d, q_dim, qkv_bias)
+        _add_linear_params(params, "k_proj.", d, kv_dim, qkv_bias)
+        _add_linear_params(params, "v_proj.", d, kv_dim, qkv_bias)
+        _add_linear_params(params, "o_proj.", q_dim, d, out_bias)
+        return params, buffers
+
+    if alias == "masked_attention":
+        d = in_shapes["x"][-1]
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (d // heads))
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        bias = bool(args.get("bias", True))
+        q_dim = heads * head_dim
+        kv_dim = kv_heads * head_dim
+        _add_linear_params(params, "q_proj.", d, q_dim, bias)
+        _add_linear_params(params, "k_proj.", d, kv_dim, bias)
+        _add_linear_params(params, "v_proj.", d, kv_dim, bias)
+        _add_linear_params(params, "o_proj.", q_dim, d, bias)
+        qk_norm = str(args.get("qk_norm", "none"))
+        if qk_norm == "rms_norm":
+            params["q_norm.weight"] = (head_dim,)
+            params["k_norm.weight"] = (head_dim,)
+        elif qk_norm == "layer_norm":
+            params["q_norm.weight"] = (head_dim,)
+            params["q_norm.bias"] = (head_dim,)
+            params["k_norm.weight"] = (head_dim,)
+            params["k_norm.bias"] = (head_dim,)
+        return params, buffers
+
+    if alias == "cross_attention":
+        d = in_shapes["x"][-1]
+        d_cross = in_shapes["context"][-1]
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (d // heads))
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        bias = bool(args.get("bias", True))
+        qkv_bias = bias and bool(args.get("qkv_bias", True))
+        out_bias = bias and bool(args.get("out_bias", True))
+        q_dim = heads * head_dim
+        kv_dim = kv_heads * head_dim
+        _add_linear_params(params, "q_proj.", d, q_dim, qkv_bias)
+        _add_linear_params(params, "k_proj.", d_cross, kv_dim, qkv_bias)
+        _add_linear_params(params, "v_proj.", d_cross, kv_dim, qkv_bias)
+        _add_linear_params(params, "o_proj.", q_dim, d, out_bias)
+        if str(args.get("qk_norm", "none")) == "rms_norm":
+            params["q_norm.weight"] = (head_dim,)
+            params["k_norm.weight"] = (head_dim,)
+        return params, buffers
+
+    if alias == "transformer_block":
+        d = in_shapes["x"][-1]
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (d // heads))
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        bias = bool(args.get("bias", True))
+        qkv_bias = bias and bool(args.get("qkv_bias", True))
+        out_bias = bias and bool(args.get("out_bias", True))
+        norm = str(args.get("norm") or args.get("norm_kind", "layer_norm"))
+        ffn_kind = str(args.get("ffn_kind", "mlp"))
+        mlp_ratio = int(args.get("mlp_ratio", 4))
+        hidden_dim = int(args.get("hidden") or args.get("hidden_dim", 0) or (d * mlp_ratio))
+        if args.get("layer_scale", False):
+            params["gamma1"] = (d,)
+            params["gamma2"] = (d,)
+        norm_names = ("norm1", "norm2", "norm1_post", "norm2_post") if args.get("sandwich_norm", False) else ("norm1", "norm2")
+        for nm in norm_names:
+            params[f"{nm}.weight"] = (d,)
+            if norm != "rms_norm" and bias:
+                params[f"{nm}.bias"] = (d,)
+        q_dim = heads * head_dim
+        kv_dim = kv_heads * head_dim
+        _add_linear_params(params, "attn.q_proj.", d, q_dim, qkv_bias)
+        _add_linear_params(params, "attn.k_proj.", d, kv_dim, qkv_bias)
+        _add_linear_params(params, "attn.v_proj.", d, kv_dim, qkv_bias)
+        _add_linear_params(params, "attn.o_proj.", q_dim, d, out_bias)
+        if str(args.get("qk_norm", "none")) == "rms_norm":
+            params["attn.q_norm.weight"] = (head_dim,)
+            params["attn.k_norm.weight"] = (head_dim,)
+        if ffn_kind == "swiglu":
+            _add_linear_params(params, "ffn.gate.", d, hidden_dim, bias)
+            _add_linear_params(params, "ffn.up.", d, hidden_dim, bias)
+            _add_linear_params(params, "ffn.down.", hidden_dim, d, bias)
+        else:
+            _add_linear_params(params, "ffn.up.", d, hidden_dim, bias)
+            _add_linear_params(params, "ffn.down.", hidden_dim, d, bias)
+        return params, buffers
+
+    if alias == "moe":
+        d = in_shapes["x"][-1]
+        experts = int(args["experts"])
+        hidden = int(args["hidden"])
+        expert_kind = str(args.get("expert_kind", "mlp"))
+        bias = bool(args.get("bias", True))
+        params["router.weight"] = (experts, d)
+        for idx in range(experts):
+            pfx = f"experts.{idx}."
+            if expert_kind == "swiglu":
+                _add_linear_params(params, f"{pfx}gate.", d, hidden, bias)
+                _add_linear_params(params, f"{pfx}up.", d, hidden, bias)
+                _add_linear_params(params, f"{pfx}down.", hidden, d, bias)
+            else:
+                _add_linear_params(params, f"{pfx}up.", d, hidden, bias)
+                _add_linear_params(params, f"{pfx}down.", hidden, d, bias)
+        return params, buffers
+
+    return None
+
+
+def _submodule_prefixes(
+    params: Mapping[str, Any], buffers: Mapping[str, Any]
+) -> set[str]:
+    prefixes: set[str] = set()
+    for name in (*params.keys(), *buffers.keys()):
+        parts = name.split(".")
+        for i in range(1, len(parts)):
+            prefixes.add(".".join(parts[:i]))
+    return prefixes
+
+
+def _try_static_tied_parameter_counts(
+    plan, specs, involved: set[str], seq_lens: Mapping[str, int]
+) -> tuple[dict[str, int], int, int] | None:
+    """Resolve ties analytically for built-in flat ops without importing ``torch``.
+
+    Returns ``None`` on any custom op, structured op, unsupported op, or invalid tie so the
+    caller can fall back to the authoritative meta-device ``hndl.torch`` probe.
+    """
+    node_params: dict[str, dict[str, tuple[tuple[str, str], tuple[int, ...], str]]] = {}
+    node_bufs: dict[str, dict[str, tuple[tuple[str, str], tuple[int, ...], str]]] = {}
+    node_submods: dict[str, set[str]] = {}
+    counts: dict[str, int] = {}
+    seen: set[tuple[str, str]] = set()
+    always_active: set[tuple[str, str]] = set()
+    shared = 0
+    shared_active = 0
+
+    for node in plan.nodes:
+        if node.id not in involved or node.op == LOOP_OP:
+            continue
+        if node.op in STRUCTURED_OPS:
+            return None
+        spec = specs[node.id]
+        if not _is_builtin_spec(spec):
+            return None
+        ins = {p: _resolve_shape(s, 1, seq_lens) for p, s in node.input_shapes.items()}
+        outs = {p: _resolve_shape(s, 1, seq_lens) for p, s in node.output_shapes.items()}
+        state = _static_node_state(spec.alias, node.args, ins, outs)
+        if state is None:
+            return None
+        raw_params, raw_bufs = state
+        cur_params: dict[str, tuple[tuple[str, str], tuple[int, ...], str]] = {
+            name: ((node.id, name), shape, "float") for name, shape in raw_params.items()
+        }
+        cur_bufs: dict[str, tuple[tuple[str, str], tuple[int, ...], str]] = {
+            name: ((node.id, f"buf:{name}"), shape, dtype_tag) for name, (shape, dtype_tag) in raw_bufs.items()
+        }
+        cur_submods = _submodule_prefixes(cur_params, cur_bufs)
+
+        for target_p, source_ref in node.parameter_ties.items():
+            if "." not in source_ref:
+                return None
+            source_node_id, source_p = source_ref.split(".", 1)
+            if source_node_id not in node_params:
+                return None
+            src_params = node_params[source_node_id]
+            src_bufs = node_bufs[source_node_id]
+            src_submods = node_submods[source_node_id]
+
+            if target_p == "*" or target_p.endswith(".*"):
+                if source_p != "*" and not source_p.endswith(".*"):
+                    return None
+                target_prefix = "" if target_p == "*" else target_p[:-1]
+                source_prefix = "" if source_p == "*" else source_p[:-1]
+                if target_prefix and target_prefix[:-1] not in cur_submods:
+                    return None
+                if source_prefix and source_prefix[:-1] not in src_submods:
+                    return None
+                t_params = {
+                    name[len(target_prefix):]: (name, entry)
+                    for name, entry in cur_params.items()
+                    if target_prefix == "" or name.startswith(target_prefix)
+                }
+                s_params = {
+                    name[len(source_prefix):]: (name, entry)
+                    for name, entry in src_params.items()
+                    if source_prefix == "" or name.startswith(source_prefix)
+                }
+                t_bufs = {
+                    name[len(target_prefix):]: (name, entry)
+                    for name, entry in cur_bufs.items()
+                    if target_prefix == "" or name.startswith(target_prefix)
+                }
+                s_bufs = {
+                    name[len(source_prefix):]: (name, entry)
+                    for name, entry in src_bufs.items()
+                    if source_prefix == "" or name.startswith(source_prefix)
+                }
+                if set(t_params) != set(s_params) or set(t_bufs) != set(s_bufs):
+                    return None
+                for t_map, s_map, dst in ((t_params, s_params, cur_params), (t_bufs, s_bufs, cur_bufs)):
+                    for rel, (t_full, (_, t_shape, t_dtype)) in t_map.items():
+                        _, s_entry = s_map[rel]
+                        _, s_shape, s_dtype = s_entry
+                        if s_shape != t_shape or s_dtype != t_dtype:
+                            return None
+                        dst[t_full] = s_entry
+                continue
+
+            if target_p in cur_params and source_p in src_params:
+                _, t_shape, t_dtype = cur_params[target_p]
+                s_entry = src_params[source_p]
+                _, s_shape, s_dtype = s_entry
+                if s_shape != t_shape or s_dtype != t_dtype:
+                    return None
+                cur_params[target_p] = s_entry
+            elif target_p in cur_bufs and source_p in src_bufs:
+                _, t_shape, t_dtype = cur_bufs[target_p]
+                s_entry = src_bufs[source_p]
+                _, s_shape, s_dtype = s_entry
+                if s_shape != t_shape or s_dtype != t_dtype:
+                    return None
+                cur_bufs[target_p] = s_entry
+            else:
+                return None
+
+        node_params[node.id] = cur_params
+        node_bufs[node.id] = cur_bufs
+        node_submods[node.id] = cur_submods
+
+        # Mirror nn.Module.named_parameters(remove_duplicate=True) semantics within each node.
+        local_seen: set[tuple[str, str]] = set()
+        node_total = 0
+        for name, (pid, shape, _) in cur_params.items():
+            if pid in local_seen:
+                continue
+            local_seen.add(pid)
+            numel = math.prod(shape)
+            node_total += numel
+            if pid in seen:
+                shared += numel
+            seen.add(pid)
+            if spec.alias == "moe" and name.startswith("experts.") and node.args["top_k"] < node.args["experts"]:
+                continue
+            if pid in always_active:
+                shared_active += numel
+            always_active.add(pid)
+        counts[node.id] = node_total
+
+    return counts, shared, shared_active
+
+
+def _tied_parameter_counts(plan, registry, specs, seq_lens: Mapping[str, int] | None = None):
     """Probe just the connected tie participants, sharing metadata-only parameters."""
     involved = set()
     for node in plan.nodes:
@@ -1513,6 +2050,10 @@ def _tied_parameter_counts(plan, registry, specs):
             involved.update(ref.split(".", 1)[0] for ref in node.parameter_ties.values())
     if not involved:
         return {}, 0, 0
+
+    static = _try_static_tied_parameter_counts(plan, specs, involved, seq_lens or {})
+    if static is not None:
+        return static
 
     from .torch import DTYPES, FlowBlockModule, MoEBlockModule, RouteBlockModule, TTTBlockModule, construct, _tie_parameters
 
@@ -1596,7 +2137,7 @@ def profile_plan(
         dict(_resolved_loop_steps) if _resolved_loop_steps is not None else _resolve_loop_steps(_collect_loop_defaults(plan), loop_steps)
     )
 
-    counts, shared, shared_active = _tied_parameter_counts(plan, registry, specs)
+    counts, shared, shared_active = _tied_parameter_counts(plan, registry, specs, seq_lens)
     public = {entry["ref"] for entry in plan.outputs.values()}
     last_consumer = {ref: i for i, node in enumerate(plan.nodes) for ref in node.inputs.values()}
     ref_bytes = {
