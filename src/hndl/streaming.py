@@ -13,11 +13,11 @@ _TOKENWISE = frozenset({
     "embedding", "linear", "relu", "gelu", "silu", "sigmoid", "tanh", "elu",
     "leaky_relu", "quick_gelu", "hardswish", "mish", "softplus", "clamp",
     "identity", "dropout", "drop_path",
-    "layer_norm", "rms_norm", "l2_norm", "softmax", "dy_tanh", "learned_scale",
+    "layer_norm", "rms_norm", "l2_norm", "softmax", "sinkhorn", "dy_tanh", "learned_scale",
     "scale", "cast", "add", "sub", "mul", "broadcast_mul", "broadcast_add", "where",
-    "zeros_like", "stop_grad",
+    "zeros_like", "stop_grad", "birkhoff_mix", "matmul", "transpose", "sum", "mean",
     "swiglu", "feed_forward", "moe", "adaptive_norm", "adaln_zero", "split",
-    "chunk", "concat", "sinusoidal_embed",
+    "chunk", "concat", "stack", "query_merge", "sinusoidal_embed",
 })
 
 
@@ -101,18 +101,49 @@ def _axes_info(model, *, input_axes=None):
             if cached:
                 raise HNDLError("E_UNSUPPORTED", f"cached node {node.id!r} must consume a sequence")
             continue
+        input_shape = node.input_shapes[streaming[0]]
         if alias in {"split", "chunk", "concat", "softmax", "l2_norm"}:
             axis = getattr(layer, "dim", getattr(layer, "axis", -1))
-            rank = len(node.input_shapes[streaming[0]])
+            rank = len(input_shape)
             if axis % rank in {0, 1}:
                 raise HNDLError("E_UNSUPPORTED", f"incremental {alias} cannot mix the batch or sequence axis")
+            if alias == "concat" and len(streaming) != len(node.inputs):
+                raise HNDLError("E_UNSUPPORTED", f"incremental {alias} requires all inputs to carry the sequence axis")
+        elif alias == "stack":
+            out_rank = len(node.output_shapes["out"])
+            axis = layer.axis + out_rank if layer.axis < 0 else layer.axis
+            if axis in {0, 1}:
+                raise HNDLError("E_UNSUPPORTED", "incremental stack cannot mix the batch or sequence axis")
+            if len(streaming) != len(node.inputs):
+                raise HNDLError("E_UNSUPPORTED", "incremental stack requires all inputs to carry the sequence axis")
+        elif alias == "sinkhorn":
+            if len(input_shape) < 4:
+                raise HNDLError("E_UNSUPPORTED", "incremental sinkhorn cannot mix the batch or sequence axis")
+        elif alias == "birkhoff_mix":
+            if len(input_shape) < 3:
+                raise HNDLError("E_UNSUPPORTED", "incremental birkhoff_mix requires a sequence axis")
+        elif alias == "query_merge":
+            if len(input_shape) < 3 or len(streaming) != len(node.inputs):
+                raise HNDLError("E_UNSUPPORTED", "incremental query_merge requires all inputs to carry the sequence axis")
+        elif alias == "matmul":
+            if len(input_shape) < 4 or len(streaming) != len(node.inputs):
+                raise HNDLError("E_UNSUPPORTED", "incremental matmul cannot mix the batch or sequence axis")
+        elif alias == "transpose":
+            if layer.dim0 in {0, 1} or layer.dim1 in {0, 1}:
+                raise HNDLError("E_UNSUPPORTED", "incremental transpose cannot mix the batch or sequence axis")
+        elif alias in {"sum", "mean"}:
+            if layer.dim in {0, 1}:
+                raise HNDLError("E_UNSUPPORTED", f"incremental {alias} cannot mix the batch or sequence axis")
+        elif alias == "learned_scale":
+            if layer.gamma.ndim >= 2 and layer.gamma.shape[1] != 1:
+                raise HNDLError("E_UNSUPPORTED", "incremental learned_scale cannot depend on sequence length")
         if cached:
             stateful = True
-        input_shape = node.input_shapes[streaming[0]]
         for port, shape in node.output_shapes.items():
             tokenwise_ids = (len(input_shape) == len(shape) == 2
                              and alias in {"cast", "identity", "dropout"})
-            if (len(shape) != 3 and not tokenwise_ids) or shape[1] != input_shape[1]:
+            rank_ok = (len(shape) == 3) if alias == "adaptive_norm" else (len(shape) >= 3)
+            if (not rank_ok and not tokenwise_ids) or shape[1] != input_shape[1]:
                 raise HNDLError("E_UNSUPPORTED", f"{alias} {node.id!r} must preserve the sequence axis")
             axes[f"node:{node.id}/{port}"] = 1
     return axes, stateful

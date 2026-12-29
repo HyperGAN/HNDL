@@ -698,6 +698,72 @@ Parameters are `weight` and `bias` when `affine` is true, one value per
 channel. Statistics are accumulated in the plan's compute dtype.
         """
         ...
+    @overload
+    def birkhoff_mix(self, x: Symbol, n: int = 4, *, temperature: float = 1.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Map permutation logits to an exact doubly-stochastic matrix via Birkhoff-von Neumann mixing.
+
+        Exact Birkhoff-von Neumann parameterization of the Birkhoff polytope
+(as used in mHC-lite, Yang & Gao 2026).
+
+By the Birkhoff-von Neumann theorem, every ``n x n`` doubly-stochastic
+matrix is a convex combination of the ``n!`` permutation matrices
+``{P_0, ..., P_{n!-1}}``. Given mixing logits ``x`` of shape
+``[B, ..., n!]`` (rank 2, 3, or 4) for ``n in {2, 3, 4}`` (``n!`` in
+``{2, 6, 24}``), computes:
+
+```text
+w   = softmax(x / temperature, dim=-1)
+out = sum_k w[..., k] * P_k              # shape [B, ..., n, n]
+```
+
+Permutations follow lexicographic order (``itertools.permutations(range(n))``),
+so index ``0`` is always the identity matrix ``I_n``. The permutation basis
+is stored as a deterministic non-persistent buffer ``perm_basis`` of shape
+``[n!, n * n]`` so the layer remains stateless in ``state_dict()`` while
+following device moves automatically. Softmax and contraction accumulate in
+``float32`` (or ``float64`` for ``float64`` inputs) before casting back to
+the input dtype, yielding exact row and column sums of 1 with zero iterative
+approximation error.
+
+The operator has no learned parameters, behaves identically in train and
+eval mode, supports ``torch.autograd.forward_ad`` and
+``torch.compile(fullgraph=True)``, and acts independently per leading index
+so rank-3/4 sequence inputs ``[B, T, ..., n!]`` are tokenwise streaming-safe.
+        """
+        ...
+    @overload
+    def birkhoff_mix(self, n: int = 4, *, temperature: float = 1.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Map permutation logits to an exact doubly-stochastic matrix via Birkhoff-von Neumann mixing.
+
+        Exact Birkhoff-von Neumann parameterization of the Birkhoff polytope
+(as used in mHC-lite, Yang & Gao 2026).
+
+By the Birkhoff-von Neumann theorem, every ``n x n`` doubly-stochastic
+matrix is a convex combination of the ``n!`` permutation matrices
+``{P_0, ..., P_{n!-1}}``. Given mixing logits ``x`` of shape
+``[B, ..., n!]`` (rank 2, 3, or 4) for ``n in {2, 3, 4}`` (``n!`` in
+``{2, 6, 24}``), computes:
+
+```text
+w   = softmax(x / temperature, dim=-1)
+out = sum_k w[..., k] * P_k              # shape [B, ..., n, n]
+```
+
+Permutations follow lexicographic order (``itertools.permutations(range(n))``),
+so index ``0`` is always the identity matrix ``I_n``. The permutation basis
+is stored as a deterministic non-persistent buffer ``perm_basis`` of shape
+``[n!, n * n]`` so the layer remains stateless in ``state_dict()`` while
+following device moves automatically. Softmax and contraction accumulate in
+``float32`` (or ``float64`` for ``float64`` inputs) before casting back to
+the input dtype, yielding exact row and column sums of 1 with zero iterative
+approximation error.
+
+The operator has no learned parameters, behaves identically in train and
+eval mode, supports ``torch.autograd.forward_ad`` and
+``torch.compile(fullgraph=True)``, and acts independently per leading index
+so rank-3/4 sequence inputs ``[B, T, ..., n!]`` are tokenwise streaming-safe.
+        """
+        ...
     def broadcast_add(self, a: Symbol, b: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Elementwise sum of two tensors of equal rank, broadcasting size-1 axes.
 
@@ -3217,6 +3283,35 @@ listing the ones registered for that provider, and neither applies to
 transformers or timm checkpoints, which select ``output=``.
         """
         ...
+    def query_merge(self, *x: Symbol, input_count: int = ..., norm: str = "rms_norm", eps: float = 1e-06, temperature: float = 1.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Content-dependent softmax attention pooling across equal-shape branch or depth tensors.
+
+        Content-dependent softmax attention pooling across ``input_count``
+equal-shape branch tensors ``x_0, ..., x_{K-1}`` of shape ``[B, ..., D]``,
+implementing the depth-wise Attention Residuals (AttnRes, Kimi Team 2026)
+primitive.
+
+```text
+V = stack([x_0, ..., x_{K-1}], dim=-2)       # [B, ..., K, D]
+K = RMSNorm(V, eps) if norm == "rms_norm" else V
+alpha = softmax((K @ query) / temperature, dim=-1)   # [B, ..., K]
+out = sum_i alpha[..., i] * x_i              # [B, ..., D]
+```
+
+The sole learned parameter is the pseudo-query vector ``query`` of shape
+``[D]`` (role ``residual_gate``), initialized to zeros so that training
+starts with uniform ``1/K`` weights across all branches, preventing early
+depth collapse. Key normalization (``norm="rms_norm"`` by default) stops
+branches with larger activation norms from dominating the softmax logits.
+
+Normalization, scoring, softmax, and weighted summation accumulate in
+``float32`` (or ``float64`` for ``float64`` inputs) before casting back to
+the input dtype, supporting ``float16``/``bfloat16`` stability,
+``torch.autograd.forward_ad``, and ``torch.compile(fullgraph=True)``.
+There are no buffers, train and eval behave identically, and pooling acts
+independently per token so sequence graphs remain streaming-safe.
+        """
+        ...
     @overload
     def quick_gelu(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """CLIP's fast GELU approximation, x * sigmoid(1.702 * x).
@@ -3554,6 +3649,66 @@ plan's compute dtype.
         """
         ...
     @overload
+    def sinkhorn(self, x: Symbol, iters: int = 20, *, temperature: float = 1.0, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Project square logit matrices onto the Birkhoff polytope of doubly-stochastic matrices.
+
+        Log-domain Sinkhorn-Knopp projection onto the Birkhoff polytope of
+doubly-stochastic matrices (non-negative entries with every row and column
+summing to 1).
+
+Given square logit matrices ``x`` of shape ``[B, ..., N, N]`` (rank 3, 4,
+or 5), initializes ``log_p = x / temperature`` in ``float32`` (or
+``float64`` for ``float64`` inputs) and runs ``iters`` alternating row
+(``dim=-1``) and column (``dim=-2``) shifted log-sum-exp normalizations:
+
+```text
+log_p <- log_p - logsumexp(log_p, dim=-1, keepdim=True)
+log_p <- log_p - logsumexp(log_p, dim=-2, keepdim=True)
+out    = exp(log_p)
+```
+
+Intermediate reductions accumulate in ``float32`` for ``float16`` and
+``bfloat16`` numerical stability before casting back to the input dtype.
+Max shifts are detached so forward-mode AD (``torch.autograd.forward_ad``),
+double backward, and ``torch.compile(fullgraph=True)`` all remain exact
+even under tied maxima.
+
+The operator has no parameters and no buffers, behaves identically in train
+and eval mode, and acts independently per leading index so rank-4/5
+sequences ``[B, T, ..., N, N]`` are tokenwise streaming-safe.
+        """
+        ...
+    @overload
+    def sinkhorn(self, iters: int = 20, *, temperature: float = 1.0, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Project square logit matrices onto the Birkhoff polytope of doubly-stochastic matrices.
+
+        Log-domain Sinkhorn-Knopp projection onto the Birkhoff polytope of
+doubly-stochastic matrices (non-negative entries with every row and column
+summing to 1).
+
+Given square logit matrices ``x`` of shape ``[B, ..., N, N]`` (rank 3, 4,
+or 5), initializes ``log_p = x / temperature`` in ``float32`` (or
+``float64`` for ``float64`` inputs) and runs ``iters`` alternating row
+(``dim=-1``) and column (``dim=-2``) shifted log-sum-exp normalizations:
+
+```text
+log_p <- log_p - logsumexp(log_p, dim=-1, keepdim=True)
+log_p <- log_p - logsumexp(log_p, dim=-2, keepdim=True)
+out    = exp(log_p)
+```
+
+Intermediate reductions accumulate in ``float32`` for ``float16`` and
+``bfloat16`` numerical stability before casting back to the input dtype.
+Max shifts are detached so forward-mode AD (``torch.autograd.forward_ad``),
+double backward, and ``torch.compile(fullgraph=True)`` all remain exact
+even under tied maxima.
+
+The operator has no parameters and no buffers, behaves identically in train
+and eval mode, and acts independently per leading index so rank-4/5
+sequences ``[B, T, ..., N, N]`` are tokenwise streaming-safe.
+        """
+        ...
+    @overload
     def sinusoidal_embed(self, x: Symbol, features: int | None = None, *, dim: int = 0, max_period: float = 10000.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Deterministic log-spaced sinusoidal timestep embeddings.
 
@@ -3817,6 +3972,31 @@ the next operation must name its input.
 with the input. Exactly two non-empty sections are produced; this is not
 a repeated chunking. After ``split`` there is no single current tensor, so
 the next operation must name its input.
+        """
+        ...
+    def stack(self, *x: Symbol, input_count: int = ..., axis: int = -2, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Stack two or more equal-shape tensors along a new non-batch axis.
+
+        ``torch.stack(inputs, dim=axis)``: joins ``input_count`` tensors of
+identical shape along a newly inserted non-batch axis, raising the rank by
+one.
+
+Peer of ``concat``: whereas ``concat`` joins tensors along an existing
+axis without changing rank, ``stack`` creates a new branch or stream axis
+of extent ``input_count`` (between 2 and 32). Negative ``axis`` indices
+count backward from the output rank, so the default ``axis=-2`` stacks
+``[B, T, D]`` sequences into ``[B, T, K, D]`` and ``[B, D]`` vectors into
+``[B, K, D]``.
+
+Inserting at the batch axis ``0`` (whether via ``axis=0`` or a negative
+index that resolves to ``0``) is rejected with ``E_ARGUMENT`` so the batch
+axis always remains axis 0. Stacking rank-5 tensors would exceed HNDL's
+maximum supported rank of 5 and is rejected with ``E_CONSTRAINT``.
+
+Shape inference is bidirectional across all inputs and the output. The
+operator has no parameters and no buffers, behaves identically in train
+and eval mode, and is tokenwise streaming-safe whenever the inserted axis
+is at least 2 (preserving the sequence axis 1).
         """
         ...
     @overload

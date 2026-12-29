@@ -1,0 +1,9 @@
+{
+  "title": "Tiny DeepSeek mHC Causal Decoder",
+  "description": "A 64-token causal language model using DeepSeek Manifold-Constrained Hyper-Connections (mHC) with n=4 parallel residual streams: reusable mhc_pre/mhc_post macros project stream-mixing matrices onto the Birkhoff polytope via 20-step log-domain sinkhorn iterations around 4 layers of RoPE causal attention and SwiGLU feed-forward sublayers, followed by mean stream pooling, final RMSNorm, and an untied vocabulary head.",
+  "input_shape": ["B", 64],
+  "output_shape": ["B", 64, 256],
+  "input_dtype": "int64",
+  "parameters": 1017176,
+  "reference": "Architecture follows Xie et al. 2025 (DeepSeek-AI), \"mHC: Manifold-Constrained Hyper-Connections\" (arXiv:2512.24880); parameter count: embedding 256·128 = 32,768, 4 layers with 2 mHC wrappers (each 3 scalar gates + 512·4+4 + 512·4+4 + 512·16+16 = 12,315 -> 24,630 per layer) + (RMSNorm 128 + 4·128·128 attention + RMSNorm 128 + 3·128·384 SwiGLU = 213,248) = 4·237,878 = 951,512, final RMSNorm 128, head 128·256 = 32,768; total 1,017,176."
+}
