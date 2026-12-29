@@ -90,6 +90,17 @@ def _axes_info(model, *, input_axes=None):
                     "E_UNSUPPORTED",
                     f"route_block {node.id!r} requires sequence inputs on both 'x' and 'route_ids'",
                 )
+            for port, per_tok in zip(layer.const_ports, layer._const_per_token):
+                if per_tok and port not in streaming:
+                    raise HNDLError(
+                        "E_UNSUPPORTED",
+                        f"route_block {node.id!r} per-token const port {port!r} must carry the sequence axis",
+                    )
+                if not per_tok and port in streaming:
+                    raise HNDLError(
+                        "E_UNSUPPORTED",
+                        f"route_block {node.id!r} per-sample const port {port!r} cannot vary along the sequence axis",
+                    )
 
             def _check_stateless_branch(graph_mod):
                 for sub in graph_mod.plan.nodes:

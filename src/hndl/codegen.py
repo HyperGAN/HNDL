@@ -277,6 +277,8 @@ def _route_block_source(bundle) -> str:
         "        granularity: str,",
         "        const_per_token: tuple[bool, ...],",
         "        branch_output_shapes: tuple[tuple[int, ...], ...],",
+        "        branch_output_dtypes: tuple[tuple[bool, torch.dtype], ...],",
+        "        compute_dtype: torch.dtype,",
         "        num_outputs: int,",
         "        branch_has_loop: tuple[bool, ...],",
         "        node_id: str,",
@@ -287,10 +289,19 @@ def _route_block_source(bundle) -> str:
         "        self.granularity = granularity",
         "        self.const_per_token = const_per_token",
         "        self.branch_output_shapes = branch_output_shapes",
+        "        self.branch_output_dtypes = branch_output_dtypes",
+        "        self._compute_dtype = compute_dtype",
         "        self._single_out = num_outputs == 1",
         "        self.branch_has_loop = branch_has_loop",
         "        self._dispatch = 'auto'",
         "        self.branches = nn.ModuleList([cls() for cls in branch_classes])",
+        "",
+        "    def _apply(self, fn, recurse=True):",
+        "        super()._apply(fn, recurse=recurse)",
+        "        probe = fn(torch.empty(0, dtype=self._compute_dtype))",
+        "        if probe.is_floating_point() or probe.is_complex():",
+        "            self._compute_dtype = probe.dtype",
+        "        return self",
         "",
         "    def configure_dispatch(self, mode: str = 'auto'):",
         "        if mode not in ('auto', 'sparse', 'dense'):",
@@ -321,7 +332,14 @@ def _route_block_source(bundle) -> str:
         "            flat_ids = route_ids.reshape(N)",
         "        if N == 0:",
         "            prefix = x.shape[:2] if T is not None else x.shape[:1]",
-        "            outs = [x.reshape(*prefix, *s) if x.is_floating_point() else torch.empty((*prefix, *s), device=x.device) for s in self.branch_output_shapes]",
+        "            outs = []",
+        "            for s, (is_comp, fixed_dt) in zip(self.branch_output_shapes, self.branch_output_dtypes):",
+        "                out_dt = self._compute_dtype if is_comp else fixed_dt",
+        "                if x.is_floating_point() and out_dt.is_floating_point:",
+        "                    t = x.reshape(*prefix, *s)",
+        "                    outs.append(t if t.dtype == out_dt else t.to(out_dt))",
+        "                else:",
+        "                    outs.append(torch.empty((*prefix, *s), device=x.device, dtype=out_dt))",
         "            return outs[0] if self._single_out else tuple(outs)",
         "        compiling = torch.compiler.is_compiling()",
         "        use_dense = (self._dispatch == 'dense') or (self._dispatch == 'auto' and compiling)",
@@ -556,10 +574,12 @@ def _emit_loop_forward(node, output_lines, path, bundle, ref_expr):
 
 def _model_source(plan, class_name, bundle, submodels, is_submodule, prefix=""):
     from .registry import Registry
+    from .resolver import _propagate_dtypes
     from .torch import _symbol_values
 
     registry = plan.registry or Registry.builtins()
     specs = {node.id: None if node.op in STRUCTURED_OPS else registry.by_identity(node.op) for node in plan.nodes}
+    plan_dtypes = _propagate_dtypes(plan, plan.nodes, specs) if any(n.op == ROUTE_BLOCK_OP for n in plan.nodes) else None
     plan_has_loop = _has_loop(plan.nodes)
     node_calls = {}
     for node in plan.nodes:
@@ -609,10 +629,16 @@ def _model_source(plan, class_name, bundle, submodels, is_submodule, prefix=""):
                 tuple(b0_outs[port if port in b0_outs else EXTERNAL_OUTPUT]["shape"][1:])
                 for port in node.outputs
             )
+            out_dtype_entries = []
+            for port in node.outputs:
+                dt_name = plan_dtypes[f"node:{node.id}/{port}"]
+                out_dtype_entries.append(f"({dt_name == plan.dtype!r}, torch.{dt_name})")
+            out_dtypes_expr = "(" + ", ".join(out_dtype_entries) + (",)" if len(out_dtype_entries) == 1 else ")")
             cls_tuple = "(" + ", ".join(branch_cls_names) + (",)" if len(branch_cls_names) == 1 else ")")
             node_calls[node.id] = (
                 f"_RouteBlock({cls_tuple}, {gran!r}, {const_per_token!r}, "
-                f"{branch_out_shapes!r}, {len(node.outputs)}, {branch_has_loop!r}, {node.id!r})"
+                f"{branch_out_shapes!r}, {out_dtypes_expr}, torch.{plan.dtype}, "
+                f"{len(node.outputs)}, {branch_has_loop!r}, {node.id!r})"
             )
             continue
         spec = specs[node.id]

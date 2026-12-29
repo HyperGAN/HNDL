@@ -156,6 +156,41 @@ def test_empty_route_uses_branch_output_shape(granularity, x_shape, ids_shape, d
         assert all(p.grad is None for p in mod.parameters())
 
 
+@pytest.mark.parametrize("plan_dtype,expected_torch_dtype", [
+    ("bfloat16", torch.bfloat16),
+    ("float16", torch.float16),
+])
+def test_empty_route_preserves_branch_output_dtype_for_integer_inputs(plan_dtype, expected_torch_dtype):
+    src = """
+    def text_emb(tok):
+        return embedding(tok, 16, 12, name="emb")
+
+    def img_emb(tok):
+        return embedding(tok, 16, 12, name="emb")
+
+    out = route((text_emb, img_emb), x, route_ids, granularity="sample", name="embed")
+    """
+    plan = resolve(
+        src,
+        input_shape={"x": ("B", 4), "route_ids": ("B", 1)},
+        input_dtype={"x": "int64", "route_ids": "int64"},
+        output_shape=("B", 4, 12),
+        dtype=plan_dtype,
+    )
+    layer = build(plan, device="cpu")["embed"]
+    _, standalone = _exec_standalone(plan)
+    empty_x = torch.empty((0, 4), dtype=torch.int64)
+    empty_ids = torch.empty((0, 1), dtype=torch.int64)
+    for mod in (layer, standalone):
+        y = mod(empty_x, empty_ids)
+        assert y.shape == (0, 4, 12)
+        assert y.dtype == expected_torch_dtype
+    # Also verify standalone tracks dtype changes after .double()
+    standalone_f64 = standalone.double()
+    y64 = standalone_f64(empty_x, empty_ids)
+    assert y64.shape == (0, 4, 12) and y64.dtype == torch.float64
+
+
 class TestTokenLevelRoute:
     @pytest.mark.parametrize("device", DEVICES)
     @pytest.mark.parametrize("ids_dtype", ["int64", "int32"])
@@ -973,6 +1008,88 @@ class TestToolingAndIntegration:
         m_lb = network(src_loop_branch, device="cpu", **kw).eval()
         with torch.no_grad(), pytest.raises(HNDLError, match="E_UNSUPPORTED"):
             m_lb(x=torch.randn(1, 2, 16), route_ids=torch.zeros(1, 2, dtype=torch.int64), cache=InferenceCache(max_seq_len=8))
+
+        # Valid streaming with per-sample non-streaming const [B, 8] AND per-token streaming const [B, 6, 8]
+        src_const_stream = """
+        def b0(h, c):
+            return linear(add(h, linear(c, 16)), 16)
+        def b1(h, c):
+            return swiglu(add(h, linear(c, 16)), 24, bias=False)
+        h = attention(x, 4, causal=True, name="attn")
+        out = route((b0, b1), h, route_ids, const={"c": cond}, granularity="token", name="r")
+        """
+        for cond_shape, slice_cond in ((("B", 8), False), (("B", 6, 8), True)):
+            m_cs = network(
+                src_const_stream,
+                input_shape={"x": ("B", 6, 16), "route_ids": ("B", 6), "cond": cond_shape},
+                input_dtype={"route_ids": "int64"},
+                output_shape=("B", 6, 16),
+                device="cpu",
+                initialization_seed=11,
+            ).eval()
+            cond_t = torch.randn(1, *cond_shape[1:])
+            with torch.no_grad():
+                full_cs = m_cs(x=x, route_ids=ids, cond=cond_t)
+                cache_cs = InferenceCache(max_seq_len=12)
+                chunks_cs = [
+                    m_cs(
+                        x=x[:, t : t + 1],
+                        route_ids=ids[:, t : t + 1],
+                        cond=(cond_t[:, t : t + 1] if slice_cond else cond_t),
+                        cache=cache_cs,
+                    )
+                    for t in range(6)
+                ]
+                torch.testing.assert_close(torch.cat(chunks_cs, dim=1), full_cs, atol=1e-5, rtol=1e-5)
+
+        # Non-streaming rank-3 const (e.g. stacked from non-streaming [B, 8]) passed as per-token const -> E_UNSUPPORTED
+        src_bad_per_tok = """
+        def b0(h, c):
+            return linear(add(h, linear(c, 16)), 16)
+        def b1(h, c):
+            return linear(add(h, linear(c, 16)), 16)
+        c_fixed = stack(cond_vec, cond_vec, cond_vec, cond_vec, cond_vec, cond_vec, axis=1)
+        h = route((b0, b1), x, route_ids, const={"c": c_fixed}, granularity="token", name="r")
+        out = attention(h, 4, causal=True, name="attn")
+        """
+        m_bad_tok = network(
+            src_bad_per_tok,
+            input_shape={"x": ("B", 6, 16), "route_ids": ("B", 6), "cond_vec": ("B", 8)},
+            input_dtype={"route_ids": "int64"},
+            output_shape=("B", 6, 16),
+            device="cpu",
+        ).eval()
+        with torch.no_grad(), pytest.raises(HNDLError, match="E_UNSUPPORTED"):
+            m_bad_tok(
+                x=torch.randn(1, 1, 16),
+                route_ids=torch.zeros(1, 1, dtype=torch.int64),
+                cond_vec=torch.randn(1, 8),
+                cache=InferenceCache(max_seq_len=12),
+            )
+
+        # Streaming rank-2 int64 input passed as per-sample const -> E_UNSUPPORTED
+        src_bad_per_sample = """
+        def b0(h, c):
+            return linear(add(h, linear(cast(c, "compute"), 16)), 16)
+        def b1(h, c):
+            return linear(add(h, linear(cast(c, "compute"), 16)), 16)
+        h = route((b0, b1), x, route_ids, const={"c": seq_ids}, granularity="token", name="r")
+        out = attention(h, 4, causal=True, name="attn")
+        """
+        m_bad_smp = network(
+            src_bad_per_sample,
+            input_shape={"x": ("B", 6, 16), "route_ids": ("B", 6), "seq_ids": ("B", 6)},
+            input_dtype={"route_ids": "int64", "seq_ids": "int64"},
+            output_shape=("B", 6, 16),
+            device="cpu",
+        ).eval()
+        with torch.no_grad(), pytest.raises(HNDLError, match="E_UNSUPPORTED"):
+            m_bad_smp(
+                x=torch.randn(1, 1, 16),
+                route_ids=torch.zeros(1, 1, dtype=torch.int64),
+                seq_ids=torch.zeros(1, 1, dtype=torch.int64),
+                cache=InferenceCache(max_seq_len=12),
+            )
 
 
 # ==============================================================================
