@@ -1641,6 +1641,65 @@ lm_head     linear             x=node:final_norm/out:[B, 64, 128]               
 
 Parameters: 706,945. Louapre, "Looped Transformers" (Hugging Face Space, 2026) and Geiping et al., "Scaling up Test-Time Compute with Latent Reasoning" (Huginn, 2025); 1 prelude + 1 shared core (default 4 passes) + 1 coda at width 128 (706,945 stored parameters, 1,349,764 applied parameters at 4 passes).
 
+## Tiny Mamba-3 Rotational MIMO Language Model
+
+A 64-token attention-free Mamba-3 language model: learned token embeddings followed by 4 pre-RMSNorm Mamba-3 blocks with exponential-trapezoidal discretization, 2x2 rotational complex state transitions (absorbed cumulative phase), and rank-2 MIMO state updates paired with SwiGLU FFNs, final RMSNorm, and a linear LM head. Supports constant-memory O(1) InferenceCache streaming.
+
+`examples/networks/mamba3_tiny.hndl`
+
+```python
+# Mamba-3 (arXiv:2603.15569) causal language model combining exponential-trapezoidal
+# discretization, 2x2 rotational complex state transitions, and rank-2 MIMO updates
+# with SwiGLU feed-forward blocks (zero attention, O(1) recurrent InferenceCache).
+
+def mamba3_block(h):
+    h = add(h, mamba3(rms_norm(h, name="ssm_norm"), d_state=16, expand=2, heads=4, mimo_rank=2, rotary_state=True, chunk_size=16, name="ssm"))
+    h = add(h, swiglu(rms_norm(h, name="ffn_norm"), 192, bias=False, name="ffn"))
+    return h
+
+h = embedding(256, 64, name="tok_emb")
+for _ in range(4):
+    h = mamba3_block(h)
+rms_norm(h, name="final_norm")
+linear(bias=False, name="lm_head")
+```
+
+Input `['B', 64]` (`input_dtype="int64"`) → output `['B', 64, 256]`.
+
+```text
+Network: [B, 64] -> [B, 64, 256]  dtype=float32  input_dtype=int64
+name                      operation  input shapes                                                                           output shapes
+tok_emb                   embedding  ids=input:x:[B, 64]                                                                    out=[B, 64, 64]
+mamba3_block_0_ssm_norm0  rms_norm   x=node:tok_emb/out:[B, 64, 64]                                                         out=[B, 64, 64]
+mamba3_block_0_ssm0       mamba3     x=node:mamba3_block_0_ssm_norm0/out:[B, 64, 64]                                        out=[B, 64, 64]
+mamba3_block_0_n3         add        a=node:tok_emb/out:[B, 64, 64], b=node:mamba3_block_0_ssm0/out:[B, 64, 64]             out=[B, 64, 64]
+mamba3_block_0_ffn_norm0  rms_norm   x=node:mamba3_block_0_n3/out:[B, 64, 64]                                               out=[B, 64, 64]
+mamba3_block_0_ffn0       swiglu     x=node:mamba3_block_0_ffn_norm0/out:[B, 64, 64]                                        out=[B, 64, 64]
+mamba3_block_0_n6         add        a=node:mamba3_block_0_n3/out:[B, 64, 64], b=node:mamba3_block_0_ffn0/out:[B, 64, 64]   out=[B, 64, 64]
+mamba3_block_1_ssm_norm1  rms_norm   x=node:mamba3_block_0_n6/out:[B, 64, 64]                                               out=[B, 64, 64]
+mamba3_block_1_ssm1       mamba3     x=node:mamba3_block_1_ssm_norm1/out:[B, 64, 64]                                        out=[B, 64, 64]
+mamba3_block_1_n9         add        a=node:mamba3_block_0_n6/out:[B, 64, 64], b=node:mamba3_block_1_ssm1/out:[B, 64, 64]   out=[B, 64, 64]
+mamba3_block_1_ffn_norm1  rms_norm   x=node:mamba3_block_1_n9/out:[B, 64, 64]                                               out=[B, 64, 64]
+mamba3_block_1_ffn1       swiglu     x=node:mamba3_block_1_ffn_norm1/out:[B, 64, 64]                                        out=[B, 64, 64]
+mamba3_block_1_n12        add        a=node:mamba3_block_1_n9/out:[B, 64, 64], b=node:mamba3_block_1_ffn1/out:[B, 64, 64]   out=[B, 64, 64]
+mamba3_block_2_ssm_norm2  rms_norm   x=node:mamba3_block_1_n12/out:[B, 64, 64]                                              out=[B, 64, 64]
+mamba3_block_2_ssm2       mamba3     x=node:mamba3_block_2_ssm_norm2/out:[B, 64, 64]                                        out=[B, 64, 64]
+mamba3_block_2_n15        add        a=node:mamba3_block_1_n12/out:[B, 64, 64], b=node:mamba3_block_2_ssm2/out:[B, 64, 64]  out=[B, 64, 64]
+mamba3_block_2_ffn_norm2  rms_norm   x=node:mamba3_block_2_n15/out:[B, 64, 64]                                              out=[B, 64, 64]
+mamba3_block_2_ffn2       swiglu     x=node:mamba3_block_2_ffn_norm2/out:[B, 64, 64]                                        out=[B, 64, 64]
+mamba3_block_2_n18        add        a=node:mamba3_block_2_n15/out:[B, 64, 64], b=node:mamba3_block_2_ffn2/out:[B, 64, 64]  out=[B, 64, 64]
+mamba3_block_3_ssm_norm3  rms_norm   x=node:mamba3_block_2_n18/out:[B, 64, 64]                                              out=[B, 64, 64]
+mamba3_block_3_ssm3       mamba3     x=node:mamba3_block_3_ssm_norm3/out:[B, 64, 64]                                        out=[B, 64, 64]
+mamba3_block_3_n21        add        a=node:mamba3_block_2_n18/out:[B, 64, 64], b=node:mamba3_block_3_ssm3/out:[B, 64, 64]  out=[B, 64, 64]
+mamba3_block_3_ffn_norm3  rms_norm   x=node:mamba3_block_3_n21/out:[B, 64, 64]                                              out=[B, 64, 64]
+mamba3_block_3_ffn3       swiglu     x=node:mamba3_block_3_ffn_norm3/out:[B, 64, 64]                                        out=[B, 64, 64]
+mamba3_block_3_n24        add        a=node:mamba3_block_3_n21/out:[B, 64, 64], b=node:mamba3_block_3_ffn3/out:[B, 64, 64]  out=[B, 64, 64]
+final_norm                rms_norm   x=node:mamba3_block_3_n24/out:[B, 64, 64]                                              out=[B, 64, 64]
+lm_head                   linear     x=node:final_norm/out:[B, 64, 64]                                                      out=[B, 64, 256]
+```
+
+Parameters: 389,376. Architecture follows Lahoti, Li, Chen, Wang, Bick, Kolter, Dao, and Gu 2026, "Mamba-3: Improved Sequence Modeling using State Space Principles" (arXiv:2603.15569); parameter count checked against plain PyTorch: tok_emb 256·64 = 16,384, 4 blocks each (ssm_norm 64 + mamba3 52,144 + ffn_norm 64 + SwiGLU 36,864 = 89,136) = 356,544, final_norm 64, lm_head 64·256 = 16,384; total 16,384 + 356,544 + 64 + 16,384 = 389,376.
+
 ## Tiny DeepSeek mHC Causal Decoder
 
 A 64-token causal language model using DeepSeek Manifold-Constrained Hyper-Connections (mHC) with n=4 parallel residual streams: reusable mhc_pre/mhc_post macros project stream-mixing matrices onto the Birkhoff polytope via 20-step log-domain sinkhorn iterations around 4 layers of RoPE causal attention and SwiGLU feed-forward sublayers, followed by mean stream pooling, final RMSNorm, and an untied vocabulary head.
@@ -2719,6 +2778,146 @@ index  name       operation        input shape        output shape
 ```
 
 Parameters: 11,689,512. He et al., "Deep Residual Learning for Image Recognition" (CVPR 2016), configuration ResNet-18; the count equals torchvision.models.resnet18(), sum(p.numel() for p in m.parameters()) == 11,689,512, because hndl's resblock is torchvision's BasicBlock — bias-free 3×3 convolutions with batch norm, and a 1×1 convolution plus norm on each downsampling shortcut.
+
+## Tiny RWKV-7 Goose Pure-RNN Language Model
+
+A 64-token 100% attention-free RWKV-7 "Goose" language model: learned token embeddings followed by 4 blocks composing causal 1-step token-shift mixing (shift + learned per-channel lerp), cross-layer v_first residual gating from layer 0, generalized diagonal-plus-low-rank (DPLR) state evolution via gated_delta_attention(..., rule="dplr"), and token-shifted Squared-ReLU channel-mixing blocks, followed by final RMSNorm and linear LM head. Supports constant-memory O(1) InferenceCache streaming.
+
+`examples/networks/rwkv7_tiny.hndl`
+
+```python
+# RWKV-7 "Goose" (arXiv:2503.14456) pure attention-free causal language model
+# composing causal token-shift mixing (shift + learned per-channel lerp),
+# cross-layer v_first residual gating from layer 0, generalized diagonal-plus-
+# low-rank (DPLR) time-mixing via gated_delta_attention(..., rule="dplr"),
+# and token-shifted Squared-ReLU channel-mixing blocks.
+
+def token_shift(x):
+    return add(x, learned_scale(sub(shift(x, steps=1, name="lag"), x), per_channel=True, init_value=0.5, name="mu"))
+
+def channel_mix(h):
+    x = rms_norm(h, name="cm_norm")
+    xm = token_shift(x, name="cm_shift")
+    k = relu(linear(xm, 192, bias=False, name="cm_key"))
+    return add(h, linear(mul(k, k), 64, bias=False, name="cm_val"))
+
+h = embedding(256, 64, name="tok_emb")
+
+# Layer 0 establishes the cross-layer v_first anchor
+x0 = rms_norm(h, name="l0_tm_norm")
+x0_mix = token_shift(x0, name="l0_tm_shift")
+v_first = linear(x0_mix, 64, bias=False, name="v_first_proj")
+h = add(h, gated_delta_attention(x0_mix, 4, decay_kind="channel", rule="dplr", conv_size=0, chunk_size=16, name="l0_tm"))
+h = channel_mix(h, name="l0_cm")
+
+# Layers 1..3 gate the cross-layer v_first residual into DPLR time-mixing
+for _ in range(3):
+    xl = rms_norm(h, name="tm_norm")
+    xl_mix = token_shift(xl, name="tm_shift")
+    v_gate = sigmoid(linear(xl_mix, 64, bias=False, name="v_first_gate"))
+    xl_in = add(xl_mix, mul(v_gate, sub(v_first, xl_mix)))
+    h = add(h, gated_delta_attention(xl_in, 4, decay_kind="channel", rule="dplr", conv_size=0, chunk_size=16, name="tm"))
+    h = channel_mix(h, name="cm")
+
+rms_norm(h, name="final_norm")
+linear(bias=False, name="lm_head")
+```
+
+Input `['B', 64]` (`input_dtype="int64"`) → output `['B', 64, 256]`.
+
+```text
+Network: [B, 64] -> [B, 64, 256]  dtype=float32  input_dtype=int64
+name                operation              input shapes                                                                     output shapes
+tok_emb             embedding              ids=input:x:[B, 64]                                                              out=[B, 64, 64]
+l0_tm_norm          rms_norm               x=node:tok_emb/out:[B, 64, 64]                                                   out=[B, 64, 64]
+l0_tm_shift_lag     shift                  x=node:l0_tm_norm/out:[B, 64, 64]                                                out=[B, 64, 64]
+l0_tm_shift_n3      sub                    a=node:l0_tm_shift_lag/out:[B, 64, 64], b=node:l0_tm_norm/out:[B, 64, 64]        out=[B, 64, 64]
+l0_tm_shift_mu      learned_scale          x=node:l0_tm_shift_n3/out:[B, 64, 64]                                            out=[B, 64, 64]
+l0_tm_shift_n5      add                    a=node:l0_tm_norm/out:[B, 64, 64], b=node:l0_tm_shift_mu/out:[B, 64, 64]         out=[B, 64, 64]
+v_first_proj        linear                 x=node:l0_tm_shift_n5/out:[B, 64, 64]                                            out=[B, 64, 64]
+l0_tm               gated_delta_attention  x=node:l0_tm_shift_n5/out:[B, 64, 64]                                            out=[B, 64, 64]
+n8                  add                    a=node:tok_emb/out:[B, 64, 64], b=node:l0_tm/out:[B, 64, 64]                     out=[B, 64, 64]
+l0_cm_cm_norm       rms_norm               x=node:n8/out:[B, 64, 64]                                                        out=[B, 64, 64]
+l0_cm_cm_shift_lag  shift                  x=node:l0_cm_cm_norm/out:[B, 64, 64]                                             out=[B, 64, 64]
+l0_cm_cm_shift_n11  sub                    a=node:l0_cm_cm_shift_lag/out:[B, 64, 64], b=node:l0_cm_cm_norm/out:[B, 64, 64]  out=[B, 64, 64]
+l0_cm_cm_shift_mu   learned_scale          x=node:l0_cm_cm_shift_n11/out:[B, 64, 64]                                        out=[B, 64, 64]
+l0_cm_cm_shift_n13  add                    a=node:l0_cm_cm_norm/out:[B, 64, 64], b=node:l0_cm_cm_shift_mu/out:[B, 64, 64]   out=[B, 64, 64]
+l0_cm_cm_key        linear                 x=node:l0_cm_cm_shift_n13/out:[B, 64, 64]                                        out=[B, 64, 192]
+l0_cm_n15           relu                   x=node:l0_cm_cm_key/out:[B, 64, 192]                                             out=[B, 64, 192]
+l0_cm_n16           mul                    a=node:l0_cm_n15/out:[B, 64, 192], b=node:l0_cm_n15/out:[B, 64, 192]             out=[B, 64, 192]
+l0_cm_cm_val        linear                 x=node:l0_cm_n16/out:[B, 64, 192]                                                out=[B, 64, 64]
+l0_cm_n18           add                    a=node:n8/out:[B, 64, 64], b=node:l0_cm_cm_val/out:[B, 64, 64]                   out=[B, 64, 64]
+tm_norm0            rms_norm               x=node:l0_cm_n18/out:[B, 64, 64]                                                 out=[B, 64, 64]
+tm_shift_0_lag      shift                  x=node:tm_norm0/out:[B, 64, 64]                                                  out=[B, 64, 64]
+tm_shift_0_n21      sub                    a=node:tm_shift_0_lag/out:[B, 64, 64], b=node:tm_norm0/out:[B, 64, 64]           out=[B, 64, 64]
+tm_shift_0_mu       learned_scale          x=node:tm_shift_0_n21/out:[B, 64, 64]                                            out=[B, 64, 64]
+tm_shift_0_n23      add                    a=node:tm_norm0/out:[B, 64, 64], b=node:tm_shift_0_mu/out:[B, 64, 64]            out=[B, 64, 64]
+v_first_gate0       linear                 x=node:tm_shift_0_n23/out:[B, 64, 64]                                            out=[B, 64, 64]
+n25                 sigmoid                x=node:v_first_gate0/out:[B, 64, 64]                                             out=[B, 64, 64]
+n26                 sub                    a=node:v_first_proj/out:[B, 64, 64], b=node:tm_shift_0_n23/out:[B, 64, 64]       out=[B, 64, 64]
+n27                 mul                    a=node:n25/out:[B, 64, 64], b=node:n26/out:[B, 64, 64]                           out=[B, 64, 64]
+n28                 add                    a=node:tm_shift_0_n23/out:[B, 64, 64], b=node:n27/out:[B, 64, 64]                out=[B, 64, 64]
+tm0                 gated_delta_attention  x=node:n28/out:[B, 64, 64]                                                       out=[B, 64, 64]
+n30                 add                    a=node:l0_cm_n18/out:[B, 64, 64], b=node:tm0/out:[B, 64, 64]                     out=[B, 64, 64]
+cm_0_cm_norm        rms_norm               x=node:n30/out:[B, 64, 64]                                                       out=[B, 64, 64]
+cm_0_cm_shift_lag   shift                  x=node:cm_0_cm_norm/out:[B, 64, 64]                                              out=[B, 64, 64]
+cm_0_cm_shift_n33   sub                    a=node:cm_0_cm_shift_lag/out:[B, 64, 64], b=node:cm_0_cm_norm/out:[B, 64, 64]    out=[B, 64, 64]
+cm_0_cm_shift_mu    learned_scale          x=node:cm_0_cm_shift_n33/out:[B, 64, 64]                                         out=[B, 64, 64]
+cm_0_cm_shift_n35   add                    a=node:cm_0_cm_norm/out:[B, 64, 64], b=node:cm_0_cm_shift_mu/out:[B, 64, 64]     out=[B, 64, 64]
+cm_0_cm_key         linear                 x=node:cm_0_cm_shift_n35/out:[B, 64, 64]                                         out=[B, 64, 192]
+cm_0_n37            relu                   x=node:cm_0_cm_key/out:[B, 64, 192]                                              out=[B, 64, 192]
+cm_0_n38            mul                    a=node:cm_0_n37/out:[B, 64, 192], b=node:cm_0_n37/out:[B, 64, 192]               out=[B, 64, 192]
+cm_0_cm_val         linear                 x=node:cm_0_n38/out:[B, 64, 192]                                                 out=[B, 64, 64]
+cm_0_n40            add                    a=node:n30/out:[B, 64, 64], b=node:cm_0_cm_val/out:[B, 64, 64]                   out=[B, 64, 64]
+tm_norm1            rms_norm               x=node:cm_0_n40/out:[B, 64, 64]                                                  out=[B, 64, 64]
+tm_shift_1_lag      shift                  x=node:tm_norm1/out:[B, 64, 64]                                                  out=[B, 64, 64]
+tm_shift_1_n43      sub                    a=node:tm_shift_1_lag/out:[B, 64, 64], b=node:tm_norm1/out:[B, 64, 64]           out=[B, 64, 64]
+tm_shift_1_mu       learned_scale          x=node:tm_shift_1_n43/out:[B, 64, 64]                                            out=[B, 64, 64]
+tm_shift_1_n45      add                    a=node:tm_norm1/out:[B, 64, 64], b=node:tm_shift_1_mu/out:[B, 64, 64]            out=[B, 64, 64]
+v_first_gate1       linear                 x=node:tm_shift_1_n45/out:[B, 64, 64]                                            out=[B, 64, 64]
+n47                 sigmoid                x=node:v_first_gate1/out:[B, 64, 64]                                             out=[B, 64, 64]
+n48                 sub                    a=node:v_first_proj/out:[B, 64, 64], b=node:tm_shift_1_n45/out:[B, 64, 64]       out=[B, 64, 64]
+n49                 mul                    a=node:n47/out:[B, 64, 64], b=node:n48/out:[B, 64, 64]                           out=[B, 64, 64]
+n50                 add                    a=node:tm_shift_1_n45/out:[B, 64, 64], b=node:n49/out:[B, 64, 64]                out=[B, 64, 64]
+tm1                 gated_delta_attention  x=node:n50/out:[B, 64, 64]                                                       out=[B, 64, 64]
+n52                 add                    a=node:cm_0_n40/out:[B, 64, 64], b=node:tm1/out:[B, 64, 64]                      out=[B, 64, 64]
+cm_1_cm_norm        rms_norm               x=node:n52/out:[B, 64, 64]                                                       out=[B, 64, 64]
+cm_1_cm_shift_lag   shift                  x=node:cm_1_cm_norm/out:[B, 64, 64]                                              out=[B, 64, 64]
+cm_1_cm_shift_n55   sub                    a=node:cm_1_cm_shift_lag/out:[B, 64, 64], b=node:cm_1_cm_norm/out:[B, 64, 64]    out=[B, 64, 64]
+cm_1_cm_shift_mu    learned_scale          x=node:cm_1_cm_shift_n55/out:[B, 64, 64]                                         out=[B, 64, 64]
+cm_1_cm_shift_n57   add                    a=node:cm_1_cm_norm/out:[B, 64, 64], b=node:cm_1_cm_shift_mu/out:[B, 64, 64]     out=[B, 64, 64]
+cm_1_cm_key         linear                 x=node:cm_1_cm_shift_n57/out:[B, 64, 64]                                         out=[B, 64, 192]
+cm_1_n59            relu                   x=node:cm_1_cm_key/out:[B, 64, 192]                                              out=[B, 64, 192]
+cm_1_n60            mul                    a=node:cm_1_n59/out:[B, 64, 192], b=node:cm_1_n59/out:[B, 64, 192]               out=[B, 64, 192]
+cm_1_cm_val         linear                 x=node:cm_1_n60/out:[B, 64, 192]                                                 out=[B, 64, 64]
+cm_1_n62            add                    a=node:n52/out:[B, 64, 64], b=node:cm_1_cm_val/out:[B, 64, 64]                   out=[B, 64, 64]
+tm_norm2            rms_norm               x=node:cm_1_n62/out:[B, 64, 64]                                                  out=[B, 64, 64]
+tm_shift_2_lag      shift                  x=node:tm_norm2/out:[B, 64, 64]                                                  out=[B, 64, 64]
+tm_shift_2_n65      sub                    a=node:tm_shift_2_lag/out:[B, 64, 64], b=node:tm_norm2/out:[B, 64, 64]           out=[B, 64, 64]
+tm_shift_2_mu       learned_scale          x=node:tm_shift_2_n65/out:[B, 64, 64]                                            out=[B, 64, 64]
+tm_shift_2_n67      add                    a=node:tm_norm2/out:[B, 64, 64], b=node:tm_shift_2_mu/out:[B, 64, 64]            out=[B, 64, 64]
+v_first_gate2       linear                 x=node:tm_shift_2_n67/out:[B, 64, 64]                                            out=[B, 64, 64]
+n69                 sigmoid                x=node:v_first_gate2/out:[B, 64, 64]                                             out=[B, 64, 64]
+n70                 sub                    a=node:v_first_proj/out:[B, 64, 64], b=node:tm_shift_2_n67/out:[B, 64, 64]       out=[B, 64, 64]
+n71                 mul                    a=node:n69/out:[B, 64, 64], b=node:n70/out:[B, 64, 64]                           out=[B, 64, 64]
+n72                 add                    a=node:tm_shift_2_n67/out:[B, 64, 64], b=node:n71/out:[B, 64, 64]                out=[B, 64, 64]
+tm2                 gated_delta_attention  x=node:n72/out:[B, 64, 64]                                                       out=[B, 64, 64]
+n74                 add                    a=node:cm_1_n62/out:[B, 64, 64], b=node:tm2/out:[B, 64, 64]                      out=[B, 64, 64]
+cm_2_cm_norm        rms_norm               x=node:n74/out:[B, 64, 64]                                                       out=[B, 64, 64]
+cm_2_cm_shift_lag   shift                  x=node:cm_2_cm_norm/out:[B, 64, 64]                                              out=[B, 64, 64]
+cm_2_cm_shift_n77   sub                    a=node:cm_2_cm_shift_lag/out:[B, 64, 64], b=node:cm_2_cm_norm/out:[B, 64, 64]    out=[B, 64, 64]
+cm_2_cm_shift_mu    learned_scale          x=node:cm_2_cm_shift_n77/out:[B, 64, 64]                                         out=[B, 64, 64]
+cm_2_cm_shift_n79   add                    a=node:cm_2_cm_norm/out:[B, 64, 64], b=node:cm_2_cm_shift_mu/out:[B, 64, 64]     out=[B, 64, 64]
+cm_2_cm_key         linear                 x=node:cm_2_cm_shift_n79/out:[B, 64, 64]                                         out=[B, 64, 192]
+cm_2_n81            relu                   x=node:cm_2_cm_key/out:[B, 64, 192]                                              out=[B, 64, 192]
+cm_2_n82            mul                    a=node:cm_2_n81/out:[B, 64, 192], b=node:cm_2_n81/out:[B, 64, 192]               out=[B, 64, 192]
+cm_2_cm_val         linear                 x=node:cm_2_n82/out:[B, 64, 192]                                                 out=[B, 64, 64]
+cm_2_n84            add                    a=node:n74/out:[B, 64, 64], b=node:cm_2_cm_val/out:[B, 64, 64]                   out=[B, 64, 64]
+final_norm          rms_norm               x=node:cm_2_n84/out:[B, 64, 64]                                                  out=[B, 64, 64]
+lm_head             linear                 x=node:final_norm/out:[B, 64, 64]                                                out=[B, 64, 256]
+```
+
+Parameters: 256,064. Architecture follows Peng, Zhang, Goldstein, Alcaide, Merrill et al. 2025, "RWKV-7 'Goose' with Expressive Dynamic State Evolution" (arXiv:2503.14456); parameter count checked against plain PyTorch: tok_emb 256·64 = 16,384, layer 0 (tm_norm 64 + shift_mu 64 + v_first_proj 4,096 + DPLR time-mix 26,880 + channel-mix 24,704 = 55,808), 3 subsequent layers each (tm_norm 64 + shift_mu 64 + v_first_gate 4,096 + DPLR time-mix 26,880 + channel-mix 24,704 = 55,808) = 167,424, final_norm 64, lm_head 64·256 = 16,384; total 16,384 + 55,808 + 167,424 + 64 + 16,384 = 256,064.
 
 ## SAGAN self-attention block
 

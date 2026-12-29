@@ -500,13 +500,20 @@ def _compute_node_parameters(
         conv_size = int(args.get("conv_size", 4))
         bias = bool(args.get("bias", False))
         decay_kind = str(args.get("decay_kind", "channel"))
+        rule = str(args.get("rule", "delta"))
         gate_rank = int(args.get("gate_rank", 0) or max(head_dim, max(1, d // 16)))
 
         q_proj = d * inner_dim + (inner_dim if bias else 0)
         k_proj = d * inner_dim + (inner_dim if bias else 0)
         v_proj = d * inner_dim + (inner_dim if bias else 0)
-        conv_params = 3 * (conv_size * inner_dim + inner_dim) if conv_size > 0 else 0
-        b_proj = d * heads + (heads if bias else 0)
+        if rule == "dplr":
+            kappa_proj = d * inner_dim + (inner_dim if bias else 0)
+            conv_params = 4 * (conv_size * inner_dim + inner_dim) if conv_size > 0 else 0
+            lr_params = d * gate_rank + gate_rank * inner_dim + inner_dim
+        else:
+            kappa_proj = 0
+            conv_params = 3 * (conv_size * inner_dim + inner_dim) if conv_size > 0 else 0
+            lr_params = d * heads + (heads if bias else 0)
 
         if decay_kind == "channel":
             alpha_down = d * gate_rank
@@ -522,7 +529,10 @@ def _compute_node_parameters(
         rms_norm_w = heads * head_dim
         o_proj = inner_dim * d + (d if bias else 0)
 
-        total = q_proj + k_proj + v_proj + conv_params + b_proj + alpha_down + alpha_up + a_log + gate_down + gate_up + rms_norm_w + o_proj
+        total = (
+            q_proj + k_proj + v_proj + kappa_proj + conv_params + lr_params
+            + alpha_down + alpha_up + a_log + gate_down + gate_up + rms_norm_w + o_proj
+        )
         return total, total
 
     if alias in ("mamba2", "ssd"):
@@ -548,6 +558,35 @@ def _compute_node_parameters(
         out_proj = inner_dim * d_model + (d_model if bias else 0)
 
         total = in_proj + conv_params + a_log + dt_bias + d_param + norm + out_proj
+        return total, total
+
+    if alias == "mamba3":
+        d_model = int(args.get("d_model", 0) or in_shapes["x"][-1])
+        d_state = int(args.get("d_state", 16))
+        expand = int(args.get("expand", 2))
+        heads = int(args.get("heads", 4))
+        head_dim = int(args.get("head_dim", 0) or ((expand * d_model) // heads))
+        mimo_rank = int(args.get("mimo_rank", 1))
+        rotary_state = bool(args.get("rotary_state", True))
+        bias = bool(args.get("bias", False))
+
+        inner_dim = heads * head_dim
+        x_dim = inner_dim * mimo_rank
+        bc_dim = heads * d_state * mimo_rank
+        theta_dim = heads * (d_state // 2) if rotary_state else 0
+        in_proj_dim = inner_dim + x_dim + 2 * bc_dim + 2 * heads + theta_dim
+        in_proj = d_model * in_proj_dim + (in_proj_dim if bias else 0)
+
+        a_log = heads
+        dt_bias = heads
+        lambda_bias = heads
+        theta_bias = theta_dim
+        d_param = heads
+        mimo_out = (heads * head_dim * mimo_rank) if mimo_rank > 1 else 0
+        norm = inner_dim
+        out_proj = inner_dim * d_model + (d_model if bias else 0)
+
+        total = in_proj + a_log + dt_bias + lambda_bias + theta_bias + d_param + mimo_out + norm + out_proj
         return total, total
 
     if alias == "moe":
@@ -918,21 +957,28 @@ def _compute_node_flops(
         inner_dim = heads * head_dim
         conv_size = int(args.get("conv_size", 4))
         decay_kind = str(args.get("decay_kind", "channel"))
+        rule = str(args.get("rule", "delta"))
         gate_rank = int(args.get("gate_rank", 0) or max(head_dim, max(1, d // 16)))
 
-        qkv_projs = 3 * 2 * b * t * d * inner_dim
-        conv_flops = (3 * 2 * b * t * inner_dim * conv_size) if conv_size > 0 else 0
-        b_proj = 2 * b * t * d * heads
+        if rule == "dplr":
+            qkv_projs = 4 * 2 * b * t * d * inner_dim
+            conv_flops = (4 * 2 * b * t * inner_dim * conv_size) if conv_size > 0 else 0
+            lr_projs = 2 * b * t * (d * gate_rank + gate_rank * inner_dim)
+            recurrence = 9 * b * t * heads * head_dim * head_dim
+        else:
+            qkv_projs = 3 * 2 * b * t * d * inner_dim
+            conv_flops = (3 * 2 * b * t * inner_dim * conv_size) if conv_size > 0 else 0
+            lr_projs = 2 * b * t * d * heads
+            # Delta-rule state decay + v_pred + rank-1 update + readout per step
+            recurrence = 7 * b * t * heads * head_dim * head_dim
         if decay_kind == "channel":
             alpha_projs = 2 * b * t * (d * gate_rank + gate_rank * inner_dim)
         else:
             alpha_projs = 2 * b * t * d * heads
         gate_projs = 2 * b * t * (d * gate_rank + gate_rank * inner_dim)
-        # Delta-rule state decay + v_pred + rank-1 update + readout per step
-        recurrence = 7 * b * t * heads * head_dim * head_dim
         norm_flops = 5 * b * t * inner_dim
         o_proj = 2 * b * t * inner_dim * d
-        return qkv_projs + conv_flops + b_proj + alpha_projs + gate_projs + recurrence + norm_flops + o_proj
+        return qkv_projs + conv_flops + lr_projs + alpha_projs + gate_projs + recurrence + norm_flops + o_proj
 
     if alias in ("mamba2", "ssd"):
         b, t, _ = in_shapes["x"]
@@ -953,6 +999,30 @@ def _compute_node_flops(
         norm_and_gate = 6 * b * t * inner_dim
         out_proj = 2 * b * t * inner_dim * d_model
         return in_proj + conv_flops + ssm_flops + norm_and_gate + out_proj
+
+    if alias == "mamba3":
+        b, t, _ = in_shapes["x"]
+        d_model = int(args.get("d_model", 0) or in_shapes["x"][-1])
+        d_state = int(args.get("d_state", 16))
+        expand = int(args.get("expand", 2))
+        heads = int(args.get("heads", 4))
+        head_dim = int(args.get("head_dim", 0) or ((expand * d_model) // heads))
+        mimo_rank = int(args.get("mimo_rank", 1))
+        rotary_state = bool(args.get("rotary_state", True))
+        inner_dim = heads * head_dim
+        x_dim = inner_dim * mimo_rank
+        bc_dim = heads * d_state * mimo_rank
+        theta_dim = heads * (d_state // 2) if rotary_state else 0
+        in_proj_dim = inner_dim + x_dim + 2 * bc_dim + 2 * heads + theta_dim
+
+        in_proj = 2 * b * t * d_model * in_proj_dim
+        rot_flops = (6 * b * t * 2 * bc_dim) if rotary_state else 0
+        # Trapezoidal state update + rank-R outer product + readout contraction per step
+        ssm_flops = (3 + 4 * mimo_rank) * b * t * heads * head_dim * d_state
+        mimo_combine = (2 * b * t * inner_dim * mimo_rank) if mimo_rank > 1 else 0
+        norm_and_gate = 6 * b * t * inner_dim
+        out_proj = 2 * b * t * inner_dim * d_model
+        return in_proj + rot_flops + ssm_flops + mimo_combine + norm_and_gate + out_proj
 
     if alias == "adaln_zero":
         b, t, d = in_shapes["x"]
@@ -1231,8 +1301,9 @@ def _compute_kv_cache_bytes(
         batch, _, width = in_shapes["x"]
         heads = args["heads"]
         head_dim = args.get("head_dim", 0) or width // heads
+        rule = str(args.get("rule", "delta"))
         recurrent_state = batch * heads * head_dim ** 2 * max(4, dtype_size)
-        conv_channels = 3 * heads * head_dim
+        conv_channels = (4 if rule == "dplr" else 3) * heads * head_dim
         history = max(0, args.get("conv_size", 4) - 1)
         return recurrent_state + batch * conv_channels * history * dtype_size
 
@@ -1245,6 +1316,19 @@ def _compute_kv_cache_bytes(
         conv_channels = heads * (head_dim + 2 * d_state)
         history = max(0, args.get("d_conv", 4) - 1)
         return recurrent_state + batch * conv_channels * history * dtype_size
+
+    if alias == "mamba3":
+        batch = in_shapes["x"][0]
+        d_model = int(args.get("d_model", 0) or in_shapes["x"][-1])
+        expand = int(args.get("expand", 2))
+        heads = int(args.get("heads", 4))
+        head_dim = int(args.get("head_dim", 0) or ((expand * d_model) // heads))
+        d_state = int(args.get("d_state", 16))
+        rotary_state = bool(args.get("rotary_state", True))
+        calc_size = max(4, dtype_size)
+        h_and_bx = 2 * batch * heads * head_dim * d_state * calc_size
+        theta_acc = (batch * heads * (d_state // 2) * calc_size) if rotary_state else 0
+        return h_and_bx + theta_acc
 
     if alias == "ngram_hash":
         batch = in_shapes["ids"][0]

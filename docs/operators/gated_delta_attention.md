@@ -27,6 +27,7 @@ x[B, T, D] -> out[B, T, D]
 | `chunk_size` | int | `64` | >= 1; <= 512 | Chunk size for parallel WY/DPLR Tensor Core evaluation in forward(). |
 | `bias` | bool | `False` | — | Add learned bias to input and output projections. |
 | `eps` | float | `1e-06` | > 0 | Epsilon for L2 norm and RMSNorm. |
+| `rule` | str | `"delta"` | one of `delta`, `dplr` | State transition rule: "delta" for Gated DeltaNet / KDA, "dplr" for RWKV-7 generalized diagonal-plus-low-rank (DPLR) evolution. |
 
 ## Parameter roles
 
@@ -37,13 +38,22 @@ x[B, T, D] -> out[B, T, D]
 
 ## Description
 
-Kimi Delta Attention (KDA) and Gated DeltaNet associative memory attention.
+Kimi Delta Attention (KDA), Gated DeltaNet, and RWKV-7 DPLR associative memory.
 
-Evaluates associative memory updates with error-correction delta rule:
-residual error ``e_t = v_t - S_{t-1}^T k_t`` is written into memory state ``S_t``.
-In ``forward()``, native PyTorch Tensor Core chunkwise parallel WY representation
-evaluates intra-chunk dependencies via ``torch.linalg.solve_triangular``, while
-inter-chunk states are propagated across chunks.
+Under ``rule="delta"`` (default), evaluates associative memory updates with
+error-correction delta rule: residual error ``e_t = v_t - S_{t-1}^T k_t`` is
+written into memory state ``S_t``. Under ``rule="dplr"`` (RWKV-7 "Goose",
+arXiv:2503.14456), evaluates generalized diagonal-plus-low-rank state
+evolution with separate L2-normalized removal key ``kappa_t``, replacement
+key ``k_t``, bounded decay ``w_t = exp(-exp(A_log) * softplus(...))``, and
+per-channel vector in-context learning rate ``a_t = sigmoid(...)``:
+
+``S_t = S_{t-1} (diag(w_t) - kappa_t^T (a_t * kappa_t)) + v_t^T k_t``
+
+In ``forward()``, native PyTorch Tensor Core chunkwise parallel WY
+representation evaluates intra-chunk dependencies via
+``torch.linalg.solve_triangular``, while inter-chunk states are propagated
+across chunks.
 
 ## Examples
 
@@ -100,3 +110,21 @@ index  name  operation              input shape  output shape
 ```
 
 Parameters: 6,304
+
+### Example 4
+
+RWKV-7 generalized DPLR linear-RNN state evolution with decoupled removal/replacement keys and vector learning rate.
+
+```python
+gated_delta_attention(4, decay_kind="channel", rule="dplr", conv_size=0, chunk_size=16)
+```
+
+Input `['B', 16, 64]` → output `['B', 16, 64]`.
+
+```text
+Network: [B, 16, 64] -> [B, 16, 64]  dtype=float32
+index  name  operation              input shape  output shape
+0      n0    gated_delta_attention  [B, 16, 64]  [B, 16, 64]
+```
+
+Parameters: 26,880

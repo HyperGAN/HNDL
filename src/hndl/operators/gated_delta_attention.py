@@ -53,6 +53,7 @@ def _reference(module):
     inner_dim = heads * head_dim
     conv_size = module.conv_size
     decay_kind = module.decay_kind
+    rule = module.rule
     eps = module.eps
 
     def run(x):
@@ -62,6 +63,7 @@ def _reference(module):
         q = F.linear(x, module.q_proj.weight, module.q_proj.bias)
         k = F.linear(x, module.k_proj.weight, module.k_proj.bias)
         v = F.linear(x, module.v_proj.weight, module.v_proj.bias)
+        kappa = F.linear(x, module.kappa_proj.weight, module.kappa_proj.bias) if rule == "dplr" else None
 
         if conv_size > 0:
             pad = (conv_size - 1, 0)
@@ -86,6 +88,14 @@ def _reference(module):
             q = F.silu(q)
             k = F.silu(k)
             v = F.silu(v)
+            if rule == "dplr":
+                kappa = F.conv1d(
+                    F.pad(kappa.transpose(1, 2), pad),
+                    module.conv_kappa.weight,
+                    module.conv_kappa.bias,
+                    groups=inner_dim,
+                )[..., :t].transpose(1, 2)
+                kappa = F.silu(kappa)
 
         q = q.view(b, t, heads, head_dim).permute(0, 2, 1, 3)
         k = k.view(b, t, heads, head_dim).permute(0, 2, 1, 3)
@@ -94,7 +104,14 @@ def _reference(module):
         q = F.normalize(q, p=2.0, dim=-1, eps=eps)
         k = F.normalize(k, p=2.0, dim=-1, eps=eps)
 
-        beta = torch.sigmoid(F.linear(x, module.b_proj.weight, module.b_proj.bias)).permute(0, 2, 1)
+        if rule == "dplr":
+            kappa = kappa.view(b, t, heads, head_dim).permute(0, 2, 1, 3)
+            kappa = F.normalize(kappa, p=2.0, dim=-1, eps=eps)
+            a_down = F.linear(x, module.a_down.weight, module.a_down.bias)
+            a_up = F.linear(F.silu(a_down), module.a_up.weight, module.a_up.bias)
+            a_vec = torch.sigmoid(a_up).view(b, t, heads, head_dim).permute(0, 2, 1, 3)
+        else:
+            beta = torch.sigmoid(F.linear(x, module.b_proj.weight, module.b_proj.bias)).permute(0, 2, 1)
 
         calc_dtype = torch.float32 if x.dtype in (torch.float16, torch.bfloat16) else x.dtype
         if decay_kind == "channel":
@@ -122,16 +139,32 @@ def _reference(module):
         q_c = q.to(calc_dtype)
         k_c = k.to(calc_dtype)
         v_c = v.to(calc_dtype)
-        beta_c = beta.to(calc_dtype)
         alpha_c = alpha.to(calc_dtype)
-        for step in range(t):
-            a_t = alpha_c[:, :, step, :, None]
-            S_decay = a_t * S
-            v_pred = (S_decay.transpose(-2, -1) @ k_c[:, :, step, :, None]).squeeze(-1)
-            err = v_c[:, :, step] - v_pred
-            S = S_decay + beta_c[:, :, step, None, None] * (k_c[:, :, step, :, None] @ err[:, :, None, :])
-            o_step = (S.transpose(-2, -1) @ q_c[:, :, step, :, None]).squeeze(-1)
-            out.append(o_step)
+        if rule == "dplr":
+            kappa_c = kappa.to(calc_dtype)
+            a_c = a_vec.to(calc_dtype)
+            for step in range(t):
+                w_t = alpha_c[:, :, step, :, None]
+                u_t = kappa_c[:, :, step]
+                b_t = a_c[:, :, step] * u_t
+                r_t = (S.transpose(-2, -1) @ u_t.unsqueeze(-1)).squeeze(-1)
+                S = (
+                    w_t * S
+                    - b_t.unsqueeze(-1) @ r_t.unsqueeze(-2)
+                    + k_c[:, :, step].unsqueeze(-1) @ v_c[:, :, step].unsqueeze(-2)
+                )
+                o_step = (S.transpose(-2, -1) @ q_c[:, :, step].unsqueeze(-1)).squeeze(-1)
+                out.append(o_step)
+        else:
+            beta_c = beta.to(calc_dtype)
+            for step in range(t):
+                a_t = alpha_c[:, :, step, :, None]
+                S_decay = a_t * S
+                v_pred = (S_decay.transpose(-2, -1) @ k_c[:, :, step, :, None]).squeeze(-1)
+                err = v_c[:, :, step] - v_pred
+                S = S_decay + beta_c[:, :, step, None, None] * (k_c[:, :, step, :, None] @ err[:, :, None, :])
+                o_step = (S.transpose(-2, -1) @ q_c[:, :, step, :, None]).squeeze(-1)
+                out.append(o_step)
 
         out = torch.stack(out, dim=2)
         out = out.permute(0, 2, 1, 3)
@@ -195,6 +228,14 @@ def _reference(module):
             positional=False,
             help="Epsilon for L2 norm and RMSNorm.",
         ),
+        "rule": Arg(
+            str,
+            "delta",
+            choices=("delta", "dplr"),
+            positional=False,
+            since="0.20.0",
+            help='State transition rule: "delta" for Gated DeltaNet / KDA, "dplr" for RWKV-7 generalized diagonal-plus-low-rank (DPLR) evolution.',
+        ),
     },
     examples=[
         Example(
@@ -215,18 +256,33 @@ def _reference(module):
             ("B", 12, 32),
             "Gated delta attention with explicit head_dim and convolution disabled.",
         ),
+        Example(
+            'gated_delta_attention(4, decay_kind="channel", rule="dplr", conv_size=0, chunk_size=16)',
+            ("B", 16, 64),
+            ("B", 16, 64),
+            "RWKV-7 generalized DPLR linear-RNN state evolution with decoupled removal/replacement keys and vector learning rate.",
+        ),
     ],
     reference=_reference,
     category="sequence",
 )
 class GatedDeltaAttention(nn.Module):
-    """Kimi Delta Attention (KDA) and Gated DeltaNet associative memory attention.
+    """Kimi Delta Attention (KDA), Gated DeltaNet, and RWKV-7 DPLR associative memory.
 
-    Evaluates associative memory updates with error-correction delta rule:
-    residual error ``e_t = v_t - S_{t-1}^T k_t`` is written into memory state ``S_t``.
-    In ``forward()``, native PyTorch Tensor Core chunkwise parallel WY representation
-    evaluates intra-chunk dependencies via ``torch.linalg.solve_triangular``, while
-    inter-chunk states are propagated across chunks.
+    Under ``rule="delta"`` (default), evaluates associative memory updates with
+    error-correction delta rule: residual error ``e_t = v_t - S_{t-1}^T k_t`` is
+    written into memory state ``S_t``. Under ``rule="dplr"`` (RWKV-7 "Goose",
+    arXiv:2503.14456), evaluates generalized diagonal-plus-low-rank state
+    evolution with separate L2-normalized removal key ``kappa_t``, replacement
+    key ``k_t``, bounded decay ``w_t = exp(-exp(A_log) * softplus(...))``, and
+    per-channel vector in-context learning rate ``a_t = sigmoid(...)``:
+
+    ``S_t = S_{t-1} (diag(w_t) - kappa_t^T (a_t * kappa_t)) + v_t^T k_t``
+
+    In ``forward()``, native PyTorch Tensor Core chunkwise parallel WY
+    representation evaluates intra-chunk dependencies via
+    ``torch.linalg.solve_triangular``, while inter-chunk states are propagated
+    across chunks.
     """
 
     def __init__(
@@ -239,6 +295,7 @@ class GatedDeltaAttention(nn.Module):
         chunk_size=64,
         bias=False,
         eps=1e-6,
+        rule="delta",
         *,
         D,
     ):
@@ -262,11 +319,16 @@ class GatedDeltaAttention(nn.Module):
         self.chunk_size = int(chunk_size)
         self.bias = bool(bias)
         self.eps = float(eps)
+        self.rule = str(rule)
+        if self.rule not in ("delta", "dplr"):
+            raise HNDLError("E_ARGUMENT", f"rule must be 'delta' or 'dplr', got {self.rule!r}")
 
         inner_dim = self.heads * self.head_dim
         self.q_proj = nn.Linear(self.D, inner_dim, bias=self.bias)
         self.k_proj = nn.Linear(self.D, inner_dim, bias=self.bias)
         self.v_proj = nn.Linear(self.D, inner_dim, bias=self.bias)
+        if self.rule == "dplr":
+            self.kappa_proj = nn.Linear(self.D, inner_dim, bias=self.bias)
 
         if self.conv_size > 0:
             self.conv_q = nn.Conv1d(
@@ -278,12 +340,22 @@ class GatedDeltaAttention(nn.Module):
             self.conv_v = nn.Conv1d(
                 inner_dim, inner_dim, kernel_size=self.conv_size, groups=inner_dim, bias=True
             )
+            if self.rule == "dplr":
+                self.conv_kappa = nn.Conv1d(
+                    inner_dim, inner_dim, kernel_size=self.conv_size, groups=inner_dim, bias=True
+                )
         else:
             self.conv_q = None
             self.conv_k = None
             self.conv_v = None
+            if self.rule == "dplr":
+                self.conv_kappa = None
 
-        self.b_proj = nn.Linear(self.D, self.heads, bias=self.bias)
+        if self.rule == "dplr":
+            self.a_down = nn.Linear(self.D, self.gate_rank, bias=False)
+            self.a_up = nn.Linear(self.gate_rank, inner_dim, bias=True)
+        else:
+            self.b_proj = nn.Linear(self.D, self.heads, bias=self.bias)
 
         if self.decay_kind == "channel":
             self.alpha_down = nn.Linear(self.D, self.gate_rank, bias=False)
@@ -313,47 +385,61 @@ class GatedDeltaAttention(nn.Module):
             q = self.q_proj(x)
             k = self.k_proj(x)
             v = self.v_proj(x)
+        kappa = self.kappa_proj(x) if self.rule == "dplr" else None
 
         if self.conv_size > 0:
             pad = (self.conv_size - 1, 0)
             inner_dim = self.heads * self.head_dim
-            convs = (self.conv_q, self.conv_k, self.conv_v)
+            if self.rule == "dplr":
+                convs = (self.conv_q, self.conv_k, self.conv_v, self.conv_kappa)
+                tensors = [q, k, v, kappa]
+            else:
+                convs = (self.conv_q, self.conv_k, self.conv_v)
+                tensors = [q, k, v]
+            n_streams = len(convs)
             biases = tuple(c.bias for c in convs)
             can_fuse = all(_plain_conv1d(c) for c in convs) and (
                 all(b_t is None for b_t in biases) or all(b_t is not None for b_t in biases)
             )
             if can_fuse:
-                qkv_raw = torch.cat([q, k, v], dim=-1).transpose(1, 2)
-                conv_w = torch.cat([self.conv_q.weight, self.conv_k.weight, self.conv_v.weight], dim=0)
+                raw = torch.cat(tensors, dim=-1).transpose(1, 2)
+                conv_w = torch.cat([c.weight for c in convs], dim=0)
                 conv_b = torch.cat(biases, dim=0) if biases[0] is not None else None
                 if state is None:
-                    convolved = F.conv1d(F.pad(qkv_raw, pad), conv_w, conv_b, groups=3 * inner_dim)
+                    convolved = F.conv1d(F.pad(raw, pad), conv_w, conv_b, groups=n_streams * inner_dim)
                 else:
-                    convolved = _causal_conv(state, "conv", qkv_raw, conv_w, conv_b, 3 * inner_dim)
-                qkv_conv = F.silu(convolved.transpose(1, 2))
-                q, k, v = qkv_conv.chunk(3, dim=-1)
+                    convolved = _causal_conv(state, "conv", raw, conv_w, conv_b, n_streams * inner_dim)
+                conv_out = F.silu(convolved.transpose(1, 2))
+                parts = conv_out.chunk(n_streams, dim=-1)
+                q, k, v = parts[0], parts[1], parts[2]
+                if self.rule == "dplr":
+                    kappa = parts[3]
             elif state is None:
                 q = F.silu(self.conv_q(F.pad(q.transpose(1, 2), pad)).transpose(1, 2))
                 k = F.silu(self.conv_k(F.pad(k.transpose(1, 2), pad)).transpose(1, 2))
                 v = F.silu(self.conv_v(F.pad(v.transpose(1, 2), pad)).transpose(1, 2))
+                if self.rule == "dplr":
+                    kappa = F.silu(self.conv_kappa(F.pad(kappa.transpose(1, 2), pad)).transpose(1, 2))
             else:
-                qkv_raw = torch.cat([q, k, v], dim=-1).transpose(1, 2)
+                raw = torch.cat(tensors, dim=-1).transpose(1, 2)
                 history_len = self.conv_size - 1
                 if history_len > 0:
                     history = state.tensors.get("conv")
                     if history is None:
                         history = torch.zeros(
-                            *qkv_raw.shape[:-1], history_len, device=qkv_raw.device, dtype=qkv_raw.dtype
+                            *raw.shape[:-1], history_len, device=raw.device, dtype=raw.dtype
                         )
                         state.tensors["conv"] = history
-                    window = torch.cat((history, qkv_raw), dim=-1)
+                    window = torch.cat((history, raw), dim=-1)
                     history.copy_(window[..., -history_len:])
                 else:
-                    window = qkv_raw
-                wq, wk, wv = window.chunk(3, dim=1)
-                q = F.silu(self.conv_q(wq).transpose(1, 2))
-                k = F.silu(self.conv_k(wk).transpose(1, 2))
-                v = F.silu(self.conv_v(wv).transpose(1, 2))
+                    window = raw
+                windows = window.chunk(n_streams, dim=1)
+                q = F.silu(self.conv_q(windows[0]).transpose(1, 2))
+                k = F.silu(self.conv_k(windows[1]).transpose(1, 2))
+                v = F.silu(self.conv_v(windows[2]).transpose(1, 2))
+                if self.rule == "dplr":
+                    kappa = F.silu(self.conv_kappa(windows[3]).transpose(1, 2))
 
         q = q.view(b, t, self.heads, self.head_dim).permute(0, 2, 1, 3)
         k = k.view(b, t, self.heads, self.head_dim).permute(0, 2, 1, 3)
@@ -362,7 +448,16 @@ class GatedDeltaAttention(nn.Module):
         q = F.normalize(q, p=2.0, dim=-1, eps=self.eps)
         k = F.normalize(k, p=2.0, dim=-1, eps=self.eps)
 
-        beta = torch.sigmoid(self.b_proj(x)).permute(0, 2, 1)
+        if self.rule == "dplr":
+            kappa = kappa.view(b, t, self.heads, self.head_dim).permute(0, 2, 1, 3)
+            kappa = F.normalize(kappa, p=2.0, dim=-1, eps=self.eps)
+            lr_or_beta = (
+                torch.sigmoid(self.a_up(F.silu(self.a_down(x))))
+                .view(b, t, self.heads, self.head_dim)
+                .permute(0, 2, 1, 3)
+            )
+        else:
+            lr_or_beta = torch.sigmoid(self.b_proj(x)).permute(0, 2, 1)
 
         calc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
         if self.decay_kind == "channel":
@@ -381,25 +476,225 @@ class GatedDeltaAttention(nn.Module):
         g = torch.sigmoid(self.gate_up(F.silu(self.gate_down(x)))).view(
             b, t, self.heads, self.head_dim
         )
-        return q, k, v, beta, log_alpha, g
+        return q, k, v, kappa, lr_or_beta, log_alpha, g
 
     _supports_inference_cache = True
 
+    def _forward_dplr(self, q_f, k_f, v_f, u_f, a_f, log_w, S, calc_dtype):
+        b, heads, t, head_dim = q_f.shape
+        device = q_f.device
+        if t == 1:
+            w0 = torch.exp(log_w[:, :, 0]).unsqueeze(-1)
+            u0 = u_f[:, :, 0]
+            b0 = a_f[:, :, 0] * u0
+            k0 = k_f[:, :, 0]
+            v0 = v_f[:, :, 0]
+            q0 = q_f[:, :, 0]
+            r0 = torch.matmul(u0.unsqueeze(-2), S).squeeze(-2)
+            S = w0 * S - b0.unsqueeze(-1) * r0.unsqueeze(-2) + k0.unsqueeze(-1) * v0.unsqueeze(-2)
+            out = torch.matmul(q0.unsqueeze(-2), S).squeeze(-2).unsqueeze(2)
+            return out, S
+
+        out = torch.empty(b, heads, t, head_dim, device=device, dtype=calc_dtype)
+        C = self.chunk_size
+        N_full = t // C
+        max_safe = 300.0 if calc_dtype == torch.float64 else 35.0
+        d_w = log_w.shape[-1]
+
+        if N_full > 0:
+            full_len = N_full * C
+            q_full = q_f[:, :, :full_len].view(b, heads, N_full, C, head_dim)
+            k_full = k_f[:, :, :full_len].view(b, heads, N_full, C, head_dim)
+            v_full = v_f[:, :, :full_len].view(b, heads, N_full, C, head_dim)
+            u_full = u_f[:, :, :full_len].view(b, heads, N_full, C, head_dim)
+            b_full = (a_f[:, :, :full_len] * u_f[:, :, :full_len]).view(b, heads, N_full, C, head_dim)
+            log_w_full = log_w[:, :, :full_len].view(b, heads, N_full, C, d_w)
+
+            cum_log_w = torch.cumsum(log_w_full, dim=3)
+            zeros_w = torch.zeros(b, heads, N_full, 1, d_w, device=device, dtype=calc_dtype)
+            cum_log_w_prev = torch.cat((zeros_w, cum_log_w[:, :, :, :-1, :]), dim=3)
+            lambda_init = torch.exp(cum_log_w)
+            lambda_prev = torch.exp(cum_log_w_prev)
+
+            if C == 1:
+                A = torch.zeros(b, heads, N_full, 1, 1, device=device, dtype=calc_dtype)
+                P = A
+                Q_K = torch.matmul(q_full, k_full.transpose(-2, -1))
+                Q_B = torch.matmul(q_full, b_full.transpose(-2, -1))
+            elif self.decay_kind == "head":
+                diff_prev = (cum_log_w_prev - cum_log_w.transpose(-2, -1)).clamp(max=0.0)
+                decay_prev = torch.exp(diff_prev)
+                A = torch.tril(torch.matmul(u_full, b_full.transpose(-2, -1)) * decay_prev, diagonal=-1)
+                P = torch.tril(torch.matmul(u_full, k_full.transpose(-2, -1)) * decay_prev, diagonal=-1)
+                diff_curr = (cum_log_w - cum_log_w.transpose(-2, -1)).clamp(max=0.0)
+                decay_curr = torch.exp(diff_curr)
+                Q_K = torch.tril(torch.matmul(q_full, k_full.transpose(-2, -1)) * decay_curr, diagonal=0)
+                Q_B = torch.tril(torch.matmul(q_full, b_full.transpose(-2, -1)) * decay_curr, diagonal=0)
+            else:
+                use_factored = True
+                if not torch.compiler.is_compiling():
+                    max_span = (-cum_log_w[:, :, :, -1, :]).max()
+                    use_factored = bool(max_span <= 2.0 * max_safe)
+                if use_factored:
+                    m = 0.5 * cum_log_w[:, :, :, -1:, :]
+                    u_pos = u_full * torch.exp(cum_log_w_prev - m)
+                    q_pos = q_full * torch.exp(cum_log_w - m)
+                    exp_neg = torch.exp(-(cum_log_w - m))
+                    k_neg = k_full * exp_neg
+                    b_neg = b_full * exp_neg
+                    A = torch.tril(torch.matmul(u_pos, b_neg.transpose(-2, -1)), diagonal=-1)
+                    P = torch.tril(torch.matmul(u_pos, k_neg.transpose(-2, -1)), diagonal=-1)
+                    Q_K = torch.tril(torch.matmul(q_pos, k_neg.transpose(-2, -1)), diagonal=0)
+                    Q_B = torch.tril(torch.matmul(q_pos, b_neg.transpose(-2, -1)), diagonal=0)
+                else:
+                    A_list, P_list, QK_list, QB_list = [], [], [], []
+                    for c in range(N_full):
+                        diff_prev = (cum_log_w_prev[:, :, c].unsqueeze(3) - cum_log_w[:, :, c].unsqueeze(2)).clamp(max=0.0)
+                        decay_prev = torch.exp(diff_prev)
+                        A_list.append(torch.tril((u_full[:, :, c].unsqueeze(3) * decay_prev * b_full[:, :, c].unsqueeze(2)).sum(-1), diagonal=-1))
+                        P_list.append(torch.tril((u_full[:, :, c].unsqueeze(3) * decay_prev * k_full[:, :, c].unsqueeze(2)).sum(-1), diagonal=-1))
+                        diff_curr = (cum_log_w[:, :, c].unsqueeze(3) - cum_log_w[:, :, c].unsqueeze(2)).clamp(max=0.0)
+                        decay_curr = torch.exp(diff_curr)
+                        QK_list.append(torch.tril((q_full[:, :, c].unsqueeze(3) * decay_curr * k_full[:, :, c].unsqueeze(2)).sum(-1), diagonal=0))
+                        QB_list.append(torch.tril((q_full[:, :, c].unsqueeze(3) * decay_curr * b_full[:, :, c].unsqueeze(2)).sum(-1), diagonal=0))
+                    A = torch.stack(A_list, dim=2)
+                    P = torch.stack(P_list, dim=2)
+                    Q_K = torch.stack(QK_list, dim=2)
+                    Q_B = torch.stack(QB_list, dim=2)
+
+            pv = torch.matmul(P, v_full)
+            u_prev_decay = lambda_prev * u_full
+            ru_solve = torch.linalg.solve_triangular(
+                A, torch.cat((pv, u_prev_decay), dim=-1), upper=False, unitriangular=True
+            )
+            R_intra, U_solve = ru_solve.chunk(2, dim=-1)
+
+            lambda_end = torch.exp(cum_log_w[:, :, :, -1])
+            lambda_to_end = torch.exp((cum_log_w[:, :, :, -1:] - cum_log_w).clamp(max=0.0))
+            K_end = lambda_to_end * k_full
+            B_end = lambda_to_end * b_full
+            Q_decay = q_full * lambda_init
+
+            R_list = []
+            S_list = []
+            for c in range(N_full):
+                S_list.append(S)
+                R_c = R_intra[:, :, c] + torch.matmul(U_solve[:, :, c], S)
+                R_list.append(R_c)
+                S = (
+                    lambda_end[:, :, c].unsqueeze(-1) * S
+                    + torch.matmul(K_end[:, :, c].transpose(-2, -1), v_full[:, :, c])
+                    - torch.matmul(B_end[:, :, c].transpose(-2, -1), R_c)
+                )
+
+            R_all = torch.stack(R_list, dim=2)
+            S_all = torch.stack(S_list, dim=2)
+            o_all = torch.matmul(Q_decay, S_all) + torch.matmul(Q_K, v_full) - torch.matmul(Q_B, R_all)
+            out[:, :, :full_len] = o_all.reshape(b, heads, full_len, head_dim)
+
+        rem_start = N_full * C
+        if rem_start < t:
+            rem_len = t - rem_start
+            if rem_len == 1:
+                w0 = torch.exp(log_w[:, :, rem_start]).unsqueeze(-1)
+                u0 = u_f[:, :, rem_start]
+                b0 = a_f[:, :, rem_start] * u0
+                k0 = k_f[:, :, rem_start]
+                v0 = v_f[:, :, rem_start]
+                q0 = q_f[:, :, rem_start]
+                r0 = torch.matmul(u0.unsqueeze(-2), S).squeeze(-2)
+                S = w0 * S - b0.unsqueeze(-1) * r0.unsqueeze(-2) + k0.unsqueeze(-1) * v0.unsqueeze(-2)
+                out[:, :, rem_start] = torch.matmul(q0.unsqueeze(-2), S).squeeze(-2)
+            else:
+                qc = q_f[:, :, rem_start:t]
+                kc = k_f[:, :, rem_start:t]
+                vc = v_f[:, :, rem_start:t]
+                uc = u_f[:, :, rem_start:t]
+                bc = a_f[:, :, rem_start:t] * uc
+                log_wc = log_w[:, :, rem_start:t]
+
+                cum_log_w = torch.cumsum(log_wc, dim=2)
+                zeros_w = torch.zeros(b, heads, 1, d_w, device=device, dtype=calc_dtype)
+                cum_log_w_prev = torch.cat((zeros_w, cum_log_w[:, :, :-1, :]), dim=2)
+                lambda_init = torch.exp(cum_log_w)
+                lambda_prev = torch.exp(cum_log_w_prev)
+
+                if self.decay_kind == "head":
+                    diff_prev = (cum_log_w_prev - cum_log_w.transpose(-2, -1)).clamp(max=0.0)
+                    decay_prev = torch.exp(diff_prev)
+                    A = torch.tril(torch.matmul(uc, bc.transpose(-2, -1)) * decay_prev, diagonal=-1)
+                    P = torch.tril(torch.matmul(uc, kc.transpose(-2, -1)) * decay_prev, diagonal=-1)
+                    diff_curr = (cum_log_w - cum_log_w.transpose(-2, -1)).clamp(max=0.0)
+                    decay_curr = torch.exp(diff_curr)
+                    Q_K = torch.tril(torch.matmul(qc, kc.transpose(-2, -1)) * decay_curr, diagonal=0)
+                    Q_B = torch.tril(torch.matmul(qc, bc.transpose(-2, -1)) * decay_curr, diagonal=0)
+                else:
+                    use_factored = True
+                    if not torch.compiler.is_compiling():
+                        max_span = (-cum_log_w[:, :, -1, :]).max()
+                        use_factored = bool(max_span <= 2.0 * max_safe)
+                    if use_factored:
+                        m = 0.5 * cum_log_w[:, :, -1:, :]
+                        u_pos = uc * torch.exp(cum_log_w_prev - m)
+                        q_pos = qc * torch.exp(cum_log_w - m)
+                        exp_neg = torch.exp(-(cum_log_w - m))
+                        k_neg = kc * exp_neg
+                        b_neg = bc * exp_neg
+                        A = torch.tril(torch.matmul(u_pos, b_neg.transpose(-2, -1)), diagonal=-1)
+                        P = torch.tril(torch.matmul(u_pos, k_neg.transpose(-2, -1)), diagonal=-1)
+                        Q_K = torch.tril(torch.matmul(q_pos, k_neg.transpose(-2, -1)), diagonal=0)
+                        Q_B = torch.tril(torch.matmul(q_pos, b_neg.transpose(-2, -1)), diagonal=0)
+                    else:
+                        diff_prev = (cum_log_w_prev.unsqueeze(3) - cum_log_w.unsqueeze(2)).clamp(max=0.0)
+                        decay_prev = torch.exp(diff_prev)
+                        A = torch.tril((uc.unsqueeze(3) * decay_prev * bc.unsqueeze(2)).sum(-1), diagonal=-1)
+                        P = torch.tril((uc.unsqueeze(3) * decay_prev * kc.unsqueeze(2)).sum(-1), diagonal=-1)
+                        diff_curr = (cum_log_w.unsqueeze(3) - cum_log_w.unsqueeze(2)).clamp(max=0.0)
+                        decay_curr = torch.exp(diff_curr)
+                        Q_K = torch.tril((qc.unsqueeze(3) * decay_curr * kc.unsqueeze(2)).sum(-1), diagonal=0)
+                        Q_B = torch.tril((qc.unsqueeze(3) * decay_curr * bc.unsqueeze(2)).sum(-1), diagonal=0)
+
+                rhs = torch.matmul(P, vc) + torch.matmul(lambda_prev * uc, S)
+                R = torch.linalg.solve_triangular(A, rhs, upper=False, unitriangular=True)
+
+                out[:, :, rem_start:t] = (
+                    torch.matmul(lambda_init * qc, S)
+                    + torch.matmul(Q_K, vc)
+                    - torch.matmul(Q_B, R)
+                )
+
+                lambda_end = torch.exp(cum_log_w[:, :, -1])
+                lambda_to_end = torch.exp((cum_log_w[:, :, -1:] - cum_log_w).clamp(max=0.0))
+                K_end = lambda_to_end * kc
+                B_end = lambda_to_end * bc
+                S = (
+                    lambda_end.unsqueeze(-1) * S
+                    + torch.matmul(K_end.transpose(-2, -1), vc)
+                    - torch.matmul(B_end.transpose(-2, -1), R)
+                )
+        return out, S
+
     def forward(self, x, *, cache=None, node_id=None):
-        state = cache._node(self, node_id, x, "gated_delta_attention") if cache is not None else None
+        kind = "gated_delta_attention" if self.rule == "delta" else "gated_delta_attention:dplr"
+        state = cache._node(self, node_id, x, kind) if cache is not None else None
         b, t, _ = x.shape
         if t == 0 or b == 0:
             return x * 0.0
         calc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
-        q, k, v, beta, log_alpha, g = self._prepare_inputs(x, state=state)
-        q_f, k_f, v_f, beta_f = q.to(calc_dtype), k.to(calc_dtype), v.to(calc_dtype), beta.to(calc_dtype)
+        q, k, v, kappa, lr_or_beta, log_alpha, g = self._prepare_inputs(x, state=state)
+        q_f, k_f, v_f = q.to(calc_dtype), k.to(calc_dtype), v.to(calc_dtype)
         S = state.tensors.get("recurrent") if state is not None else None
         if S is None:
             S = torch.zeros(b, self.heads, self.head_dim, self.head_dim, device=x.device, dtype=calc_dtype)
             if state is not None:
                 state.tensors["recurrent"] = S
 
-        if t == 1:
+        if self.rule == "dplr":
+            out, S = self._forward_dplr(
+                q_f, k_f, v_f, kappa.to(calc_dtype), lr_or_beta.to(calc_dtype), log_alpha, S, calc_dtype
+            )
+        elif t == 1:
+            beta_f = lr_or_beta.to(calc_dtype)
             a_t = torch.exp(log_alpha[:, :, 0]).unsqueeze(-1)
             S_decay = a_t * S
             k0 = k_f[:, :, 0]
@@ -411,6 +706,7 @@ class GatedDeltaAttention(nn.Module):
             S = S_decay + (beta0.unsqueeze(-1) * k0).unsqueeze(-1) * err.unsqueeze(-2)
             out = torch.matmul(q0.unsqueeze(-2), S).squeeze(-2).unsqueeze(2)
         else:
+            beta_f = lr_or_beta.to(calc_dtype)
             out = torch.empty(b, self.heads, t, self.head_dim, device=x.device, dtype=calc_dtype)
             C = self.chunk_size
             N_full = t // C
@@ -574,6 +870,7 @@ class GatedDeltaAttention(nn.Module):
         return result
 
     def extra_repr(self):
+        rule_part = f", rule={self.rule!r}" if self.rule != "delta" else ""
         return (f"heads={self.heads}, head_dim={self.head_dim}, "
-                f"decay_kind={self.decay_kind!r}, chunk_size={self.chunk_size}, "
+                f"decay_kind={self.decay_kind!r}{rule_part}, chunk_size={self.chunk_size}, "
                 f"conv_size={self.conv_size}")

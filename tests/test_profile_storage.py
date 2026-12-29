@@ -74,7 +74,11 @@ def test_build_budget_counts_shared_storage_once(monkeypatch, meta_source_availa
     ("latent_attention(4, kv_lora_rank=8, qk_nope_head_dim=4, qk_rope_head_dim=4)",
      "float32", True),
     ("mamba2(d_model=16, d_state=4, heads=4, head_dim=8)", "bfloat16", False),
+    ("mamba3(d_model=16, d_state=4, heads=4, head_dim=8, mimo_rank=2, rotary_state=True)", "bfloat16", False),
+    ("mamba3(d_model=16, d_state=4, heads=4, head_dim=8, mimo_rank=1, rotary_state=False)", "float32", False),
     ("gated_delta_attention(4, head_dim=4)", "bfloat16", False),
+    ('gated_delta_attention(4, head_dim=4, rule="dplr", conv_size=0)', "bfloat16", False),
+    ('gated_delta_attention(4, head_dim=4, rule="dplr", conv_size=4)', "float32", False),
 ])
 def test_profile_cache_estimate_matches_session(source, dtype, absorbed):
     plan = resolve(source, input_shape=("B", 8, 16), output_shape=("B", 8, 16), dtype=dtype)
