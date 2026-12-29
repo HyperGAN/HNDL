@@ -2134,6 +2134,86 @@ lm_head               linear      x=node:final_norm/out:[B, 32, 64]             
 
 Parameters: 181,888. Top-k expert routing follows Shazeer et al. 2017 ("Outrageously Large Neural Networks") and the Switch Transformer (Fedus et al. 2021); the count was checked against an equivalent plain-PyTorch build: embedding 100·64 = 6,400, positions 32·64 = 2,048, five layer norms 5·128 = 640, two attentions 2·4·(64·64+64) = 33,280, two MoE layers 2·(4·64 + 4·(128·64+128 + 64·128+64)) = 133,120, head 100·64 = 6,400, total 181,888.
 
+## Tiny Moshi Hierarchical Temporal + Depth Audio Transformer
+
+A Moshi-style hierarchical audio foundation backbone over [B, T=8 frames, K=4 codebooks, D=32]: sums per-frame embeddings across depth for a causal Temporal Transformer, shifts previous codebooks and folds T into batch via fold_batch(1) for a frame-parallel causal Depth Transformer over K codebooks, then unfolds to [B, 8, 4, 16] codebook logits.
+
+`examples/networks/moshi_tiny.hndl`
+
+```python
+# Moshi (arXiv:2410.00037, Kyutai) hierarchical Temporal Transformer + Depth Transformer
+# over multi-codebook audio frames [B, T=8 frames, K=4 codebooks, D=32]:
+# Sums embeddings across depth for a causal Temporal Transformer, then folds T into batch
+# via fold_batch(1) for a frame-parallel causal Depth Transformer over the K codebooks,
+# unfolding back to [B, T, K, V=16] logits with unfold_batch(8, 1).
+
+frame_emb = sum(x, 2, name="frame_sum")
+
+h_temp = frame_emb
+for _ in range(2):
+    h_temp = transformer_block(
+        h_temp,
+        4,
+        mlp_ratio=2,
+        norm="rms_norm",
+        ffn_kind="swiglu",
+        causal=True,
+        rope=True,
+        qk_norm="rms_norm",
+        bias=False,
+        name="temporal_block",
+    )
+h_temp = rms_norm(h_temp, name="temporal_norm")
+
+h_cond = reshape(linear(h_temp, 32, bias=False, name="depth_cond_proj"), 8, 1, 32, name="depth_cond_view")
+prev_cb = shift(x, 1, dim=2, name="depth_shift")
+depth_in = broadcast_add(prev_cb, h_cond, name="depth_fuse")
+
+d = fold_batch(depth_in, 1, name="depth_fold")
+d = pos_embed(d, 4, name="depth_pos")
+
+for _ in range(2):
+    d = transformer_block(
+        d,
+        4,
+        mlp_ratio=2,
+        norm="rms_norm",
+        ffn_kind="swiglu",
+        causal=True,
+        qk_norm="rms_norm",
+        bias=False,
+        name="depth_block",
+    )
+
+d = rms_norm(d, name="depth_norm")
+logits = linear(d, 16, name="codebook_head")
+unfold_batch(logits, 8, 1, name="depth_unfold")
+```
+
+Input `['B', 8, 4, 32]` → output `['B', 8, 4, 16]`.
+
+```text
+Network: [B, 8, 4, 32] -> [B, 8, 4, 16]  dtype=float32
+name             operation          input shapes                                                                    output shapes
+frame_sum        sum                x=input:x:[B, 8, 4, 32]                                                         out=[B, 8, 32]
+temporal_block0  transformer_block  x=node:frame_sum/out:[B, 8, 32]                                                 out=[B, 8, 32]
+temporal_block1  transformer_block  x=node:temporal_block0/out:[B, 8, 32]                                           out=[B, 8, 32]
+temporal_norm    rms_norm           x=node:temporal_block1/out:[B, 8, 32]                                           out=[B, 8, 32]
+depth_cond_proj  linear             x=node:temporal_norm/out:[B, 8, 32]                                             out=[B, 8, 32]
+depth_cond_view  reshape            x=node:depth_cond_proj/out:[B, 8, 32]                                           out=[B, 8, 1, 32]
+depth_shift      shift              x=input:x:[B, 8, 4, 32]                                                         out=[B, 8, 4, 32]
+depth_fuse       broadcast_add      a=node:depth_shift/out:[B, 8, 4, 32], b=node:depth_cond_view/out:[B, 8, 1, 32]  out=[B, 8, 4, 32]
+depth_fold       fold_batch         x=node:depth_fuse/out:[B, 8, 4, 32]                                             out=[8*B, 4, 32]
+depth_pos        pos_embed          x=node:depth_fold/out:[8*B, 4, 32]                                              out=[8*B, 4, 32]
+depth_block0     transformer_block  x=node:depth_pos/out:[8*B, 4, 32]                                               out=[8*B, 4, 32]
+depth_block1     transformer_block  x=node:depth_block0/out:[8*B, 4, 32]                                            out=[8*B, 4, 32]
+depth_norm       rms_norm           x=node:depth_block1/out:[8*B, 4, 32]                                            out=[8*B, 4, 32]
+codebook_head    linear             x=node:depth_norm/out:[8*B, 4, 32]                                              out=[8*B, 4, 16]
+depth_unfold     unfold_batch       x=node:codebook_head/out:[8*B, 4, 16]                                           out=[B, 8, 4, 16]
+```
+
+Parameters: 43,024. Architecture follows Défossez et al. 2024, "Moshi: a speech-text foundation model for real-time dialogue" (arXiv:2410.00037, Kyutai); parameter count checked against plain PyTorch: 2 temporal blocks (2·10,320 = 20,640), temporal_norm 32, depth_cond_proj 32·32 = 1,024, depth_pos 4·32 = 128, 2 depth blocks (2·10,320 = 20,640), depth_norm 32, codebook_head 32·16+16 = 528; total = 43,024.
+
 ## Tiny Mixture-of-Transformers (MoT) Multimodal Backbone
 
 A 2-layer interleaved 3-modality (text=0, image=1, speech=2) Mixture-of-Transformers backbone built with higher-order route(...) deterministic dispatch and shared global causal GQA sdpa(...). Decouples all non-embedding parameters (pre-RMSNorm, Q/K/V projections, O projections, heterogeneous SwiGLU/MLP FFNs, and final norms) per modality while skipping absent modalities with zero wasted FLOPs.
@@ -2848,6 +2928,80 @@ logits   conv       x=node:n29/out:[B, 16, 32, 32]                              
 
 Parameters: 129,841. Ronneberger, Fischer & Brox, "U-Net: Convolutional Networks for Biomedical Image Segmentation" (MICCAI 2015), scaled down to 16/32/64 channels with padded 3×3 convolutions and nearest-neighbour up-convolutions; the count was checked against the same architecture written as a plain torch.nn.Module (448 + 2320 + 4640 + 9248 + 18496 + 36928 + 18464 + 18464 + 9248 + 4624 + 4624 + 2320 + 17 = 129,841 over its 13 convolutions).
 
+## Tiny VGGT Alternating-Attention Multi-View Geometry Transformer
+
+A 4-view, 16-token VGGT Alternating-Attention transformer interleaving Frame-wise self-attention (fold_batch(1) -> transformer_block -> unfold_batch(4, 1)) with Global cross-view self-attention (reshape -> transformer_block -> reshape), showing zero-overhead axis-factored sequence modeling over [B, S, M, D].
+
+`examples/networks/vggt_tiny.hndl`
+
+```python
+# VGGT (arXiv:2503.11651, CVPR 2025 Best Paper) Alternating-Attention multi-view
+# 3D geometry transformer over [B, S=4 views, M=16 tokens, D=32]:
+# 2 stages interleaving Frame-wise self-attention (fold_batch(1) -> transformer_block ->
+# unfold_batch(4, 1)) and Global cross-view self-attention (reshape -> transformer_block -> reshape).
+
+h = x
+
+for _ in range(2):
+    f_in = fold_batch(h, 1, name="frame_fold")
+    f_out = transformer_block(
+        f_in,
+        4,
+        mlp_ratio=2,
+        norm="rms_norm",
+        ffn_kind="swiglu",
+        rope=True,
+        qk_norm="rms_norm",
+        bias=False,
+        name="frame_block",
+    )
+    h = unfold_batch(f_out, 4, 1, name="frame_unfold")
+
+    g_in = reshape(h, 64, 32, name="global_flat")
+    g_out = transformer_block(
+        g_in,
+        4,
+        mlp_ratio=2,
+        norm="rms_norm",
+        ffn_kind="swiglu",
+        rope=True,
+        qk_norm="rms_norm",
+        bias=False,
+        name="global_block",
+    )
+    h = reshape(g_out, 4, 16, 32, name="global_unflat")
+
+h = fold_batch(h, 1, name="head_fold")
+h = rms_norm(h, name="final_norm")
+h = linear(h, 32, bias=False, name="head")
+unfold_batch(h, 4, 1, name="head_unfold")
+```
+
+Input `['B', 4, 16, 32]` → output `['B', 4, 16, 32]`.
+
+```text
+Network: [B, 4, 16, 32] -> [B, 4, 16, 32]  dtype=float32
+index  name            operation          input shape     output shape
+0      frame_fold0     fold_batch         [B, 4, 16, 32]  [4*B, 16, 32]
+1      frame_block0    transformer_block  [4*B, 16, 32]   [4*B, 16, 32]
+2      frame_unfold0   unfold_batch       [4*B, 16, 32]   [B, 4, 16, 32]
+3      global_flat0    reshape            [B, 4, 16, 32]  [B, 64, 32]
+4      global_block0   transformer_block  [B, 64, 32]     [B, 64, 32]
+5      global_unflat0  reshape            [B, 64, 32]     [B, 4, 16, 32]
+6      frame_fold1     fold_batch         [B, 4, 16, 32]  [4*B, 16, 32]
+7      frame_block1    transformer_block  [4*B, 16, 32]   [4*B, 16, 32]
+8      frame_unfold1   unfold_batch       [4*B, 16, 32]   [B, 4, 16, 32]
+9      global_flat1    reshape            [B, 4, 16, 32]  [B, 64, 32]
+10     global_block1   transformer_block  [B, 64, 32]     [B, 64, 32]
+11     global_unflat1  reshape            [B, 64, 32]     [B, 4, 16, 32]
+12     head_fold       fold_batch         [B, 4, 16, 32]  [4*B, 16, 32]
+13     final_norm      rms_norm           [4*B, 16, 32]   [4*B, 16, 32]
+14     head            linear             [4*B, 16, 32]   [4*B, 16, 32]
+15     head_unfold     unfold_batch       [4*B, 16, 32]   [B, 4, 16, 32]
+```
+
+Parameters: 42,336. Architecture follows Wang et al. 2025, "VGGT: Visual Geometry Grounded Transformer" (arXiv:2503.11651, CVPR 2025 Best Paper); parameter count checked against plain PyTorch: 4 transformer blocks (2 frame + 2 global) × (64 norms + 4,096 QKV/O + 16 QK-RMSNorm + 6,144 SwiGLU = 10,320) = 41,280, final_norm 32, head 32·32 = 1,024; total = 42,336.
+
 ## Tiny Vision Transformer
 
 A ViT-Tiny-shaped classifier for 32×32 RGB images: a 4×4 patch stem of width 192, a learned class token and position table, four pre-norm transformer blocks with 3 heads, then a final layer norm and a linear head read off the class position.
@@ -2893,6 +3047,122 @@ index  name        operation          input shape     output shape
 ```
 
 Parameters: 1,803,850. Dosovitskiy et al. 2020, "An Image Is Worth 16x16 Words" (ViT), in the ViT-Tiny configuration (width 192, 3 heads, mlp_ratio 4) at depth 4 with a 4×4 patch stem on 32×32 inputs; checked against an equivalent plain-PyTorch build: 9,408 stem + 192 class token + 12,480 positions + 4·444,864 blocks + 384 final norm + 1,930 head = 1,803,850.
+
+## Tiny VMamba / 2D-Mamba2 4-Way Cross-Scan Vision Backbone
+
+A 16×16 VMamba / 2D-Mamba2 visual state-space classifier composing flip, permute, reshape, concat(axis=0), shared mamba2 SSD, and chunk(dim=0) into a 4-way 2D Cross-Scan (row-fwd, row-bwd, col-fwd, col-bwd) with zero monolithic SS2D operator.
+
+`examples/networks/vmamba2_tiny.hndl`
+
+```python
+# VMamba / 2D-Mamba2 (arXiv:2401.10166, NeurIPS 2024; SSD from arXiv:2405.21060)
+# 4-way Cross-Scan visual state-space backbone over 16x16 images (4x4 patch stem -> 4x4 grid):
+# Composes flip + permute + concat(axis=0) + shared mamba2 + chunk(dim=0) with zero monolithic SS2D op.
+
+h = conv(x, 32, kernel_size=4, stride=4, name="stem")
+h = reshape(permute(h, 2, 3, 1, name="to_hwc"), 16, 32, name="to_tokens")
+
+for _ in range(2):
+    u = rms_norm(h, name="scan_norm")
+    s1 = u
+    s2 = flip(u, 1, name="scan_row_bwd")
+    u_2d = reshape(u, 4, 4, 32, name="scan_to_2d")
+    u_t = permute(u_2d, 2, 1, 3, name="scan_transpose")
+    s3 = reshape(u_t, 16, 32, name="scan_col_fwd")
+    s4 = flip(s3, 1, name="scan_col_bwd")
+
+    scans = concat(s1, s2, s3, s4, axis=0, name="scan_batch")
+    y_all = mamba2(
+        scans,
+        d_model=32,
+        d_state=8,
+        d_conv=4,
+        expand=2,
+        heads=4,
+        head_dim=16,
+        chunk_size=8,
+        name="ss2d",
+    )
+    y1, y2, y3, y4 = chunk(y_all, 4, dim=0, name="scan_unbatch")
+
+    m1 = y1
+    m2 = flip(y2, 1, name="unflip_row")
+    m3 = reshape(permute(reshape(y3, 4, 4, 32, name="col_fwd_2d"), 2, 1, 3, name="untranspose_col_fwd"), 16, 32, name="merge_col_fwd")
+    m4 = reshape(permute(reshape(flip(y4, 1, name="unflip_col"), 4, 4, 32, name="col_bwd_2d"), 2, 1, 3, name="untranspose_col_bwd"), 16, 32, name="merge_col_bwd")
+
+    y_merge = add(add(m1, m2, name="merge_rows"), add(m3, m4, name="merge_cols"), name="merge_all")
+    h = add(h, y_merge, name="scan_res")
+
+    f = swiglu(rms_norm(h, name="ffn_norm"), 64, bias=False, name="ffn")
+    h = add(h, f, name="ffn_res")
+
+h = rms_norm(h, name="final_norm")
+pooled = pool_tokens(h, "mean", name="pool")
+linear(pooled, 10, name="head")
+```
+
+Input `['B', 3, 16, 16]` → output `['B', 10]`.
+
+```text
+Network: [B, 3, 16, 16] -> [B, 10]  dtype=float32
+name                  operation    input shapes                                                                                                                                             output shapes
+stem                  conv         x=input:x:[B, 3, 16, 16]                                                                                                                                 out=[B, 32, 4, 4]
+to_hwc                permute      x=node:stem/out:[B, 32, 4, 4]                                                                                                                            out=[B, 4, 4, 32]
+to_tokens             reshape      x=node:to_hwc/out:[B, 4, 4, 32]                                                                                                                          out=[B, 16, 32]
+scan_norm0            rms_norm     x=node:to_tokens/out:[B, 16, 32]                                                                                                                         out=[B, 16, 32]
+scan_row_bwd0         flip         x=node:scan_norm0/out:[B, 16, 32]                                                                                                                        out=[B, 16, 32]
+scan_to_2d0           reshape      x=node:scan_norm0/out:[B, 16, 32]                                                                                                                        out=[B, 4, 4, 32]
+scan_transpose0       permute      x=node:scan_to_2d0/out:[B, 4, 4, 32]                                                                                                                     out=[B, 4, 4, 32]
+scan_col_fwd0         reshape      x=node:scan_transpose0/out:[B, 4, 4, 32]                                                                                                                 out=[B, 16, 32]
+scan_col_bwd0         flip         x=node:scan_col_fwd0/out:[B, 16, 32]                                                                                                                     out=[B, 16, 32]
+scan_batch0           concat       x0=node:scan_norm0/out:[B, 16, 32], x1=node:scan_row_bwd0/out:[B, 16, 32], x2=node:scan_col_fwd0/out:[B, 16, 32], x3=node:scan_col_bwd0/out:[B, 16, 32]  out=[4*B, 16, 32]
+ss2d0                 mamba2       x=node:scan_batch0/out:[4*B, 16, 32]                                                                                                                     out=[4*B, 16, 32]
+scan_unbatch0         chunk        x=node:ss2d0/out:[4*B, 16, 32]                                                                                                                           out0=[B, 16, 32], out1=[B, 16, 32], out2=[B, 16, 32], out3=[B, 16, 32]
+unflip_row0           flip         x=node:scan_unbatch0/out1:[B, 16, 32]                                                                                                                    out=[B, 16, 32]
+col_fwd_2d0           reshape      x=node:scan_unbatch0/out2:[B, 16, 32]                                                                                                                    out=[B, 4, 4, 32]
+untranspose_col_fwd0  permute      x=node:col_fwd_2d0/out:[B, 4, 4, 32]                                                                                                                     out=[B, 4, 4, 32]
+merge_col_fwd0        reshape      x=node:untranspose_col_fwd0/out:[B, 4, 4, 32]                                                                                                            out=[B, 16, 32]
+unflip_col0           flip         x=node:scan_unbatch0/out3:[B, 16, 32]                                                                                                                    out=[B, 16, 32]
+col_bwd_2d0           reshape      x=node:unflip_col0/out:[B, 16, 32]                                                                                                                       out=[B, 4, 4, 32]
+untranspose_col_bwd0  permute      x=node:col_bwd_2d0/out:[B, 4, 4, 32]                                                                                                                     out=[B, 4, 4, 32]
+merge_col_bwd0        reshape      x=node:untranspose_col_bwd0/out:[B, 4, 4, 32]                                                                                                            out=[B, 16, 32]
+merge_rows0           add          a=node:scan_unbatch0/out0:[B, 16, 32], b=node:unflip_row0/out:[B, 16, 32]                                                                                out=[B, 16, 32]
+merge_cols0           add          a=node:merge_col_fwd0/out:[B, 16, 32], b=node:merge_col_bwd0/out:[B, 16, 32]                                                                             out=[B, 16, 32]
+merge_all0            add          a=node:merge_rows0/out:[B, 16, 32], b=node:merge_cols0/out:[B, 16, 32]                                                                                   out=[B, 16, 32]
+scan_res0             add          a=node:to_tokens/out:[B, 16, 32], b=node:merge_all0/out:[B, 16, 32]                                                                                      out=[B, 16, 32]
+ffn_norm0             rms_norm     x=node:scan_res0/out:[B, 16, 32]                                                                                                                         out=[B, 16, 32]
+ffn0                  swiglu       x=node:ffn_norm0/out:[B, 16, 32]                                                                                                                         out=[B, 16, 32]
+ffn_res0              add          a=node:scan_res0/out:[B, 16, 32], b=node:ffn0/out:[B, 16, 32]                                                                                            out=[B, 16, 32]
+scan_norm1            rms_norm     x=node:ffn_res0/out:[B, 16, 32]                                                                                                                          out=[B, 16, 32]
+scan_row_bwd1         flip         x=node:scan_norm1/out:[B, 16, 32]                                                                                                                        out=[B, 16, 32]
+scan_to_2d1           reshape      x=node:scan_norm1/out:[B, 16, 32]                                                                                                                        out=[B, 4, 4, 32]
+scan_transpose1       permute      x=node:scan_to_2d1/out:[B, 4, 4, 32]                                                                                                                     out=[B, 4, 4, 32]
+scan_col_fwd1         reshape      x=node:scan_transpose1/out:[B, 4, 4, 32]                                                                                                                 out=[B, 16, 32]
+scan_col_bwd1         flip         x=node:scan_col_fwd1/out:[B, 16, 32]                                                                                                                     out=[B, 16, 32]
+scan_batch1           concat       x0=node:scan_norm1/out:[B, 16, 32], x1=node:scan_row_bwd1/out:[B, 16, 32], x2=node:scan_col_fwd1/out:[B, 16, 32], x3=node:scan_col_bwd1/out:[B, 16, 32]  out=[4*B, 16, 32]
+ss2d1                 mamba2       x=node:scan_batch1/out:[4*B, 16, 32]                                                                                                                     out=[4*B, 16, 32]
+scan_unbatch1         chunk        x=node:ss2d1/out:[4*B, 16, 32]                                                                                                                           out0=[B, 16, 32], out1=[B, 16, 32], out2=[B, 16, 32], out3=[B, 16, 32]
+unflip_row1           flip         x=node:scan_unbatch1/out1:[B, 16, 32]                                                                                                                    out=[B, 16, 32]
+col_fwd_2d1           reshape      x=node:scan_unbatch1/out2:[B, 16, 32]                                                                                                                    out=[B, 4, 4, 32]
+untranspose_col_fwd1  permute      x=node:col_fwd_2d1/out:[B, 4, 4, 32]                                                                                                                     out=[B, 4, 4, 32]
+merge_col_fwd1        reshape      x=node:untranspose_col_fwd1/out:[B, 4, 4, 32]                                                                                                            out=[B, 16, 32]
+unflip_col1           flip         x=node:scan_unbatch1/out3:[B, 16, 32]                                                                                                                    out=[B, 16, 32]
+col_bwd_2d1           reshape      x=node:unflip_col1/out:[B, 16, 32]                                                                                                                       out=[B, 4, 4, 32]
+untranspose_col_bwd1  permute      x=node:col_bwd_2d1/out:[B, 4, 4, 32]                                                                                                                     out=[B, 4, 4, 32]
+merge_col_bwd1        reshape      x=node:untranspose_col_bwd1/out:[B, 4, 4, 32]                                                                                                            out=[B, 16, 32]
+merge_rows1           add          a=node:scan_unbatch1/out0:[B, 16, 32], b=node:unflip_row1/out:[B, 16, 32]                                                                                out=[B, 16, 32]
+merge_cols1           add          a=node:merge_col_fwd1/out:[B, 16, 32], b=node:merge_col_bwd1/out:[B, 16, 32]                                                                             out=[B, 16, 32]
+merge_all1            add          a=node:merge_rows1/out:[B, 16, 32], b=node:merge_cols1/out:[B, 16, 32]                                                                                   out=[B, 16, 32]
+scan_res1             add          a=node:ffn_res0/out:[B, 16, 32], b=node:merge_all1/out:[B, 16, 32]                                                                                       out=[B, 16, 32]
+ffn_norm1             rms_norm     x=node:scan_res1/out:[B, 16, 32]                                                                                                                         out=[B, 16, 32]
+ffn1                  swiglu       x=node:ffn_norm1/out:[B, 16, 32]                                                                                                                         out=[B, 16, 32]
+ffn_res1              add          a=node:scan_res1/out:[B, 16, 32], b=node:ffn1/out:[B, 16, 32]                                                                                            out=[B, 16, 32]
+final_norm            rms_norm     x=node:ffn_res1/out:[B, 16, 32]                                                                                                                          out=[B, 16, 32]
+pool                  pool_tokens  x=node:final_norm/out:[B, 16, 32]                                                                                                                        out=[B, 32]
+head                  linear       x=node:pool/out:[B, 32]                                                                                                                                  out=[B, 10]
+```
+
+Parameters: 32,418. Architecture follows Liu et al. 2024, "VMamba: Visual State Space Model" (arXiv:2401.10166, NeurIPS 2024) with Mamba-2 SSD (Dao & Gu 2024, arXiv:2405.21060); parameter count checked against plain PyTorch: stem 3·32·4·4+32 = 1,568, 2 blocks × (32 scan_norm + 9,036 mamba2 + 32 ffn_norm + 6,144 SwiGLU = 15,244) = 30,488, final_norm 32, head 32·10+10 = 330; total = 32,418.
 
 ## Tiny Whisper Audio Seq2Seq Model
 
