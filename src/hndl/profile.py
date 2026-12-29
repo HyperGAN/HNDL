@@ -466,18 +466,6 @@ def _compute_node_parameters(
         total = kv_down + kv_norm + k_up + v_up + k_rope + q_down + q_norm + q_up + o_proj
         return total, total
 
-    if alias == "linear_attention":
-        if not args.get("causal", False):
-            return 0
-        batch, _, width = in_shapes["x"]
-        heads = int(args["heads"])
-        head_dim = int(args.get("head_dim", 0) or (width // heads))
-        kv_heads = int(args.get("kv_heads", 0) or heads)
-        calc_size = max(4, dtype_size)
-        s_bytes = batch * kv_heads * head_dim * head_dim * calc_size
-        z_bytes = batch * kv_heads * head_dim * calc_size
-        return s_bytes + z_bytes
-
     if alias == "gated_delta_attention":
         d = in_shapes["x"][-1]
         heads = int(args["heads"])
@@ -879,18 +867,6 @@ def _compute_node_flops(
         attn_v_matmul = 2 * b * heads * t * t * d_v
         out_proj = 2 * b * t * (heads * d_v) * d
         return kv_down + k_up + v_up + k_rope + q_projs + qk_matmul + softmax_flops + attn_v_matmul + out_proj
-
-    if alias == "linear_attention":
-        if not args.get("causal", False):
-            return 0
-        batch, _, width = in_shapes["x"]
-        heads = int(args["heads"])
-        head_dim = int(args.get("head_dim", 0) or (width // heads))
-        kv_heads = int(args.get("kv_heads", 0) or heads)
-        calc_size = max(4, dtype_size)
-        s_bytes = batch * kv_heads * head_dim * head_dim * calc_size
-        z_bytes = batch * kv_heads * head_dim * calc_size
-        return s_bytes + z_bytes
 
     if alias == "gated_delta_attention":
         b, t, d = in_shapes["x"]

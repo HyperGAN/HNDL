@@ -28,7 +28,7 @@ def _apply_feature_map(tensor, feature_map):
 
 def _safe_denom(den, eps, feature_map):
     if feature_map == "silu":
-        return den.abs() + eps
+        return den.abs().clamp_min(1.0) + eps
     return den + eps
 
 
@@ -208,8 +208,8 @@ class LinearAttention(nn.Module):
     ```
 
     For non-negative maps (``"relu"`` and ``"elu_plus_one"``), ``denom(d, eps) = d + eps``.
-    For signed ``"silu"``, ``denom(d, eps) = |d| + eps`` prevents pole instabilities while
-    matching ``d + eps`` wherever ``d >= 0``.
+    For signed ``"silu"``, ``denom(d, eps) = max(|d|, 1) + eps`` prevents pole instabilities
+    and near-zero cancellation spikes when positive and negative kernel terms cancel.
 
     Submodules are ``q_proj``, ``k_proj``, ``v_proj``, and ``o_proj`` (``nn.Linear``).
     When ``causal=True``, ``_supports_inference_cache`` is enabled and ``InferenceCache``

@@ -86,14 +86,14 @@ class OperatorNamespace:
 
         Rank-3 adaptive LayerNorm-Zero conditioning modulation for Diffusion Transformers.
 
-Maps a conditioning vector ``cond[B, D_cond]`` through a zero-initialized
-linear layer to produce per-token shift, scale, and optional dimension-wise gate
-parameters:
+Maps a global conditioning vector ``cond[B, D_cond]`` or per-token conditioning
+sequence ``cond[B, T, D_cond]`` through a zero-initialized linear layer to
+produce shift, scale, and optional dimension-wise gate parameters:
 ``shift, scale, gate = Linear(SiLU(cond)).chunk(3, dim=-1)`` (when ``gate=True``)
 ``shift, scale = Linear(SiLU(cond)).chunk(2, dim=-1)`` (when ``gate=False``)
 ``normed = LayerNorm(x, affine=False)``
 ``out = (1 + scale) * normed + shift``
-``gate_out = gate.expand_as(x)``.
+``gate_out = gate`` (broadcast across ``T`` when ``cond`` is rank 2).
         """
         ...
     @overload
@@ -1709,29 +1709,43 @@ backward only through the element count when the other axes are known.
         """
         ...
     @overload
-    def fourier_features(self, x: Symbol, num_frequencies: int, *, scale: float = 8.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
-        """Encode coordinates with a fixed random Fourier frequency table.
+    def fourier_features(self, x: Symbol, num_frequencies: int, *, scale: float = 8.0, basis: str = "fourier", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Encode coordinates with random Fourier features or separable N-D DCT cosine harmonics.
 
-        With fixed ``frequencies ~ Normal(0, scale)``, compute
-``p = x @ frequencies.T`` and ``concat(sin(p), cos(p), dim=-1)``.
-No extra 2*pi factor is applied. Frequencies have shape [F,D] and are
-a persistent buffer, not trainable parameters. Initialization uses the
-construction RNG; forward draws nothing. To share one table between
-two sets of coordinates, concatenate them before this operator and
-split their features afterwards. Gradients flow to the coordinates.
+        Encode coordinates with either random Fourier features (``basis="fourier"``)
+or separable N-D DCT-Basis cosine harmonics (``basis="dct"``).
+
+With ``basis="fourier"`` (default): fixed ``frequencies ~ Normal(0, scale)`` of
+shape ``[F, D]`` compute ``p = x @ frequencies.T`` and ``concat(sin(p), cos(p), dim=-1)``
+with width ``2 * F`` (no extra ``2*pi`` factor).
+
+With ``basis="dct"`` (PixNerd DCT-Basis PE): deterministic harmonics
+``k * pi`` for ``k = 1..F`` compute separable N-D tensor-product cosines
+``prod_{d=0}^{D-1} cos(k_d * pi * x_d)`` in lexicographic order with width
+``F ** D`` (1D: ``F``, 2D: ``F^2``, N-D: ``F^D``).
+
+Frequencies are a persistent buffer, not trainable parameters. Forward draws
+no randomness and gradients flow smoothly to the coordinates.
         """
         ...
     @overload
-    def fourier_features(self, num_frequencies: int, *, scale: float = 8.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
-        """Encode coordinates with a fixed random Fourier frequency table.
+    def fourier_features(self, num_frequencies: int, *, scale: float = 8.0, basis: str = "fourier", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Encode coordinates with random Fourier features or separable N-D DCT cosine harmonics.
 
-        With fixed ``frequencies ~ Normal(0, scale)``, compute
-``p = x @ frequencies.T`` and ``concat(sin(p), cos(p), dim=-1)``.
-No extra 2*pi factor is applied. Frequencies have shape [F,D] and are
-a persistent buffer, not trainable parameters. Initialization uses the
-construction RNG; forward draws nothing. To share one table between
-two sets of coordinates, concatenate them before this operator and
-split their features afterwards. Gradients flow to the coordinates.
+        Encode coordinates with either random Fourier features (``basis="fourier"``)
+or separable N-D DCT-Basis cosine harmonics (``basis="dct"``).
+
+With ``basis="fourier"`` (default): fixed ``frequencies ~ Normal(0, scale)`` of
+shape ``[F, D]`` compute ``p = x @ frequencies.T`` and ``concat(sin(p), cos(p), dim=-1)``
+with width ``2 * F`` (no extra ``2*pi`` factor).
+
+With ``basis="dct"`` (PixNerd DCT-Basis PE): deterministic harmonics
+``k * pi`` for ``k = 1..F`` compute separable N-D tensor-product cosines
+``prod_{d=0}^{D-1} cos(k_d * pi * x_d)`` in lexicographic order with width
+``F ** D`` (1D: ``F``, 2D: ``F^2``, N-D: ``F^D``).
+
+Frequencies are a persistent buffer, not trainable parameters. Forward draws
+no randomness and gradients flow smoothly to the coordinates.
         """
         ...
     @overload
@@ -2498,6 +2512,70 @@ function of the stored state.
         """
         ...
     @overload
+    def linear_attention(self, x: Symbol, heads: int, *, kv_heads: int = 0, head_dim: int = 0, feature_map: str = "relu", causal: bool = False, qkv_bias: bool = False, out_bias: bool = True, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Associative O(N) kernelized linear self-attention over a [B, T, D] sequence.
+
+        Associative O(N) kernelized linear self-attention on ``[B, T, D]`` sequences.
+
+Applies a kernel feature map ``phi`` to queries and keys and evaluates the
+associative contraction in float32 (or float64 for float64 inputs) for
+fp16/bf16 numerical stability:
+
+```text
+# Non-causal (exact SANA when feature_map="relu"):
+S     = phi(K)^T @ V                        # [B, kv_heads, head_dim, head_dim]
+z     = sum_j phi(K_j)                      # [B, kv_heads, head_dim]
+out_i = (phi(Q_i) @ S) / denom(phi(Q_i) . z, eps)
+
+# Causal prefix sums (chunkwise parallel forward, O(1) recurrent step with InferenceCache):
+S_t   = sum_{j <= t} phi(K_j)^T V_j
+z_t   = sum_{j <= t} phi(K_j)
+out_t = (phi(Q_t) @ S_t) / denom(phi(Q_t) . z_t, eps)
+```
+
+For non-negative maps (``"relu"`` and ``"elu_plus_one"``), ``denom(d, eps) = d + eps``.
+For signed ``"silu"``, ``denom(d, eps) = max(|d|, 1) + eps`` prevents pole instabilities
+and near-zero cancellation spikes when positive and negative kernel terms cancel.
+
+Submodules are ``q_proj``, ``k_proj``, ``v_proj``, and ``o_proj`` (``nn.Linear``).
+When ``causal=True``, ``_supports_inference_cache`` is enabled and ``InferenceCache``
+stores constant-size running ``S[B, kv_heads, head_dim, head_dim]`` and
+``z[B, kv_heads, head_dim]`` tensors in accumulation precision.
+        """
+        ...
+    @overload
+    def linear_attention(self, heads: int, *, kv_heads: int = 0, head_dim: int = 0, feature_map: str = "relu", causal: bool = False, qkv_bias: bool = False, out_bias: bool = True, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Associative O(N) kernelized linear self-attention over a [B, T, D] sequence.
+
+        Associative O(N) kernelized linear self-attention on ``[B, T, D]`` sequences.
+
+Applies a kernel feature map ``phi`` to queries and keys and evaluates the
+associative contraction in float32 (or float64 for float64 inputs) for
+fp16/bf16 numerical stability:
+
+```text
+# Non-causal (exact SANA when feature_map="relu"):
+S     = phi(K)^T @ V                        # [B, kv_heads, head_dim, head_dim]
+z     = sum_j phi(K_j)                      # [B, kv_heads, head_dim]
+out_i = (phi(Q_i) @ S) / denom(phi(Q_i) . z, eps)
+
+# Causal prefix sums (chunkwise parallel forward, O(1) recurrent step with InferenceCache):
+S_t   = sum_{j <= t} phi(K_j)^T V_j
+z_t   = sum_{j <= t} phi(K_j)
+out_t = (phi(Q_t) @ S_t) / denom(phi(Q_t) . z_t, eps)
+```
+
+For non-negative maps (``"relu"`` and ``"elu_plus_one"``), ``denom(d, eps) = d + eps``.
+For signed ``"silu"``, ``denom(d, eps) = max(|d|, 1) + eps`` prevents pole instabilities
+and near-zero cancellation spikes when positive and negative kernel terms cancel.
+
+Submodules are ``q_proj``, ``k_proj``, ``v_proj``, and ``o_proj`` (``nn.Linear``).
+When ``causal=True``, ``_supports_inference_cache`` is enabled and ``InferenceCache``
+stores constant-size running ``S[B, kv_heads, head_dim, head_dim]`` and
+``z[B, kv_heads, head_dim]`` tensors in accumulation precision.
+        """
+        ...
+    @overload
     def mamba2(self, x: Symbol, d_model: int | None = None, *, d_state: int = 64, d_conv: int = 4, expand: int = 2, heads: int = 8, head_dim: int = 64, chunk_size: int = 64, bias: bool = False, conv_bias: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """State Space Duality (SSD) block from Mamba-2.
 
@@ -2923,6 +3001,92 @@ those explicitly. Behavior is identical in train and eval mode. The single
 submodule is ``proj``, whose parameters are ``proj.weight`` of shape
 ``[dim, in_channels, patch_size, patch_size]`` and ``proj.bias``. The
 projection runs entirely in the plan compute dtype.
+        """
+        ...
+    @overload
+    def patch_fold(self, x: Symbol, patch_size: int | tuple[int, int], *, spatial_shape: int | tuple[int, int] = (0, 0), name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Fold [B, T, C*p_h*p_w] patch tokens back into a [B, C, H, W] image.
+
+        Parameter-free lossless rearrangement from ``[B, T, C * p_h * p_w]`` patch
+token sequences back to ``[B, C, H, W]`` images, exact spatial inverse of
+``patch_unfold``.
+
+Token ``r * (W // p_w) + q`` populates spatial tile
+``[r*p_h:(r+1)*p_h, q*p_w:(q+1)*p_w]`` with channels ordered ``(C, p_h, p_w)``,
+matching ``F.fold(x.transpose(1, 2), output_size=(H, W), kernel_size=(p_h, p_w), stride=(p_h, p_w))``:
+
+```text
+out[b, c, r * p_h + i, q * p_w + j] == x[b, r * (W // p_w) + q, c * (p_h * p_w) + i * p_w + j]
+```
+
+When ``spatial_shape=(0, 0)`` (the default), ``(H, W)`` is inferred from the
+output contract or any downstream spatial constraint; if neither spatial axis
+is constrained and ``T > 1``, the resolver reports ``E_AMBIGUOUS`` instead of
+guessing. Zero parameters, zero arithmetic, identical in train and eval mode,
+and fully compatible with forward-mode AD and ``torch.compile``.
+        """
+        ...
+    @overload
+    def patch_fold(self, patch_size: int | tuple[int, int], *, spatial_shape: int | tuple[int, int] = (0, 0), name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Fold [B, T, C*p_h*p_w] patch tokens back into a [B, C, H, W] image.
+
+        Parameter-free lossless rearrangement from ``[B, T, C * p_h * p_w]`` patch
+token sequences back to ``[B, C, H, W]`` images, exact spatial inverse of
+``patch_unfold``.
+
+Token ``r * (W // p_w) + q`` populates spatial tile
+``[r*p_h:(r+1)*p_h, q*p_w:(q+1)*p_w]`` with channels ordered ``(C, p_h, p_w)``,
+matching ``F.fold(x.transpose(1, 2), output_size=(H, W), kernel_size=(p_h, p_w), stride=(p_h, p_w))``:
+
+```text
+out[b, c, r * p_h + i, q * p_w + j] == x[b, r * (W // p_w) + q, c * (p_h * p_w) + i * p_w + j]
+```
+
+When ``spatial_shape=(0, 0)`` (the default), ``(H, W)`` is inferred from the
+output contract or any downstream spatial constraint; if neither spatial axis
+is constrained and ``T > 1``, the resolver reports ``E_AMBIGUOUS`` instead of
+guessing. Zero parameters, zero arithmetic, identical in train and eval mode,
+and fully compatible with forward-mode AD and ``torch.compile``.
+        """
+        ...
+    @overload
+    def patch_unfold(self, x: Symbol, patch_size: int | tuple[int, int], *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Unfold a [B, C, H, W] image into non-overlapping [B, T, C*p_h*p_w] patch tokens.
+
+        Parameter-free lossless rearrangement from ``[B, C, H, W]`` images to
+``[B, T, C * p_h * p_w]`` patch token sequences, exact spatial inverse of
+``patch_fold``.
+
+Patches are ordered row-major over the ``(H // p_h) x (W // p_w)`` patch
+grid and elements within each patch follow ``(C, p_h, p_w)`` order, matching
+``F.unfold(x, kernel_size=(p_h, p_w), stride=(p_h, p_w)).transpose(1, 2)``:
+
+```text
+out[b, r * (W // p_w) + q, c * (p_h * p_w) + i * p_w + j] == x[b, c, r * p_h + i, q * p_w + j]
+```
+
+Zero parameters, zero arithmetic, identical in train and eval mode, and
+fully compatible with forward-mode AD and ``torch.compile``.
+        """
+        ...
+    @overload
+    def patch_unfold(self, patch_size: int | tuple[int, int], *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Unfold a [B, C, H, W] image into non-overlapping [B, T, C*p_h*p_w] patch tokens.
+
+        Parameter-free lossless rearrangement from ``[B, C, H, W]`` images to
+``[B, T, C * p_h * p_w]`` patch token sequences, exact spatial inverse of
+``patch_fold``.
+
+Patches are ordered row-major over the ``(H // p_h) x (W // p_w)`` patch
+grid and elements within each patch follow ``(C, p_h, p_w)`` order, matching
+``F.unfold(x, kernel_size=(p_h, p_w), stride=(p_h, p_w)).transpose(1, 2)``:
+
+```text
+out[b, r * (W // p_w) + q, c * (p_h * p_w) + i * p_w + j] == x[b, c, r * p_h + i, q * p_w + j]
+```
+
+Zero parameters, zero arithmetic, identical in train and eval mode, and
+fully compatible with forward-mode AD and ``torch.compile``.
         """
         ...
     @overload

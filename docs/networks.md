@@ -557,6 +557,110 @@ index  name       operation   input shape       output shape
 
 Parameters: 12,658,435. Radford, Metz & Chintala 2015 (DCGAN), figure 1: project and reshape to 4×4×1024, then 8×8×512, 16×16×256, 32×32×128, 64×64×3. The count was checked by building the same stack in plain torch — Linear(100, 16384, bias=False), four ConvTranspose2d(kernel 4, stride 2, padding 1) with bias=False under each of the four BatchNorm2d layers and bias=True on the final RGB stage — which also gives 12,658,435. The PyTorch DCGAN tutorial differs: it starts from a 100×1×1 ConvTranspose2d rather than a linear projection, and its ngf=64 feature maps make the stack 512/256/128/64/3 instead of the paper's 1024/512/256/128/3.
 
+## Tiny Decoupled Diffusion Transformer (DDT / RAE DiT^DH)
+
+A 32×32 Decoupled Diffusion Transformer (DDT / RAE DiT^DH): 4×4 patch_unfold feeds a 3-block semantic encoder (width 64) producing per-token semantic features z_t[B, 64, 64], fused with global conditioning to modulate a wider 2-block velocity decoder (width 96) via rank-3 per-token AdaLN-Zero, then folded back to pixels with patch_fold.
+
+`examples/networks/ddt_tiny.hndl`
+
+```python
+# Decoupled Diffusion Transformer (DDT, arXiv:2504.05741) / RAE DiT^DH (arXiv:2510.11690)
+# at 32x32 scale: a 3-block semantic encoder produces per-token representations z_t[B, 64, 64],
+# fused with global conditioning cond[B, 64] to modulate a wider 2-block velocity decoder
+# via rank-3 per-token AdaLN-Zero, then folded back to pixels with patch_fold.
+
+patches = patch_unfold(x, 4, name="patch_unfold")
+enc = linear(patches, 64, name="enc_stem")
+enc = pos_embed(enc, 64, name="enc_pos")
+
+for _ in range(3):
+    n_a, g_a = adaln_zero(enc, cond, name="enc_attn_adaln")
+    a = attention(n_a, 4, qk_norm="rms_norm", name="enc_attn")
+    enc = add(enc, mul(a, g_a), name="enc_attn_res")
+
+    n_f, g_f = adaln_zero(enc, cond, name="enc_ffn_adaln")
+    f = swiglu(n_f, 192, bias=False, name="enc_ffn")
+    enc = add(enc, mul(f, g_f), name="enc_ffn_res")
+
+cond_tok = reshape(cond, 1, 64, name="cond_expand")
+z_cond = broadcast_add(enc, cond_tok, name="fuse_cond")
+
+dec = linear(patches, 96, name="dec_stem")
+dec = pos_embed(dec, 64, name="dec_pos")
+
+for _ in range(2):
+    dn_a, dg_a = adaln_zero(dec, z_cond, name="dec_attn_adaln")
+    da = attention(dn_a, 4, qk_norm="rms_norm", name="dec_attn")
+    dec = add(dec, mul(da, dg_a), name="dec_attn_res")
+
+    dn_f, dg_f = adaln_zero(dec, z_cond, name="dec_ffn_adaln")
+    df = swiglu(dn_f, 256, bias=False, name="dec_ffn")
+    dec = add(dec, mul(df, dg_f), name="dec_ffn_res")
+
+dec_out = adaln_zero(dec, z_cond, gate=False, name="final_adaln")
+vel_patches = linear(dec_out, 48, name="vel_head")
+patch_fold(vel_patches, 4, name="to_pixels")
+```
+
+Input `x=['B', 3, 32, 32]`, `cond=['B', 64]` → output `['B', 3, 32, 32]`.
+
+```text
+Network: x=[B, 3, 32, 32], cond=[B, 64] -> [B, 3, 32, 32]  dtype=float32
+name             operation      input shapes                                                               output shapes
+patch_unfold     patch_unfold   x=input:x:[B, 3, 32, 32]                                                   out=[B, 64, 48]
+enc_stem         linear         x=node:patch_unfold/out:[B, 64, 48]                                        out=[B, 64, 64]
+enc_pos          pos_embed      x=node:enc_stem/out:[B, 64, 64]                                            out=[B, 64, 64]
+enc_attn_adaln0  adaln_zero     x=node:enc_pos/out:[B, 64, 64], cond=input:cond:[B, 64]                    out=[B, 64, 64], gate=[B, 64, 64]
+enc_attn0        attention      x=node:enc_attn_adaln0/out:[B, 64, 64]                                     out=[B, 64, 64]
+n5               mul            a=node:enc_attn0/out:[B, 64, 64], b=node:enc_attn_adaln0/gate:[B, 64, 64]  out=[B, 64, 64]
+enc_attn_res0    add            a=node:enc_pos/out:[B, 64, 64], b=node:n5/out:[B, 64, 64]                  out=[B, 64, 64]
+enc_ffn_adaln0   adaln_zero     x=node:enc_attn_res0/out:[B, 64, 64], cond=input:cond:[B, 64]              out=[B, 64, 64], gate=[B, 64, 64]
+enc_ffn0         swiglu         x=node:enc_ffn_adaln0/out:[B, 64, 64]                                      out=[B, 64, 64]
+n9               mul            a=node:enc_ffn0/out:[B, 64, 64], b=node:enc_ffn_adaln0/gate:[B, 64, 64]    out=[B, 64, 64]
+enc_ffn_res0     add            a=node:enc_attn_res0/out:[B, 64, 64], b=node:n9/out:[B, 64, 64]            out=[B, 64, 64]
+enc_attn_adaln1  adaln_zero     x=node:enc_ffn_res0/out:[B, 64, 64], cond=input:cond:[B, 64]               out=[B, 64, 64], gate=[B, 64, 64]
+enc_attn1        attention      x=node:enc_attn_adaln1/out:[B, 64, 64]                                     out=[B, 64, 64]
+n13              mul            a=node:enc_attn1/out:[B, 64, 64], b=node:enc_attn_adaln1/gate:[B, 64, 64]  out=[B, 64, 64]
+enc_attn_res1    add            a=node:enc_ffn_res0/out:[B, 64, 64], b=node:n13/out:[B, 64, 64]            out=[B, 64, 64]
+enc_ffn_adaln1   adaln_zero     x=node:enc_attn_res1/out:[B, 64, 64], cond=input:cond:[B, 64]              out=[B, 64, 64], gate=[B, 64, 64]
+enc_ffn1         swiglu         x=node:enc_ffn_adaln1/out:[B, 64, 64]                                      out=[B, 64, 64]
+n17              mul            a=node:enc_ffn1/out:[B, 64, 64], b=node:enc_ffn_adaln1/gate:[B, 64, 64]    out=[B, 64, 64]
+enc_ffn_res1     add            a=node:enc_attn_res1/out:[B, 64, 64], b=node:n17/out:[B, 64, 64]           out=[B, 64, 64]
+enc_attn_adaln2  adaln_zero     x=node:enc_ffn_res1/out:[B, 64, 64], cond=input:cond:[B, 64]               out=[B, 64, 64], gate=[B, 64, 64]
+enc_attn2        attention      x=node:enc_attn_adaln2/out:[B, 64, 64]                                     out=[B, 64, 64]
+n21              mul            a=node:enc_attn2/out:[B, 64, 64], b=node:enc_attn_adaln2/gate:[B, 64, 64]  out=[B, 64, 64]
+enc_attn_res2    add            a=node:enc_ffn_res1/out:[B, 64, 64], b=node:n21/out:[B, 64, 64]            out=[B, 64, 64]
+enc_ffn_adaln2   adaln_zero     x=node:enc_attn_res2/out:[B, 64, 64], cond=input:cond:[B, 64]              out=[B, 64, 64], gate=[B, 64, 64]
+enc_ffn2         swiglu         x=node:enc_ffn_adaln2/out:[B, 64, 64]                                      out=[B, 64, 64]
+n25              mul            a=node:enc_ffn2/out:[B, 64, 64], b=node:enc_ffn_adaln2/gate:[B, 64, 64]    out=[B, 64, 64]
+enc_ffn_res2     add            a=node:enc_attn_res2/out:[B, 64, 64], b=node:n25/out:[B, 64, 64]           out=[B, 64, 64]
+cond_expand      reshape        x=input:cond:[B, 64]                                                       out=[B, 1, 64]
+fuse_cond        broadcast_add  a=node:enc_ffn_res2/out:[B, 64, 64], b=node:cond_expand/out:[B, 1, 64]     out=[B, 64, 64]
+dec_stem         linear         x=node:patch_unfold/out:[B, 64, 48]                                        out=[B, 64, 96]
+dec_pos          pos_embed      x=node:dec_stem/out:[B, 64, 96]                                            out=[B, 64, 96]
+dec_attn_adaln0  adaln_zero     x=node:dec_pos/out:[B, 64, 96], cond=node:fuse_cond/out:[B, 64, 64]        out=[B, 64, 96], gate=[B, 64, 96]
+dec_attn0        attention      x=node:dec_attn_adaln0/out:[B, 64, 96]                                     out=[B, 64, 96]
+n33              mul            a=node:dec_attn0/out:[B, 64, 96], b=node:dec_attn_adaln0/gate:[B, 64, 96]  out=[B, 64, 96]
+dec_attn_res0    add            a=node:dec_pos/out:[B, 64, 96], b=node:n33/out:[B, 64, 96]                 out=[B, 64, 96]
+dec_ffn_adaln0   adaln_zero     x=node:dec_attn_res0/out:[B, 64, 96], cond=node:fuse_cond/out:[B, 64, 64]  out=[B, 64, 96], gate=[B, 64, 96]
+dec_ffn0         swiglu         x=node:dec_ffn_adaln0/out:[B, 64, 96]                                      out=[B, 64, 96]
+n37              mul            a=node:dec_ffn0/out:[B, 64, 96], b=node:dec_ffn_adaln0/gate:[B, 64, 96]    out=[B, 64, 96]
+dec_ffn_res0     add            a=node:dec_attn_res0/out:[B, 64, 96], b=node:n37/out:[B, 64, 96]           out=[B, 64, 96]
+dec_attn_adaln1  adaln_zero     x=node:dec_ffn_res0/out:[B, 64, 96], cond=node:fuse_cond/out:[B, 64, 64]   out=[B, 64, 96], gate=[B, 64, 96]
+dec_attn1        attention      x=node:dec_attn_adaln1/out:[B, 64, 96]                                     out=[B, 64, 96]
+n41              mul            a=node:dec_attn1/out:[B, 64, 96], b=node:dec_attn_adaln1/gate:[B, 64, 96]  out=[B, 64, 96]
+dec_attn_res1    add            a=node:dec_ffn_res0/out:[B, 64, 96], b=node:n41/out:[B, 64, 96]            out=[B, 64, 96]
+dec_ffn_adaln1   adaln_zero     x=node:dec_attn_res1/out:[B, 64, 96], cond=node:fuse_cond/out:[B, 64, 64]  out=[B, 64, 96], gate=[B, 64, 96]
+dec_ffn1         swiglu         x=node:dec_ffn_adaln1/out:[B, 64, 96]                                      out=[B, 64, 96]
+n45              mul            a=node:dec_ffn1/out:[B, 64, 96], b=node:dec_ffn_adaln1/gate:[B, 64, 96]    out=[B, 64, 96]
+dec_ffn_res1     add            a=node:dec_attn_res1/out:[B, 64, 96], b=node:n45/out:[B, 64, 96]           out=[B, 64, 96]
+final_adaln      adaln_zero     x=node:dec_ffn_res1/out:[B, 64, 96], cond=node:fuse_cond/out:[B, 64, 64]   out=[B, 64, 96]
+vel_head         linear         x=node:final_adaln/out:[B, 64, 96]                                         out=[B, 64, 48]
+to_pixels        patch_fold     x=node:vel_head/out:[B, 64, 48]                                            out=[B, 3, 32, 32]
+```
+
+Parameters: 567,632. Architecture follows Wang et al. 2025, "DDT: Decoupled Diffusion Transformers" (arXiv:2504.05741) and Zheng et al. 2025, "Diffusion Transformers with Representation Autoencoders" (RAE / DiT^DH, arXiv:2510.11690); parameter count checked against plain PyTorch: enc_stem 48·64+64 = 3,136, enc_pos 64·64 = 4,096, 3 encoder blocks each (2·12,480 + 16,672 + 36,864 = 78,496) = 235,488, dec_stem 48·96+96 = 4,704, dec_pos 64·96 = 6,144, 2 decoder blocks each (2·18,720 + 37,296 + 73,728 = 148,464) = 296,928, final_adaln 64·192+192 = 12,480, vel_head 96·48+48 = 4,656, patch_unfold/patch_fold 0; total = 567,632.
+
 ## Tiny DeepSeekMoE Causal Decoder
 
 A 32-token hybrid shared and routed mixture-of-experts causal decoder: learned token embeddings, 2 transformer layers pairing pre-RMSNorm and RoPE attention with parallel shared SwiGLU and top-2-of-4 routed experts, a final RMSNorm, and an untied vocabulary head whose width comes from the output contract.
@@ -1972,6 +2076,128 @@ density_act  relu              x=node:n11/rest:[B, 1]                          o
 
 Parameters: 8,075. Architecture follows Mildenhall et al. 2020, "NeRF: Representing Scenes as Neural Radiance Fields for View Synthesis" (arXiv:2003.08934) and Tancik et al. 2020, "Fourier Features Let Networks Learn High Frequency Functions in Low Dimensional Domains" (NeurIPS 2020); parameter count checked against plain PyTorch: trunk1 56·64+64 = 3,648, trunk2 64·64+64 = 4,160, head 64·4+4 = 260, rgb_act dy_tanh(dim=3, affine=True) 1 + 3 + 3 = 7; total = 3,648 + 4,160 + 260 + 7 = 8,075.
 
+## Tiny PixelDiT Dual-Level Diffusion Transformer
+
+A 16×16 VAE-free PixelDiT dual-level Diffusion Transformer: 2 patch-level semantic DiT blocks over 4×4 patches expand into per-pixel conditioning tokens modulating 2 pixel-level DiT blocks via rank-3 per-token AdaLN-Zero and Pixel Token Compaction (PTC), reconstructed with patch_fold.
+
+`examples/networks/pixeldit_tiny.hndl`
+
+```python
+# PixelDiT (arXiv:2511.20645, CVPR 2026 Oral) dual-level patch + pixel Diffusion Transformer
+# at 16x16 scale (patch_size=4 -> 16 coarse patch tokens, 256 fine pixel tokens):
+# 2 patch-level semantic DiT blocks expand via patch_fold(4) -> patch_unfold(1) into per-pixel
+# conditioning tokens modulating 2 pixel-level DiT blocks via rank-3 per-token AdaLN-Zero and
+# Pixel Token Compaction (PTC), then reconstruct pixels with patch_fold(1).
+
+p_raw = patch_unfold(x, 4, name="patch_unfold")
+s = linear(p_raw, 64, name="patch_stem")
+s = pos_embed(s, 16, name="patch_pos")
+
+for _ in range(2):
+    sn_a, sg_a = adaln_zero(s, cond, name="patch_attn_adaln")
+    sa = attention(sn_a, 4, qk_norm="rms_norm", name="patch_attn")
+    s = add(s, mul(sa, sg_a), name="patch_attn_res")
+
+    sn_f, sg_f = adaln_zero(s, cond, name="patch_ffn_adaln")
+    sf = swiglu(sn_f, 192, bias=False, name="patch_ffn")
+    s = add(s, mul(sf, sg_f), name="patch_ffn_res")
+
+cond_tok = reshape(cond, 1, 64, name="cond_expand")
+s_cond = broadcast_add(s, cond_tok, name="patch_cond_fuse")
+pix_cond_map = patch_fold(linear(s_cond, 256, name="pix_cond_expand"), 4, spatial_shape=(16, 16), name="pix_cond_fold")
+pix_cond = patch_unfold(pix_cond_map, 1, name="pix_cond_tokens")
+
+px = linear(patch_unfold(x, 1, name="pix_unfold"), 16, name="pix_stem")
+px = pos_embed(px, 256, name="pix_pos")
+
+for _ in range(2):
+    pn_a, pg_a = adaln_zero(px, pix_cond, name="pix_attn_adaln")
+    compact_in = patch_unfold(patch_fold(pn_a, 1, spatial_shape=(16, 16), name="ptc_to_2d"), 4, name="ptc_pack")
+    compact = linear(compact_in, 64, name="ptc_down")
+    compact_attn = attention(compact, 4, qk_norm="rms_norm", name="pix_attn")
+    expanded = patch_unfold(
+        patch_fold(linear(compact_attn, 256, name="ptc_up"), 4, spatial_shape=(16, 16), name="ptc_to_pix"),
+        1,
+        name="ptc_unpack",
+    )
+    px = add(px, mul(expanded, pg_a), name="pix_attn_res")
+
+    pn_f, pg_f = adaln_zero(px, pix_cond, name="pix_ffn_adaln")
+    pf = swiglu(pn_f, 32, bias=False, name="pix_ffn")
+    px = add(px, mul(pf, pg_f), name="pix_ffn_res")
+
+px_out = adaln_zero(px, pix_cond, gate=False, name="pix_final_adaln")
+rgb_tok = linear(px_out, 3, name="pix_head")
+patch_fold(rgb_tok, 1, name="to_pixels")
+```
+
+Input `x=['B', 3, 16, 16]`, `cond=['B', 64]` → output `['B', 3, 16, 16]`.
+
+```text
+Network: x=[B, 3, 16, 16], cond=[B, 64] -> [B, 3, 16, 16]  dtype=float32
+name               operation      input shapes                                                                       output shapes
+patch_unfold       patch_unfold   x=input:x:[B, 3, 16, 16]                                                           out=[B, 16, 48]
+patch_stem         linear         x=node:patch_unfold/out:[B, 16, 48]                                                out=[B, 16, 64]
+patch_pos          pos_embed      x=node:patch_stem/out:[B, 16, 64]                                                  out=[B, 16, 64]
+patch_attn_adaln0  adaln_zero     x=node:patch_pos/out:[B, 16, 64], cond=input:cond:[B, 64]                          out=[B, 16, 64], gate=[B, 16, 64]
+patch_attn0        attention      x=node:patch_attn_adaln0/out:[B, 16, 64]                                           out=[B, 16, 64]
+n5                 mul            a=node:patch_attn0/out:[B, 16, 64], b=node:patch_attn_adaln0/gate:[B, 16, 64]      out=[B, 16, 64]
+patch_attn_res0    add            a=node:patch_pos/out:[B, 16, 64], b=node:n5/out:[B, 16, 64]                        out=[B, 16, 64]
+patch_ffn_adaln0   adaln_zero     x=node:patch_attn_res0/out:[B, 16, 64], cond=input:cond:[B, 64]                    out=[B, 16, 64], gate=[B, 16, 64]
+patch_ffn0         swiglu         x=node:patch_ffn_adaln0/out:[B, 16, 64]                                            out=[B, 16, 64]
+n9                 mul            a=node:patch_ffn0/out:[B, 16, 64], b=node:patch_ffn_adaln0/gate:[B, 16, 64]        out=[B, 16, 64]
+patch_ffn_res0     add            a=node:patch_attn_res0/out:[B, 16, 64], b=node:n9/out:[B, 16, 64]                  out=[B, 16, 64]
+patch_attn_adaln1  adaln_zero     x=node:patch_ffn_res0/out:[B, 16, 64], cond=input:cond:[B, 64]                     out=[B, 16, 64], gate=[B, 16, 64]
+patch_attn1        attention      x=node:patch_attn_adaln1/out:[B, 16, 64]                                           out=[B, 16, 64]
+n13                mul            a=node:patch_attn1/out:[B, 16, 64], b=node:patch_attn_adaln1/gate:[B, 16, 64]      out=[B, 16, 64]
+patch_attn_res1    add            a=node:patch_ffn_res0/out:[B, 16, 64], b=node:n13/out:[B, 16, 64]                  out=[B, 16, 64]
+patch_ffn_adaln1   adaln_zero     x=node:patch_attn_res1/out:[B, 16, 64], cond=input:cond:[B, 64]                    out=[B, 16, 64], gate=[B, 16, 64]
+patch_ffn1         swiglu         x=node:patch_ffn_adaln1/out:[B, 16, 64]                                            out=[B, 16, 64]
+n17                mul            a=node:patch_ffn1/out:[B, 16, 64], b=node:patch_ffn_adaln1/gate:[B, 16, 64]        out=[B, 16, 64]
+patch_ffn_res1     add            a=node:patch_attn_res1/out:[B, 16, 64], b=node:n17/out:[B, 16, 64]                 out=[B, 16, 64]
+cond_expand        reshape        x=input:cond:[B, 64]                                                               out=[B, 1, 64]
+patch_cond_fuse    broadcast_add  a=node:patch_ffn_res1/out:[B, 16, 64], b=node:cond_expand/out:[B, 1, 64]           out=[B, 16, 64]
+pix_cond_expand    linear         x=node:patch_cond_fuse/out:[B, 16, 64]                                             out=[B, 16, 256]
+pix_cond_fold      patch_fold     x=node:pix_cond_expand/out:[B, 16, 256]                                            out=[B, 16, 16, 16]
+pix_cond_tokens    patch_unfold   x=node:pix_cond_fold/out:[B, 16, 16, 16]                                           out=[B, 256, 16]
+pix_unfold         patch_unfold   x=input:x:[B, 3, 16, 16]                                                           out=[B, 256, 3]
+pix_stem           linear         x=node:pix_unfold/out:[B, 256, 3]                                                  out=[B, 256, 16]
+pix_pos            pos_embed      x=node:pix_stem/out:[B, 256, 16]                                                   out=[B, 256, 16]
+pix_attn_adaln0    adaln_zero     x=node:pix_pos/out:[B, 256, 16], cond=node:pix_cond_tokens/out:[B, 256, 16]        out=[B, 256, 16], gate=[B, 256, 16]
+ptc_to_2d0         patch_fold     x=node:pix_attn_adaln0/out:[B, 256, 16]                                            out=[B, 16, 16, 16]
+ptc_pack0          patch_unfold   x=node:ptc_to_2d0/out:[B, 16, 16, 16]                                              out=[B, 16, 256]
+ptc_down0          linear         x=node:ptc_pack0/out:[B, 16, 256]                                                  out=[B, 16, 64]
+pix_attn0          attention      x=node:ptc_down0/out:[B, 16, 64]                                                   out=[B, 16, 64]
+ptc_up0            linear         x=node:pix_attn0/out:[B, 16, 64]                                                   out=[B, 16, 256]
+ptc_to_pix0        patch_fold     x=node:ptc_up0/out:[B, 16, 256]                                                    out=[B, 16, 16, 16]
+ptc_unpack0        patch_unfold   x=node:ptc_to_pix0/out:[B, 16, 16, 16]                                             out=[B, 256, 16]
+n35                mul            a=node:ptc_unpack0/out:[B, 256, 16], b=node:pix_attn_adaln0/gate:[B, 256, 16]      out=[B, 256, 16]
+pix_attn_res0      add            a=node:pix_pos/out:[B, 256, 16], b=node:n35/out:[B, 256, 16]                       out=[B, 256, 16]
+pix_ffn_adaln0     adaln_zero     x=node:pix_attn_res0/out:[B, 256, 16], cond=node:pix_cond_tokens/out:[B, 256, 16]  out=[B, 256, 16], gate=[B, 256, 16]
+pix_ffn0           swiglu         x=node:pix_ffn_adaln0/out:[B, 256, 16]                                             out=[B, 256, 16]
+n39                mul            a=node:pix_ffn0/out:[B, 256, 16], b=node:pix_ffn_adaln0/gate:[B, 256, 16]          out=[B, 256, 16]
+pix_ffn_res0       add            a=node:pix_attn_res0/out:[B, 256, 16], b=node:n39/out:[B, 256, 16]                 out=[B, 256, 16]
+pix_attn_adaln1    adaln_zero     x=node:pix_ffn_res0/out:[B, 256, 16], cond=node:pix_cond_tokens/out:[B, 256, 16]   out=[B, 256, 16], gate=[B, 256, 16]
+ptc_to_2d1         patch_fold     x=node:pix_attn_adaln1/out:[B, 256, 16]                                            out=[B, 16, 16, 16]
+ptc_pack1          patch_unfold   x=node:ptc_to_2d1/out:[B, 16, 16, 16]                                              out=[B, 16, 256]
+ptc_down1          linear         x=node:ptc_pack1/out:[B, 16, 256]                                                  out=[B, 16, 64]
+pix_attn1          attention      x=node:ptc_down1/out:[B, 16, 64]                                                   out=[B, 16, 64]
+ptc_up1            linear         x=node:pix_attn1/out:[B, 16, 64]                                                   out=[B, 16, 256]
+ptc_to_pix1        patch_fold     x=node:ptc_up1/out:[B, 16, 256]                                                    out=[B, 16, 16, 16]
+ptc_unpack1        patch_unfold   x=node:ptc_to_pix1/out:[B, 16, 16, 16]                                             out=[B, 256, 16]
+n49                mul            a=node:ptc_unpack1/out:[B, 256, 16], b=node:pix_attn_adaln1/gate:[B, 256, 16]      out=[B, 256, 16]
+pix_attn_res1      add            a=node:pix_ffn_res0/out:[B, 256, 16], b=node:n49/out:[B, 256, 16]                  out=[B, 256, 16]
+pix_ffn_adaln1     adaln_zero     x=node:pix_attn_res1/out:[B, 256, 16], cond=node:pix_cond_tokens/out:[B, 256, 16]  out=[B, 256, 16], gate=[B, 256, 16]
+pix_ffn1           swiglu         x=node:pix_ffn_adaln1/out:[B, 256, 16]                                             out=[B, 256, 16]
+n53                mul            a=node:pix_ffn1/out:[B, 256, 16], b=node:pix_ffn_adaln1/gate:[B, 256, 16]          out=[B, 256, 16]
+pix_ffn_res1       add            a=node:pix_attn_res1/out:[B, 256, 16], b=node:n53/out:[B, 256, 16]                 out=[B, 256, 16]
+pix_final_adaln    adaln_zero     x=node:pix_ffn_res1/out:[B, 256, 16], cond=node:pix_cond_tokens/out:[B, 256, 16]   out=[B, 256, 16]
+pix_head           linear         x=node:pix_final_adaln/out:[B, 256, 16]                                            out=[B, 256, 3]
+to_pixels          patch_fold     x=node:pix_head/out:[B, 256, 3]                                                    out=[B, 3, 16, 16]
+```
+
+Parameters: 288,403. Architecture follows Yu et al. 2025, "PixelDiT: Pixel Diffusion Transformers for Image Generation" (arXiv:2511.20645, CVPR 2026 Oral); parameter count checked against plain PyTorch: patch_stem 3,136, patch_pos 1,024, 2 patch blocks (2·78,496 = 156,992), pix_cond_expand 64·256+256 = 16,640, pix_stem 3·16+16 = 64, pix_pos 256·16 = 4,096, 2 pixel blocks each (2·816 + 16,448 + 16,672 + 16,640 + 1,536 = 52,928) = 105,856, pix_final_adaln 16·32+32 = 544, pix_head 16·3+3 = 51; total = 288,403.
+
 ## Tiny Qwen3 GQA QK-Norm Causal Decoder
 
 A 64-token Qwen3-style causal language model: learned token embeddings, 4 transformer blocks combining pre-RMSNorm, Grouped-Query Attention (4 query heads, 2 key/value heads), per-head QK-RMSNorm, high-frequency RoPE (theta = 1,000,000), and bias-free SwiGLU feed-forward networks, followed by a final RMSNorm and vocabulary head.
@@ -2105,6 +2331,88 @@ index  name  operation          input shape      output shape
 ```
 
 Parameters: 5,201. Zhang, Goodfellow, Metaxas & Odena, "Self-Attention Generative Adversarial Networks" (ICML 2019, arXiv 2018), section 3: f and g project to C/8 = 8 channels, h keeps C = 64, the attention map is softmax(f(x)^T g(x)) over the key positions, and the output is y = gamma * o + x with gamma initialized to 0. The count matches the same block in plain torch — three Conv2d(1×1) layers with bias (64·8+8 twice and 64·64+64) plus the single gamma — which also gives 5,201.
+
+## Tiny SANA Linear Diffusion Transformer
+
+A 32×32 SANA Linear Diffusion Transformer without positional embeddings (NoPE): 4×4 patchify stem, 2 blocks combining O(N) ReLU linear self-attention with Mix-FFN (3×3 depthwise convolution inside a SiLU-gated FFN) modulated by AdaLN-Zero, followed by a final AdaLN-Zero modulation, linear unpatchify, and 4×4 patch_fold.
+
+`examples/networks/sana_dit_tiny.hndl`
+
+```python
+# SANA Linear Diffusion Transformer (arXiv:2410.10629) at 32x32 scale:
+# NoPE (no positional embeddings), 4x4 patchify stem, 2 SANA blocks combining
+# O(N) ReLU linear self-attention with Mix-FFN (3x3 depthwise conv inside GLU-FFN)
+# modulated by AdaLN-Zero, and a 4x4 patch_fold unpatchify head.
+
+x = patch_embed(x, 64, 4, name="patch_stem")
+
+for _ in range(2):
+    normed_attn, gate_attn = adaln_zero(x, cond, name="attn_adaln")
+    a = linear_attention(normed_attn, 4, feature_map="relu", qkv_bias=False, out_bias=True, name="lin_attn")
+    x = add(x, mul(a, gate_attn), name="attn_res")
+
+    normed_ffn, gate_ffn = adaln_zero(x, cond, name="ffn_adaln")
+    h = linear(normed_ffn, 256, name="mix_up")
+    h = transpose(h, 1, 2, name="mix_to_ch")
+    h = reshape(h, 256, 8, 8, name="mix_to_2d")
+    h = conv(h, 256, kernel_size=3, padding=1, groups="depthwise", name="mix_dwconv")
+    h = reshape(h, 256, 64, name="mix_flat")
+    h = transpose(h, 1, 2, name="mix_to_tok")
+    g, v = chunk(h, 2, dim=2, name="mix_split")
+    f = linear(mul(silu(g), v), 64, name="mix_down")
+    x = add(x, mul(f, gate_ffn), name="ffn_res")
+
+normed_out = adaln_zero(x, cond, gate=False, name="final_adaln")
+patches = linear(normed_out, 48, name="unpatchify")
+patch_fold(patches, 4, name="to_pixels")
+```
+
+Input `x=['B', 3, 32, 32]`, `cond=['B', 64]` → output `['B', 3, 32, 32]`.
+
+```text
+Network: x=[B, 3, 32, 32], cond=[B, 64] -> [B, 3, 32, 32]  dtype=float32
+name         operation         input shapes                                                           output shapes
+patch_stem   patch_embed       x=input:x:[B, 3, 32, 32]                                               out=[B, 64, 64]
+attn_adaln0  adaln_zero        x=node:patch_stem/out:[B, 64, 64], cond=input:cond:[B, 64]             out=[B, 64, 64], gate=[B, 64, 64]
+lin_attn0    linear_attention  x=node:attn_adaln0/out:[B, 64, 64]                                     out=[B, 64, 64]
+n3           mul               a=node:lin_attn0/out:[B, 64, 64], b=node:attn_adaln0/gate:[B, 64, 64]  out=[B, 64, 64]
+attn_res0    add               a=node:patch_stem/out:[B, 64, 64], b=node:n3/out:[B, 64, 64]           out=[B, 64, 64]
+ffn_adaln0   adaln_zero        x=node:attn_res0/out:[B, 64, 64], cond=input:cond:[B, 64]              out=[B, 64, 64], gate=[B, 64, 64]
+mix_up0      linear            x=node:ffn_adaln0/out:[B, 64, 64]                                      out=[B, 64, 256]
+mix_to_ch0   transpose         x=node:mix_up0/out:[B, 64, 256]                                        out=[B, 256, 64]
+mix_to_2d0   reshape           x=node:mix_to_ch0/out:[B, 256, 64]                                     out=[B, 256, 8, 8]
+mix_dwconv0  conv              x=node:mix_to_2d0/out:[B, 256, 8, 8]                                   out=[B, 256, 8, 8]
+mix_flat0    reshape           x=node:mix_dwconv0/out:[B, 256, 8, 8]                                  out=[B, 256, 64]
+mix_to_tok0  transpose         x=node:mix_flat0/out:[B, 256, 64]                                      out=[B, 64, 256]
+mix_split0   chunk             x=node:mix_to_tok0/out:[B, 64, 256]                                    out0=[B, 64, 128], out1=[B, 64, 128]
+n13          silu              x=node:mix_split0/out0:[B, 64, 128]                                    out=[B, 64, 128]
+n14          mul               a=node:n13/out:[B, 64, 128], b=node:mix_split0/out1:[B, 64, 128]       out=[B, 64, 128]
+mix_down0    linear            x=node:n14/out:[B, 64, 128]                                            out=[B, 64, 64]
+n16          mul               a=node:mix_down0/out:[B, 64, 64], b=node:ffn_adaln0/gate:[B, 64, 64]   out=[B, 64, 64]
+ffn_res0     add               a=node:attn_res0/out:[B, 64, 64], b=node:n16/out:[B, 64, 64]           out=[B, 64, 64]
+attn_adaln1  adaln_zero        x=node:ffn_res0/out:[B, 64, 64], cond=input:cond:[B, 64]               out=[B, 64, 64], gate=[B, 64, 64]
+lin_attn1    linear_attention  x=node:attn_adaln1/out:[B, 64, 64]                                     out=[B, 64, 64]
+n20          mul               a=node:lin_attn1/out:[B, 64, 64], b=node:attn_adaln1/gate:[B, 64, 64]  out=[B, 64, 64]
+attn_res1    add               a=node:ffn_res0/out:[B, 64, 64], b=node:n20/out:[B, 64, 64]            out=[B, 64, 64]
+ffn_adaln1   adaln_zero        x=node:attn_res1/out:[B, 64, 64], cond=input:cond:[B, 64]              out=[B, 64, 64], gate=[B, 64, 64]
+mix_up1      linear            x=node:ffn_adaln1/out:[B, 64, 64]                                      out=[B, 64, 256]
+mix_to_ch1   transpose         x=node:mix_up1/out:[B, 64, 256]                                        out=[B, 256, 64]
+mix_to_2d1   reshape           x=node:mix_to_ch1/out:[B, 256, 64]                                     out=[B, 256, 8, 8]
+mix_dwconv1  conv              x=node:mix_to_2d1/out:[B, 256, 8, 8]                                   out=[B, 256, 8, 8]
+mix_flat1    reshape           x=node:mix_dwconv1/out:[B, 256, 8, 8]                                  out=[B, 256, 64]
+mix_to_tok1  transpose         x=node:mix_flat1/out:[B, 256, 64]                                      out=[B, 64, 256]
+mix_split1   chunk             x=node:mix_to_tok1/out:[B, 64, 256]                                    out0=[B, 64, 128], out1=[B, 64, 128]
+n30          silu              x=node:mix_split1/out0:[B, 64, 128]                                    out=[B, 64, 128]
+n31          mul               a=node:n30/out:[B, 64, 128], b=node:mix_split1/out1:[B, 64, 128]       out=[B, 64, 128]
+mix_down1    linear            x=node:n31/out:[B, 64, 128]                                            out=[B, 64, 64]
+n33          mul               a=node:mix_down1/out:[B, 64, 64], b=node:ffn_adaln1/gate:[B, 64, 64]   out=[B, 64, 64]
+ffn_res1     add               a=node:attn_res1/out:[B, 64, 64], b=node:n33/out:[B, 64, 64]           out=[B, 64, 64]
+final_adaln  adaln_zero        x=node:ffn_res1/out:[B, 64, 64], cond=input:cond:[B, 64]               out=[B, 64, 64]
+unpatchify   linear            x=node:final_adaln/out:[B, 64, 64]                                     out=[B, 64, 48]
+to_pixels    patch_fold        x=node:unpatchify/out:[B, 64, 48]                                      out=[B, 3, 32, 32]
+```
+
+Parameters: 152,304. Architecture follows Xie et al. 2024, "SANA: Efficient High-Resolution Image Synthesis with Linear Diffusion Transformers" (arXiv:2410.10629); parameter count checked against plain PyTorch: patch_stem 64·3·4·4+64 = 3,136, 2 SANA blocks each (attn_adaln 64·192+192 = 12,480, lin_attn 4·64·64+64 = 16,448, ffn_adaln 12,480, mix_up 64·256+256 = 16,640, mix_dwconv 256·3·3+256 = 2,560, mix_down 128·64+64 = 8,256; block total 68,864) = 137,728, final_adaln 64·128+128 = 8,320, unpatchify 64·48+48 = 3,120, patch_fold 0; total 3,136 + 137,728 + 8,320 + 3,120 = 152,304.
 
 ## Small U-Net
 
