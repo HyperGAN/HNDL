@@ -39,6 +39,7 @@ x[B, T, D] -> out[B, T, D]
 | `window_mode` | str | `"1d"` | one of `1d`, `2d` | Sliding-window geometry when window_size > 0: '1d' raster distance abs(i - j) < window_size, or '2d' Chebyshev spatial neighborhood max(abs(dr), abs(dc)) < window_size over spatial_shape=(H, W). |
 | `logit_softcap` | float | `0.0` | >= 0.0 | Logit soft-capping value C; 0.0 means disabled. |
 | `eps` | float | `1e-06` | > 0 | Epsilon for QK normalization. |
+| `output_gate` | str | `"none"` | one of `none`, `head`, `elementwise` | Post-SDPA, pre-o_proj input-dependent sigmoid gate (arXiv:2505.06708 G1): 'none' disables gating, 'head' learns one gate per head, 'elementwise' learns one gate per output channel. |
 
 ## Parameter roles
 
@@ -155,6 +156,15 @@ underflows in float16. ``rope`` therefore needs an even ``head_dim``. At
 ``T == 1`` the only angle is zero, so the layer matches ``rope=False``.
 ``rope`` and ``relative_position_bias`` are independent and compose.
 
+**Output gating.** With ``output_gate="head"`` or ``"elementwise"``
+(Qwen Gated Attention, arXiv:2505.06708 G1), a learned linear projection
+``gate_proj`` maps the pre-attention input ``x`` through ``sigmoid`` and
+gates the SDPA output before ``o_proj``: ``o_proj(sdpa_out * sigmoid(gate_proj(x)))``.
+``gate_proj`` has width ``heads`` (broadcast across ``head_dim``) under
+``"head"`` and ``heads * head_dim`` under ``"elementwise"``, and follows the
+same ``equalized`` and ``bias and qkv_bias`` settings as the Q/K/V
+projections.
+
 Everything else stays in the plan compute dtype.
 
 ## Examples
@@ -215,6 +225,24 @@ Parameters: 1,088
 
 ### Example 4
 
+Gated Attention (arXiv:2505.06708): per-head sigmoid gate applied before o_proj.
+
+```python
+attention(4, causal=True, output_gate="head")
+```
+
+Input `['B', 8, 32]` → output `['B', 8, 32]`.
+
+```text
+Network: [B, 8, 32] -> [B, 8, 32]  dtype=float32
+index  name  operation  input shape  output shape
+0      n0    attention  [B, 8, 32]   [B, 8, 32]
+```
+
+Parameters: 4,356
+
+### Example 5
+
 The model width 16 is set by the projection; rotary embeddings need an even head dimension.
 
 ```python
@@ -235,7 +263,7 @@ index  name  operation  input shape  output shape
 
 Parameters: 1,368
 
-### Example 5
+### Example 6
 
 The 16 tokens are read as a 4x4 grid and each head learns a bias per (dy, dx) offset.
 
@@ -253,7 +281,7 @@ index  name  operation  input shape  output shape
 
 Parameters: 1,186
 
-### Example 6
+### Example 7
 
 TransGAN's generator block: no bias on q/k/v, a bias on the output projection, and a relative-position bias over the 8x8 token grid.
 
@@ -271,7 +299,7 @@ index  name  operation  input shape  output shape
 
 Parameters: 5,028
 
-### Example 7
+### Example 8
 
 2D local spatial attention: each token on the 4x4 grid attends to its 3x3 Chebyshev neighborhood.
 

@@ -369,7 +369,7 @@ layers: ``q_proj``, ``k_proj``, ``v_proj``, optional ``lin_q_down``,
         """
         ...
     @overload
-    def attention(self, x: Symbol, heads: int, *, causal: bool = False, dropout: float = 0.0, bias: bool = True, equalized: bool = False, qkv_bias: bool = True, out_bias: bool = True, rope: bool = False, relative_position_bias: bool = False, spatial_shape: int | tuple[int, int] = (0, 0), kv_heads: int = 0, head_dim: int = 0, qk_norm: str = "none", rope_theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, window_size: int = 0, window_mode: str = "1d", logit_softcap: float = 0.0, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def attention(self, x: Symbol, heads: int, *, causal: bool = False, dropout: float = 0.0, bias: bool = True, equalized: bool = False, qkv_bias: bool = True, out_bias: bool = True, rope: bool = False, relative_position_bias: bool = False, spatial_shape: int | tuple[int, int] = (0, 0), kv_heads: int = 0, head_dim: int = 0, qk_norm: str = "none", rope_theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, window_size: int = 0, window_mode: str = "1d", logit_softcap: float = 0.0, eps: float = 1e-06, output_gate: str = "none", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Multi-head self-attention over a [B, T, D] sequence.
 
         Multi-head self-attention on a ``[B, T, D]`` sequence: ``B`` examples of
@@ -478,12 +478,21 @@ float32 and cast to the compute dtype, because ``10000 ** (-2i/head_dim)``
 underflows in float16. ``rope`` therefore needs an even ``head_dim``. At
 ``T == 1`` the only angle is zero, so the layer matches ``rope=False``.
 ``rope`` and ``relative_position_bias`` are independent and compose.
+
+**Output gating.** With ``output_gate="head"`` or ``"elementwise"``
+(Qwen Gated Attention, arXiv:2505.06708 G1), a learned linear projection
+``gate_proj`` maps the pre-attention input ``x`` through ``sigmoid`` and
+gates the SDPA output before ``o_proj``: ``o_proj(sdpa_out * sigmoid(gate_proj(x)))``.
+``gate_proj`` has width ``heads`` (broadcast across ``head_dim``) under
+``"head"`` and ``heads * head_dim`` under ``"elementwise"``, and follows the
+same ``equalized`` and ``bias and qkv_bias`` settings as the Q/K/V
+projections.
 
 Everything else stays in the plan compute dtype.
         """
         ...
     @overload
-    def attention(self, heads: int, *, causal: bool = False, dropout: float = 0.0, bias: bool = True, equalized: bool = False, qkv_bias: bool = True, out_bias: bool = True, rope: bool = False, relative_position_bias: bool = False, spatial_shape: int | tuple[int, int] = (0, 0), kv_heads: int = 0, head_dim: int = 0, qk_norm: str = "none", rope_theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, window_size: int = 0, window_mode: str = "1d", logit_softcap: float = 0.0, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def attention(self, heads: int, *, causal: bool = False, dropout: float = 0.0, bias: bool = True, equalized: bool = False, qkv_bias: bool = True, out_bias: bool = True, rope: bool = False, relative_position_bias: bool = False, spatial_shape: int | tuple[int, int] = (0, 0), kv_heads: int = 0, head_dim: int = 0, qk_norm: str = "none", rope_theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, window_size: int = 0, window_mode: str = "1d", logit_softcap: float = 0.0, eps: float = 1e-06, output_gate: str = "none", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Multi-head self-attention over a [B, T, D] sequence.
 
         Multi-head self-attention on a ``[B, T, D]`` sequence: ``B`` examples of
@@ -592,6 +601,15 @@ float32 and cast to the compute dtype, because ``10000 ** (-2i/head_dim)``
 underflows in float16. ``rope`` therefore needs an even ``head_dim``. At
 ``T == 1`` the only angle is zero, so the layer matches ``rope=False``.
 ``rope`` and ``relative_position_bias`` are independent and compose.
+
+**Output gating.** With ``output_gate="head"`` or ``"elementwise"``
+(Qwen Gated Attention, arXiv:2505.06708 G1), a learned linear projection
+``gate_proj`` maps the pre-attention input ``x`` through ``sigmoid`` and
+gates the SDPA output before ``o_proj``: ``o_proj(sdpa_out * sigmoid(gate_proj(x)))``.
+``gate_proj`` has width ``heads`` (broadcast across ``head_dim``) under
+``"head"`` and ``heads * head_dim`` under ``"elementwise"``, and follows the
+same ``equalized`` and ``bias and qkv_bias`` settings as the Q/K/V
+projections.
 
 Everything else stays in the plan compute dtype.
         """
@@ -1260,6 +1278,52 @@ both modes. Activations stay in the plan compute dtype; PyTorch's attention
 kernel may accumulate the softmax in float32 for stability in float16 and
 bfloat16, so reduced-precision results can be slightly more accurate than
 the same arithmetic done by hand.
+        """
+        ...
+    @overload
+    def cumsum(self, x: Symbol, dim: int = 1, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Cumulative sum along one non-batch axis, with streaming accumulator support along axis 1.
+
+        Cumulative sum ``torch.cumsum(x, dim=dim)`` over a non-batch axis for
+tensors of rank 2 through 5.
+
+```text
+out[..., i, ...] = sum_{k <= i} x[..., k, ...]
+```
+
+Positive and negative axis indices are accepted as long as the resolved axis
+is not the batch axis ``0`` (rejected with ``E_ARGUMENT``). Shape, rank,
+and dtype are preserved with zero learned parameters.
+
+**Incremental streaming.** On rank-3 ``[B, T, D]`` sequences with resolved
+``dim == 1`` (sequence axis), ``Cumsum`` supports ``InferenceCache`` by
+retaining a running accumulator ``[B, 1, D]`` across chunks so prefill and
+token-by-token decoding match full-sequence ``cumsum`` identically. When
+operating on the feature axis (resolved ``dim == 2``), ``Cumsum`` is
+stateless and tokenwise.
+        """
+        ...
+    @overload
+    def cumsum(self, dim: int = 1, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Cumulative sum along one non-batch axis, with streaming accumulator support along axis 1.
+
+        Cumulative sum ``torch.cumsum(x, dim=dim)`` over a non-batch axis for
+tensors of rank 2 through 5.
+
+```text
+out[..., i, ...] = sum_{k <= i} x[..., k, ...]
+```
+
+Positive and negative axis indices are accepted as long as the resolved axis
+is not the batch axis ``0`` (rejected with ``E_ARGUMENT``). Shape, rank,
+and dtype are preserved with zero learned parameters.
+
+**Incremental streaming.** On rank-3 ``[B, T, D]`` sequences with resolved
+``dim == 1`` (sequence axis), ``Cumsum`` supports ``InferenceCache`` by
+retaining a running accumulator ``[B, 1, D]`` across chunks so prefill and
+token-by-token decoding match full-sequence ``cumsum`` identically. When
+operating on the feature axis (resolved ``dim == 2``), ``Cumsum`` is
+stateless and tokenwise.
         """
         ...
     @overload
@@ -3574,6 +3638,103 @@ a learned value, so the gradient is ``factor * grad_out`` and the behavior
 is identical in train and eval mode. The multiplication happens in the
 input dtype; a large ``factor`` can overflow float16, so keep the product
 inside the representable range for the plan's compute dtype.
+        """
+        ...
+    def sdpa(self, q: Symbol, k: Symbol, v: Symbol, heads: int, *, attn_bias: Symbol | None = None, log_decay: Symbol | None = None, kv_heads: int = 0, head_dim: int = 0, v_head_dim: int = 0, causal: bool = False, window_size: int = 0, qk_scale: float = 0.0, logit_softcap: float = 0.0, dropout: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Standalone scaled dot-product attention on pre-projected Q, K, V sequences with optional bias and causal log-decay.
+
+        Standalone Scaled Dot-Product Attention on pre-projected sequences
+``q[B, T, heads*head_dim]``, ``k[B, T_kv, kv_heads*head_dim]``, and
+``v[B, T_kv, kv_heads*v_head_dim]``.
+
+```text
+Q -> [B, heads, T, head_dim]
+K -> [B, kv_heads, T_kv, head_dim]
+V -> [B, kv_heads, T_kv, v_head_dim]
+S = scale * (Q @ K^T)                                    # scale = qk_scale or 1/sqrt(head_dim)
+S = C * tanh(S / C)                                      # when logit_softcap > 0
+S = S + attn_bias + D(log_decay) + mask
+out = (softmax(S, dim=-1) @ V) -> [B, T, heads*v_head_dim]
+```
+
+Decoupling SDPA from its surrounding projections unlocks composable
+attention architectures without specialized monoliths:
+
+- **Gated Attention (arXiv:2505.06708)**: apply a learned sigmoid gate
+  between ``sdpa`` and the output projection.
+- **Forgetting Transformer / FoX (arXiv:2503.02130)**: connect per-head
+  ``log_decay[B, T, heads]`` (with ``causal=True``) to inject the
+  factorized causal log-forget bias ``D[i, j] = c[i] - c[j]`` where
+  ``c[t] = sum_{tau <= t} log_decay[tau]``, accumulated in float32 (or
+  float64 for float64 inputs) to avoid reduced-precision drift.
+- **Differential Transformer (arXiv:2410.05258)**: run two ``sdpa`` heads
+  with half-width ``Q_1, K_1`` and ``Q_2, K_2`` sharing full-width ``V``
+  (``v_head_dim = 2 * head_dim``) and subtract with a learned scale.
+- **Value Residual / ResFormer (arXiv:2410.17897)**: blend current-layer
+  and layer-0 values before ``sdpa``.
+- **nGPT cosine attention (arXiv:2410.01131)**: L2-normalize and scale
+  queries/keys and set ``qk_scale=1.0``.
+
+**Optional ports.** ``attn_bias`` adds an explicit additive logit bias of
+shape ``[B, T, T_kv]``, ``[B, 1, T, T_kv]``, or ``[B, heads, T, T_kv]``.
+``log_decay`` requires ``causal=True`` and ``T_kv == T`` and accepts shape
+``[B, T, heads]``.
+
+**Incremental decoding.** With ``causal=True`` and without ``attn_bias``,
+``SDPA`` supports ``InferenceCache``, caching head-major ``(K, V)``
+(window-bounded when ``window_size > 0``) plus the running scalar
+``c_t[B, heads, 1]`` and per-key cumulative log-decay values when
+``log_decay`` is connected.
+        """
+        ...
+    @overload
+    def shift(self, x: Symbol, steps: int = 1, *, dim: int = 1, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Causal right-shift (lag) along a non-batch axis by steps positions, zero-padding the leading entries.
+
+        Causal right-shift (lag) along a non-batch axis ``dim`` by ``steps``
+positions, zero-padding the first ``steps`` positions and dropping the last
+``steps`` positions so the tensor shape is preserved:
+
+```text
+out[..., t, ...] = 0                 for t < steps
+out[..., t, ...] = x[..., t - steps, ...]   for t >= steps
+```
+
+Supports ranks 2 through 5 with zero learned parameters. When
+``steps >= x.shape[dim]``, returns zeros of the same shape and dtype while
+preserving autograd connectivity (zero input gradients).
+
+**Incremental streaming.** On rank-3 ``[B, T, D]`` sequences with resolved
+``dim == 1`` (sequence axis), ``Shift`` supports ``InferenceCache`` by
+maintaining a ``steps``-token history buffer ``[B, steps, D]`` so arbitrary
+chunked prefill and token-by-token decoding match full-sequence ``shift``
+identically. When operating on the feature axis (resolved ``dim == 2``),
+``Shift`` is stateless and tokenwise.
+        """
+        ...
+    @overload
+    def shift(self, steps: int = 1, *, dim: int = 1, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Causal right-shift (lag) along a non-batch axis by steps positions, zero-padding the leading entries.
+
+        Causal right-shift (lag) along a non-batch axis ``dim`` by ``steps``
+positions, zero-padding the first ``steps`` positions and dropping the last
+``steps`` positions so the tensor shape is preserved:
+
+```text
+out[..., t, ...] = 0                 for t < steps
+out[..., t, ...] = x[..., t - steps, ...]   for t >= steps
+```
+
+Supports ranks 2 through 5 with zero learned parameters. When
+``steps >= x.shape[dim]``, returns zeros of the same shape and dtype while
+preserving autograd connectivity (zero input gradients).
+
+**Incremental streaming.** On rank-3 ``[B, T, D]`` sequences with resolved
+``dim == 1`` (sequence axis), ``Shift`` supports ``InferenceCache`` by
+maintaining a ``steps``-token history buffer ``[B, steps, D]`` so arbitrary
+chunked prefill and token-by-token decoding match full-sequence ``shift``
+identically. When operating on the feature axis (resolved ``dim == 2``),
+``Shift`` is stateless and tokenwise.
         """
         ...
     @overload

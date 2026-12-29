@@ -46,7 +46,7 @@ _TYPES = {int: "int", float: "float", bool: "bool", str: "str", PAIR: "pair", IN
 _RELEASE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+\Z")
 _IDENT = re.compile(r"[a-z][a-z0-9_]*\Z")
 _SYMBOL = re.compile(r"[A-Za-z][A-Za-z0-9_]*\Z")
-_PORT_SPEC = re.compile(r"\s*([A-Za-z_][A-Za-z0-9_]*)(\*?)\s*(?:\[([^\]]*)\])?\s*(?::\s*([A-Za-z0-9_]+))?\s*\Z")
+_PORT_SPEC = re.compile(r"\s*([A-Za-z_][A-Za-z0-9_]*)([*?]?)\s*(?:\[([^\]]*)\])?\s*(?::\s*([A-Za-z0-9_]+))?\s*\Z")
 _DTYPES = ("compute", "any") + COMPUTE_DTYPES + INDEX_DTYPES
 
 
@@ -256,6 +256,7 @@ class Port(Immutable):
     pattern: tuple[str | Sym | int | None, ...] | None = None
     dtype: str = "compute"
     variadic: bool = False
+    optional: bool = False
 
 
 @dataclass(frozen=True)
@@ -403,14 +404,18 @@ def parse_shape(text):
             match = _PORT_SPEC.fullmatch(piece)
             if match is None:
                 _registry_error(f"Invalid port specification {piece.strip()!r}")
-            name, star, pattern, dtype = match.groups()
+            name, marker, pattern, dtype = match.groups()
             _validate_name(name, "Port")
-            if star and not is_input and pattern is not None:
+            is_variadic = marker == "*"
+            is_optional = marker == "?"
+            if is_optional and not is_input:
+                _registry_error("Optional port marker '?' is only valid on input ports")
+            if is_variadic and not is_input and pattern is not None:
                 _registry_error("A variadic output port carries no shape pattern; constrain it with relation=")
             if dtype is not None and dtype not in _DTYPES:
                 _registry_error(f"Unsupported port dtype {dtype!r}")
             ports.append(Port(name, None if pattern is None else _parse_pattern(pattern, name),
-                              dtype or "compute", bool(star)))
+                              dtype or "compute", is_variadic, is_optional))
         if not 1 <= len(ports) <= MAX_PORTS:
             _registry_error(f"Declare between 1 and {MAX_PORTS} {'input' if is_input else 'output'} ports")
         names = [port.name for port in ports]
@@ -420,6 +425,13 @@ def parse_shape(text):
     inputs, outputs = sides
     if sum(port.variadic for port in inputs) > 1 or any(port.variadic for port in inputs) and len(inputs) != 1:
         _registry_error("A variadic input must be the sole declared input port")
+    if any(port.optional for port in inputs):
+        seen_optional = False
+        for port in inputs:
+            if port.optional:
+                seen_optional = True
+            elif seen_optional:
+                _registry_error("Optional input ports must follow all required input ports")
     if any(port.variadic for port in outputs) and len(outputs) != 1:
         _registry_error("A variadic output must be the sole declared output port")
     symbols = {dim.name for port in (*inputs, *outputs) if port.pattern
@@ -478,6 +490,8 @@ class Operator(Immutable):
                         f"Argument {name!r} cannot be positional when positional_rest ({self.positional_rest!r}) is used",
                     )
         object.__setattr__(self, "input_ports", tuple(port.name for port in self.inputs))
+        object.__setattr__(self, "required_input_ports", tuple(port.name for port in self.inputs if not port.optional))
+        object.__setattr__(self, "optional_input_ports", tuple(port.name for port in self.inputs if port.optional))
         object.__setattr__(self, "output_ports", tuple(port.name for port in self.outputs))
         pos_names = () if self.positional_rest is not None else tuple(name for name, arg in self.args.items() if arg.positional)
         object.__setattr__(self, "positional_names", pos_names)
@@ -498,10 +512,12 @@ class Operator(Immutable):
     def variadic_output(self) -> str | None:
         return self.outputs[0].name if self.outputs and self.outputs[0].variadic else None
 
-    def input_ports_for(self, args: Mapping[str, Any]) -> tuple[str, ...]:
-        if self.variadic is None:
-            return self.input_ports
-        return tuple(f"{self.variadic}{i}" for i in range(args["input_count"]))
+    def input_ports_for(self, args: Mapping[str, Any], bound: Mapping[str, Any] | None = None) -> tuple[str, ...]:
+        if self.variadic is not None:
+            return tuple(f"{self.variadic}{i}" for i in range(args["input_count"]))
+        if self.optional_input_ports and bound is not None:
+            return tuple(port for port in self.input_ports if port in bound)
+        return self.input_ports
 
     def output_ports_for(self, args: Mapping[str, Any]) -> tuple[str, ...]:
         """The output ports of one node: ``out0, out1, ...`` for a variadic output.

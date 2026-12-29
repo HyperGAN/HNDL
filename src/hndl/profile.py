@@ -322,7 +322,14 @@ def _compute_node_parameters(
             sh = args.get("spatial_shape", (0, 0))
             h, w = (sh, sh) if isinstance(sh, int) else (sh[0], sh[1])
             rpb_params = (2 * h - 1) * (2 * w - 1) * heads
-        total = q_proj + k_proj + v_proj + o_proj + qk_params + rpb_params
+        output_gate = str(args.get("output_gate", "none"))
+        if output_gate == "head":
+            gate_params = d * heads + (heads if qkv_bias else 0)
+        elif output_gate == "elementwise":
+            gate_params = d * q_dim + (q_dim if qkv_bias else 0)
+        else:
+            gate_params = 0
+        total = q_proj + k_proj + v_proj + o_proj + qk_params + rpb_params + gate_params
         return total, total
 
     if alias == "masked_attention":
@@ -734,7 +741,28 @@ def _compute_node_flops(
         softmax_flops = 3 * b * heads * t * t_kv
         attn_v_matmul = 2 * b * heads * t * t_kv * head_dim
         out_proj = 2 * b * t * (heads * head_dim) * d
-        return qkv_projs + qk_matmul + softmax_flops + attn_v_matmul + out_proj
+        gate_flops = 0
+        if alias == "attention":
+            output_gate = str(args.get("output_gate", "none"))
+            if output_gate == "head":
+                gate_flops = 2 * b * t * d * heads + 4 * b * t * heads + b * t * (heads * head_dim)
+            elif output_gate == "elementwise":
+                gate_flops = 2 * b * t * d * (heads * head_dim) + 5 * b * t * (heads * head_dim)
+        return qkv_projs + qk_matmul + softmax_flops + attn_v_matmul + out_proj + gate_flops
+
+    if alias == "sdpa":
+        b, t, dq = in_shapes["q"]
+        t_kv = in_shapes["k"][1]
+        dv = in_shapes["v"][2]
+        heads = int(args["heads"])
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        head_dim = int(args.get("head_dim", 0) or (dq // heads))
+        v_head_dim = int(args.get("v_head_dim", 0) or (dv // kv_heads))
+        qk_matmul = 2 * b * heads * t * t_kv * head_dim
+        softmax_flops = 3 * b * heads * t * t_kv
+        attn_v_matmul = 2 * b * heads * t * t_kv * v_head_dim
+        bias_flops = (b * heads * t * t_kv) if ("attn_bias" in in_shapes or "log_decay" in in_shapes) else 0
+        return qk_matmul + softmax_flops + attn_v_matmul + bias_flops
 
     if alias == "ark_attention":
         b, t, d = in_shapes["x"]
@@ -946,10 +974,10 @@ def _compute_node_flops(
     if alias == "pixel_shuffle" and args.get("blur", False):
         return 4 * out_elements
 
-    if alias == "stop_grad":
+    if alias in ("stop_grad", "shift"):
         return 0
 
-    if alias == "zeros_like":
+    if alias in ("zeros_like", "cumsum"):
         return out_elements
 
     if alias == "rms_norm":
@@ -989,6 +1017,44 @@ def _compute_kv_cache_bytes(
         head_dim = args.get("head_dim", 0) or width // heads
         kv_heads = args.get("kv_heads", 0) or heads
         return 2 * batch * kv_heads * head_dim * positions * dtype_size
+
+    if alias == "sdpa":
+        if not args.get("causal", False):
+            return 0
+        batch, _, dq = in_shapes["q"]
+        dv = in_shapes["v"][2]
+        positions = capacity or in_shapes["k"][1]
+        window = int(args.get("window_size", 0))
+        if window:
+            positions = min(window, positions)
+        heads = int(args["heads"])
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        head_dim = int(args.get("head_dim", 0) or (dq // heads))
+        v_head_dim = int(args.get("v_head_dim", 0) or (dv // kv_heads))
+        kv_bytes = batch * kv_heads * (head_dim + v_head_dim) * positions * dtype_size
+        if "log_decay" in in_shapes:
+            calc_size = 8 if dtype_size == 8 else 4
+            kv_bytes += batch * heads * (positions + 1) * calc_size
+        return kv_bytes
+
+    if alias == "cumsum":
+        x_shape = in_shapes["x"]
+        rank = len(x_shape)
+        dim = int(args.get("dim", 1))
+        resolved = dim + rank if dim < 0 else dim
+        if rank == 3 and resolved == 1:
+            return x_shape[0] * x_shape[2] * dtype_size
+        return 0
+
+    if alias == "shift":
+        x_shape = in_shapes["x"]
+        rank = len(x_shape)
+        dim = int(args.get("dim", 1))
+        resolved = dim + rank if dim < 0 else dim
+        if rank == 3 and resolved == 1:
+            steps = int(args.get("steps", 1))
+            return x_shape[0] * steps * x_shape[2] * dtype_size
+        return 0
 
     if alias == "latent_attention":
         batch, length, width = in_shapes["x"]

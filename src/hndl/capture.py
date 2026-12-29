@@ -221,14 +221,18 @@ class Capture:
                     raise _error("E_CURRENT", "No current tensor; supply an explicit input after a multi-output operation", source, node=node_context)
                 bindings[port] = self.current
         else:
-            for port in ports:
+            for port_obj in op.inputs:
+                port = port_obj.name
                 if args and isinstance(args[0], Symbol):
                     bindings[port] = self._symbol(args.pop(0), source, node=node_context)
                 if port in kwargs:
                     if port in bindings:
                         raise _error("E_BINDING", f"Duplicate input binding {port}", source, node=node_context)
-                    bindings[port] = self._symbol(kwargs.pop(port), source, node=node_context)
-                if port not in bindings:
+                    value = kwargs.pop(port)
+                    if port_obj.optional and value is None:
+                        continue
+                    bindings[port] = self._symbol(value, source, node=node_context)
+                if port not in bindings and not port_obj.optional:
                     raise _error("E_BINDING", f"Multi-input operation requires explicit port {port}", source, node=node_context)
 
         return bindings
@@ -937,9 +941,10 @@ def build_operator_signature(op: Operator) -> inspect.Signature:
         )
     else:
         for port in op.inputs:
-            params.append(
-                inspect.Parameter(port.name, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=Symbol)
-            )
+            if not port.optional:
+                params.append(
+                    inspect.Parameter(port.name, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=Symbol)
+                )
 
     seen_default = False if has_required_pos_arg else True
     for name, arg in op.args.items():
@@ -962,6 +967,12 @@ def build_operator_signature(op: Operator) -> inspect.Signature:
             kind = inspect.Parameter.KEYWORD_ONLY
 
         params.append(inspect.Parameter(name, kind, default=default_val, annotation=type_ann))
+
+    for port in op.inputs:
+        if port.optional:
+            params.append(
+                inspect.Parameter(port.name, inspect.Parameter.KEYWORD_ONLY, default=None, annotation=Symbol | None)
+            )
 
     params.append(inspect.Parameter("name", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=str | None))
     params.append(inspect.Parameter("policy", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=str | None))

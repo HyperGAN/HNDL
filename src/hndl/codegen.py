@@ -573,7 +573,7 @@ def _model_source(plan, class_name, bundle, submodels, is_submodule, prefix=""):
             output_lines.append(f"        {ref_expr(f'node:{node.id}/out')} = self.nodes['n_{node.id}']({', '.join(call_parts)})")
             continue
         spec = specs[node.id]
-        port_order = spec.input_ports_for(node.args)
+        port_order = spec.input_ports_for(node.args, node.inputs)
         call_args = ", ".join(ref_expr(node.inputs[port]) for port in port_order)
         call_expr = f"self.nodes['n_{node.id}']({call_args})"
 

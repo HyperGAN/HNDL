@@ -1,0 +1,181 @@
+# `sdpa`
+
+Standalone scaled dot-product attention on pre-projected Q, K, V sequences with optional bias and causal log-decay.
+
+**Category:** sequence · **Identity:** `sdpa@1`
+
+## Shape
+
+```text
+q[B, T, D_q], k[B, T_kv, D_k], v[B, T_kv, D_v], attn_bias?, log_decay? -> out[B, T, D_o]
+```
+
+Relation: `q[B, T, heads*head_dim], k[B, T_kv, kv_heads*head_dim], v[B, T_kv, kv_heads*v_head_dim], optional attn_bias[B, (1|heads), T, T_kv] or [B, T, T_kv], optional log_decay[B, T, heads] -> out[B, T, heads*v_head_dim]`
+
+| Port | Direction | Pattern | dtype |
+| --- | --- | --- | --- |
+| `q` | input | `q[B, T, D_q]` | compute |
+| `k` | input | `k[B, T_kv, D_k]` | compute |
+| `v` | input | `v[B, T_kv, D_v]` | compute |
+| `attn_bias` | input (optional) | `attn_bias?` | compute |
+| `log_decay` | input (optional) | `log_decay?` | compute |
+| `out` | output | `out[B, T, D_o]` | compute |
+
+## Arguments
+
+| Name | Type | Default | Constraints | Description |
+| --- | --- | --- | --- | --- |
+| `heads` (positional) | int | required | >= 1 | Number of query attention heads. |
+| `kv_heads` | int | `0` | >= 0 | Number of key/value heads for GQA/MQA; 0 means kv_heads == heads. Must divide heads. |
+| `head_dim` | int | `0` | >= 0 | Per-head Q/K dimension override; 0 infers from q/k widths. |
+| `v_head_dim` | int | `0` | >= 0 | Per-head value/output dimension override; 0 infers from v/out widths and may differ from head_dim. |
+| `causal` | bool | `False` | — | Mask out future positions so each token attends only to positions <= its own; requires T_kv == T. |
+| `window_size` | int | `0` | >= 0 | 1D sliding-window size; 0 means full context. Requires T_kv == T. |
+| `qk_scale` | float | `0.0` | >= 0.0 | Explicit dot-product scale overriding 1 / sqrt(head_dim); 0.0 uses 1 / sqrt(head_dim). |
+| `logit_softcap` | float | `0.0` | >= 0.0 | Logit soft-capping value C applied before bias/masking; 0.0 disables soft-capping. |
+| `dropout` | float | `0.0` | >= 0.0; < 1.0 | Dropout probability on attention weights, applied in training mode only. |
+
+## Description
+
+Standalone Scaled Dot-Product Attention on pre-projected sequences
+``q[B, T, heads*head_dim]``, ``k[B, T_kv, kv_heads*head_dim]``, and
+``v[B, T_kv, kv_heads*v_head_dim]``.
+
+```text
+Q -> [B, heads, T, head_dim]
+K -> [B, kv_heads, T_kv, head_dim]
+V -> [B, kv_heads, T_kv, v_head_dim]
+S = scale * (Q @ K^T)                                    # scale = qk_scale or 1/sqrt(head_dim)
+S = C * tanh(S / C)                                      # when logit_softcap > 0
+S = S + attn_bias + D(log_decay) + mask
+out = (softmax(S, dim=-1) @ V) -> [B, T, heads*v_head_dim]
+```
+
+Decoupling SDPA from its surrounding projections unlocks composable
+attention architectures without specialized monoliths:
+
+- **Gated Attention (arXiv:2505.06708)**: apply a learned sigmoid gate
+  between ``sdpa`` and the output projection.
+- **Forgetting Transformer / FoX (arXiv:2503.02130)**: connect per-head
+  ``log_decay[B, T, heads]`` (with ``causal=True``) to inject the
+  factorized causal log-forget bias ``D[i, j] = c[i] - c[j]`` where
+  ``c[t] = sum_{tau <= t} log_decay[tau]``, accumulated in float32 (or
+  float64 for float64 inputs) to avoid reduced-precision drift.
+- **Differential Transformer (arXiv:2410.05258)**: run two ``sdpa`` heads
+  with half-width ``Q_1, K_1`` and ``Q_2, K_2`` sharing full-width ``V``
+  (``v_head_dim = 2 * head_dim``) and subtract with a learned scale.
+- **Value Residual / ResFormer (arXiv:2410.17897)**: blend current-layer
+  and layer-0 values before ``sdpa``.
+- **nGPT cosine attention (arXiv:2410.01131)**: L2-normalize and scale
+  queries/keys and set ``qk_scale=1.0``.
+
+**Optional ports.** ``attn_bias`` adds an explicit additive logit bias of
+shape ``[B, T, T_kv]``, ``[B, 1, T, T_kv]``, or ``[B, heads, T, T_kv]``.
+``log_decay`` requires ``causal=True`` and ``T_kv == T`` and accepts shape
+``[B, T, heads]``.
+
+**Incremental decoding.** With ``causal=True`` and without ``attn_bias``,
+``SDPA`` supports ``InferenceCache``, caching head-major ``(K, V)``
+(window-bounded when ``window_size > 0``) plus the running scalar
+``c_t[B, heads, 1]`` and per-key cumulative log-decay values when
+``log_decay`` is connected.
+
+## Examples
+
+### Example 1
+
+Composable causal GQA with pre-projected Q, K, V tensors.
+
+```python
+q = linear(x, 32, bias=False)
+k = linear(x, 16, bias=False)
+v = linear(x, 16, bias=False)
+sdpa(q, k, v, 4, kv_heads=2, causal=True)
+```
+
+Input `['B', 8, 32]` → output `['B', 8, 32]`.
+
+```text
+Network: [B, 8, 32] -> [B, 8, 32]  dtype=float32
+name  operation  input shapes                                                                  output shapes
+n0    linear     x=input:x:[B, 8, 32]                                                          out=[B, 8, 32]
+n1    linear     x=input:x:[B, 8, 32]                                                          out=[B, 8, 16]
+n2    linear     x=input:x:[B, 8, 32]                                                          out=[B, 8, 16]
+n3    sdpa       q=node:n0/out:[B, 8, 32], k=node:n1/out:[B, 8, 16], v=node:n2/out:[B, 8, 16]  out=[B, 8, 32]
+```
+
+Parameters: 2,048
+
+### Example 2
+
+Forgetting Transformer (FoX) causal attention with factorized per-head log-decay bias.
+
+```python
+q = linear(x, 32, bias=False)
+k = linear(x, 32, bias=False)
+v = linear(x, 32, bias=False)
+f = linear(x, 4)
+log_f = scale(softplus(scale(f, -1.0)), -1.0)
+sdpa(q, k, v, 4, log_decay=log_f, causal=True)
+```
+
+Input `['B', 8, 32]` → output `['B', 8, 32]`.
+
+```text
+Network: [B, 8, 32] -> [B, 8, 32]  dtype=float32
+name  operation  input shapes                                                                                                   output shapes
+n0    linear     x=input:x:[B, 8, 32]                                                                                           out=[B, 8, 32]
+n1    linear     x=input:x:[B, 8, 32]                                                                                           out=[B, 8, 32]
+n2    linear     x=input:x:[B, 8, 32]                                                                                           out=[B, 8, 32]
+n3    linear     x=input:x:[B, 8, 32]                                                                                           out=[B, 8, 4]
+n4    scale      x=node:n3/out:[B, 8, 4]                                                                                        out=[B, 8, 4]
+n5    softplus   x=node:n4/out:[B, 8, 4]                                                                                        out=[B, 8, 4]
+n6    scale      x=node:n5/out:[B, 8, 4]                                                                                        out=[B, 8, 4]
+n7    sdpa       q=node:n0/out:[B, 8, 32], k=node:n1/out:[B, 8, 32], v=node:n2/out:[B, 8, 32], log_decay=node:n6/out:[B, 8, 4]  out=[B, 8, 32]
+```
+
+Parameters: 3,204
+
+### Example 3
+
+Decoupled Q/K head_dim=8 and value v_head_dim=16 (Differential Attention / MLA pattern).
+
+```python
+q = linear(x, 16, bias=False)
+k = linear(x, 16, bias=False)
+v = linear(x, 32, bias=False)
+sdpa(q, k, v, 2, causal=True)
+```
+
+Input `['B', 8, 32]` → output `['B', 8, 32]`.
+
+```text
+Network: [B, 8, 32] -> [B, 8, 32]  dtype=float32
+name  operation  input shapes                                                                  output shapes
+n0    linear     x=input:x:[B, 8, 32]                                                          out=[B, 8, 16]
+n1    linear     x=input:x:[B, 8, 32]                                                          out=[B, 8, 16]
+n2    linear     x=input:x:[B, 8, 32]                                                          out=[B, 8, 32]
+n3    sdpa       q=node:n0/out:[B, 8, 16], k=node:n1/out:[B, 8, 16], v=node:n2/out:[B, 8, 32]  out=[B, 8, 32]
+```
+
+Parameters: 2,048
+
+### Example 4
+
+Cross-attention with different query (T=4) and key/value (T_kv=6) lengths.
+
+```python
+q, kv = split(4)
+sdpa(q, kv, kv, 2)
+```
+
+Input `['B', 10, 16]` → output `['B', 4, 16]`.
+
+```text
+Network: [B, 10, 16] -> [B, 4, 16]  dtype=float32
+name  operation  input shapes                                                                      output shapes
+n0    split      x=input:x:[B, 10, 16]                                                             first=[B, 4, 16], rest=[B, 6, 16]
+n1    sdpa       q=node:n0/first:[B, 4, 16], k=node:n0/rest:[B, 6, 16], v=node:n0/rest:[B, 6, 16]  out=[B, 4, 16]
+```
+
+Parameters: 0
