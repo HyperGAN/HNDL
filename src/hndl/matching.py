@@ -53,6 +53,8 @@ _ALWAYS_STATELESS_OPS: frozenset[str] = frozenset({
     "mish@1",
     "mul@1",
     "pad@1",
+    "patch_fold@1",
+    "patch_unfold@1",
     "permute@1",
     "pixel_shuffle@1",
     "pool_tokens@1",
@@ -263,6 +265,13 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
             return (op, d, heads, head_dim, kv_heads, output_gate)
         return (op, d, heads, head_dim, kv_heads)
 
+    if op == "linear_attention@1":
+        d = int(in_s["x"][-1])
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (d // heads))
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        return (op, d, heads, head_dim, kv_heads)
+
     if op == "ark_attention@1":
         d = int(in_s["x"][-1])
         heads = int(args["heads"])
@@ -374,7 +383,7 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
         return (op, cin, cout, p_pair)
 
     if op == "fourier_features@1":
-        return (op, int(args["num_frequencies"]), int(in_s["x"][-1]))
+        return (op, int(args["num_frequencies"]), int(in_s["x"][-1]), str(args.get("basis", "fourier")))
 
     if op == "sinusoidal_embed@1":
         features = int(args.get("features") or args.get("dim") or out_s["out"][-1])

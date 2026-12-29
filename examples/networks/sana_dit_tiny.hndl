@@ -1,0 +1,26 @@
+# SANA Linear Diffusion Transformer (arXiv:2410.10629) at 32x32 scale:
+# NoPE (no positional embeddings), 4x4 patchify stem, 2 SANA blocks combining
+# O(N) ReLU linear self-attention with Mix-FFN (3x3 depthwise conv inside GLU-FFN)
+# modulated by AdaLN-Zero, and a 4x4 patch_fold unpatchify head.
+
+x = patch_embed(x, 64, 4, name="patch_stem")
+
+for _ in range(2):
+    normed_attn, gate_attn = adaln_zero(x, cond, name="attn_adaln")
+    a = linear_attention(normed_attn, 4, feature_map="relu", qkv_bias=False, out_bias=True, name="lin_attn")
+    x = add(x, mul(a, gate_attn), name="attn_res")
+
+    normed_ffn, gate_ffn = adaln_zero(x, cond, name="ffn_adaln")
+    h = linear(normed_ffn, 256, name="mix_up")
+    h = transpose(h, 1, 2, name="mix_to_ch")
+    h = reshape(h, 256, 8, 8, name="mix_to_2d")
+    h = conv(h, 256, kernel_size=3, padding=1, groups="depthwise", name="mix_dwconv")
+    h = reshape(h, 256, 64, name="mix_flat")
+    h = transpose(h, 1, 2, name="mix_to_tok")
+    g, v = chunk(h, 2, dim=2, name="mix_split")
+    f = linear(mul(silu(g), v), 64, name="mix_down")
+    x = add(x, mul(f, gate_ffn), name="ffn_res")
+
+normed_out = adaln_zero(x, cond, gate=False, name="final_adaln")
+patches = linear(normed_out, 48, name="unpatchify")
+patch_fold(patches, 4, name="to_pixels")

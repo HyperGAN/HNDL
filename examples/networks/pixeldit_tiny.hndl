@@ -1,0 +1,46 @@
+# PixelDiT (arXiv:2511.20645, CVPR 2026 Oral) dual-level patch + pixel Diffusion Transformer
+# at 16x16 scale (patch_size=4 -> 16 coarse patch tokens, 256 fine pixel tokens):
+# 2 patch-level semantic DiT blocks expand via patch_fold(4) -> patch_unfold(1) into per-pixel
+# conditioning tokens modulating 2 pixel-level DiT blocks via rank-3 per-token AdaLN-Zero and
+# Pixel Token Compaction (PTC), then reconstruct pixels with patch_fold(1).
+
+p_raw = patch_unfold(x, 4, name="patch_unfold")
+s = linear(p_raw, 64, name="patch_stem")
+s = pos_embed(s, 16, name="patch_pos")
+
+for _ in range(2):
+    sn_a, sg_a = adaln_zero(s, cond, name="patch_attn_adaln")
+    sa = attention(sn_a, 4, qk_norm="rms_norm", name="patch_attn")
+    s = add(s, mul(sa, sg_a), name="patch_attn_res")
+
+    sn_f, sg_f = adaln_zero(s, cond, name="patch_ffn_adaln")
+    sf = swiglu(sn_f, 192, bias=False, name="patch_ffn")
+    s = add(s, mul(sf, sg_f), name="patch_ffn_res")
+
+cond_tok = reshape(cond, 1, 64, name="cond_expand")
+s_cond = broadcast_add(s, cond_tok, name="patch_cond_fuse")
+pix_cond_map = patch_fold(linear(s_cond, 256, name="pix_cond_expand"), 4, spatial_shape=(16, 16), name="pix_cond_fold")
+pix_cond = patch_unfold(pix_cond_map, 1, name="pix_cond_tokens")
+
+px = linear(patch_unfold(x, 1, name="pix_unfold"), 16, name="pix_stem")
+px = pos_embed(px, 256, name="pix_pos")
+
+for _ in range(2):
+    pn_a, pg_a = adaln_zero(px, pix_cond, name="pix_attn_adaln")
+    compact_in = patch_unfold(patch_fold(pn_a, 1, spatial_shape=(16, 16), name="ptc_to_2d"), 4, name="ptc_pack")
+    compact = linear(compact_in, 64, name="ptc_down")
+    compact_attn = attention(compact, 4, qk_norm="rms_norm", name="pix_attn")
+    expanded = patch_unfold(
+        patch_fold(linear(compact_attn, 256, name="ptc_up"), 4, spatial_shape=(16, 16), name="ptc_to_pix"),
+        1,
+        name="ptc_unpack",
+    )
+    px = add(px, mul(expanded, pg_a), name="pix_attn_res")
+
+    pn_f, pg_f = adaln_zero(px, pix_cond, name="pix_ffn_adaln")
+    pf = swiglu(pn_f, 32, bias=False, name="pix_ffn")
+    px = add(px, mul(pf, pg_f), name="pix_ffn_res")
+
+px_out = adaln_zero(px, pix_cond, gate=False, name="pix_final_adaln")
+rgb_tok = linear(px_out, 3, name="pix_head")
+patch_fold(rgb_tok, 1, name="to_pixels")

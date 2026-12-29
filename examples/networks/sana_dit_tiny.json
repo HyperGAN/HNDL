@@ -1,0 +1,11 @@
+{
+  "title": "Tiny SANA Linear Diffusion Transformer",
+  "description": "A 32×32 SANA Linear Diffusion Transformer without positional embeddings (NoPE): 4×4 patchify stem, 2 blocks combining O(N) ReLU linear self-attention with Mix-FFN (3×3 depthwise convolution inside a SiLU-gated FFN) modulated by AdaLN-Zero, followed by a final AdaLN-Zero modulation, linear unpatchify, and 4×4 patch_fold.",
+  "input_shape": {
+    "x": ["B", 3, 32, 32],
+    "cond": ["B", 64]
+  },
+  "output_shape": ["B", 3, 32, 32],
+  "parameters": 152304,
+  "reference": "Architecture follows Xie et al. 2024, \"SANA: Efficient High-Resolution Image Synthesis with Linear Diffusion Transformers\" (arXiv:2410.10629); parameter count checked against plain PyTorch: patch_stem 64·3·4·4+64 = 3,136, 2 SANA blocks each (attn_adaln 64·192+192 = 12,480, lin_attn 4·64·64+64 = 16,448, ffn_adaln 12,480, mix_up 64·256+256 = 16,640, mix_dwconv 256·3·3+256 = 2,560, mix_down 128·64+64 = 8,256; block total 68,864) = 137,728, final_adaln 64·128+128 = 8,320, unpatchify 64·48+48 = 3,120, patch_fold 0; total 3,136 + 137,728 + 8,320 + 3,120 = 152,304."
+}
