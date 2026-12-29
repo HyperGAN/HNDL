@@ -688,6 +688,15 @@ def _compute_node_parameters(
         dim = in_shapes["x0"][-1]
         return dim, dim
 
+    if alias == "quantize":
+        if str(args.get("mode", "bsq")) == "vq":
+            stages = int(args.get("stages", 1))
+            num_codes = int(args.get("num_codes", 256))
+            d = in_shapes["x"][-1]
+            params = stages * num_codes * d
+            return params, params
+        return 0, 0
+
     return 0, 0
 
 
@@ -861,6 +870,94 @@ def _compute_node_flops(
         attn_v_matmul = 2 * b * heads * t * t_kv * v_head_dim
         bias_flops = (b * heads * t * t_kv) if ("attn_bias" in in_shapes or "log_decay" in in_shapes) else 0
         return qk_matmul + softmax_flops + attn_v_matmul + bias_flops
+
+    if alias == "block_sparse_attention":
+        b, t, dq = in_shapes["q"]
+        heads = int(args["heads"])
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        head_dim = int(args.get("head_dim", 0) or (dq // heads))
+        pattern = str(args.get("pattern", "topk"))
+        causal = bool(args.get("causal", True))
+        router_flops = 0
+
+        if pattern == "topk":
+            block_size = int(args.get("block_size", 16))
+            top_k = int(args.get("top_k", 2))
+            n_blk = math.ceil(t / block_size) if t > 0 else 0
+            if "block_scores" not in in_shapes:
+                router_flops = (
+                    b * kv_heads * t * head_dim
+                    + b * heads * t * head_dim
+                    + 2 * b * kv_heads * t * n_blk * head_dim
+                )
+            elif in_shapes["block_scores"][1] == heads and heads != kv_heads:
+                router_flops = b * heads * t * n_blk
+            if causal:
+                active_pairs = 0
+                for blk_idx in range(n_blk):
+                    blk_len = min(block_size, t - blk_idx * block_size)
+                    past_keys = min(top_k, blk_idx) * block_size
+                    active_pairs += blk_len * past_keys + blk_len * (blk_len + 1) // 2
+            else:
+                active_pairs = t * min(t, top_k * block_size)
+        elif pattern == "block_causal":
+            block_sizes = tuple(int(v) for v in args.get("block_sizes", ()))
+            active_pairs = 0
+            prefix = 0
+            for sz in block_sizes:
+                prefix += sz
+                active_pairs += sz * prefix
+        else:
+            frames, height, width = (int(v) for v in args.get("grid_shape", (1, 1, 1)))
+            sink_frames = int(args.get("sink_frames", 1))
+            spatial = height * width
+            max_band = int(math.floor(math.log2(max(frames - 1, 1))))
+            h_span, w_span = height, width
+            h_spans = [h_span]
+            w_spans = [w_span]
+            for _ in range(max_band):
+                if h_span >= w_span:
+                    h_span = max(1, (h_span + 1) // 2)
+                else:
+                    w_span = max(1, (w_span + 1) // 2)
+                h_spans.append(h_span)
+                w_spans.append(w_span)
+
+            def _axis_pairs(length, span):
+                q_cnt, rem = divmod(length, span)
+                return q_cnt * span * span + rem * rem
+
+            active_pairs = 0
+            for fi in range(frames):
+                for fj in range(frames):
+                    if causal and fj > fi:
+                        continue
+                    if fi == fj:
+                        active_pairs += (spatial * (spatial + 1) // 2) if causal else (spatial * spatial)
+                    elif fj < sink_frames:
+                        active_pairs += spatial * spatial
+                    else:
+                        band = min(max_band, int(math.floor(math.log2(abs(fi - fj)))))
+                        active_pairs += _axis_pairs(height, h_spans[band]) * _axis_pairs(width, w_spans[band])
+
+        sparse_sdpa = b * heads * active_pairs * (4 * head_dim + 3)
+        return router_flops + sparse_sdpa
+
+    if alias == "quantize":
+        x_s = in_shapes["x"]
+        tokens = math.prod(x_s[:-1])
+        d = x_s[-1]
+        elems = tokens * d
+        mode = str(args.get("mode", "bsq"))
+        if mode == "bsq":
+            return 6 * elems
+        if mode == "lfq":
+            return 2 * elems
+        if mode == "fsq":
+            return 8 * elems
+        stages = int(args.get("stages", 1))
+        num_codes = int(args.get("num_codes", 256))
+        return stages * (2 * tokens * num_codes * d + 3 * tokens * num_codes + 2 * elems)
 
     if alias == "linear_attention":
         b, t, d = in_shapes["x"]

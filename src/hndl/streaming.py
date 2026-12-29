@@ -17,7 +17,7 @@ _TOKENWISE = frozenset({
     "scale", "cast", "add", "sub", "mul", "broadcast_mul", "broadcast_add", "where",
     "zeros_like", "stop_grad", "birkhoff_mix", "matmul", "transpose", "sum", "mean",
     "swiglu", "feed_forward", "moe", "adaptive_norm", "adaln_zero", "split",
-    "chunk", "concat", "stack", "flip", "query_merge", "sinusoidal_embed", "cumsum", "shift",
+    "chunk", "concat", "stack", "flip", "query_merge", "quantize", "sinusoidal_embed", "cumsum", "shift",
 })
 
 
@@ -227,8 +227,14 @@ def _axes_info(model, *, input_axes=None):
         for port, shape in node.output_shapes.items():
             tokenwise_ids = (len(input_shape) == len(shape) == 2
                              and alias in {"cast", "identity", "dropout", "int_remap", "ngram_hash"})
+            quantize_vq_ids = (
+                alias == "quantize"
+                and port == "indices"
+                and len(shape) == len(input_shape) - 1
+                and len(shape) >= 2
+            )
             rank_ok = (len(shape) == 3) if alias == "adaptive_norm" else (len(shape) >= 3)
-            if (not rank_ok and not tokenwise_ids) or shape[1] != input_shape[1]:
+            if (not rank_ok and not tokenwise_ids and not quantize_vq_ids) or shape[1] != input_shape[1]:
                 raise HNDLError("E_UNSUPPORTED", f"{alias} {node.id!r} must preserve the sequence axis")
             axes[f"node:{node.id}/{port}"] = 1
     return axes, stateful

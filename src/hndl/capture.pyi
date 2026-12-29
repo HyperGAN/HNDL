@@ -795,6 +795,45 @@ eval mode, supports ``torch.autograd.forward_ad`` and
 so rank-3/4 sequence inputs ``[B, T, ..., n!]`` are tokenwise streaming-safe.
         """
         ...
+    def block_sparse_attention(self, q: Symbol, k: Symbol, v: Symbol, heads: int, *, block_scores: Symbol | None = None, kv_heads: int = 0, head_dim: int = 0, pattern: str = "topk", block_size: int = 16, top_k: int = 2, block_sizes: int | Sequence[int] = (), grid_shape: int | Sequence[int] = (), sink_frames: int = 1, causal: bool = True, qk_scale: float = 0.0, logit_softcap: float = 0.0, dropout: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Unified composable block-sparse attention on pre-projected Q, K, V supporting MoBA/NSA top-k, VAR/Infinity block-causal, and MIT Radial 3D patterns.
+
+        Unified composable block-sparse attention on pre-projected sequences
+``q[B, T, heads*head_dim]``, ``k[B, T, kv_heads*head_dim]``, and
+``v[B, T, kv_heads*head_dim]``.
+
+Supports three general block-sparsity patterns covering five SOTA families:
+
+- **``pattern="topk"`` (Moonshot MoBA arXiv:2502.13189 & DeepSeek NSA arXiv:2502.11089)**:
+  partitions ``K, V`` into ``N_blk = ceil(T / block_size)`` blocks. When
+  ``block_scores`` is omitted, computes mean-pooled block key centroids
+  ``mean(K_b)`` (normalized by valid token count on non-divisible trailing
+  blocks) and GQA-group-averaged query-centroid scores. When ``block_scores``
+  is supplied (``[B, kv_heads, T, N_blk]`` or ``[B, heads, T, N_blk]``),
+  groups per-head scores across GQA head groups. With ``causal=True``, each
+  query token ``t`` in block ``b_t = t // block_size`` masks future blocks
+  ``b > b_t``, selects top-``min(top_k, b_t)`` completed past blocks
+  ``b < b_t``, always includes its current block ``b_t`` with intra-block
+  causal masking ``j <= t``, and executes true block-gathered sparse GQA
+  attention without materializing a dense ``[T, T]`` matrix. With
+  ``causal=False``, selects top-``min(top_k, N_blk)`` global blocks.
+- **``pattern="block_causal"`` (VAR arXiv:2404.02905 & Infinity arXiv:2412.04431)**:
+  requires ``sum(block_sizes) == T`` and ``causal=True``. Applies the exact
+  block-lower-triangular mask ``block(j) <= block(i)`` (bidirectional within
+  each block/scale, causal across earlier blocks).
+- **``pattern="radial"`` (MIT Radial Attention arXiv:2506.19852)**:
+  requires 3D ``grid_shape=(F, H, W)`` with ``F * H * W == T``. For frame
+  pair ``(f_i, f_j)``, assigns log-distance band
+  ``b = floor(log2(max(|f_i - f_j|, 1)))`` and attends whenever
+  ``f_j < sink_frames`` (static attention sinks), ``f_i == f_j`` (full
+  intra-frame), or ``(r_i, c_i)`` and ``(r_j, c_j)`` share the band's
+  ``2^-b``-shrunk 2D spatial tile. Setting ``causal=True`` additionally
+  masks future positions ``j > i``.
+
+The operator is parameter-free and does not support incremental
+``InferenceCache`` streaming.
+        """
+        ...
     def broadcast_add(self, a: Symbol, b: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Elementwise sum of two tensors of equal rank, broadcasting size-1 axes.
 
@@ -3757,6 +3796,90 @@ resolution on PyTorch's meta device, so it must be a pure function of
 mutually exclusive, an unknown readout name fails with ``E_PRETRAINED``
 listing the ones registered for that provider, and neither applies to
 transformers or timm checkpoints, which select ``output=``.
+        """
+        ...
+    @overload
+    def quantize(self, x: Symbol, mode: str = "bsq", *, levels: int | Sequence[int] = (), num_codes: int = 256, stages: int = 1, eps: float = 1e-06, return_indices: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
+        """Differentiable Straight-Through Estimator (STE) quantization supporting BSQ, LFQ, FSQ, and Residual VQ.
+
+        Differentiable Straight-Through Estimator (STE) quantization on the last
+axis of rank 2--5 tensors ``x[B, ..., D]``.
+
+Four unified modes cover parameter-free bitwise/scalar quantizers and
+learned multi-stage residual codebooks:
+
+- **``mode="bsq"`` (Binary Spherical Quantization, Infinity arXiv:2412.04431)**:
+  L2-normalizes ``u = x / (||x||_2 + eps)``, quantizes each coordinate to
+  ``q = sign_{>=0}(u) / sqrt(D)`` (where ``>= 0 -> +1`` and ``< 0 -> -1``),
+  and applies the STE ``out = u + (q - u).detach()``. Zero parameters.
+- **``mode="lfq"`` (Lookup-Free Quantization)**:
+  quantizes ``q = sign_{>=0}(x)`` in ``{-1, +1}`` with STE
+  ``out = x + (q - x).detach()``. Zero parameters.
+- **``mode="fsq"`` (Finite Scalar Quantization)**:
+  requires ``levels`` of length ``D`` with each ``L_i >= 2``. Sets
+  ``half = (L - 1) / 2``, bounds via ``z_norm = tanh(x)``, rounds shifted
+  bins ``bin = round(half * z_norm + half)`` in ``[0, L - 1]``, rescales
+  ``q = (bin - half) / half`` in ``[-1, 1]``, and applies STE
+  ``out = z_norm + (q - z_norm).detach()``. Zero parameters.
+- **``mode="vq"`` (Vector Quantization / Residual VQ, VAR & Mimi Split-RVQ)**:
+  learns ``codebooks`` of shape ``[stages, num_codes, D]`` (parameter role
+  ``embedding``). Sequentially matches the nearest L2 entry ``e_{s, k*}``
+  to residual ``r_s``, accumulates ``q += e_{s, k*}``, updates
+  ``r_{s+1} = r_s - e_{s, k*}``, and returns STE ``out = x + (q - x).detach()``.
+
+**Discrete indices.** Setting ``return_indices=True`` emits ``(out, indices)``
+where ``indices`` is ``int64``:
+
+- ``bsq`` / ``lfq``: ``[B, ..., D]`` binary bits in ``{0, 1}``.
+- ``fsq``: ``[B, ..., D]`` integer bins in ``[0, L_i - 1]``.
+- ``vq`` (``stages == 1``): ``[B, ...]`` codebook ids in ``[0, num_codes - 1]``
+  (requires input rank ``>= 3`` so ``indices`` has rank ``>= 2``).
+- ``vq`` (``stages > 1``): ``[B, ..., stages]`` per-stage codebook ids.
+
+The operator is strictly tokenwise along every non-feature axis and is safe
+for incremental ``InferenceCache`` streaming.
+        """
+        ...
+    @overload
+    def quantize(self, mode: str = "bsq", *, levels: int | Sequence[int] = (), num_codes: int = 256, stages: int = 1, eps: float = 1e-06, return_indices: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
+        """Differentiable Straight-Through Estimator (STE) quantization supporting BSQ, LFQ, FSQ, and Residual VQ.
+
+        Differentiable Straight-Through Estimator (STE) quantization on the last
+axis of rank 2--5 tensors ``x[B, ..., D]``.
+
+Four unified modes cover parameter-free bitwise/scalar quantizers and
+learned multi-stage residual codebooks:
+
+- **``mode="bsq"`` (Binary Spherical Quantization, Infinity arXiv:2412.04431)**:
+  L2-normalizes ``u = x / (||x||_2 + eps)``, quantizes each coordinate to
+  ``q = sign_{>=0}(u) / sqrt(D)`` (where ``>= 0 -> +1`` and ``< 0 -> -1``),
+  and applies the STE ``out = u + (q - u).detach()``. Zero parameters.
+- **``mode="lfq"`` (Lookup-Free Quantization)**:
+  quantizes ``q = sign_{>=0}(x)`` in ``{-1, +1}`` with STE
+  ``out = x + (q - x).detach()``. Zero parameters.
+- **``mode="fsq"`` (Finite Scalar Quantization)**:
+  requires ``levels`` of length ``D`` with each ``L_i >= 2``. Sets
+  ``half = (L - 1) / 2``, bounds via ``z_norm = tanh(x)``, rounds shifted
+  bins ``bin = round(half * z_norm + half)`` in ``[0, L - 1]``, rescales
+  ``q = (bin - half) / half`` in ``[-1, 1]``, and applies STE
+  ``out = z_norm + (q - z_norm).detach()``. Zero parameters.
+- **``mode="vq"`` (Vector Quantization / Residual VQ, VAR & Mimi Split-RVQ)**:
+  learns ``codebooks`` of shape ``[stages, num_codes, D]`` (parameter role
+  ``embedding``). Sequentially matches the nearest L2 entry ``e_{s, k*}``
+  to residual ``r_s``, accumulates ``q += e_{s, k*}``, updates
+  ``r_{s+1} = r_s - e_{s, k*}``, and returns STE ``out = x + (q - x).detach()``.
+
+**Discrete indices.** Setting ``return_indices=True`` emits ``(out, indices)``
+where ``indices`` is ``int64``:
+
+- ``bsq`` / ``lfq``: ``[B, ..., D]`` binary bits in ``{0, 1}``.
+- ``fsq``: ``[B, ..., D]`` integer bins in ``[0, L_i - 1]``.
+- ``vq`` (``stages == 1``): ``[B, ...]`` codebook ids in ``[0, num_codes - 1]``
+  (requires input rank ``>= 3`` so ``indices`` has rank ``>= 2``).
+- ``vq`` (``stages > 1``): ``[B, ..., stages]`` per-stage codebook ids.
+
+The operator is strictly tokenwise along every non-feature axis and is safe
+for incremental ``InferenceCache`` streaming.
         """
         ...
     def query_merge(self, *x: Symbol, input_count: int = ..., norm: str = "rms_norm", eps: float = 1e-06, temperature: float = 1.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:

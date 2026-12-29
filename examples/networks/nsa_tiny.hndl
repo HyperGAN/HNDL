@@ -1,0 +1,71 @@
+# Tiny DeepSeek Native Sparse Attention (NSA, arXiv:2502.11089, ACL '25 Best Paper)
+# 3-branch hierarchical sparse attention decoder composing:
+#   1. Compressed coarse branch: block-strided conv1d -> sdpa
+#   2. Fine block selection branch: GQA-aligned block_sparse_attention(pattern="topk")
+#      driven by compressed-branch block importance probabilities p_slc
+#   3. Local sliding-window branch: sdpa(causal=True, window_size=8)
+# fused per token by learned sigmoid branch gates before o_proj.
+
+VOCAB = 256
+T = 32
+D = 64
+HEADS = 4
+KV_HEADS = 2
+HEAD_DIM = 16
+KV_DIM = 32
+BLK = 4
+N_BLK = 8
+TOP_K = 2
+WIN = 8
+FFN = 192
+
+def nsa_block(x):
+    h = rms_norm(x, name="attn_norm")
+    q = linear(h, D, bias=False, name="q_proj")
+    k = linear(h, KV_DIM, bias=False, name="k_proj")
+    v = linear(h, KV_DIM, bias=False, name="v_proj")
+
+    # Branch 1: compressed coarse KV blocks [B, N_BLK, KV_DIM]
+    k_cmp = conv1d(k, KV_DIM, kernel_size=BLK, stride=BLK, channels_last=True, bias=False, name="k_cmp")
+    v_cmp = conv1d(v, KV_DIM, kernel_size=BLK, stride=BLK, channels_last=True, bias=False, name="v_cmp")
+    y_cmp = sdpa(q, k_cmp, v_cmp, HEADS, kv_heads=KV_HEADS, name="cmp_attn")
+
+    # Derive GQA-group-averaged compressed importance probabilities [B, KV_HEADS, T, N_BLK]
+    q_grp = transpose(mean(reshape(q, T, KV_HEADS, 2, HEAD_DIM), 3), 1, 2)
+    k_cmp_t = permute(reshape(k_cmp, N_BLK, KV_HEADS, HEAD_DIM), 2, 3, 1)
+    p_slc = softmax(scale(matmul(q_grp, k_cmp_t), 0.25), -1)
+
+    # Branch 2: fine causal top-k block-selected attention using p_slc
+    y_slc = block_sparse_attention(
+        q,
+        k,
+        v,
+        HEADS,
+        kv_heads=KV_HEADS,
+        pattern="topk",
+        block_size=BLK,
+        top_k=TOP_K,
+        causal=True,
+        block_scores=p_slc,
+        name="slc_attn",
+    )
+
+    # Branch 3: local causal sliding-window attention
+    y_swa = sdpa(q, k, v, HEADS, kv_heads=KV_HEADS, causal=True, window_size=WIN, name="swa_attn")
+
+    # Learned sigmoid branch gates: o_t = g_cmp * y_cmp + g_slc * y_slc + g_swa * y_swa
+    g_cmp, g_slc, g_swa = chunk(sigmoid(linear(h, 3, bias=True, name="gate_proj")), 3, dim=2)
+    y_fused = add(
+        add(broadcast_mul(y_cmp, g_cmp), broadcast_mul(y_slc, g_slc)),
+        broadcast_mul(y_swa, g_swa),
+    )
+    x = add(x, linear(y_fused, D, bias=False, name="o_proj"))
+    return add(x, swiglu(rms_norm(x, name="ffn_norm"), FFN, bias=False, name="ffn"))
+
+x = embedding(VOCAB, D, name="tok_emb")
+
+for _ in range(2):
+    x = nsa_block(x, name="block")
+
+rms_norm(x, name="final_norm")
+linear(bias=False, name="lm_head")

@@ -58,6 +58,7 @@ _MODULE_INTERNALS = frozenset({
 # deliberately included: a custom operator may use them as semantic state.
 _DERIVED_TABLES = {
     "hndl.operators.attention": {"_rope_cache", "_mask_cache", "_causal_cache", "_win2d_cache"},
+    "hndl.operators.block_sparse_attention": {"_mask_cache"},
     "hndl.operators.cross_attention": {"_mask_cache"},
     "hndl.operators.sdpa": {"_mask_cache", "_causal_cache"},
     "hndl.operators.rope": {"_cache"},

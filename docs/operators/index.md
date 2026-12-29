@@ -57,6 +57,7 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`cast`](cast.md) | Explicit dtype conversion across graph edges. |
 | [`int_remap`](int_remap.md) | Remap integer token IDs through a deterministic non-trainable lookup table. |
 | [`linear`](linear.md) | Fully connected layer: a learned affine map on the last axis. |
+| [`quantize`](quantize.md) | Differentiable Straight-Through Estimator (STE) quantization supporting BSQ, LFQ, FSQ, and Residual VQ. |
 | [`stop_grad`](stop_grad.md) | Pass values through unchanged while stopping gradient flow (explicit detach for truncated BPTT). |
 | [`where`](where.md) | Ternary conditional selection: out = where(cond, a, b). |
 
@@ -100,6 +101,7 @@ are generated from those declarations by `python -m hndl.docs`.
 | --- | --- |
 | [`ark_attention`](ark_attention.md) | Attention Routing Kernel (Ark) hybrid softmax-and-linear attention with learned per-KV-head token routing. |
 | [`attention`](attention.md) | Multi-head self-attention over a [B, T, D] sequence. |
+| [`block_sparse_attention`](block_sparse_attention.md) | Unified composable block-sparse attention on pre-projected Q, K, V supporting MoBA/NSA top-k, VAR/Infinity block-causal, and MIT Radial 3D patterns. |
 | [`cls_token`](cls_token.md) | Prepend one learned classification token to a sequence. |
 | [`cross_attention`](cross_attention.md) | Multi-head attention with queries from one sequence and keys and values from another. |
 | [`embedding`](embedding.md) | Look up a learned vector for every integer token id. |

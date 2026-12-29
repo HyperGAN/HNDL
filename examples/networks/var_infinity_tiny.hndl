@@ -1,0 +1,45 @@
+# Tiny VAR / Infinity Multi-Scale Visual Autoregressive Transformer
+# (VAR arXiv:2404.02905, NeurIPS '24 Best Paper; Infinity arXiv:2412.04431, CVPR '25 Oral)
+# Composes:
+#   1. Binary Spherical Quantization: quantize("bsq") onto the unit hypersphere
+#   2. Multi-scale block-causal attention over scales 1x1, 2x2, 3x3, 4x4 (T = 30)
+#      via block_sparse_attention(pattern="block_causal", block_sizes=(1, 4, 9, 16))
+#   3. Bitwise Infinite-Vocabulary Classifier (IVC) head predicting 16 parallel
+#      binary bit logits [B, 30, 16, 2] (effective vocabulary 2^16 = 65,536).
+
+T = 30
+BITS = 16
+D = 64
+HEADS = 4
+FFN = 192
+
+def var_block(h):
+    u = rms_norm(h, name="attn_norm")
+    q = linear(u, D, bias=False, name="q_proj")
+    k = linear(u, D, bias=False, name="k_proj")
+    v = linear(u, D, bias=False, name="v_proj")
+    attn = block_sparse_attention(
+        q,
+        k,
+        v,
+        HEADS,
+        pattern="block_causal",
+        block_sizes=(1, 4, 9, 16),
+        causal=True,
+        name="scale_attn",
+    )
+    h = add(h, linear(attn, D, bias=False, name="o_proj"))
+    return add(h, swiglu(rms_norm(h, name="ffn_norm"), FFN, bias=False, name="ffn"))
+
+# Quantize multi-scale continuous latents [B, 30, 16] via Binary Spherical Quantization
+q_bits = quantize(x, "bsq", name="bsq")
+h = linear(q_bits, D, bias=True, name="in_proj")
+h = pos_embed(h, T, name="scale_pos")
+
+for _ in range(2):
+    h = var_block(h, name="block")
+
+h = rms_norm(h, name="final_norm")
+# Bitwise Infinite-Vocabulary Classifier (IVC): 16 independent 2-class bit logits per token
+logits = linear(h, 2 * BITS, bias=True, name="ivc_head")
+reshape(logits, T, BITS, 2)

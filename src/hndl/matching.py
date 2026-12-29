@@ -28,6 +28,7 @@ _ALWAYS_STATELESS_OPS: frozenset[str] = frozenset({
     "add@1",
     "avg_pool2d@1",
     "birkhoff_mix@1",
+    "block_sparse_attention@1",
     "broadcast_add@1",
     "broadcast_mul@1",
     "cast@1",
@@ -157,6 +158,8 @@ def _is_stateful_node(node: ResolvedNode) -> bool:
         return bool(node.args.get("affine", True) or node.args.get("track_running_stats", True))
     if op == "rope@1":
         return str(node.args.get("mode", "axial")) != "axial"
+    if op == "quantize@1":
+        return str(node.args.get("mode", "bsq")) == "vq"
     return True
 
 
@@ -231,6 +234,13 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
 
     if op == "query_merge@1":
         return (op, int(in_s["x0"][-1]))
+
+    if op == "quantize@1":
+        mode = str(args.get("mode", "bsq"))
+        d = int(in_s["x"][-1])
+        if mode == "vq":
+            return (op, mode, int(args.get("stages", 1)), int(args.get("num_codes", 256)), d)
+        return (op, mode, d)
 
     if op in ("rms_norm@1", "layer_norm@1"):
         return (op, int(in_s["x"][-1]))
