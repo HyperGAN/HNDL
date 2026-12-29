@@ -1164,6 +1164,14 @@ def _model_source(plan, class_name, bundle, submodels, is_submodule, prefix=""):
                     c_parts = [inv_ref_expr(cnode.inputs[p]) for p in c_ports]
                     output_lines.append(f"        {inv_ref_expr(f'node:{cnode.id}/out')} = self.nodes['n_{cnode.id}']({', '.join(c_parts)})")
                     continue
+                if cnode.op == FLOW_BLOCK_OP:
+                    c_consts = tuple(cnode.args["const_ports"])
+                    c_parts = [inv_ref_expr(cnode.inputs["x"]), *(inv_ref_expr(cnode.inputs[c]) for c in c_consts)]
+                    if _has_loop(cnode.body.nodes):
+                        c_parts.append("loop_steps=loop_steps")
+                    c_outs = ", ".join(inv_ref_expr(f"node:{cnode.id}/{port}") for port in cnode.outputs)
+                    output_lines.append(f"        {c_outs} = self.nodes['n_{cnode.id}']({', '.join(c_parts)})")
+                    continue
                 cspec = specs[cnode.id]
                 c_order = cspec.input_ports_for(cnode.args, cnode.inputs)
                 c_args = ", ".join(inv_ref_expr(cnode.inputs[p]) for p in c_order)

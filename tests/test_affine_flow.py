@@ -436,6 +436,54 @@ class TestConditionerBackendsAndCaching:
             z_m = m_m(x=x)["z"]
             torch.testing.assert_close(invert_flow(m_m, z_m), x, atol=1e-11, rtol=1e-11)
 
+        # 3. Broadcast [B, 1, D] rank-3 const port (K=1 != T=6) falls back cleanly to exact prefix eval
+        src_bcast = """
+        def cond(h, c):
+            h = broadcast_add(h, c, name="badd")
+            h = transformer_block(h, 2, causal=True, name="tf")
+            return linear(h, 16, name="head")
+
+        z, log_det = affine_flow(cond, x, const={"c": c}, reverse=True, name="flow")
+        """
+        plan_b = resolve(
+            src_bcast,
+            input_shape={"x": ("B", 6, 8), "c": ("B", 1, 8)},
+            output_shape={"z": ("B", 6, 8), "log_det": ("B", 1)},
+        )
+        m_b = build(plan_b, device="cpu", initialization_seed=35).double().eval()
+        xb = torch.randn(2, 6, 8, dtype=torch.float64)
+        cb = torch.randn(2, 1, 8, dtype=torch.float64)
+        with torch.no_grad():
+            zb = m_b(x=xb, c=cb)["z"]
+            torch.testing.assert_close(invert_flow(m_b, zb, c=cb), xb, atol=1e-11, rtol=1e-11)
+            torch.testing.assert_close(m_b["flow"].inverse(zb, c=cb, use_cache=False), xb, atol=1e-11, rtol=1e-11)
+            with pytest.raises(HNDLError, match="not causally streamable"):
+                m_b["flow"].inverse(zb, c=cb, use_cache=True)
+
+        # 4. Class-ID [B, 1]:int64 const port (K=1 != T=6) via embedding + broadcast_add falls back cleanly
+        src_cls = """
+        def cond(h, tok):
+            e = embedding(tok, 16, 8, name="cls_emb")
+            h = broadcast_add(h, e, name="badd")
+            h = transformer_block(h, 2, causal=True, name="tf")
+            return linear(h, 16, name="head")
+
+        z, log_det = affine_flow(cond, x, const={"tok": tok}, reverse=False, name="flow")
+        """
+        plan_c = resolve(
+            src_cls,
+            input_shape={"x": ("B", 6, 8), "tok": ("B", 1)},
+            input_dtype={"tok": "int64"},
+            output_shape={"z": ("B", 6, 8), "log_det": ("B", 1)},
+        )
+        m_c = build(plan_c, device="cpu", initialization_seed=37).double().eval()
+        tok = torch.tensor([[3], [7]], dtype=torch.int64)
+        with torch.no_grad():
+            zc = m_c(x=xb, tok=tok)["z"]
+            torch.testing.assert_close(invert_flow(m_c, zc, tok=tok), xb, atol=1e-11, rtol=1e-11)
+            with pytest.raises(HNDLError, match="not causally streamable"):
+                m_c["flow"].inverse(zc, tok=tok, use_cache=True)
+
 
 # ==============================================================================
 # 4. Multi-Block invert_flow() Chains & Conditioned Stems
@@ -549,6 +597,44 @@ class TestMultiBlockInvertFlow:
         ).eval()
         with pytest.raises(HNDLError, match="missing c"):
             invert_flow(m_cond, torch.randn(2, 4, 8))
+
+    def test_flow_block_inside_conditioning_stem_invert_and_standalone_codegen(self):
+        src = """
+        def cond_c(h):
+            h = transformer_block(h, 2, causal=True, name="tf_c")
+            return linear(h, 16, name="head_c")
+
+        def cond_x(h, c_lat):
+            h = add(h, c_lat, name="fuse")
+            h = transformer_block(h, 2, causal=True, name="tf_x")
+            return linear(h, 16, name="head_x")
+
+        c_lat, ld_c = affine_flow(cond_c, cond, reverse=False, name="fc")
+        z, ld_x = affine_flow(cond_x, x, const={"c_lat": c_lat}, reverse=True, name="fx")
+        log_det = add(ld_c, ld_x, name="total_ld")
+        """
+        plan = resolve(
+            src,
+            input_shape={"x": ("B", 6, 8), "cond": ("B", 6, 8)},
+            output_shape={"z": ("B", 6, 8), "log_det": ("B", 1)},
+        )
+        model = build(plan, device="cpu", initialization_seed=47).double().eval()
+        x = torch.randn(2, 6, 8, dtype=torch.float64)
+        cond = torch.randn(2, 6, 8, dtype=torch.float64)
+        with torch.no_grad():
+            out = model(x=x, cond=cond)
+            x_cached = invert_flow(model, out["z"], cond=cond, use_cache=True)
+            x_prefix = invert_flow(model, out["z"], cond=cond, use_cache=False)
+            torch.testing.assert_close(x_cached, x, atol=1e-11, rtol=1e-11)
+            torch.testing.assert_close(x_prefix, x, atol=1e-11, rtol=1e-11)
+
+            _, gen = _exec_standalone(plan)
+            gen64 = gen.double().eval()
+            gen64.load_state_dict(model.state_dict())
+            g_out = gen64(x, cond)
+            torch.testing.assert_close(g_out["z"], out["z"], atol=1e-11, rtol=1e-11)
+            torch.testing.assert_close(g_out["log_det"], out["log_det"], atol=1e-11, rtol=1e-11)
+            torch.testing.assert_close(gen64.inverse(g_out["z"], cond), x, atol=1e-11, rtol=1e-11)
 
 
 # ==============================================================================

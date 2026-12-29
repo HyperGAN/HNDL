@@ -1434,11 +1434,13 @@ class FlowBlockModule(nn.Module):
             axes, stateful = _axes_info(cond)
             if stateful and axes.get("input:x") == 1:
                 ok = True
+                x_len = cond.plan.inputs["x"]["shape"][1]
                 for c in self.const_ports:
-                    if len(cond.plan.inputs[c]["shape"]) not in (2, 3):
+                    c_shape = cond.plan.inputs[c]["shape"]
+                    if len(c_shape) not in (2, 3):
                         ok = False
                         break
-                    if f"input:{c}" in axes and axes[f"input:{c}"] != 1:
+                    if f"input:{c}" in axes and (axes[f"input:{c}"] != 1 or c_shape[1] != x_len):
                         ok = False
                         break
                 if ok:
