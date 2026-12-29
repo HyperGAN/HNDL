@@ -3293,6 +3293,72 @@ to_pixels    patch_fold        x=node:unpatchify/out:[B, 64, 48]                
 
 Parameters: 152,304. Architecture follows Xie et al. 2024, "SANA: Efficient High-Resolution Image Synthesis with Linear Diffusion Transformers" (arXiv:2410.10629); parameter count checked against plain PyTorch: patch_stem 64·3·4·4+64 = 3,136, 2 SANA blocks each (attn_adaln 64·192+192 = 12,480, lin_attn 4·64·64+64 = 16,448, ffn_adaln 12,480, mix_up 64·256+256 = 16,640, mix_dwconv 256·3·3+256 = 2,560, mix_down 128·64+64 = 8,256; block total 68,864) = 137,728, final_adaln 64·128+128 = 8,320, unpatchify 64·48+48 = 3,120, patch_fold 0; total 3,136 + 137,728 + 8,320 + 3,120 = 152,304.
 
+## Tiny TarFlow / STARFlow Autoregressive Normalizing Flow
+
+A 4-block alternating-direction autoregressive normalizing flow following Apple TarFlow and STARFlow's deep-shallow pattern: one deep 2-layer causal AdaLN-Zero Transformer flow block (width 64) followed by three lightweight 1-layer shallow causal Transformer flow blocks (width 48), conditioned on class/context embeddings via const ports and accumulating exact log-determinants across all four blocks.
+
+`examples/networks/tarflow_tiny.hndl`
+
+```python
+# Apple TarFlow / STARFlow (arXiv:2412.06329 / 2506.06276):
+# 4-block alternating-direction autoregressive normalizing flow using the STARFlow
+# deep-shallow pattern (1 deep causal AdaLN-Zero Transformer flow block followed
+# by 3 lightweight shallow causal Transformer flow blocks) with class/context
+# conditioning and exact accumulated log-determinant.
+
+def deep_cond(h, c):
+    h = linear(h, 64, name="in_proj")
+    h = pos_embed(h, 16, name="pos_emb")
+    for _ in range(2):
+        h_a, g_a = adaln_zero(h, c, name="attn_adaln")
+        a = attention(h_a, 4, causal=True, rope=True, qk_norm="rms_norm", name="attn")
+        h = add(h, mul(a, g_a), name="attn_res")
+        h_f, g_f = adaln_zero(h, c, name="ffn_adaln")
+        f = swiglu(h_f, 128, bias=False, name="ffn")
+        h = add(h, mul(f, g_f), name="ffn_res")
+    h = adaln_zero(h, c, gate=False, name="out_adaln")
+    return linear(h, 64, name="out_proj")
+
+def shallow_cond(h, c):
+    h = linear(h, 48, name="in_proj")
+    h = pos_embed(h, 16, name="pos_emb")
+    h_a, g_a = adaln_zero(h, c, name="attn_adaln")
+    a = attention(h_a, 4, causal=True, rope=True, qk_norm="rms_norm", name="attn")
+    h = add(h, mul(a, g_a), name="attn_res")
+    h_f, g_f = adaln_zero(h, c, name="ffn_adaln")
+    f = swiglu(h_f, 96, bias=False, name="ffn")
+    h = add(h, mul(f, g_f), name="ffn_res")
+    h = adaln_zero(h, c, gate=False, name="out_adaln")
+    return linear(h, 64, name="out_proj")
+
+c = silu(linear(cond, 64, name="cond_proj"), name="cond_act")
+z1, ld1 = affine_flow(deep_cond, x, const={"c": c}, reverse=False, scale_clamp=5.0, name="flow_0")
+z2, ld2 = affine_flow(shallow_cond, z1, const={"c": c}, reverse=True, scale_clamp=5.0, name="flow_1")
+z3, ld3 = affine_flow(shallow_cond, z2, const={"c": c}, reverse=False, scale_clamp=5.0, name="flow_2")
+z, ld4 = affine_flow(shallow_cond, z3, const={"c": c}, reverse=True, scale_clamp=5.0, name="flow_3")
+ld01 = add(ld1, ld2, name="ld_01")
+ld23 = add(ld3, ld4, name="ld_23")
+log_det = add(ld01, ld23, name="log_det_total")
+```
+
+Input `x=['B', 16, 32]`, `cond=['B', 64]` → output `z=['B', 16, 32]`, `log_det=['B', 1]`.
+
+```text
+Network: x=[B, 16, 32], cond=[B, 64] -> z=[B, 16, 32], log_det=[B, 1]  dtype=float32
+name           operation                  input shapes                                                output shapes
+cond_proj      linear                     x=input:cond:[B, 64]                                        out=[B, 64]
+cond_act       silu                       x=node:cond_proj/out:[B, 64]                                out=[B, 64]
+flow_0         flow_block(reverse=False)  x=input:x:[B, 16, 32], c=node:cond_act/out:[B, 64]          z=[B, 16, 32], log_det=[B, 1]
+flow_1         flow_block(reverse=True)   x=node:flow_0/z:[B, 16, 32], c=node:cond_act/out:[B, 64]    z=[B, 16, 32], log_det=[B, 1]
+flow_2         flow_block(reverse=False)  x=node:flow_1/z:[B, 16, 32], c=node:cond_act/out:[B, 64]    z=[B, 16, 32], log_det=[B, 1]
+flow_3         flow_block(reverse=True)   x=node:flow_2/z:[B, 16, 32], c=node:cond_act/out:[B, 64]    z=[B, 16, 32], log_det=[B, 1]
+ld_01          add                        a=node:flow_0/log_det:[B, 1], b=node:flow_1/log_det:[B, 1]  out=[B, 1]
+ld_23          add                        a=node:flow_2/log_det:[B, 1], b=node:flow_3/log_det:[B, 1]  out=[B, 1]
+log_det_total  add                        a=node:ld_01/out:[B, 1], b=node:ld_23/out:[B, 1]            out=[B, 1]
+```
+
+Parameters: 313,304. Architecture follows Zhai et al. 2024, "Normalizing Flows are Capable Generative Models" (TarFlow, arXiv:2412.06329) and Gu et al. 2025, "STARFlow: Scaling Latent Normalizing Flows for High-resolution Image Synthesis" (arXiv:2506.06276); parameter count checked against plain PyTorch: cond_proj 64·64+64 = 4,160; flow_0 deep block (in_proj 32·64+64 = 2,112, pos_emb 16·64 = 1,024, 2 causal DiT layers each [attn_adaln 64·192+192 = 12,480, attn 4·(64·64+64)+32 = 16,672, ffn_adaln 12,480, SwiGLU 3·64·128 = 24,576; layer 66,208] = 132,416, out_adaln 64·128+128 = 8,320, out_proj 64·64+64 = 4,160; block total 148,032); 3 shallow blocks flow_1..flow_3 each (in_proj 32·48+48 = 1,584, pos_emb 16·48 = 768, 1 causal DiT layer [attn_adaln 64·144+144 = 9,360, attn 4·(48·48+48)+24 = 9,432, ffn_adaln 9,360, SwiGLU 3·48·96 = 13,824; layer 41,976], out_adaln 64·96+96 = 6,240, out_proj 48·64+64 = 3,136; block total 53,704) = 161,112; total 4,160 + 148,032 + 161,112 = 313,304.
+
 ## Tiny Google Titans-MAG Neural Memory Backbone
 
 A 2-layer Titans-MAG (Memory as a Gate) sequence model pairing short-term causal sliding-window SDPA (window_size=8) with a 2-layer SiLU residual MLP neural long-term memory trained at test time via higher-order ttt_memory(..., chunk_size=4) using data-dependent sigmoid gates for surprise learning rate, forgetting, and momentum, fused by a learned sigmoid gate.
