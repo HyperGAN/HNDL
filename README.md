@@ -495,7 +495,7 @@ mot = network(
 )
 ```
 
-Empty branches are skipped with zero wasted FLOPs in eager mode; `prepare_for_export` and `torch.compile(fullgraph=True)` lower `RouteBlockModule` automatically to static dense-masked dispatch. See [examples/networks/mot_tiny.hndl](examples/networks/mot_tiny.hndl) for a full 3-modality MoT recipe.
+Empty branches are skipped with zero wasted FLOPs in eager mode; `prepare_for_export` and `torch.compile(fullgraph=True)` lower `RouteBlockModule` automatically to static dense-masked dispatch. See [examples/networks/mot_tiny.hndl](https://github.com/HyperGAN/HNDL/blob/master/examples/networks/mot_tiny.hndl) for a full 3-modality MoT recipe.
 
 ## Load a config file
 
