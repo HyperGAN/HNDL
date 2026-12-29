@@ -33,6 +33,7 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`broadcast_mul`](broadcast_mul.md) | Elementwise product of equal-rank tensors, broadcasting size-1 axes. |
 | [`clamp`](clamp.md) | Saturate every element into the closed interval [min, max]. |
 | [`constant`](constant.md) | Emit a tensor of a fixed shape filled with one constant value. |
+| [`cumsum`](cumsum.md) | Cumulative sum along one non-batch axis, with streaming accumulator support along axis 1. |
 | [`learned_scale`](learned_scale.md) | Multiply a tensor by a learned scalar or per-channel gain. |
 | [`matmul`](matmul.md) | Batched matrix product of tensors with arbitrary leading batch dimensions. |
 | [`mul`](mul.md) | Elementwise product of two tensors with identical shapes. |
@@ -114,6 +115,8 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`pos_embed`](pos_embed.md) | Add a learned position vector to every position of a sequence. |
 | [`query_merge`](query_merge.md) | Content-dependent softmax attention pooling across equal-shape branch or depth tensors. |
 | [`rope`](rope.md) | Standalone rotary position embedding over a [B, T, D] or [B, H, T, D_h] sequence. |
+| [`sdpa`](sdpa.md) | Standalone scaled dot-product attention on pre-projected Q, K, V sequences with optional bias and causal log-decay. |
+| [`shift`](shift.md) | Causal right-shift (lag) along a non-batch axis by steps positions, zero-padding the leading entries. |
 | [`sinusoidal_embed`](sinusoidal_embed.md) | Deterministic log-spaced sinusoidal timestep embeddings. |
 | [`swiglu`](swiglu.md) | SwiGLU feed-forward block: a SiLU-gated projection folded back to the input width. |
 | [`transformer_block`](transformer_block.md) | Pre-norm transformer block: residual self-attention followed by a residual feed-forward. |

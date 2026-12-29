@@ -1,0 +1,35 @@
+# Tiny Forgetting Transformer (FoX, arXiv:2503.02130) + Qwen Gated Attention
+# (arXiv:2505.06708 G1) causal decoder composed from standalone `sdpa`.
+# No positional embeddings (NoPE): per-head forget gates inject factorized
+# causal log-decay D[i, j] = c[i] - c[j] directly into SDPA logits, and an
+# input-dependent sigmoid gate modulates SDPA outputs before o_proj.
+
+D = 128
+HEADS = 4
+KV_HEADS = 2
+KV_DIM = 64
+FFN = 384
+
+def fox_gated_block(x):
+    h = rms_norm(x, name="attn_norm")
+    q = linear(h, D, bias=False, name="q_proj")
+    k = linear(h, KV_DIM, bias=False, name="k_proj")
+    v = linear(h, KV_DIM, bias=False, name="v_proj")
+    # Exact log-sigmoid forget gate: log(sigmoid(u)) = -softplus(-u)
+    f_logits = linear(h, HEADS, bias=True, name="f_proj")
+    log_f = scale(softplus(scale(f_logits, -1.0)), -1.0)
+    y = sdpa(q, k, v, HEADS, kv_heads=KV_HEADS, log_decay=log_f, causal=True, name="attn")
+    # G1 post-SDPA / pre-o_proj input-dependent sigmoid gate
+    g = sigmoid(linear(h, D, bias=False, name="gate_proj"))
+    o = linear(mul(y, g), D, bias=False, name="o_proj")
+    x = add(x, o)
+    h2 = rms_norm(x, name="ffn_norm")
+    return add(x, swiglu(h2, FFN, bias=False, name="ffn"))
+
+x = embedding(256, D, name="tok_emb")
+
+for _ in range(4):
+    x = fox_gated_block(x, name="block")
+
+rms_norm(x, name="final_norm")
+linear(bias=False, name="lm_head")

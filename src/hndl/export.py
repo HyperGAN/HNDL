@@ -34,6 +34,11 @@ from .operators.latent_attention import LatentAttention
 from .operators.moe import MixtureOfExperts
 from .operators.resblock import ResBlock
 from .operators.rope import RoPE, compute_rope_tables
+from .operators.sdpa import (
+    SDPA,
+    _causal_bias as _sdpa_causal_bias,
+    _window_bias as _sdpa_window_bias,
+)
 from .operators.sinusoidal_embed import SinusoidalEmbed
 from .operators.stop_grad import StopGrad
 from .operators.transformer_block import TransformerBlock
@@ -711,6 +716,21 @@ def _freeze_leaf_caches(
         elif len(x_shape) >= 2 and isinstance(x_shape[1], int):
             seq_len = x_shape[1]
 
+    if isinstance(module, SDPA):
+        q_shape = input_shapes.get("q") if input_shapes else None
+        q_len = q_shape[1] if (q_shape is not None and len(q_shape) >= 2 and isinstance(q_shape[1], int)) else None
+        if q_len is not None:
+            with torch.no_grad():
+                mask = None
+                if module.window_size > 0:
+                    mask = _sdpa_window_bias(q_len, device, dtype, module.window_size, module.causal)
+                elif module.causal and module.logit_softcap > 0.0 and not module._extra_ports:
+                    mask = _sdpa_causal_bias(q_len, device, dtype)
+                if mask is not None:
+                    module.register_buffer("_frozen_attn_mask", mask.detach().clone())
+        module._mask_cache.clear()
+        module._causal_cache.clear()
+        return
     if isinstance(module, Attention):
         _freeze_attention_caches(module, seq_len, device, dtype)
         return

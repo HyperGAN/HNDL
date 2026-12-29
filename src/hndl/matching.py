@@ -35,6 +35,7 @@ _ALWAYS_STATELESS_OPS: frozenset[str] = frozenset({
     "clamp@1",
     "concat@1",
     "constant@1",
+    "cumsum@1",
     "dropout@1",
     "elu@1",
     "flatten@1",
@@ -60,6 +61,8 @@ _ALWAYS_STATELESS_OPS: frozenset[str] = frozenset({
     "reshape@1",
     "rope@1",
     "scale@1",
+    "sdpa@1",
+    "shift@1",
     "sigmoid@1",
     "silu@1",
     "sinkhorn@1",
@@ -249,10 +252,15 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
         heads = int(args["heads"])
         head_dim = int(args.get("head_dim", 0) or (d // heads))
         kv_heads = int(args.get("kv_heads", 0) or heads)
+        output_gate = str(args.get("output_gate", "none"))
         # Even when the table sizes match, changing the grid changes the
         # relative offset represented by each row.
+        if args.get("relative_position_bias") and output_gate != "none":
+            return (op, d, heads, head_dim, kv_heads, tuple(args["spatial_shape"]), output_gate)
         if args.get("relative_position_bias"):
             return (op, d, heads, head_dim, kv_heads, tuple(args["spatial_shape"]))
+        if output_gate != "none":
+            return (op, d, heads, head_dim, kv_heads, output_gate)
         return (op, d, heads, head_dim, kv_heads)
 
     if op == "ark_attention@1":

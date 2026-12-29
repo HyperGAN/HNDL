@@ -182,10 +182,17 @@ def _replay(graph, registry):
         symbols = {"input:x": x}
         for node in graph.nodes:
             spec = registry.by_identity(node.op)
-            ports = spec.input_ports_for(node.args)
-            tensors = [symbols[node.inputs[port]] for port in ports]
+            if spec.optional_input_ports:
+                tensors = [symbols[node.inputs[port]] for port in spec.required_input_ports]
+            else:
+                ports = spec.input_ports_for(node.args)
+                tensors = [symbols[node.inputs[port]] for port in ports]
             origins = node.source["argument_origins"]
             kwargs = {key: value for key, value in node.args.items() if origins.get(key) == "explicit"}
+            if spec.optional_input_ports:
+                for port in spec.optional_input_ports:
+                    if port in node.inputs:
+                        kwargs[port] = symbols[node.inputs[port]]
             if spec.variadic is not None:
                 kwargs.pop("input_count", None)
             if node.source.get("policy"):
@@ -321,7 +328,7 @@ def check_reference(registry, operator, example, *, device="cpu", plan=None):
             continue
         module = model[node.id]
         reference = spec.reference(module)
-        ports = spec.input_ports_for(node.args)
+        ports = spec.input_ports_for(node.args, node.inputs)
         inputs = [_port_input(spec, port, node.input_shapes[port], plan.dtype, device) for port in ports]
         mirrors = [tensor.detach().clone().requires_grad_() if tensor.requires_grad else tensor.clone()
                    for tensor in inputs]

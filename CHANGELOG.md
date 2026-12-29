@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Support optional input ports (`port?`) in `@operator` shape declarations, capture, resolver, standalone PyTorch codegen, docs, and type stubs.
+- Add standalone composable `sdpa` (`sdpa@1`) operator on pre-projected `q, k, v` sequences supporting GQA/MQA, decoupled `head_dim`/`v_head_dim`, self- and cross-attention lengths, `causal`, 1D `window_size`, explicit `qk_scale`, `logit_softcap`, `dropout`, optional `attn_bias`, optional causal `log_decay` (`D[i, j] = c[i] - c[j]`), FlexAttention/SDPA dispatch, `InferenceCache` (KV cache plus running log-decay accumulator), static profiling, static export cache freezing, and standalone PyTorch codegen.
+- Add `cumsum` (`cumsum@1`) cumulative-sum operator (ranks 2–5, positive and negative non-batch axes) with `InferenceCache` running accumulator streaming along axis 1.
+- Add `shift` (`shift@1`) causal sequence lag operator (ranks 2–5, positive and negative non-batch axes) with `InferenceCache` `steps`-token history buffer streaming along axis 1.
+- Add backward-compatible opt-in `output_gate` (`"none"`, `"head"`, `"elementwise"`, `since="0.20.0"`) to `attention` implementing post-SDPA / pre-`o_proj` input-dependent sigmoid gating (Qwen Gated Attention, arXiv:2505.06708 G1) across eager, `InferenceCache`, FlexAttention, 2D local window, profiler, IR alignment, and standalone export while keeping `output_gate="none"` plans and digests byte-identical.
+- Add bundled composable network recipes `examples/networks/fox_gated_tiny.hndl` (Forgetting Transformer + Gated Attention) and `examples/networks/diff_resformer_tiny.hndl` (Differential Transformer + Value Residual / ResFormer).
 - Add `sinkhorn` (`sinkhorn@1`) operator for numerically stable log-domain Sinkhorn-Knopp projection of square logit matrices (`[B, ..., N, N]`, ranks 3–5) onto the Birkhoff polytope of doubly-stochastic matrices, with float32 internal accumulation, `torch.autograd.forward_ad`, `torch.compile(fullgraph=True)`, and tokenwise streaming support.
 - Add `birkhoff_mix` (`birkhoff_mix@1`) operator implementing exact Birkhoff–von Neumann convex mixing over all $n!$ permutation matrices (`n in {2, 3, 4}`, mHC-lite) with a deterministic non-persistent basis buffer, exact row/column stochasticity, and backward shape inference.
 - Add `stack` (`stack@1`) variadic shape operator stacking 2–32 equal-shape tensors along a new non-batch axis (negative or non-negative, output rank ≤ 5) with full bidirectional shape inference.

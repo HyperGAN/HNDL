@@ -2775,7 +2775,7 @@ def _build(
             if node.op == LOOP_OP
             else ("x", *tuple(node.args["const_ports"]))
             if node.op == MOE_BLOCK_OP
-            else specs[node.id].input_ports_for(node.args)
+            else specs[node.id].input_ports_for(node.args, node.inputs)
         )
         for node in plan.nodes
     }
@@ -2783,7 +2783,7 @@ def _build(
     if checkpoint is True:
         HEAVY_BLOCKS = {
             "transformer_block", "moe", "attention", "masked_attention", "cross_attention",
-            "latent_attention", "gated_delta_attention", "ark_attention", "joint_attention", "mamba2",
+            "latent_attention", "gated_delta_attention", "ark_attention", "joint_attention", "mamba2", "sdpa",
         }
         checkpoint_nodes = {
             node.id for node in plan.nodes

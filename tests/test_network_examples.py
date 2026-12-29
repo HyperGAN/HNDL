@@ -30,7 +30,7 @@ def test_network_resolves_and_round_trips(name):
         assert tuple(plan.output_shape) == expected
     assert ResolvedPlan.from_json(plan.to_json()).semantic_digest == plan.semantic_digest
     if meta.get("parameters") is not None:
-        counts = parameter_counts(plan)
+        counts = parameter_counts(plan, unique=True)
         assert sum(counts.values()) == meta["parameters"], f"{name}: {sum(counts.values()):,} parameters"
 
 

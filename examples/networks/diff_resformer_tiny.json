@@ -1,0 +1,9 @@
+{
+  "title": "Tiny Differential Transformer + Value Residual (ResFormer) Causal Decoder",
+  "description": "A 64-token causal decoder composing Differential Attention (half-width paired Q/K heads over full-width V via decoupled sdpa, learned differential subtraction, and tied per-head SubLN RMSNorm) with ResFormer cross-layer Value Residual connections blending layer-0 values v0 into deeper layers.",
+  "input_shape": ["B", 64],
+  "output_shape": ["B", 64, 256],
+  "input_dtype": "int64",
+  "parameters": 918794,
+  "reference": "Architecture combines Ye et al. 2024/2025, \"Differential Transformer\" (arXiv:2410.05258) and Zhou et al. 2024/2025, \"Value Residual Learning For Alleviating Attention Concentration In Transformers\" (ResFormer, arXiv:2410.17897); parameter count checked against plain PyTorch: embedding 256·128 = 32,768, block0 (attn_norm 128 + q/k/v/o 4·16,384 + lambda 1 + tied per-head subln 32 + ffn_norm 128 + SwiGLU 147,456 = 213,281), 3 ResFormer blocks each (213,281 + 2 value-residual scales = 213,283) = 639,849, final RMSNorm 128, lm_head 32,768; total 918,794."
+}

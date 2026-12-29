@@ -453,9 +453,27 @@ def _normalize_graph_nodes(graph, registry, limits, *, depth=0, node_budget=None
                     origins[key] = "policy-selected"
         origins.update(source.get("argument_origins", {}))
         source["argument_origins"] = origins
-        ports = spec.input_ports_for(args)
-        if set(node.inputs) != set(ports):
-            raise HNDLError("E_BINDING", f"Required input ports are {ports}, got {tuple(node.inputs)}", node=node.id)
+        if spec.optional_input_ports:
+            bound_ports = set(node.inputs)
+            required_ports = set(spec.required_input_ports)
+            allowed_ports = set(spec.input_ports)
+            extra = tuple(port for port in node.inputs if port not in allowed_ports)
+            if extra:
+                raise HNDLError(
+                    "E_BINDING",
+                    f"Unknown input port(s) {extra}; allowed input ports are {spec.input_ports}",
+                    node=node.id,
+                )
+            if not (required_ports <= bound_ports):
+                raise HNDLError(
+                    "E_BINDING",
+                    f"Required input ports are {spec.required_input_ports}, got {tuple(node.inputs)}",
+                    node=node.id,
+                )
+        else:
+            ports = spec.input_ports_for(args)
+            if set(node.inputs) != set(ports):
+                raise HNDLError("E_BINDING", f"Required input ports are {ports}, got {tuple(node.inputs)}", node=node.id)
         if "tie" in source:
             _resolve_node_ties(source, node.id, tie_scope, nodes_by_id, nodes_by_binding, binding_entries)
         lookup[node.id] = replace(node, args=args, source=source)
@@ -1166,7 +1184,7 @@ class _Solver:
         participate equally; every shared occurrence is an equation. An
         ellipsis stands for the same run of middle axes on every port using it.
         """
-        entries = spec._pattern_entries
+        entries = tuple((name, pattern) for name, pattern in spec._pattern_entries if name in view._refs)
         if not entries:
             return
         args = view.args

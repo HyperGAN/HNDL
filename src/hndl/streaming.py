@@ -17,7 +17,7 @@ _TOKENWISE = frozenset({
     "scale", "cast", "add", "sub", "mul", "broadcast_mul", "broadcast_add", "where",
     "zeros_like", "stop_grad", "birkhoff_mix", "matmul", "transpose", "sum", "mean",
     "swiglu", "feed_forward", "moe", "adaptive_norm", "adaln_zero", "split",
-    "chunk", "concat", "stack", "query_merge", "sinusoidal_embed",
+    "chunk", "concat", "stack", "query_merge", "sinusoidal_embed", "cumsum", "shift",
 })
 
 
@@ -102,7 +102,17 @@ def _axes_info(model, *, input_axes=None):
                 raise HNDLError("E_UNSUPPORTED", f"cached node {node.id!r} must consume a sequence")
             continue
         input_shape = node.input_shapes[streaming[0]]
-        if alias in {"split", "chunk", "concat", "softmax", "l2_norm"}:
+        if alias == "sdpa":
+            if not getattr(layer, "causal", False):
+                raise HNDLError("E_UNSUPPORTED", f"incremental sdpa {node.id!r} requires causal=True")
+            if "attn_bias" in node.inputs:
+                raise HNDLError("E_UNSUPPORTED", f"incremental sdpa {node.id!r} does not support explicit attn_bias")
+            if set(streaming) != set(node.inputs):
+                raise HNDLError("E_UNSUPPORTED", f"incremental sdpa {node.id!r} requires sequence inputs on all connected ports")
+        elif alias in {"cumsum", "shift"}:
+            if not cached and (layer.dim % len(input_shape)) in {0, 1}:
+                raise HNDLError("E_UNSUPPORTED", f"incremental {alias} cannot mix the batch or sequence axis")
+        elif alias in {"split", "chunk", "concat", "softmax", "l2_norm"}:
             axis = getattr(layer, "dim", getattr(layer, "axis", -1))
             rank = len(input_shape)
             if axis % rank in {0, 1}:

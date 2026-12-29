@@ -13,8 +13,9 @@ from .registry import Registry
 
 
 def _pattern_text(port):
+    marker = "*" if port.variadic else ("?" if port.optional else "")
     if port.pattern is None:
-        return port.name + ("*" if port.variadic else "")
+        return port.name + marker
     dims = []
     for dim in port.pattern:
         if dim == ELLIPSIS:
@@ -24,7 +25,7 @@ def _pattern_text(port):
         else:
             dims.append(str(dim))
     suffix = "" if port.dtype == "compute" else f":{port.dtype}"
-    return f"{port.name}[{', '.join(dims)}]{suffix}"
+    return f"{port.name}{marker}[{', '.join(dims)}]{suffix}"
 
 
 def _default_text(arg):
@@ -81,7 +82,8 @@ def render_operator(spec, registry):
     lines += ["", "| Port | Direction | Pattern | dtype |", "| --- | --- | --- | --- |"]
     for port, direction in ports:
         pattern = _pattern_text(port)
-        lines.append(f"| `{port.name}` | {direction} | `{pattern}` | {port.dtype} |")
+        dir_label = f"{direction} (optional)" if port.optional else direction
+        lines.append(f"| `{port.name}` | {dir_label} | `{pattern}` | {port.dtype} |")
     if spec.policies:
         lines += ["", "**Policies:** " + ", ".join(
             f"`policy=\"{alias}\"` ({policy.identity}: " + ", ".join(f"{k}={v}" for k, v in policy.requires.items()) + ")"
@@ -380,10 +382,12 @@ def generate_pyi(registry=None):
             lines.append(doc)
             lines.append("        ...")
         else:
-            ports = [f"{port.name}: Symbol" for port in op.inputs]
+            ports = [f"{port.name}: Symbol" for port in op.inputs if not port.optional]
+            opt_ports = [f"{port.name}: Symbol | None = None" for port in op.inputs if port.optional]
             p = ["self", *ports, *pos_args]
-            if all_kw:
-                p += ["*", *all_kw]
+            kw = [*opt_ports, *all_kw]
+            if kw:
+                p += ["*", *kw]
             lines.append(f"    def {alias}(" + ", ".join(p) + f") -> {ret_type}:")
             lines.append(doc)
             lines.append("        ...")
