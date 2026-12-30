@@ -482,7 +482,7 @@ class InferenceCache:
             raise HNDLError("E_RUNTIME", "cached operator calls require a nonempty node_id")
         if self._scope_stack:
             node_id = "/".join((*self._scope_stack, node_id))
-        if x.ndim not in (3, 4) or x.shape[0] < 1 or x.shape[sequence_axis] < 1:
+        if x.ndim not in (2, 3, 4) or sequence_axis < 0 or sequence_axis >= x.ndim or x.shape[0] < 1 or x.shape[sequence_axis] < 1:
             raise HNDLError("E_RUNTIME", "incremental decoding expects a nonempty sequence tensor")
         if self._active and x.device == self._active_device:
             stream = self._active_stream
@@ -494,7 +494,12 @@ class InferenceCache:
             ac_enabled = torch.is_autocast_enabled(x.device.type)
             ac_dtype = torch.get_autocast_dtype(x.device.type)
         if sequence_axis == 1:
-            shape_key = (x.shape[0], x.shape[2]) if x.ndim == 3 else (x.shape[0], x.shape[2], x.shape[3])
+            if x.ndim == 2:
+                shape_key = (x.shape[0],)
+            elif x.ndim == 3:
+                shape_key = (x.shape[0], x.shape[2])
+            else:
+                shape_key = (x.shape[0], x.shape[2], x.shape[3])
         else:
             shape_key = tuple(size for i, size in enumerate(x.shape) if i != sequence_axis)
         signature = (shape_key, x.dtype, x.device, ac_enabled, ac_dtype, stream)

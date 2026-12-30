@@ -7,8 +7,9 @@ from typing import TYPE_CHECKING
 
 from .errors import HNDLError
 from ._source_bundle import SourceBundle
-from .types import (LOOP_OP, MOE_BLOCK_OP, STRUCTURED_OPS, _collect_loop_defaults,
-                    _has_loop, _resolve_loop_steps, moe_block_router_dim, plain)
+from .types import (EXTERNAL_OUTPUT, FLOW_BLOCK_OP, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, STRUCTURED_OPS,
+                    TTT_BLOCK_OP, _collect_loop_defaults, _has_loop, _resolve_loop_steps,
+                    moe_block_router_dim, plain)
 from ._version import __version__
 
 if TYPE_CHECKING:
@@ -18,7 +19,8 @@ if TYPE_CHECKING:
 def _constructor(spec, node, kwargs, bundle, submodels) -> str:
     """Return the PyTorch expression that constructs this node."""
     alias = spec.alias if spec.module.__module__.startswith("hndl.operators.") else ""
-    if alias == "linear" and not kwargs.get("equalized") and not kwargs.get("spectral_norm"):
+    if (alias == "linear" and not kwargs.get("equalized") and not kwargs.get("spectral_norm")
+            and kwargs.get("weight_norm", "none") == "none"):
         in_f = kwargs["in_features"]
         out_f = kwargs["out_features"]
         bias = kwargs.get("bias", True)
@@ -44,7 +46,7 @@ def _constructor(spec, node, kwargs, bundle, submodels) -> str:
         p = kwargs.get("p", 0.5)
         return f"nn.Dropout(p={p})"
 
-    if alias == "embedding":
+    if alias == "embedding" and kwargs.get("weight_norm", "none") == "none":
         num_emb = kwargs.get("num_embeddings")
         emb_dim = kwargs.get("dim") or kwargs.get("embedding_dim")
         return f"nn.Embedding({num_emb}, {emb_dim})"
@@ -265,6 +267,419 @@ def _moe_block_source(bundle) -> str:
     ])
 
 
+def _route_block_source(bundle) -> str:
+    from .inference import _suspend_kv_reuse
+    suspend = bundle.include(_suspend_kv_reuse)
+    return "\n".join([
+        "class _RouteBlock(torch.nn.Module):",
+        "    def __init__(",
+        "        self,",
+        "        branch_classes,",
+        "        granularity: str,",
+        "        const_per_token: tuple[bool, ...],",
+        "        branch_output_shapes: tuple[tuple[int, ...], ...],",
+        "        branch_output_dtypes: tuple[tuple[bool, torch.dtype], ...],",
+        "        compute_dtype: torch.dtype,",
+        "        num_outputs: int,",
+        "        branch_has_loop: tuple[bool, ...],",
+        "        node_id: str,",
+        "    ):",
+        "        super().__init__()",
+        "        self.node_id = node_id",
+        "        self.num_branches = len(branch_classes)",
+        "        self.granularity = granularity",
+        "        self.const_per_token = const_per_token",
+        "        self.branch_output_shapes = branch_output_shapes",
+        "        self.branch_output_dtypes = branch_output_dtypes",
+        "        self._compute_dtype = compute_dtype",
+        "        self._single_out = num_outputs == 1",
+        "        self.branch_has_loop = branch_has_loop",
+        "        self._dispatch = 'auto'",
+        "        self.branches = nn.ModuleList([cls() for cls in branch_classes])",
+        "",
+        "    def _apply(self, fn, recurse=True):",
+        "        super()._apply(fn, recurse=recurse)",
+        "        probe = fn(torch.empty(0, dtype=self._compute_dtype))",
+        "        if probe.is_floating_point() or probe.is_complex():",
+        "            self._compute_dtype = probe.dtype",
+        "        return self",
+        "",
+        "    def configure_dispatch(self, mode: str = 'auto'):",
+        "        if mode not in ('auto', 'sparse', 'dense'):",
+        "            raise ValueError(\"_RouteBlock dispatch must be 'auto', 'sparse', or 'dense'\")",
+        "        self._dispatch = mode",
+        "        return self",
+        "",
+        "    def forward(self, *inputs, loop_steps=None):",
+        "        x = inputs[0]",
+        "        route_ids = inputs[1]",
+        "        const_vals = inputs[2:]",
+        "        if self.granularity == 'token':",
+        "            if x.ndim == 3:",
+        "                B, T, D = x.shape",
+        "                N = B * T",
+        "                flat_x = x.reshape(N, D)",
+        "                flat_ids = route_ids.reshape(N)",
+        "            else:",
+        "                B = x.shape[0]",
+        "                T = None",
+        "                N = B",
+        "                flat_x = x",
+        "                flat_ids = route_ids.reshape(N)",
+        "        else:",
+        "            N = x.shape[0]",
+        "            T = None",
+        "            flat_x = x",
+        "            flat_ids = route_ids.reshape(N)",
+        "        if N == 0:",
+        "            prefix = x.shape[:2] if T is not None else x.shape[:1]",
+        "            outs = []",
+        "            for s, (is_comp, fixed_dt) in zip(self.branch_output_shapes, self.branch_output_dtypes):",
+        "                out_dt = self._compute_dtype if is_comp else fixed_dt",
+        "                if x.is_floating_point() and out_dt.is_floating_point:",
+        "                    t = x.reshape(*prefix, *s)",
+        "                    outs.append(t if t.dtype == out_dt else t.to(out_dt))",
+        "                else:",
+        "                    outs.append(torch.empty((*prefix, *s), device=x.device, dtype=out_dt))",
+        "            return outs[0] if self._single_out else tuple(outs)",
+        "        compiling = torch.compiler.is_compiling()",
+        "        use_dense = (self._dispatch == 'dense') or (self._dispatch == 'auto' and compiling)",
+        "        if not compiling:",
+        "            min_id = int(flat_ids.min().item())",
+        "            max_id = int(flat_ids.max().item())",
+        "            if min_id < 0 or max_id >= self.num_branches:",
+        "                raise RuntimeError(f'route_block {self.node_id!r} route_ids values must lie in [0, {self.num_branches}), got range [{min_id}, {max_id}]')",
+        "        if use_dense:",
+        "            if self.granularity == 'token' and T is not None:",
+        "                dense_consts = tuple(",
+        "                    c.reshape(N, c.shape[-1])",
+        "                    if per_tok",
+        "                    else c.unsqueeze(1).expand(B, T, c.shape[-1]).reshape(N, c.shape[-1])",
+        "                    for c, per_tok in zip(const_vals, self.const_per_token)",
+        "                )",
+        "            else:",
+        "                dense_consts = const_vals",
+        "            outs = None",
+        f"            with {suspend}():",
+        "                for m, branch in enumerate(self.branches):",
+        "                    if self.branch_has_loop[m]:",
+        "                        raw_m = branch(flat_x, *dense_consts, loop_steps=loop_steps)",
+        "                    else:",
+        "                        raw_m = branch(flat_x, *dense_consts)",
+        "                    b_outs = (raw_m,) if self._single_out else tuple(raw_m)",
+        "                    mask_bool = flat_ids == m",
+        "                    if outs is None:",
+        "                        outs = []",
+        "                        for y_m in b_outs:",
+        "                            mask_k = mask_bool.reshape((N,) + (1,) * (y_m.ndim - 1))",
+        "                            outs.append((y_m & mask_k) if y_m.dtype == torch.bool else (y_m * mask_k.to(y_m.dtype)))",
+        "                    else:",
+        "                        for k, y_m in enumerate(b_outs):",
+        "                            mask_k = mask_bool.reshape((N,) + (1,) * (y_m.ndim - 1))",
+        "                            if y_m.dtype == torch.bool:",
+        "                                outs[k] = outs[k] | (y_m & mask_k)",
+        "                            else:",
+        "                                outs[k] = outs[k] + y_m * mask_k.to(y_m.dtype)",
+        "        else:",
+        "            if self.granularity == 'token' and T is not None:",
+        "                flat_consts = tuple(",
+        "                    c.reshape(N, c.shape[-1]) if per_tok else c",
+        "                    for c, per_tok in zip(const_vals, self.const_per_token)",
+        "                )",
+        "            else:",
+        "                flat_consts = const_vals",
+        "            outs = None",
+        "            for m, branch in enumerate(self.branches):",
+        "                item_idx = torch.nonzero(flat_ids == m, as_tuple=False).squeeze(-1)",
+        "                if item_idx.numel() == 0:",
+        "                    continue",
+        "                x_m = flat_x[item_idx]",
+        "                if flat_consts:",
+        "                    if self.granularity == 'token' and T is not None:",
+        "                        sample_idx = None",
+        "                        c_list = []",
+        "                        for c, per_tok in zip(flat_consts, self.const_per_token):",
+        "                            if per_tok:",
+        "                                c_list.append(c[item_idx])",
+        "                            else:",
+        "                                if sample_idx is None:",
+        "                                    sample_idx = torch.div(item_idx, T, rounding_mode='floor')",
+        "                                c_list.append(c[sample_idx])",
+        "                        branch_inputs = (x_m, *c_list)",
+        "                    else:",
+        "                        branch_inputs = (x_m, *(c[item_idx] for c in flat_consts))",
+        "                else:",
+        "                    branch_inputs = (x_m,)",
+        f"                with {suspend}():",
+        "                    if self.branch_has_loop[m]:",
+        "                        raw_m = branch(*branch_inputs, loop_steps=loop_steps)",
+        "                    else:",
+        "                        raw_m = branch(*branch_inputs)",
+        "                b_outs = (raw_m,) if self._single_out else tuple(raw_m)",
+        "                if outs is None:",
+        "                    outs = [y_m.new_zeros((N, *y_m.shape[1:])) for y_m in b_outs]",
+        "                for k, y_m in enumerate(b_outs):",
+        "                    if y_m.dtype != outs[k].dtype:",
+        "                        y_m = y_m.to(outs[k].dtype)",
+        "                    outs[k] = outs[k].index_copy(0, item_idx, y_m)",
+        "        if T is not None:",
+        "            outs = [o.reshape(B, T, *o.shape[1:]) for o in outs]",
+        "        return outs[0] if self._single_out else tuple(outs)",
+        "",
+    ])
+
+
+def _ttt_block_source() -> str:
+    return "\n".join([
+        "class _TTTBlock(torch.nn.Module):",
+        "    def __init__(",
+        "        self,",
+        "        memory_cls,",
+        "        chunk_size: int,",
+        "        loss: str,",
+        "        huber_delta: float,",
+        "        grad_clip: float | None,",
+        "        default_lr: float,",
+        "        default_decay: float,",
+        "        default_momentum: float,",
+        "        bound_ports: tuple[str, ...],",
+        "        out_features: int,",
+        "    ):",
+        "        super().__init__()",
+        "        self.chunk_size = chunk_size",
+        "        self.loss = loss",
+        "        self.huber_delta = huber_delta",
+        "        self.grad_clip = grad_clip",
+        "        self.default_lr = default_lr",
+        "        self.default_decay = default_decay",
+        "        self.default_momentum = default_momentum",
+        "        self.bound_ports = bound_ports",
+        "        self.out_features = out_features",
+        "        self.memory = memory_cls()",
+        "",
+        "    def forward(self, *inputs):",
+        "        mapping = dict(zip(self.bound_ports, inputs))",
+        "        q = mapping['q']",
+        "        k = mapping['k']",
+        "        v = mapping['v']",
+        "        lr_t = mapping.get('lr')",
+        "        decay_t = mapping.get('decay')",
+        "        mom_t = mapping.get('momentum')",
+        "        B, T, _ = q.shape",
+        "        if B == 0 or T == 0:",
+        "            return q.new_zeros((B, T, self.out_features))",
+        "        use_mom = (mom_t is not None) or (self.default_momentum > 0.0)",
+        "        C = self.chunk_size",
+        "        unique_params = dict(self.memory.named_parameters())",
+        "        id_to_canon = {id(p): name for name, p in unique_params.items()}",
+        "        alias_map = tuple(",
+        "            (name, id_to_canon[id(p)])",
+        "            for name, p in self.memory.named_parameters(remove_duplicate=False)",
+        "            if name != id_to_canon[id(p)]",
+        "        )",
+        "        buffers = dict(self.memory.named_buffers())",
+        "        fast_params = {n: p.unsqueeze(0).expand(B, *p.shape) for n, p in unique_params.items()}",
+        "        mom_state = {n: torch.zeros_like(fp) for n, fp in fast_params.items()} if use_mom else None",
+        "        memory_mod = self.memory",
+        "        loss_kind = self.loss",
+        "        huber_delta = self.huber_delta",
+        "",
+        "        def _expand(params):",
+        "            if not alias_map:",
+        "                return params",
+        "            full = dict(params)",
+        "            for alias_name, canon_name in alias_map:",
+        "                full[alias_name] = params[canon_name]",
+        "            return full",
+        "",
+        "        def _eval_one(params, x_b):",
+        "            return torch.func.functional_call(memory_mod, (_expand(params), buffers), (x_b,), tie_weights=False)",
+        "",
+        "        def _loss_one(params, k_b, v_b):",
+        "            pred = torch.func.functional_call(memory_mod, (_expand(params), buffers), (k_b,), tie_weights=False)",
+        "            if loss_kind == 'huber':",
+        "                return torch.nn.functional.huber_loss(pred, v_b, reduction='mean', delta=huber_delta)",
+        "            return torch.nn.functional.mse_loss(pred, v_b, reduction='mean')",
+        "",
+        "        read_fn = torch.func.vmap(_eval_one)",
+        "        grad_fn = torch.func.vmap(torch.func.grad(_loss_one))",
+        "        outs = []",
+        "        for t0 in range(0, T, C):",
+        "            t1 = min(T, t0 + C)",
+        "            outs.append(read_fn(fast_params, q[:, t0:t1]))",
+        "            if t1 < T:",
+        "                k_c = k[:, t0:t1]",
+        "                v_c = v[:, t0:t1]",
+        "                if torch.is_grad_enabled():",
+        "                    grads = grad_fn(fast_params, k_c, v_c)",
+        "                elif torch.is_inference_mode_enabled():",
+        "                    with torch.inference_mode(False), torch.enable_grad():",
+        "                        fp_g = {n: p.detach().clone() for n, p in fast_params.items()}",
+        "                        buf_g = {n: b.detach().clone() for n, b in buffers.items()}",
+        "                        def _loss_inf(params, k_b, v_b):",
+        "                            pred = torch.func.functional_call(memory_mod, (_expand(params), buf_g), (k_b,), tie_weights=False)",
+        "                            if loss_kind == 'huber':",
+        "                                return torch.nn.functional.huber_loss(pred, v_b, reduction='mean', delta=huber_delta)",
+        "                            return torch.nn.functional.mse_loss(pred, v_b, reduction='mean')",
+        "                        grads = torch.func.vmap(torch.func.grad(_loss_inf))(fp_g, k_c.detach().clone(), v_c.detach().clone())",
+        "                    grads = {n: g.detach() for n, g in grads.items()}",
+        "                else:",
+        "                    with torch.enable_grad():",
+        "                        grads = grad_fn(fast_params, k_c, v_c)",
+        "                    grads = {n: g.detach() for n, g in grads.items()}",
+        "                if self.grad_clip is not None:",
+        "                    acc_dtype = torch.float64 if any(g.dtype == torch.float64 for g in grads.values()) else torch.float32",
+        "                    sq_norms = [g.to(acc_dtype).reshape(B, -1).square().sum(dim=-1) for g in grads.values()]",
+        "                    total_norm = (torch.stack(sq_norms, dim=0).sum(dim=0) + 1e-12).sqrt()",
+        "                    clip_coef = (self.grad_clip / total_norm).clamp(max=1.0)",
+        "                    grads = {n: g * clip_coef.reshape((B,) + (1,) * (g.ndim - 1)).to(g.dtype) for n, g in grads.items()}",
+        "                lr_c = lr_t[:, t0:t1, 0].mean(dim=1) if lr_t is not None else self.default_lr",
+        "                dc_c = decay_t[:, t0:t1, 0].mean(dim=1) if decay_t is not None else self.default_decay",
+        "                mm_c = mom_t[:, t0:t1, 0].mean(dim=1) if mom_t is not None else self.default_momentum",
+        "                new_fast = {}",
+        "                new_mom = {} if use_mom else None",
+        "                for name, p in fast_params.items():",
+        "                    g = grads[name]",
+        "                    vs = (B,) + (1,) * (p.ndim - 1)",
+        "                    lr_v = lr_c.reshape(vs).to(p.dtype) if isinstance(lr_c, torch.Tensor) else lr_c",
+        "                    dc_v = dc_c.reshape(vs).to(p.dtype) if isinstance(dc_c, torch.Tensor) else dc_c",
+        "                    if use_mom:",
+        "                        mm_v = mm_c.reshape(vs).to(p.dtype) if isinstance(mm_c, torch.Tensor) else mm_c",
+        "                        s = mm_v * mom_state[name] - lr_v * g",
+        "                        new_mom[name] = s",
+        "                        new_fast[name] = (1.0 - dc_v) * p + s",
+        "                    else:",
+        "                        new_fast[name] = (1.0 - dc_v) * p - lr_v * g",
+        "                fast_params, mom_state = new_fast, new_mom",
+        "        return outs[0] if len(outs) == 1 else torch.cat(outs, dim=1)",
+        "",
+    ])
+
+
+def _flow_block_source(bundle) -> str:
+    return "\n".join([
+        "class _FlowBlock(torch.nn.Module):",
+        "    def __init__(",
+        "        self,",
+        "        cond_cls,",
+        "        reverse: bool,",
+        "        scale_clamp: float | None,",
+        "        const_ports: tuple[str, ...],",
+        "        single_cond_out: bool,",
+        "        has_loop: bool,",
+        "    ):",
+        "        super().__init__()",
+        "        self.reverse = bool(reverse)",
+        "        self.scale_clamp = None if scale_clamp is None else float(scale_clamp)",
+        "        self.const_ports = tuple(const_ports)",
+        "        self._single_cond_out = bool(single_cond_out)",
+        "        self._has_loop = bool(has_loop)",
+        "        self.conditioner = cond_cls()",
+        "",
+        "    def _unpack_cond(self, raw):",
+        "        if self._single_cond_out:",
+        "            return raw.chunk(2, dim=-1)",
+        "        if isinstance(raw, dict):",
+        "            return raw['mu'], raw['log_scale']",
+        "        return raw[0], raw[1]",
+        "",
+        "    def _clamp_log_scale(self, ls: torch.Tensor) -> torch.Tensor:",
+        "        if self.scale_clamp is None:",
+        "            return ls",
+        "        return self.scale_clamp * torch.tanh(ls / self.scale_clamp)",
+        "",
+        "    def _bind_inverse_consts(self, const_args, const, const_kwargs):",
+        "        if not self.const_ports:",
+        "            if const_args or const is not None or const_kwargs:",
+        "                raise ValueError('FlowBlock accepts no const inputs')",
+        "            return ()",
+        "        bound = {}",
+        "        if const is not None:",
+        "            for key, val in const.items():",
+        "                if key not in self.const_ports:",
+        "                    raise ValueError(f'Unknown const port {key!r}; expected {self.const_ports}')",
+        "                bound[key] = val",
+        "        if len(const_args) > len(self.const_ports):",
+        "            raise ValueError(f'Too many positional const inputs: expected {len(self.const_ports)}, got {len(const_args)}')",
+        "        for key, val in zip(self.const_ports, const_args):",
+        "            if key in bound:",
+        "                raise ValueError(f'Duplicate const input {key!r}')",
+        "            bound[key] = val",
+        "        for key, val in const_kwargs.items():",
+        "            if key not in self.const_ports:",
+        "                raise ValueError(f'Unknown const port {key!r}; expected {self.const_ports}')",
+        "            if key in bound:",
+        "                raise ValueError(f'Duplicate const input {key!r}')",
+        "            bound[key] = val",
+        "        missing = [p for p in self.const_ports if p not in bound]",
+        "        if missing:",
+        "            raise ValueError(f'Missing const input(s): {missing}')",
+        "        return tuple(bound[p] for p in self.const_ports)",
+        "",
+        "    def _run_cond(self, u_in, const_vals, loop_steps):",
+        "        if self._has_loop:",
+        "            return self.conditioner(u_in, *const_vals, loop_steps=loop_steps)",
+        "        return self.conditioner(u_in, *const_vals)",
+        "",
+        "    def forward(self, x, *const_vals, loop_steps=None):",
+        "        if x.shape[0] == 0:",
+        "            z_empty = x + 0 if x.requires_grad else x.clone()",
+        "            return z_empty, x.new_zeros((0, 1))",
+        "        u = x.flip(1) if self.reverse else x",
+        "        u_shift = torch.cat((torch.zeros_like(u[:, :1]), u[:, :-1]), dim=1)",
+        "        raw = self._run_cond(u_shift, const_vals, loop_steps)",
+        "        mu_raw, ls_raw = self._unpack_cond(raw)",
+        "        acc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32",
+        "        u_acc = u.to(acc_dtype)",
+        "        mu_tail = mu_raw[:, 1:].to(acc_dtype)",
+        "        ls_tail = self._clamp_log_scale(ls_raw[:, 1:].to(acc_dtype))",
+        "        z_tail = (u_acc[:, 1:] - mu_tail) * torch.exp(-ls_tail)",
+        "        z_scan = torch.cat((u_acc[:, :1], z_tail), dim=1).to(x.dtype)",
+        "        log_det = (-ls_tail.sum(dim=(1, 2))).unsqueeze(-1).to(x.dtype)",
+        "        z = z_scan.flip(1) if self.reverse else z_scan",
+        "        return z, log_det",
+        "",
+        "    def inverse(self, z, *const_args, const=None, loop_steps=None, **const_kwargs):",
+        "        const_vals = self._bind_inverse_consts(const_args, const, const_kwargs)",
+        "        B, T, D = z.shape",
+        "        if B == 0:",
+        "            return z + 0 if z.requires_grad else z.clone()",
+        "        z_scan = z.flip(1) if self.reverse else z",
+        "        if T <= 1:",
+        "            x_scan = z_scan + 0 if z_scan.requires_grad else z_scan.clone()",
+        "            return x_scan.flip(1) if self.reverse else x_scan",
+        "        acc_dtype = torch.float64 if z.dtype == torch.float64 else torch.float32",
+        "        if not torch.is_grad_enabled():",
+        "            x_scan = torch.empty_like(z_scan)",
+        "            x_scan[:, 0] = z_scan[:, 0]",
+        "            u_buf = torch.zeros_like(z_scan)",
+        "            for t in range(1, T):",
+        "                u_buf[:, t] = x_scan[:, t - 1]",
+        "                raw = self._run_cond(u_buf, const_vals, loop_steps)",
+        "                mu_all, ls_all = self._unpack_cond(raw)",
+        "                mu_acc = mu_all[:, t].to(acc_dtype)",
+        "                ls_acc = self._clamp_log_scale(ls_all[:, t].to(acc_dtype))",
+        "                x_scan[:, t] = (mu_acc + torch.exp(ls_acc) * z_scan[:, t].to(acc_dtype)).to(z.dtype)",
+        "        else:",
+        "            recovered = [z_scan[:, :1]]",
+        "            zeros_1 = torch.zeros_like(z_scan[:, :1])",
+        "            for t in range(1, T):",
+        "                parts = [zeros_1, *recovered]",
+        "                if t < T - 1:",
+        "                    parts.append(torch.zeros((B, T - 1 - t, D), device=z.device, dtype=z.dtype))",
+        "                u_buf = torch.cat(parts, dim=1)",
+        "                raw = self._run_cond(u_buf, const_vals, loop_steps)",
+        "                mu_all, ls_all = self._unpack_cond(raw)",
+        "                mu_acc = mu_all[:, t:t + 1].to(acc_dtype)",
+        "                ls_acc = self._clamp_log_scale(ls_all[:, t:t + 1].to(acc_dtype))",
+        "                x_t = (mu_acc + torch.exp(ls_acc) * z_scan[:, t:t + 1].to(acc_dtype)).to(z.dtype)",
+        "                recovered.append(x_t)",
+        "            x_scan = torch.cat(recovered, dim=1)",
+        "        return x_scan.flip(1) if self.reverse else x_scan",
+        "",
+    ])
+
+
 def _emit_loop_forward(node, output_lines, path, bundle, ref_expr):
     nid = node.id
     state_ports = tuple(node.args["state_ports"])
@@ -411,10 +826,12 @@ def _emit_loop_forward(node, output_lines, path, bundle, ref_expr):
 
 def _model_source(plan, class_name, bundle, submodels, is_submodule, prefix=""):
     from .registry import Registry
+    from .resolver import _propagate_dtypes
     from .torch import _symbol_values
 
     registry = plan.registry or Registry.builtins()
     specs = {node.id: None if node.op in STRUCTURED_OPS else registry.by_identity(node.op) for node in plan.nodes}
+    plan_dtypes = _propagate_dtypes(plan, plan.nodes, specs) if any(n.op == ROUTE_BLOCK_OP for n in plan.nodes) else None
     plan_has_loop = _has_loop(plan.nodes)
     node_calls = {}
     for node in plan.nodes:
@@ -442,6 +859,63 @@ def _model_source(plan, class_name, bundle, submodels, is_submodule, prefix=""):
                 f"{rdim}, {gran!r}, {str(node.args['scoring'])!r}, "
                 f"{float(node.args['routed_scaling_factor'])!r}, {bool(node.args['router_bias'])!r}, "
                 f"{const_per_token!r}, {tuple(node.body.output_shape[1:])!r}, {nested_loop!r})"
+            )
+            continue
+        if node.op == ROUTE_BLOCK_OP:
+            if "_RouteBlock" not in submodels:
+                submodels["_RouteBlock"] = _route_block_source(bundle)
+            gran = str(node.args["granularity"])
+            x_s = tuple(node.input_shapes["x"])
+            const_ports = tuple(node.args["const_ports"])
+            const_per_token = tuple(
+                (gran == "token" and len(x_s) == 3 and len(node.input_shapes[c]) == 3)
+                for c in const_ports
+            )
+            branch_cls_names = [
+                _submodel(branch, f"{node.id}_b{idx}", bundle, submodels, f"{prefix}{node.id}/branches.{idx}/")
+                for idx, branch in enumerate(node.branches)
+            ]
+            branch_has_loop = tuple(_has_loop(branch.nodes) for branch in node.branches)
+            b0_outs = node.branches[0].outputs
+            branch_out_shapes = tuple(
+                tuple(b0_outs[port if port in b0_outs else EXTERNAL_OUTPUT]["shape"][1:])
+                for port in node.outputs
+            )
+            out_dtype_entries = []
+            for port in node.outputs:
+                dt_name = plan_dtypes[f"node:{node.id}/{port}"]
+                out_dtype_entries.append(f"({dt_name == plan.dtype!r}, torch.{dt_name})")
+            out_dtypes_expr = "(" + ", ".join(out_dtype_entries) + (",)" if len(out_dtype_entries) == 1 else ")")
+            cls_tuple = "(" + ", ".join(branch_cls_names) + (",)" if len(branch_cls_names) == 1 else ")")
+            node_calls[node.id] = (
+                f"_RouteBlock({cls_tuple}, {gran!r}, {const_per_token!r}, "
+                f"{branch_out_shapes!r}, {out_dtypes_expr}, torch.{plan.dtype}, "
+                f"{len(node.outputs)}, {branch_has_loop!r}, {node.id!r})"
+            )
+            continue
+        if node.op == TTT_BLOCK_OP:
+            if "_TTTBlock" not in submodels:
+                submodels["_TTTBlock"] = _ttt_block_source()
+            mem_cls_name = _submodel(node.body, node.id, bundle, submodels, prefix + node.id + "/")
+            bound_ports = tuple(p for p in ("q", "k", "v", "lr", "decay", "momentum") if p in node.inputs)
+            out_features = int(node.output_shapes["out"][-1])
+            node_calls[node.id] = (
+                f"_TTTBlock({mem_cls_name}, {int(node.args['chunk_size'])}, {str(node.args['loss'])!r}, "
+                f"{float(node.args['huber_delta'])!r}, {node.args['grad_clip']!r}, "
+                f"{float(node.args['default_lr'])!r}, {float(node.args['default_decay'])!r}, "
+                f"{float(node.args['default_momentum'])!r}, {bound_ports!r}, {out_features})"
+            )
+            continue
+        if node.op == FLOW_BLOCK_OP:
+            if "_FlowBlock" not in submodels:
+                submodels["_FlowBlock"] = _flow_block_source(bundle)
+            sub_cls_name = _submodel(node.body, node.id, bundle, submodels, prefix + node.id + "/")
+            const_ports = tuple(node.args["const_ports"])
+            single_cond_out = len(node.body.outputs) == 1
+            nested_loop = _has_loop(node.body.nodes)
+            node_calls[node.id] = (
+                f"_FlowBlock({sub_cls_name}, {bool(node.args['reverse'])!r}, "
+                f"{node.args['scale_clamp']!r}, {const_ports!r}, {single_cond_out!r}, {nested_loop!r})"
             )
             continue
         spec = specs[node.id]
@@ -572,8 +1046,45 @@ def _model_source(plan, class_name, bundle, submodels, is_submodule, prefix=""):
             )
             output_lines.append(f"        {ref_expr(f'node:{node.id}/out')} = self.nodes['n_{node.id}']({', '.join(call_parts)})")
             continue
+        if node.op == ROUTE_BLOCK_OP:
+            const_ports = tuple(node.args["const_ports"])
+            call_parts = [
+                ref_expr(node.inputs["x"]),
+                ref_expr(node.inputs["route_ids"]),
+                *(ref_expr(node.inputs[c]) for c in const_ports),
+            ]
+            if any(_has_loop(branch.nodes) for branch in node.branches):
+                call_parts.append("loop_steps=loop_steps")
+            out_shapes = [str(list(s)) for s in node.output_shapes.values()]
+            output_lines.append(
+                f"        # [{node.id}] route_block({len(node.branches)}x, {node.args['granularity']}) -> shape {', '.join(out_shapes)}"
+            )
+            out_vars = ", ".join(ref_expr(f"node:{node.id}/{port}") for port in node.outputs)
+            output_lines.append(f"        {out_vars} = self.nodes['n_{node.id}']({', '.join(call_parts)})")
+            continue
+        if node.op == TTT_BLOCK_OP:
+            bound_ports = tuple(p for p in ("q", "k", "v", "lr", "decay", "momentum") if p in node.inputs)
+            call_parts = [ref_expr(node.inputs[p]) for p in bound_ports]
+            out_shapes = [str(list(s)) for s in node.output_shapes.values()]
+            output_lines.append(
+                f"        # [{node.id}] ttt_block(chunk={node.args['chunk_size']}, loss={node.args['loss']}) -> shape {', '.join(out_shapes)}"
+            )
+            output_lines.append(f"        {ref_expr(f'node:{node.id}/out')} = self.nodes['n_{node.id}']({', '.join(call_parts)})")
+            continue
+        if node.op == FLOW_BLOCK_OP:
+            const_ports = tuple(node.args["const_ports"])
+            call_parts = [ref_expr(node.inputs["x"]), *(ref_expr(node.inputs[c]) for c in const_ports)]
+            if _has_loop(node.body.nodes):
+                call_parts.append("loop_steps=loop_steps")
+            out_shapes = [str(list(s)) for s in node.output_shapes.values()]
+            output_lines.append(
+                f"        # [{node.id}] flow_block(reverse={bool(node.args['reverse'])}) -> shape {', '.join(out_shapes)}"
+            )
+            out_vars = ", ".join(ref_expr(f"node:{node.id}/{port}") for port in node.outputs)
+            output_lines.append(f"        {out_vars} = self.nodes['n_{node.id}']({', '.join(call_parts)})")
+            continue
         spec = specs[node.id]
-        port_order = spec.input_ports_for(node.args)
+        port_order = spec.input_ports_for(node.args, node.inputs)
         call_args = ", ".join(ref_expr(node.inputs[port]) for port in port_order)
         call_expr = f"self.nodes['n_{node.id}']({call_args})"
 
@@ -600,6 +1111,98 @@ def _model_source(plan, class_name, bundle, submodels, is_submodule, prefix=""):
     output_lines.append(f"        return {result}")
 
     output_lines.append("")
+
+    if not is_submodule and any(n.op == FLOW_BLOCK_OP for n in plan.nodes):
+        from .torch import _find_flow_inverse_plan
+        try:
+            _, inv_other_inputs, inv_cond_nodes, inv_steps = _find_flow_inverse_plan(plan)
+        except HNDLError:
+            inv_steps = None
+        if inv_steps is not None:
+            inv_reserved = {"self", "torch", "z", "_cur", "loop_steps"}
+            inv_refs = {
+                f"input:{name}": f"_input_{name}" if name in inv_reserved else name
+                for name in inv_other_inputs
+            }
+            inv_sig_parts = ["z", *(inv_refs[f"input:{name}"] for name in inv_other_inputs)]
+            if plan_has_loop:
+                output_lines.append(f"    def inverse(self, {', '.join(inv_sig_parts)}, *, loop_steps=None):")
+                if not prefix:
+                    resolve = bundle.include(_resolve_loop_steps)
+                    output_lines.append(f"        loop_steps = {resolve}({_collect_loop_defaults(plan)!r}, loop_steps)")
+            else:
+                output_lines.append(f"    def inverse(self, {', '.join(inv_sig_parts)}):")
+            for ci, cnode in enumerate(inv_cond_nodes):
+                for cj, cport in enumerate(cnode.outputs):
+                    inv_refs[f"node:{cnode.id}/{cport}"] = f"_c{ci}_{cj}"
+            inv_ref_expr = inv_refs.__getitem__
+            for cnode in inv_cond_nodes:
+                if cnode.op == LOOP_OP:
+                    _emit_loop_forward(cnode, output_lines, prefix + cnode.id, bundle, inv_ref_expr)
+                    continue
+                if cnode.op == MOE_BLOCK_OP:
+                    c_consts = tuple(cnode.args["const_ports"])
+                    c_parts = [inv_ref_expr(cnode.inputs["x"]), *(inv_ref_expr(cnode.inputs[c]) for c in c_consts)]
+                    if _has_loop(cnode.body.nodes):
+                        c_parts.append("loop_steps=loop_steps")
+                    output_lines.append(f"        {inv_ref_expr(f'node:{cnode.id}/out')} = self.nodes['n_{cnode.id}']({', '.join(c_parts)})")
+                    continue
+                if cnode.op == ROUTE_BLOCK_OP:
+                    c_consts = tuple(cnode.args["const_ports"])
+                    c_parts = [
+                        inv_ref_expr(cnode.inputs["x"]),
+                        inv_ref_expr(cnode.inputs["route_ids"]),
+                        *(inv_ref_expr(cnode.inputs[c]) for c in c_consts),
+                    ]
+                    if any(_has_loop(branch.nodes) for branch in cnode.branches):
+                        c_parts.append("loop_steps=loop_steps")
+                    c_outs = ", ".join(inv_ref_expr(f"node:{cnode.id}/{port}") for port in cnode.outputs)
+                    output_lines.append(f"        {c_outs} = self.nodes['n_{cnode.id}']({', '.join(c_parts)})")
+                    continue
+                if cnode.op == TTT_BLOCK_OP:
+                    c_ports = tuple(p for p in ("q", "k", "v", "lr", "decay", "momentum") if p in cnode.inputs)
+                    c_parts = [inv_ref_expr(cnode.inputs[p]) for p in c_ports]
+                    output_lines.append(f"        {inv_ref_expr(f'node:{cnode.id}/out')} = self.nodes['n_{cnode.id}']({', '.join(c_parts)})")
+                    continue
+                if cnode.op == FLOW_BLOCK_OP:
+                    c_consts = tuple(cnode.args["const_ports"])
+                    c_parts = [inv_ref_expr(cnode.inputs["x"]), *(inv_ref_expr(cnode.inputs[c]) for c in c_consts)]
+                    if _has_loop(cnode.body.nodes):
+                        c_parts.append("loop_steps=loop_steps")
+                    c_outs = ", ".join(inv_ref_expr(f"node:{cnode.id}/{port}") for port in cnode.outputs)
+                    output_lines.append(f"        {c_outs} = self.nodes['n_{cnode.id}']({', '.join(c_parts)})")
+                    continue
+                cspec = specs[cnode.id]
+                c_order = cspec.input_ports_for(cnode.args, cnode.inputs)
+                c_args = ", ".join(inv_ref_expr(cnode.inputs[p]) for p in c_order)
+                c_call = f"self.nodes['n_{cnode.id}']({c_args})"
+                c_outs = ", ".join(inv_ref_expr(f"node:{cnode.id}/{p}") for p in cnode.outputs)
+                if cspec.module.__module__.startswith("hndl.operators.") or getattr(cspec.module, "_subgraph_plan", None):
+                    if len(cnode.outputs) == 1 and cspec.returns_tuple(cnode.args):
+                        c_outs += ","
+                    output_lines.append(f"        {c_outs} = {c_call}")
+                else:
+                    split = bundle.include(_custom_outputs)
+                    output_lines.append(f"        {c_outs}, = {split}({c_call}, {tuple(cnode.outputs)!r})")
+            output_lines.append("        _cur = z")
+            for kind, snode, extra in inv_steps:
+                if kind == "flow":
+                    f_consts = tuple(snode.args["const_ports"])
+                    f_parts = ["_cur", *(inv_ref_expr(snode.inputs[c]) for c in f_consts)]
+                    if _has_loop(snode.body.nodes):
+                        f_parts.append("loop_steps=loop_steps")
+                    output_lines.append(f"        _cur = self.nodes['n_{snode.id}'].inverse({', '.join(f_parts)})")
+                elif kind == "flip":
+                    output_lines.append(f"        _cur = _cur.flip(dims=({extra},))")
+                elif kind == "scale":
+                    output_lines.append(f"        _cur = _cur / {extra!r}")
+                elif kind == "add_const":
+                    output_lines.append(f"        _cur = _cur - {inv_ref_expr(extra)}")
+                elif kind == "sub_const":
+                    output_lines.append(f"        _cur = _cur + {inv_ref_expr(extra)}")
+            output_lines.append("        return _cur")
+            output_lines.append("")
+
     return "\n".join(output_lines)
 
 

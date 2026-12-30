@@ -1,0 +1,46 @@
+# Kimi Block Attention Residuals (Block AttnRes, arXiv:2603.15031) causal
+# decoder at toy scale: 4 transformer layers (8 sublayers) partitioned into
+# 2 blocks of 4 sublayers each, using additive partial sums inside each block
+# and RMSNorm-keyed softmax depth attention (query_merge) over completed block
+# summaries plus the current partial block.
+
+def attn_sublayer(h):
+    return attention(rms_norm(h, name="norm"), 4, causal=True, rope=True, bias=False, name="attn")
+
+
+def ffn_sublayer(h):
+    return swiglu(rms_norm(h, name="norm"), 384, bias=False, name="ffn")
+
+
+# Block 0: token embedding
+b0 = embedding(256, 128, name="tok_emb")
+
+# Block 1: layers 0 and 1 (4 sublayers), attending over [b0] + partial
+p1 = attn_sublayer(b0, name="l0_attn")
+
+h = query_merge(b0, p1, name="l0_ffn_res")
+p1 = add(p1, ffn_sublayer(h, name="l0_ffn"), name="l0_ffn_acc")
+
+h = query_merge(b0, p1, name="l1_attn_res")
+p1 = add(p1, attn_sublayer(h, name="l1_attn"), name="l1_attn_acc")
+
+h = query_merge(b0, p1, name="l1_ffn_res")
+b1 = add(p1, ffn_sublayer(h, name="l1_ffn"), name="l1_ffn_acc")
+
+# Block 2: layers 2 and 3 (4 sublayers), attending over [b0, b1] + partial
+h = query_merge(b0, b1, name="l2_attn_res")
+p2 = attn_sublayer(h, name="l2_attn")
+
+h = query_merge(b0, b1, p2, name="l2_ffn_res")
+p2 = add(p2, ffn_sublayer(h, name="l2_ffn"), name="l2_ffn_acc")
+
+h = query_merge(b0, b1, p2, name="l3_attn_res")
+p2 = add(p2, attn_sublayer(h, name="l3_attn"), name="l3_attn_acc")
+
+h = query_merge(b0, b1, p2, name="l3_ffn_res")
+b2 = add(p2, ffn_sublayer(h, name="l3_ffn"), name="l3_ffn_acc")
+
+# Final readout aggregates all completed block summaries [b0, b1, b2]
+h = query_merge(b0, b1, b2, name="final_res")
+rms_norm(h, name="final_norm")
+linear(bias=False, name="lm_head")

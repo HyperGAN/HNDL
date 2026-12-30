@@ -239,7 +239,7 @@ def test_example_params_ids_and_filtering():
     assert all(not example.network for _, example in testing.example_cases(REGISTRY, network=False))
 
 
-class Shift(nn.Module):
+class Nudge(nn.Module):
     """``out = x + 1``."""
 
     def forward(self, x):
@@ -251,35 +251,35 @@ def _allocating():
     return torch.empty(0).device.type != "meta"
 
 
-class WrongWidth(Shift):
+class WrongWidth(Nudge):
     """Drops half the features."""
 
     def forward(self, x):
         return x[:, :4]
 
 
-class NotFinite(Shift):
+class NotFinite(Nudge):
     """Returns NaN."""
 
     def forward(self, x):
         return x * float("nan")
 
 
-class NaNGradient(Shift):
+class NaNGradient(Nudge):
     """A finite output whose input gradient is 0 * inf."""
 
     def forward(self, x):
         return x + 1 + 0 * (x - x.detach()).sqrt()
 
 
-class Noisy(Shift):
+class Noisy(Nudge):
     """Draws fresh noise in every forward."""
 
     def forward(self, x):
         return x + torch.rand_like(x)
 
 
-class HiddenParameter(Shift):
+class HiddenParameter(Nudge):
     """Allocates a parameter only when it is not being measured."""
 
     def __init__(self):
@@ -288,7 +288,7 @@ class HiddenParameter(Shift):
             self.weight = nn.Parameter(torch.zeros(3))
 
 
-class HiddenBuffer(Shift):
+class HiddenBuffer(Nudge):
     """Allocates a buffer only when it is not being measured."""
 
     def __init__(self):
@@ -297,7 +297,7 @@ class HiddenBuffer(Shift):
             self.register_buffer("state", torch.zeros(3))
 
 
-class IntegerParameter(Shift):
+class IntegerParameter(Nudge):
     """Holds a parameter the plan's dtype cannot cast."""
 
     def __init__(self):
@@ -316,48 +316,48 @@ def _rank_two(s):
     s.equal("x", "out")
 
 
-def broken_registry(module=Shift, **overrides):
+def broken_registry(module=Nudge, **overrides):
     registry = Registry.builtins()
-    declaration = dict(identity="host.shift", summary="Add one.", shape="x[B, ...] -> out[B, ...]",
+    declaration = dict(identity="host.nudge", summary="Add one.", shape="x[B, ...] -> out[B, ...]",
                        reference=lambda module: lambda x: x + 1,
-                       examples=[Example("linear(8)\nshift()", ("B", 4), ("B", 8))])
+                       examples=[Example("linear(8)\nnudge()", ("B", 4), ("B", 8))])
     declaration.update(overrides)
     # A fresh subclass per registry, keeping only the class's own docstring.
     cls = type(module.__name__, (module,), {"__doc__": module.__dict__.get("__doc__")})
-    registry.operator("shift", **declaration)(cls)
+    registry.operator("nudge", **declaration)(cls)
     return registry
 
 
 @pytest.mark.parametrize("module,overrides,message", [
-    (Shift, {"reference": lambda module: lambda x: x + 2},
-     "shift example 0 on cpu, reference: n1: output differs from the reference"),
-    (Shift, {"reference": lambda module: lambda x: (x + 1, x + 1)},
+    (Nudge, {"reference": lambda module: lambda x: x + 2},
+     "nudge example 0 on cpu, reference: n1: output differs from the reference"),
+    (Nudge, {"reference": lambda module: lambda x: (x + 1, x + 1)},
      "reference: n1: the module returns 1 tensors, the reference 2"),
-    (Shift, {"reference": lambda module: lambda x: 2 * x.detach() - x + 1},
+    (Nudge, {"reference": lambda module: lambda x: 2 * x.detach() - x + 1},
      "reference: n1: input gradient differs from the reference"),
-    (Shift, {"reference": lambda module: lambda x: x.detach() + 1},
+    (Nudge, {"reference": lambda module: lambda x: x.detach() + 1},
      "reference: n1: the module carries a gradient the reference does not"),
-    (Shift, {"examples": [Example("linear(8)", ("B", 4), ("B", 8))]}, "example does not use shift"),
-    (Shift, {"examples": []}, "shift needs at least one Example"),
-    (Shift, {"summary": "Add one:"}, "shift needs a one-sentence summary"),
-    (Undocumented, {}, "shift needs a class docstring"),
-    (Shift, {"shape": "x -> out", "relation": _rank_two}, "shift uses a relation function and needs shape_text"),
-    (NotFinite, {}, "shift example 0 on cpu in float32: shift: output is not finite"),
-    (NaNGradient, {}, "in float32: shift: the input gradient is missing or not finite"),
-    (Noisy, {}, "in float32: shift: a rebuild from the same seed differs"),
-    (HiddenParameter, {}, r"in float32: shift: parameter_counts \{'n0': 40, 'n1': 0\} disagrees with the built "
+    (Nudge, {"examples": [Example("linear(8)", ("B", 4), ("B", 8))]}, "example does not use nudge"),
+    (Nudge, {"examples": []}, "nudge needs at least one Example"),
+    (Nudge, {"summary": "Add one:"}, "nudge needs a one-sentence summary"),
+    (Undocumented, {}, "nudge needs a class docstring"),
+    (Nudge, {"shape": "x -> out", "relation": _rank_two}, "nudge uses a relation function and needs shape_text"),
+    (NotFinite, {}, "nudge example 0 on cpu in float32: nudge: output is not finite"),
+    (NaNGradient, {}, "in float32: nudge: the input gradient is missing or not finite"),
+    (Noisy, {}, "in float32: nudge: a rebuild from the same seed differs"),
+    (HiddenParameter, {}, r"in float32: nudge: parameter_counts \{'n0': 40, 'n1': 0\} disagrees with the built "
                           r"modules \{'n0': 40, 'n1': 3\}"),
-    (HiddenBuffer, {}, "in float32: shift: the build receipt reports 160 state bytes, the module holds 172"),
-    (IntegerParameter, {}, "in float32: shift: float32 plan built parameters of dtype torch.int64"),
+    (HiddenBuffer, {}, "in float32: nudge: the build receipt reports 160 state bytes, the module holds 172"),
+    (IntegerParameter, {}, "in float32: nudge: float32 plan built parameters of dtype torch.int64"),
 ])
 def test_harness_reports_a_broken_operator(module, overrides, message):
     with pytest.raises(AssertionError, match=message):
-        testing.check_operator(broken_registry(module, **overrides), "shift", devices=["cpu"])
+        testing.check_operator(broken_registry(module, **overrides), "nudge", devices=["cpu"])
 
 
 def test_harness_passes_on_the_error_hndl_raises_for_a_wrong_output_shape():
-    with pytest.raises(HNDLError, match=r"E_RUNTIME.*shift 'n1' output 'out': expected shape \[B=2, 8\], got \[2, 4\]"):
-        testing.check_operator(broken_registry(WrongWidth), "shift", devices=["cpu"])
+    with pytest.raises(HNDLError, match=r"E_RUNTIME.*nudge 'n1' output 'out': expected shape \[B=2, 8\], got \[2, 4\]"):
+        testing.check_operator(broken_registry(WrongWidth), "nudge", devices=["cpu"])
 
 
 def test_harness_checks_the_plan_and_the_model_hndl_produce(monkeypatch):
@@ -367,26 +367,26 @@ def test_harness_checks_the_plan_and_the_model_hndl_produce(monkeypatch):
 
     spec, example = REGISTRY.get("decimate"), REGISTRY.get("decimate").examples[0]
     registry = broken_registry()
-    shift = registry.get("shift")
+    nudge = registry.get("nudge")
     original_repr = GraphModule.__repr__
     with monkeypatch.context() as patch:
         patch.setattr(GraphModule, "__repr__", lambda self: (torch.rand(1), original_repr(self))[1])
-        with pytest.raises(AssertionError, match=r"shift: repr\(model\) consumed random numbers"):
-            testing.check_build_and_run(registry, shift, shift.examples[0])
+        with pytest.raises(AssertionError, match=r"nudge: repr\(model\) consumed random numbers"):
+            testing.check_build_and_run(registry, nudge, nudge.examples[0])
     with monkeypatch.context() as patch:
         patch.setattr(GraphModule, "__repr__", lambda self: "GraphModule()")
-        with pytest.raises(AssertionError, match=r"shift: repr\(model\) does not name the operator"):
-            testing.check_build_and_run(registry, shift, shift.examples[0])
+        with pytest.raises(AssertionError, match=r"nudge: repr\(model\) does not name the operator"):
+            testing.check_build_and_run(registry, nudge, nudge.examples[0])
     with monkeypatch.context() as patch:
         patch.setattr(testing, "_replay", lambda graph, registry: lambda x: (registry.ops.linear(8, bias=False),
-                                                                           registry.ops.shift())[1])
-        with pytest.raises(AssertionError, match="shift: native Python replay resolves to a different plan"):
-            testing.check_round_trip(registry, shift, shift.examples[0])
+                                                                           registry.ops.nudge())[1])
+        with pytest.raises(AssertionError, match="nudge: native Python replay resolves to a different plan"):
+            testing.check_round_trip(registry, nudge, nudge.examples[0])
     with monkeypatch.context() as patch:
         other = resolve("linear(8)", registry=registry, input_shape=("B", 4), output_shape=("B", 8))
         patch.setattr(testing, "ResolvedPlan", type("Stale", (), {"from_json": staticmethod(lambda *a, **k: other)}))
-        with pytest.raises(AssertionError, match="shift: the plan changes when saved and restored"):
-            testing.check_round_trip(registry, shift, shift.examples[0])
+        with pytest.raises(AssertionError, match="nudge: the plan changes when saved and restored"):
+            testing.check_round_trip(registry, nudge, nudge.examples[0])
     with monkeypatch.context() as patch:
         # A resolver that stops leaving Arg(since=...) defaults out of the plan.
         patch.setattr(hndl.resolver, "_canonical_arguments", lambda spec, args, source: (args, source))
@@ -418,7 +418,7 @@ def test_capture_hint_does_not_suggest_an_alias_bound_to_another_operator():
 
     @registry.operator("linear", identity="host.mylinear", summary="Not the built-in linear.",
                        shape="x[B, ...] -> out[B, ...]")
-    class MyLinear(Shift):
+    class MyLinear(Nudge):
         """``out = x + 1``."""
 
     with pytest.raises(HNDLError, match=r"binds linear@1, .* \(ops.linear in this capture binds "
@@ -434,11 +434,71 @@ def test_conv_axis_helpers_reject_a_port_without_the_axis(helper):
 
     @registry.operator("bad", identity="host.bad", summary="Strides an axis the port lacks.", shape="x -> out",
                        relation=lambda s: helper(s, 2, kernel=1, stride=2), shape_text="axis 2 strided by 2")
-    class Bad(Shift):
+    class Bad(Nudge):
         """``out = x + 1``."""
 
     with pytest.raises(HNDLError, match="E_CONSTRAINT.*Port x has rank 2, which has no axis 2"):
         resolve("bad()", registry=registry, input_shape=("B", 4), output_shape=("B", 2))
+
+
+def _resolve_relation(relation):
+    registry = Registry()
+
+    @registry.operator("probe", identity="host.probe", summary="Probes a relation.", shape="x -> out",
+                       relation=relation, shape_text="probe")
+    class Probe(Nudge):
+        """``out = x + 1``."""
+
+    return resolve("probe()", registry=registry, input_shape=("B", 4, 16), output_shape=("B", 4, 8))
+
+
+@pytest.mark.parametrize("args, kwargs", [
+    ((2,), {"kernel": 1, "stride": 2}),
+    ((2, 1, 2, 0, 1), {}),
+    ((), {"axis": 2, "kernel": 1, "stride": 2}),
+    (("x", "out"), {"axis": 2, "kernel": 1, "stride": 2}),
+    (("x",), {"axis": 2, "kernel": 1, "stride": 2, "out": "out"}),
+    ((2, 1), {"stride": 2, "x": "x", "out": "out"}),
+])
+def test_conv_axis_accepts_every_call_form(args, kwargs):
+    plan = _resolve_relation(lambda s: conv_axis(s, *args, **kwargs))
+    assert plan.nodes[-1].output_shapes["out"] == ("B", 4, 8)
+
+
+@pytest.mark.parametrize("args, kwargs, message", [
+    ((), {"kernel": 1, "stride": 2}, "requires an axis argument"),
+    (("x", "out"), {"kernel": 1, "stride": 2}, "requires an axis argument"),
+    (("x", "out", 2), {"kernel": 1, "stride": 2}, "axis .*by keyword after port names, got 2"),
+    (("x", 2), {"kernel": 1, "stride": 2}, "axis .*by keyword after port names, got 2"),
+    ((2,), {"stride": 2}, "requires a kernel argument"),
+    ((2.0,), {"kernel": 1}, "axis must be an integer, got 2.0"),
+    ((None,), {"kernel": 1}, "axis must be an integer, got None"),
+    ((True,), {"kernel": 1}, "axis must be an integer, got True"),
+    ((2,), {"kernel": None}, "kernel must be an integer, got None"),
+    ((2,), {"kernel": 0}, "kernel must be at least 1, got 0"),
+    ((2,), {"kernel": 1, "stride": 0}, "stride must be at least 1, got 0"),
+    ((2,), {"kernel": 1, "stride": 2.0}, "stride must be an integer, got 2.0"),
+    ((2,), {"kernel": 1, "padding": "same"}, "padding must be an integer, got 'same'"),
+    ((2,), {"kernel": 1, "dilation": 0}, "dilation must be at least 1, got 0"),
+    ((2, 1, 2, 0, 1, 999), {}, "at most 5 positional arguments, got 6"),
+    ((2, 1), {"kernel": 3, "stride": 2}, "kernel supplied positionally and by keyword"),
+    ((2, 1, 2), {"stride": 3}, "stride supplied positionally and by keyword"),
+    ((2,), {"kernel": 1, "strides": 2}, "no argument 'strides'"),
+])
+def test_conv_axis_reports_a_malformed_call_as_e_argument(args, kwargs, message):
+    with pytest.raises(HNDLError, match=rf"E_ARGUMENT \(node n0; .*conv_axis.*{message}"):
+        _resolve_relation(lambda s: conv_axis(s, *args, **kwargs))
+
+
+@pytest.mark.parametrize("args, kwargs, message", [
+    ((2.0, 1), {}, "axis must be an integer, got 2.0"),
+    ((2, None), {}, "kernel must be an integer, got None"),
+    ((2, 1), {"stride": 0}, "stride must be at least 1, got 0"),
+    ((2, 1), {"output_padding": 0.5}, "output_padding must be an integer, got 0.5"),
+])
+def test_conv_transpose_axis_reports_a_malformed_call_as_e_argument(args, kwargs, message):
+    with pytest.raises(HNDLError, match=rf"E_ARGUMENT \(node n0; .*conv_transpose_axis {message}"):
+        _resolve_relation(lambda s: conv_transpose_axis(s, *args, **kwargs))
 
 
 def test_importing_hndl_and_its_harness_does_not_import_pytest():
@@ -494,7 +554,7 @@ def test_relations_conv_input_range_and_transpose_input_guards():
 
     @registry.operator("bad_neg", identity="host.bad_neg", summary="Negative axis.", shape="x -> out",
                        relation=lambda s: conv_axis(s, -1, kernel=1, stride=1), shape_text="axis -1")
-    class BadNeg(Shift):
+    class BadNeg(Nudge):
         pass
 
     with pytest.raises(HNDLError, match="E_CONSTRAINT.*has no axis -1"):

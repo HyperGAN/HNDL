@@ -1,0 +1,9 @@
+{
+  "title": "Tiny RWKV-7 Goose Pure-RNN Language Model",
+  "description": "A 64-token 100% attention-free RWKV-7 \"Goose\" language model: learned token embeddings followed by 4 blocks composing causal 1-step token-shift mixing (shift + learned per-channel lerp), cross-layer v_first residual gating from layer 0, generalized diagonal-plus-low-rank (DPLR) state evolution via gated_delta_attention(..., rule=\"dplr\"), and token-shifted Squared-ReLU channel-mixing blocks, followed by final RMSNorm and linear LM head. Supports constant-memory O(1) InferenceCache streaming.",
+  "input_shape": ["B", 64],
+  "output_shape": ["B", 64, 256],
+  "input_dtype": "int64",
+  "parameters": 256064,
+  "reference": "Architecture follows Peng, Zhang, Goldstein, Alcaide, Merrill et al. 2025, \"RWKV-7 'Goose' with Expressive Dynamic State Evolution\" (arXiv:2503.14456); parameter count checked against plain PyTorch: tok_emb 256·64 = 16,384, layer 0 (tm_norm 64 + shift_mu 64 + v_first_proj 4,096 + DPLR time-mix 26,880 + channel-mix 24,704 = 55,808), 3 subsequent layers each (tm_norm 64 + shift_mu 64 + v_first_gate 4,096 + DPLR time-mix 26,880 + channel-mix 24,704 = 55,808) = 167,424, final_norm 64, lm_head 64·256 = 16,384; total 16,384 + 55,808 + 167,424 + 64 + 16,384 = 256,064."
+}

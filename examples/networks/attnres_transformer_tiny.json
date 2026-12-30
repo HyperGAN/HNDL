@@ -1,0 +1,9 @@
+{
+  "title": "Tiny Kimi Block AttnRes Causal Decoder",
+  "description": "A 64-token causal language model implementing Kimi Block Attention Residuals (Block AttnRes): 4 transformer layers (8 RoPE attention and SwiGLU sublayers) partitioned into 2 blocks of 4 sublayers each, accumulating intra-block residuals additively while replacing fixed inter-block depth sums with RMSNorm-keyed query_merge softmax attention over completed block summaries and the active partial block.",
+  "input_shape": ["B", 64],
+  "output_shape": ["B", 64, 256],
+  "input_dtype": "int64",
+  "parameters": 919680,
+  "reference": "Architecture follows Chen et al. 2026 (Kimi Team / Moonshot AI), \"Attention Residuals\" (arXiv:2603.15031); parameter count: embedding 256·128 = 32,768, 4 layers with (RMSNorm 128 + 4·128·128 attention + RMSNorm 128 + 3·128·384 SwiGLU) = 4·213,248 = 852,992, 8 query_merge pseudo-queries = 8·128 = 1,024, final RMSNorm 128, head 128·256 = 32,768; total 919,680."
+}

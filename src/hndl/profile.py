@@ -9,8 +9,9 @@ from typing import TYPE_CHECKING, Any
 
 from .registry import Registry
 from .resolver import _propagate_dtypes
-from .types import (LOOP_OP, MOE_BLOCK_OP, STRUCTURED_OPS, _collect_loop_defaults,
-                    _has_loop, _resolve_loop_steps, batch_multiple, moe_block_router_dim)
+from .types import (FLOW_BLOCK_OP, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, STRUCTURED_OPS, TTT_BLOCK_OP,
+                    _collect_loop_defaults, _has_loop, _resolve_loop_steps, batch_multiple,
+                    moe_block_router_dim)
 
 if TYPE_CHECKING:
     from .types import ResolvedPlan
@@ -210,6 +211,32 @@ def _compute_node_parameters(
         params = max_len * dim
         return params, params
 
+    if alias == "rope":
+        mode = str(args.get("mode", "axial"))
+        if mode == "axial":
+            return 0, 0
+        x_s = in_shapes["x"]
+        heads = int(args.get("heads", 1))
+        head_dim = x_s[3] if len(x_s) == 4 else (x_s[2] // heads)
+        if "coords" in in_shapes:
+            coord_dim = in_shapes["coords"][2]
+        elif args.get("grid_shape"):
+            coord_dim = len(args["grid_shape"])
+        elif tuple(args.get("spatial_shape", (0, 0))) != (0, 0):
+            coord_dim = 2
+        else:
+            coord_dim = 1
+        if mode == "mixed":
+            params = heads * (head_dim // 2) * coord_dim
+            return params, params
+        block_size = int(args.get("block_size", 2))
+        num_blocks = head_dim // block_size
+        if mode == "commuting_ap":
+            params = heads * num_blocks * block_size * block_size
+            return params, params
+        params = heads * num_blocks * (block_size * block_size + coord_dim)
+        return params, params
+
     if alias == "rms_norm":
         dim = in_shapes["x"][-1]
         affine = args.get("affine", True)
@@ -272,6 +299,28 @@ def _compute_node_parameters(
         params = patterns * d
         return params, params
 
+    if alias == "product_key_experts":
+        d = in_shapes["x"][-1]
+        subkeys = int(args["subkeys"])
+        heads = int(args.get("heads", 4))
+        top_k = int(args.get("top_k", 8))
+        key_dim = int(args.get("key_dim", 32))
+        query_norm = str(args.get("query_norm", "layer_norm"))
+        num_experts = subkeys * subkeys
+        query_proj = d * (heads * key_dim)
+        if query_norm == "layer_norm":
+            q_norm = 2 * key_dim
+        elif query_norm == "rms_norm":
+            q_norm = key_dim
+        else:
+            q_norm = 0
+        subkey_banks = heads * subkeys * key_dim
+        router_params = query_proj + q_norm + subkey_banks
+        total = router_params + 2 * num_experts * d
+        active_experts = min(num_experts, heads * top_k)
+        active = router_params + 2 * active_experts * d
+        return total, active
+
     if alias == "spatial_attention":
         c = in_shapes["x"][1]
         reduction = int(args.get("reduction", 8))
@@ -322,7 +371,30 @@ def _compute_node_parameters(
             sh = args.get("spatial_shape", (0, 0))
             h, w = (sh, sh) if isinstance(sh, int) else (sh[0], sh[1])
             rpb_params = (2 * h - 1) * (2 * w - 1) * heads
-        total = q_proj + k_proj + v_proj + o_proj + qk_params + rpb_params
+        output_gate = str(args.get("output_gate", "none"))
+        if output_gate == "head":
+            gate_params = d * heads + (heads if qkv_bias else 0)
+        elif output_gate == "elementwise":
+            gate_params = d * q_dim + (q_dim if qkv_bias else 0)
+        else:
+            gate_params = 0
+        total = q_proj + k_proj + v_proj + o_proj + qk_params + rpb_params + gate_params
+        return total, total
+
+    if alias == "linear_attention":
+        d = in_shapes["x"][-1]
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (d // heads))
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        qkv_bias = bool(args.get("qkv_bias", False))
+        out_bias = bool(args.get("out_bias", True))
+        q_dim = heads * head_dim
+        kv_dim = kv_heads * head_dim
+        q_proj = d * q_dim + (q_dim if qkv_bias else 0)
+        k_proj = d * kv_dim + (kv_dim if qkv_bias else 0)
+        v_proj = d * kv_dim + (kv_dim if qkv_bias else 0)
+        o_proj = q_dim * d + (d if out_bias else 0)
+        total = q_proj + k_proj + v_proj + o_proj
         return total, total
 
     if alias == "masked_attention":
@@ -451,13 +523,20 @@ def _compute_node_parameters(
         conv_size = int(args.get("conv_size", 4))
         bias = bool(args.get("bias", False))
         decay_kind = str(args.get("decay_kind", "channel"))
+        rule = str(args.get("rule", "delta"))
         gate_rank = int(args.get("gate_rank", 0) or max(head_dim, max(1, d // 16)))
 
         q_proj = d * inner_dim + (inner_dim if bias else 0)
         k_proj = d * inner_dim + (inner_dim if bias else 0)
         v_proj = d * inner_dim + (inner_dim if bias else 0)
-        conv_params = 3 * (conv_size * inner_dim + inner_dim) if conv_size > 0 else 0
-        b_proj = d * heads + (heads if bias else 0)
+        if rule == "dplr":
+            kappa_proj = d * inner_dim + (inner_dim if bias else 0)
+            conv_params = 4 * (conv_size * inner_dim + inner_dim) if conv_size > 0 else 0
+            lr_params = d * gate_rank + gate_rank * inner_dim + inner_dim
+        else:
+            kappa_proj = 0
+            conv_params = 3 * (conv_size * inner_dim + inner_dim) if conv_size > 0 else 0
+            lr_params = d * heads + (heads if bias else 0)
 
         if decay_kind == "channel":
             alpha_down = d * gate_rank
@@ -473,7 +552,10 @@ def _compute_node_parameters(
         rms_norm_w = heads * head_dim
         o_proj = inner_dim * d + (d if bias else 0)
 
-        total = q_proj + k_proj + v_proj + conv_params + b_proj + alpha_down + alpha_up + a_log + gate_down + gate_up + rms_norm_w + o_proj
+        total = (
+            q_proj + k_proj + v_proj + kappa_proj + conv_params + lr_params
+            + alpha_down + alpha_up + a_log + gate_down + gate_up + rms_norm_w + o_proj
+        )
         return total, total
 
     if alias in ("mamba2", "ssd"):
@@ -499,6 +581,35 @@ def _compute_node_parameters(
         out_proj = inner_dim * d_model + (d_model if bias else 0)
 
         total = in_proj + conv_params + a_log + dt_bias + d_param + norm + out_proj
+        return total, total
+
+    if alias == "mamba3":
+        d_model = int(args.get("d_model", 0) or in_shapes["x"][-1])
+        d_state = int(args.get("d_state", 16))
+        expand = int(args.get("expand", 2))
+        heads = int(args.get("heads", 4))
+        head_dim = int(args.get("head_dim", 0) or ((expand * d_model) // heads))
+        mimo_rank = int(args.get("mimo_rank", 1))
+        rotary_state = bool(args.get("rotary_state", True))
+        bias = bool(args.get("bias", False))
+
+        inner_dim = heads * head_dim
+        x_dim = inner_dim * mimo_rank
+        bc_dim = heads * d_state * mimo_rank
+        theta_dim = heads * (d_state // 2) if rotary_state else 0
+        in_proj_dim = inner_dim + x_dim + 2 * bc_dim + 2 * heads + theta_dim
+        in_proj = d_model * in_proj_dim + (in_proj_dim if bias else 0)
+
+        a_log = heads
+        dt_bias = heads
+        lambda_bias = heads
+        theta_bias = theta_dim
+        d_param = heads
+        mimo_out = (heads * head_dim * mimo_rank) if mimo_rank > 1 else 0
+        norm = inner_dim
+        out_proj = inner_dim * d_model + (d_model if bias else 0)
+
+        total = in_proj + a_log + dt_bias + lambda_bias + theta_bias + d_param + mimo_out + norm + out_proj
         return total, total
 
     if alias == "moe":
@@ -596,6 +707,19 @@ def _compute_node_parameters(
             params += 2 * cout
         return params, params
 
+    if alias == "query_merge":
+        dim = in_shapes["x0"][-1]
+        return dim, dim
+
+    if alias == "quantize":
+        if str(args.get("mode", "bsq")) == "vq":
+            stages = int(args.get("stages", 1))
+            num_codes = int(args.get("num_codes", 256))
+            d = in_shapes["x"][-1]
+            params = stages * num_codes * d
+            return params, params
+        return 0, 0
+
     return 0, 0
 
 
@@ -613,7 +737,24 @@ def _compute_node_flops(
         din = in_shapes["x"][-1]
         dout = out_s[-1]
         num_tokens = math.prod(out_s[:-1])
-        return 2 * num_tokens * din * dout
+        flops = 2 * num_tokens * din * dout
+        if args.get("weight_norm", "none") != "none":
+            flops += 3 * din * dout
+        return flops
+
+    if alias == "embedding":
+        if args.get("weight_norm", "none") == "l2":
+            return 3 * out_elements
+        return out_elements
+
+    if alias == "int_remap":
+        return out_elements
+
+    if alias == "ngram_hash":
+        b, t = in_shapes["ids"]
+        heads = int(args.get("heads", 1))
+        ngram = int(args.get("ngram", 2))
+        return 2 * heads * b * t * ngram
 
     if alias == "conv1d":
         channels_last = args.get("channels_last", False)
@@ -730,7 +871,132 @@ def _compute_node_flops(
         softmax_flops = 3 * b * heads * t * t_kv
         attn_v_matmul = 2 * b * heads * t * t_kv * head_dim
         out_proj = 2 * b * t * (heads * head_dim) * d
-        return qkv_projs + qk_matmul + softmax_flops + attn_v_matmul + out_proj
+        gate_flops = 0
+        if alias == "attention":
+            output_gate = str(args.get("output_gate", "none"))
+            if output_gate == "head":
+                gate_flops = 2 * b * t * d * heads + 4 * b * t * heads + b * t * (heads * head_dim)
+            elif output_gate == "elementwise":
+                gate_flops = 2 * b * t * d * (heads * head_dim) + 5 * b * t * (heads * head_dim)
+        return qkv_projs + qk_matmul + softmax_flops + attn_v_matmul + out_proj + gate_flops
+
+    if alias == "sdpa":
+        b, t, dq = in_shapes["q"]
+        t_kv = in_shapes["k"][1]
+        dv = in_shapes["v"][2]
+        heads = int(args["heads"])
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        head_dim = int(args.get("head_dim", 0) or (dq // heads))
+        v_head_dim = int(args.get("v_head_dim", 0) or (dv // kv_heads))
+        qk_matmul = 2 * b * heads * t * t_kv * head_dim
+        softmax_flops = 3 * b * heads * t * t_kv
+        attn_v_matmul = 2 * b * heads * t * t_kv * v_head_dim
+        bias_flops = (b * heads * t * t_kv) if ("attn_bias" in in_shapes or "log_decay" in in_shapes) else 0
+        return qk_matmul + softmax_flops + attn_v_matmul + bias_flops
+
+    if alias == "block_sparse_attention":
+        b, t, dq = in_shapes["q"]
+        heads = int(args["heads"])
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        head_dim = int(args.get("head_dim", 0) or (dq // heads))
+        pattern = str(args.get("pattern", "topk"))
+        causal = bool(args.get("causal", True))
+        router_flops = 0
+
+        if pattern == "topk":
+            block_size = int(args.get("block_size", 16))
+            top_k = int(args.get("top_k", 2))
+            n_blk = math.ceil(t / block_size) if t > 0 else 0
+            if "block_scores" not in in_shapes:
+                router_flops = (
+                    b * kv_heads * t * head_dim
+                    + b * heads * t * head_dim
+                    + 2 * b * kv_heads * t * n_blk * head_dim
+                )
+            elif in_shapes["block_scores"][1] == heads and heads != kv_heads:
+                router_flops = b * heads * t * n_blk
+            if causal:
+                active_pairs = 0
+                for blk_idx in range(n_blk):
+                    blk_len = min(block_size, t - blk_idx * block_size)
+                    past_keys = min(top_k, blk_idx) * block_size
+                    active_pairs += blk_len * past_keys + blk_len * (blk_len + 1) // 2
+            else:
+                active_pairs = t * min(t, top_k * block_size)
+        elif pattern == "block_causal":
+            block_sizes = tuple(int(v) for v in args.get("block_sizes", ()))
+            active_pairs = 0
+            prefix = 0
+            for sz in block_sizes:
+                prefix += sz
+                active_pairs += sz * prefix
+        else:
+            frames, height, width = (int(v) for v in args.get("grid_shape", (1, 1, 1)))
+            sink_frames = int(args.get("sink_frames", 1))
+            spatial = height * width
+            max_band = int(math.floor(math.log2(max(frames - 1, 1))))
+            h_span, w_span = height, width
+            h_spans = [h_span]
+            w_spans = [w_span]
+            for _ in range(max_band):
+                if h_span >= w_span:
+                    h_span = max(1, (h_span + 1) // 2)
+                else:
+                    w_span = max(1, (w_span + 1) // 2)
+                h_spans.append(h_span)
+                w_spans.append(w_span)
+
+            def _axis_pairs(length, span):
+                q_cnt, rem = divmod(length, span)
+                return q_cnt * span * span + rem * rem
+
+            active_pairs = 0
+            for fi in range(frames):
+                for fj in range(frames):
+                    if causal and fj > fi:
+                        continue
+                    if fi == fj:
+                        active_pairs += (spatial * (spatial + 1) // 2) if causal else (spatial * spatial)
+                    elif fj < sink_frames:
+                        active_pairs += spatial * spatial
+                    else:
+                        band = min(max_band, int(math.floor(math.log2(abs(fi - fj)))))
+                        active_pairs += _axis_pairs(height, h_spans[band]) * _axis_pairs(width, w_spans[band])
+
+        sparse_sdpa = b * heads * active_pairs * (4 * head_dim + 3)
+        return router_flops + sparse_sdpa
+
+    if alias == "quantize":
+        x_s = in_shapes["x"]
+        tokens = math.prod(x_s[:-1])
+        d = x_s[-1]
+        elems = tokens * d
+        mode = str(args.get("mode", "bsq"))
+        if mode == "bsq":
+            return 6 * elems
+        if mode == "lfq":
+            return 2 * elems
+        if mode == "fsq":
+            return 8 * elems
+        stages = int(args.get("stages", 1))
+        num_codes = int(args.get("num_codes", 256))
+        return stages * (2 * tokens * num_codes * d + 3 * tokens * num_codes + 2 * elems)
+
+    if alias == "linear_attention":
+        b, t, d = in_shapes["x"]
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (d // heads))
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        q_dim = heads * head_dim
+        kv_dim = kv_heads * head_dim
+
+        qkv_projs = 2 * b * t * d * (q_dim + 2 * kv_dim)
+        feature_flops = 2 * b * t * (q_dim + kv_dim)
+        # Associative O(T * D_h^2): K^T V + sum(K) + Q @ S + Q @ z + norm division
+        kv_assoc = 2 * b * kv_heads * t * head_dim * head_dim + b * kv_heads * t * head_dim
+        q_readout = 2 * b * heads * t * head_dim * head_dim + 3 * b * heads * t * head_dim
+        out_proj = 2 * b * t * q_dim * d
+        return qkv_projs + feature_flops + kv_assoc + q_readout + out_proj
 
     if alias == "ark_attention":
         b, t, d = in_shapes["x"]
@@ -811,21 +1077,28 @@ def _compute_node_flops(
         inner_dim = heads * head_dim
         conv_size = int(args.get("conv_size", 4))
         decay_kind = str(args.get("decay_kind", "channel"))
+        rule = str(args.get("rule", "delta"))
         gate_rank = int(args.get("gate_rank", 0) or max(head_dim, max(1, d // 16)))
 
-        qkv_projs = 3 * 2 * b * t * d * inner_dim
-        conv_flops = (3 * 2 * b * t * inner_dim * conv_size) if conv_size > 0 else 0
-        b_proj = 2 * b * t * d * heads
+        if rule == "dplr":
+            qkv_projs = 4 * 2 * b * t * d * inner_dim
+            conv_flops = (4 * 2 * b * t * inner_dim * conv_size) if conv_size > 0 else 0
+            lr_projs = 2 * b * t * (d * gate_rank + gate_rank * inner_dim)
+            recurrence = 9 * b * t * heads * head_dim * head_dim
+        else:
+            qkv_projs = 3 * 2 * b * t * d * inner_dim
+            conv_flops = (3 * 2 * b * t * inner_dim * conv_size) if conv_size > 0 else 0
+            lr_projs = 2 * b * t * d * heads
+            # Delta-rule state decay + v_pred + rank-1 update + readout per step
+            recurrence = 7 * b * t * heads * head_dim * head_dim
         if decay_kind == "channel":
             alpha_projs = 2 * b * t * (d * gate_rank + gate_rank * inner_dim)
         else:
             alpha_projs = 2 * b * t * d * heads
         gate_projs = 2 * b * t * (d * gate_rank + gate_rank * inner_dim)
-        # Delta-rule state decay + v_pred + rank-1 update + readout per step
-        recurrence = 7 * b * t * heads * head_dim * head_dim
         norm_flops = 5 * b * t * inner_dim
         o_proj = 2 * b * t * inner_dim * d
-        return qkv_projs + conv_flops + b_proj + alpha_projs + gate_projs + recurrence + norm_flops + o_proj
+        return qkv_projs + conv_flops + lr_projs + alpha_projs + gate_projs + recurrence + norm_flops + o_proj
 
     if alias in ("mamba2", "ssd"):
         b, t, _ = in_shapes["x"]
@@ -847,15 +1120,51 @@ def _compute_node_flops(
         out_proj = 2 * b * t * inner_dim * d_model
         return in_proj + conv_flops + ssm_flops + norm_and_gate + out_proj
 
+    if alias == "mamba3":
+        b, t, _ = in_shapes["x"]
+        d_model = int(args.get("d_model", 0) or in_shapes["x"][-1])
+        d_state = int(args.get("d_state", 16))
+        expand = int(args.get("expand", 2))
+        heads = int(args.get("heads", 4))
+        head_dim = int(args.get("head_dim", 0) or ((expand * d_model) // heads))
+        mimo_rank = int(args.get("mimo_rank", 1))
+        rotary_state = bool(args.get("rotary_state", True))
+        inner_dim = heads * head_dim
+        x_dim = inner_dim * mimo_rank
+        bc_dim = heads * d_state * mimo_rank
+        theta_dim = heads * (d_state // 2) if rotary_state else 0
+        in_proj_dim = inner_dim + x_dim + 2 * bc_dim + 2 * heads + theta_dim
+
+        in_proj = 2 * b * t * d_model * in_proj_dim
+        rot_flops = (6 * b * t * 2 * bc_dim) if rotary_state else 0
+        # Trapezoidal state update + rank-R outer product + readout contraction per step
+        ssm_flops = (3 + 4 * mimo_rank) * b * t * heads * head_dim * d_state
+        mimo_combine = (2 * b * t * inner_dim * mimo_rank) if mimo_rank > 1 else 0
+        norm_and_gate = 6 * b * t * inner_dim
+        out_proj = 2 * b * t * inner_dim * d_model
+        return in_proj + rot_flops + ssm_flops + mimo_combine + norm_and_gate + out_proj
+
     if alias == "adaln_zero":
         b, t, d = in_shapes["x"]
-        d_cond = in_shapes["cond"][-1]
+        cond_s = in_shapes["cond"]
+        d_cond = cond_s[-1]
+        cond_tokens = math.prod(cond_s[:-1])
         gate = bool(args.get("gate", True))
         dim_mult = 3 if gate else 2
-        cond_proj = 2 * b * d_cond * (dim_mult * d) + 8 * b * d_cond
+        cond_proj = 2 * cond_tokens * d_cond * (dim_mult * d) + 8 * cond_tokens * d_cond
         norm_flops = 8 * b * t * d
         modulate = 2 * b * t * d
         return cond_proj + norm_flops + modulate
+
+    if alias == "fourier_features":
+        x_s = in_shapes["x"]
+        tokens = math.prod(x_s[:-1])
+        d_in = x_s[-1]
+        k = int(args["num_frequencies"])
+        if args.get("basis", "fourier") == "dct":
+            # k * pi * x + cos + separable outer products across D axes
+            return tokens * (2 * d_in * k + out_s[-1])
+        return 2 * tokens * d_in * k + 2 * tokens * k
 
     if alias == "hopfield":
         tokens = math.prod(in_shapes["x"][:-1])
@@ -866,6 +1175,44 @@ def _compute_node_flops(
         norm_flops = (8 * tokens * d) if normalize else 0
         per_step = 4 * tokens * d * patterns + 4 * tokens * patterns
         return norm_flops + steps * per_step
+
+    if alias == "product_key_experts":
+        tokens = math.prod(in_shapes["x"][:-1])
+        d = in_shapes["x"][-1]
+        subkeys = int(args["subkeys"])
+        heads = int(args.get("heads", 4))
+        top_k = int(args.get("top_k", 8))
+        key_dim = int(args.get("key_dim", 32))
+        query_norm = str(args.get("query_norm", "layer_norm"))
+        k_sub = min(top_k, subkeys)
+        q_proj_flops = 2 * tokens * d * (heads * key_dim)
+        norm_mult = 8 if query_norm == "layer_norm" else (5 if query_norm == "rms_norm" else 0)
+        q_norm_flops = norm_mult * tokens * heads * key_dim
+        subkey_flops = 2 * tokens * heads * subkeys * key_dim
+        cartesian_and_softmax = tokens * heads * (k_sub * k_sub + 3 * top_k)
+        expert_flops = 4 * tokens * heads * top_k * d + 2 * tokens * heads * top_k
+        return q_proj_flops + q_norm_flops + subkey_flops + cartesian_and_softmax + expert_flops
+
+    if alias == "token_select":
+        b, t, _ = in_shapes["x"]
+        k = int(args["k"])
+        gate = str(args.get("gate", "sigmoid"))
+        select_flops = b * t * max(1, math.ceil(math.log2(max(2, t))))
+        if gate == "sigmoid":
+            gate_flops = 4 * b * k
+        elif gate == "softmax":
+            gate_flops = 3 * b * t
+        else:
+            gate_flops = 0
+        return select_flops + gate_flops
+
+    if alias == "token_scatter":
+        b, k, d = in_shapes["update"]
+        has_weights = "weights" in in_shapes
+        mode = str(args.get("mode", "add"))
+        scale_flops = (b * k * d) if has_weights else 0
+        add_flops = (b * k * d) if mode == "add" else 0
+        return scale_flops + add_flops
 
     if alias == "spatial_attention":
         b, c, h, w = in_shapes["x"]
@@ -919,13 +1266,68 @@ def _compute_node_flops(
         ffn = mult * 2 * b * t * d * hidden_dim
         return attn_total + norms + ffn
 
+    if alias == "sinkhorn":
+        iters = int(args.get("iters", 20))
+        return (8 * iters + 1) * out_elements
+
+    if alias == "birkhoff_mix":
+        n = int(args.get("n", 4))
+        n_fact = in_shapes["x"][-1]
+        tokens = math.prod(in_shapes["x"][:-1])
+        return tokens * (3 * n_fact + 2 * n_fact * n * n)
+
+    if alias == "query_merge":
+        tokens = math.prod(out_s[:-1])
+        k = int(args.get("input_count", len(in_shapes)))
+        d = out_s[-1]
+        norm_flops = (5 * tokens * k * d) if args.get("norm", "rms_norm") == "rms_norm" else 0
+        return norm_flops + 4 * tokens * k * d + 3 * tokens * k
+
+    if alias == "stack":
+        return out_elements
+
     if alias == "pixel_shuffle" and args.get("blur", False):
         return 4 * out_elements
 
-    if alias == "stop_grad":
+    if alias == "rope":
+        mode = str(args.get("mode", "axial"))
+        if mode == "axial":
+            return 2 * out_elements
+        x_s = in_shapes["x"]
+        heads = int(args.get("heads", 1))
+        if len(x_s) == 4:
+            b, h_eff, t, head_dim = x_s
+        else:
+            b, t, d = x_s
+            h_eff = heads
+            head_dim = d // heads
+        if "coords" in in_shapes:
+            coord_dim = in_shapes["coords"][2]
+            b_c = b
+        elif args.get("grid_shape"):
+            coord_dim = len(args["grid_shape"])
+            b_c = 1
+        elif tuple(args.get("spatial_shape", (0, 0))) != (0, 0):
+            coord_dim = 2
+            b_c = 1
+        else:
+            coord_dim = 1
+            b_c = 1
+        if mode == "mixed":
+            angle_flops = 2 * b_c * heads * t * (head_dim // 2) * coord_dim
+            return angle_flops + 4 * out_elements
+        block_size = int(args.get("block_size", 2))
+        num_blocks = head_dim // block_size
+        # Matrix exponential per block (~20 * b^3) + block matmul (2 * b^2 per token-block)
+        gen_flops = (2 * b_c * heads * t * num_blocks * coord_dim) if mode == "commuting_ld" else 0
+        exp_flops = b_c * heads * t * num_blocks * (20 * block_size**3)
+        apply_flops = 2 * b * h_eff * t * num_blocks * block_size * block_size
+        return gen_flops + exp_flops + apply_flops
+
+    if alias in ("stop_grad", "shift", "patch_unfold", "patch_fold", "fold_batch", "unfold_batch", "flip"):
         return 0
 
-    if alias == "zeros_like":
+    if alias in ("zeros_like", "cumsum"):
         return out_elements
 
     if alias == "rms_norm":
@@ -966,6 +1368,44 @@ def _compute_kv_cache_bytes(
         kv_heads = args.get("kv_heads", 0) or heads
         return 2 * batch * kv_heads * head_dim * positions * dtype_size
 
+    if alias == "sdpa":
+        if not args.get("causal", False):
+            return 0
+        batch, _, dq = in_shapes["q"]
+        dv = in_shapes["v"][2]
+        positions = capacity or in_shapes["k"][1]
+        window = int(args.get("window_size", 0))
+        if window:
+            positions = min(window, positions)
+        heads = int(args["heads"])
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        head_dim = int(args.get("head_dim", 0) or (dq // heads))
+        v_head_dim = int(args.get("v_head_dim", 0) or (dv // kv_heads))
+        kv_bytes = batch * kv_heads * (head_dim + v_head_dim) * positions * dtype_size
+        if "log_decay" in in_shapes:
+            calc_size = 8 if dtype_size == 8 else 4
+            kv_bytes += batch * heads * (positions + 1) * calc_size
+        return kv_bytes
+
+    if alias == "cumsum":
+        x_shape = in_shapes["x"]
+        rank = len(x_shape)
+        dim = int(args.get("dim", 1))
+        resolved = dim + rank if dim < 0 else dim
+        if rank == 3 and resolved == 1:
+            return x_shape[0] * x_shape[2] * dtype_size
+        return 0
+
+    if alias == "shift":
+        x_shape = in_shapes["x"]
+        rank = len(x_shape)
+        dim = int(args.get("dim", 1))
+        resolved = dim + rank if dim < 0 else dim
+        if rank == 3 and resolved == 1:
+            steps = int(args.get("steps", 1))
+            return x_shape[0] * steps * x_shape[2] * dtype_size
+        return 0
+
     if alias == "latent_attention":
         batch, length, width = in_shapes["x"]
         rotary = args.get("qk_rope_head_dim", 0)
@@ -1003,12 +1443,25 @@ def _compute_kv_cache_bytes(
         kv_len = batch * kv_heads * 4
         return v_mean + log_z + cum_log_f + kv_k + kv_v + kv_log_f + kv_pos + kv_len
 
+    if alias == "linear_attention":
+        if not args.get("causal", False):
+            return 0
+        batch, _, width = in_shapes["x"]
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (width // heads))
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        calc_size = max(4, dtype_size)
+        s_bytes = batch * kv_heads * head_dim * head_dim * calc_size
+        z_bytes = batch * kv_heads * head_dim * calc_size
+        return s_bytes + z_bytes
+
     if alias == "gated_delta_attention":
         batch, _, width = in_shapes["x"]
         heads = args["heads"]
         head_dim = args.get("head_dim", 0) or width // heads
+        rule = str(args.get("rule", "delta"))
         recurrent_state = batch * heads * head_dim ** 2 * max(4, dtype_size)
-        conv_channels = 3 * heads * head_dim
+        conv_channels = (4 if rule == "dplr" else 3) * heads * head_dim
         history = max(0, args.get("conv_size", 4) - 1)
         return recurrent_state + batch * conv_channels * history * dtype_size
 
@@ -1022,10 +1475,573 @@ def _compute_kv_cache_bytes(
         history = max(0, args.get("d_conv", 4) - 1)
         return recurrent_state + batch * conv_channels * history * dtype_size
 
+    if alias == "mamba3":
+        batch = in_shapes["x"][0]
+        d_model = int(args.get("d_model", 0) or in_shapes["x"][-1])
+        expand = int(args.get("expand", 2))
+        heads = int(args.get("heads", 4))
+        head_dim = int(args.get("head_dim", 0) or ((expand * d_model) // heads))
+        d_state = int(args.get("d_state", 16))
+        rotary_state = bool(args.get("rotary_state", True))
+        calc_size = max(4, dtype_size)
+        h_and_bx = 2 * batch * heads * head_dim * d_state * calc_size
+        theta_acc = (batch * heads * (d_state // 2) * calc_size) if rotary_state else 0
+        return h_and_bx + theta_acc
+
+    if alias == "ngram_hash":
+        batch = in_shapes["ids"][0]
+        history = max(0, int(args.get("ngram", 2)) - 1)
+        return batch * history * DTYPE_SIZES["int64"]
+
+    if alias == "conv1d":
+        if args.get("causal") and args.get("channels_last") and int(args.get("stride", 1)) == 1:
+            batch = in_shapes["x"][0]
+            in_ch = in_shapes["x"][-1]
+            left_pad = int(args.get("dilation", 1)) * (int(args.get("kernel_size", 1)) - 1)
+            return batch * in_ch * left_pad * dtype_size
+        return 0
+
     return 0
 
 
-def _tied_parameter_counts(plan, registry, specs):
+def _is_builtin_spec(spec) -> bool:
+    """True when ``spec`` comes from HNDL's built-in operator catalog (eager or inspection)."""
+    if spec is None:
+        return False
+    module = getattr(spec, "module", None)
+    if module is None or getattr(module, "_subgraph_plan", None) is not None:
+        return False
+    return getattr(module, "__module__", "").startswith("hndl.operators.")
+
+
+def _add_linear_params(
+    params: dict[str, tuple[int, ...]], prefix: str, din: int, dout: int, bias: bool
+) -> None:
+    params[f"{prefix}weight"] = (dout, din)
+    if bias:
+        params[f"{prefix}bias"] = (dout,)
+
+
+def _static_node_state(
+    alias: str,
+    args: Mapping[str, Any],
+    in_shapes: dict[str, tuple[int, ...]],
+    out_shapes: dict[str, tuple[int, ...]],
+) -> tuple[dict[str, tuple[int, ...]], dict[str, tuple[tuple[int, ...], str]]] | None:
+    """Return exact ``(params, persistent_buffers)`` shapes for flat built-in ops without torch.
+
+    Returns ``None`` when the operator uses parametrizations (e.g. ``spectral_norm``) or is not
+    covered statically, signaling ``_tied_parameter_counts`` to fall back to meta-device ``torch``.
+    """
+    params: dict[str, tuple[int, ...]] = {}
+    buffers: dict[str, tuple[tuple[int, ...], str]] = {}
+
+    if alias == "linear":
+        if args.get("spectral_norm", False):
+            return None
+        din = in_shapes["x"][-1]
+        dout = int(args.get("out_features") or out_shapes["out"][-1])
+        _add_linear_params(params, "", din, dout, bool(args.get("bias", True)))
+        return params, buffers
+
+    if alias == "embedding":
+        num_emb = int(args["num_embeddings"])
+        emb_dim = int(args.get("dim") or out_shapes["out"][-1])
+        params["weight"] = (num_emb, emb_dim)
+        return params, buffers
+
+    if alias in ("conv", "conv2d"):
+        if args.get("spectral_norm", False):
+            return None
+        cin = in_shapes["x"][1]
+        cout = int(args.get("out_channels") or out_shapes["out"][1])
+        k = args.get("kernel_size", 1)
+        kh, kw = (k, k) if isinstance(k, int) else (int(k[0]), int(k[1]))
+        groups = int(args.get("groups", 1))
+        params["weight"] = (cout, cin // groups, kh, kw)
+        if args.get("bias", True):
+            params["bias"] = (cout,)
+        return params, buffers
+
+    if alias == "conv1d":
+        if args.get("spectral_norm", False):
+            return None
+        channels_last = bool(args.get("channels_last", False))
+        cin = in_shapes["x"][-1] if channels_last else in_shapes["x"][1]
+        cout = int(args.get("out_channels") or (out_shapes["out"][-1] if channels_last else out_shapes["out"][1]))
+        k = int(args.get("kernel_size", 1))
+        groups = int(args.get("groups", 1))
+        params["weight"] = (cout, cin // groups, k)
+        if args.get("bias", True):
+            params["bias"] = (cout,)
+        return params, buffers
+
+    if alias in ("deconv", "deconv2d", "conv_transpose2d"):
+        if args.get("spectral_norm", False):
+            return None
+        cin = in_shapes["x"][1]
+        cout = int(args.get("out_channels") or out_shapes["out"][1])
+        k = args.get("kernel_size", 1)
+        kh, kw = (k, k) if isinstance(k, int) else (int(k[0]), int(k[1]))
+        groups = int(args.get("groups", 1))
+        params["weight"] = (cin, cout // groups, kh, kw)
+        if args.get("bias", True):
+            params["bias"] = (cout,)
+        return params, buffers
+
+    if alias in ("deconv1d", "conv_transpose1d"):
+        if args.get("spectral_norm", False):
+            return None
+        channels_last = bool(args.get("channels_last", False))
+        cin = in_shapes["x"][-1] if channels_last else in_shapes["x"][1]
+        cout = int(args.get("out_channels") or (out_shapes["out"][-1] if channels_last else out_shapes["out"][1]))
+        k = int(args.get("kernel_size", 1))
+        groups = int(args.get("groups", 1))
+        params["weight"] = (cin, cout // groups, k)
+        if args.get("bias", True):
+            params["bias"] = (cout,)
+        return params, buffers
+
+    if alias == "rms_norm":
+        if args.get("affine", True):
+            params["weight"] = (in_shapes["x"][-1],)
+        return params, buffers
+
+    if alias == "layer_norm":
+        dim = in_shapes["x"][-1]
+        if args.get("affine", True):
+            params["weight"] = (dim,)
+            if args.get("bias", True):
+                params["bias"] = (dim,)
+        return params, buffers
+
+    if alias == "group_norm":
+        c = in_shapes["x"][1]
+        if args.get("affine", True):
+            params["weight"] = (c,)
+            params["bias"] = (c,)
+        return params, buffers
+
+    if alias == "batch_norm":
+        c = in_shapes["x"][1]
+        if args.get("affine", True):
+            params["weight"] = (c,)
+            params["bias"] = (c,)
+        if args.get("track_running_stats", True):
+            buffers["running_mean"] = ((c,), "float")
+            buffers["running_var"] = ((c,), "float")
+            buffers["num_batches_tracked"] = ((), "int64")
+        return params, buffers
+
+    if alias == "instance_norm":
+        c = in_shapes["x"][1]
+        if args.get("affine", False):
+            params["weight"] = (c,)
+            params["bias"] = (c,)
+        return params, buffers
+
+    if alias == "adaln_zero":
+        d = in_shapes["x"][-1]
+        d_cond = in_shapes["cond"][-1]
+        dim_mult = 3 if args.get("gate", True) else 2
+        _add_linear_params(params, "modulation.", d_cond, dim_mult * d, True)
+        return params, buffers
+
+    if alias == "grn":
+        c = in_shapes["x"][1]
+        params["gamma"] = (1, c, 1, 1)
+        params["beta"] = (1, c, 1, 1)
+        return params, buffers
+
+    if alias == "dy_tanh":
+        dim = int(args.get("dim") or in_shapes["x"][-1])
+        params["alpha"] = ()
+        if args.get("affine", True):
+            params["gamma"] = (dim,)
+            params["beta"] = (dim,)
+        return params, buffers
+
+    if alias == "snake":
+        c = int(args.get("channels") or args.get("dim") or 0)
+        if c <= 0:
+            x_shape = in_shapes["x"]
+            c = x_shape[1] if len(x_shape) == 4 else x_shape[-1]
+        params["alpha"] = (c,)
+        return params, buffers
+
+    if alias == "learned_scale":
+        if args.get("per_channel", False):
+            x_s = in_shapes["x"]
+            axis = 1 if len(x_s) >= 4 else len(x_s) - 1
+            params["gamma"] = tuple(width if i == axis else 1 for i, width in enumerate(x_s))
+        else:
+            params["gamma"] = (1,)
+        return params, buffers
+
+    if alias == "cls_token":
+        params["token"] = (1, 1, in_shapes["x"][-1])
+        return params, buffers
+
+    if alias == "pos_embed":
+        max_len = int(args.get("max_len") or in_shapes["x"][1])
+        params["weight"] = (max_len, in_shapes["x"][-1])
+        return params, buffers
+
+    if alias == "hopfield":
+        params["stored"] = (int(args.get("patterns", 1)), in_shapes["x"][-1])
+        return params, buffers
+
+    if alias == "query_merge":
+        params["query"] = (in_shapes["x0"][-1],)
+        return params, buffers
+
+    if alias == "quantize":
+        if str(args.get("mode", "bsq")) == "vq":
+            params["codebooks"] = (int(args.get("stages", 1)), int(args.get("num_codes", 256)), in_shapes["x"][-1])
+        return params, buffers
+
+    if alias == "rope":
+        mode = str(args.get("mode", "axial"))
+        if mode == "axial":
+            return params, buffers
+        x_s = in_shapes["x"]
+        heads = int(args.get("heads", 1))
+        head_dim = x_s[3] if len(x_s) == 4 else (x_s[2] // heads)
+        if "coords" in in_shapes:
+            coord_dim = in_shapes["coords"][2]
+        elif args.get("grid_shape"):
+            coord_dim = len(args["grid_shape"])
+        elif tuple(args.get("spatial_shape", (0, 0))) != (0, 0):
+            coord_dim = 2
+        else:
+            coord_dim = 1
+        if mode == "mixed":
+            params["freqs"] = (heads, head_dim // 2, coord_dim)
+            return params, buffers
+        block_size = int(args.get("block_size", 2))
+        num_blocks = head_dim // block_size
+        params["skew_bases"] = (heads, num_blocks, block_size, block_size)
+        if mode == "commuting_ld":
+            params["axis_scales"] = (heads, num_blocks, coord_dim)
+        return params, buffers
+
+    if alias == "patch_embed":
+        cin = in_shapes["x"][1]
+        cout = out_shapes["out"][-1]
+        p = args.get("patch_size", 16)
+        ph, pw = (p, p) if isinstance(p, int) else (int(p[0]), int(p[1]))
+        params["proj.weight"] = (cout, cin, ph, pw)
+        params["proj.bias"] = (cout,)
+        return params, buffers
+
+    if alias == "feed_forward":
+        din = in_shapes["x"][-1]
+        hidden = int(args.get("hidden") or args.get("hidden_features") or (din * args.get("expansion", 4)))
+        dout = int(args.get("out_features") or din)
+        bias = bool(args.get("bias", True))
+        _add_linear_params(params, "up.", din, hidden, bias)
+        _add_linear_params(params, "down.", hidden, dout, bias)
+        return params, buffers
+
+    if alias == "swiglu":
+        din = in_shapes["x"][-1]
+        hidden = int(args.get("hidden") or args.get("hidden_features") or (din * args.get("expansion", 4)))
+        dout = int(args.get("out_features") or din)
+        bias = bool(args.get("bias", False))
+        _add_linear_params(params, "gate.", din, hidden, bias)
+        _add_linear_params(params, "up.", din, hidden, bias)
+        _add_linear_params(params, "down.", hidden, dout, bias)
+        return params, buffers
+
+    if alias == "attention":
+        d = in_shapes["x"][-1]
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (d // heads))
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        bias = bool(args.get("bias", True))
+        qkv_bias = bias and bool(args.get("qkv_bias", True))
+        out_bias = bias and bool(args.get("out_bias", True))
+        q_dim = heads * head_dim
+        kv_dim = kv_heads * head_dim
+        if args.get("relative_position_bias", False):
+            sh = args.get("spatial_shape", (0, 0))
+            h, w = (sh, sh) if isinstance(sh, int) else (int(sh[0]), int(sh[1]))
+            params["relative_position_bias_table"] = ((2 * h - 1) * (2 * w - 1), heads)
+        _add_linear_params(params, "q_proj.", d, q_dim, qkv_bias)
+        _add_linear_params(params, "k_proj.", d, kv_dim, qkv_bias)
+        _add_linear_params(params, "v_proj.", d, kv_dim, qkv_bias)
+        _add_linear_params(params, "o_proj.", q_dim, d, out_bias)
+        output_gate = str(args.get("output_gate", "none"))
+        if output_gate == "head":
+            _add_linear_params(params, "gate_proj.", d, heads, qkv_bias)
+        elif output_gate == "elementwise":
+            _add_linear_params(params, "gate_proj.", d, q_dim, qkv_bias)
+        if str(args.get("qk_norm", "none")) == "rms_norm":
+            params["q_norm.weight"] = (head_dim,)
+            params["k_norm.weight"] = (head_dim,)
+        return params, buffers
+
+    if alias == "linear_attention":
+        d = in_shapes["x"][-1]
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (d // heads))
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        qkv_bias = bool(args.get("qkv_bias", False))
+        out_bias = bool(args.get("out_bias", True))
+        q_dim = heads * head_dim
+        kv_dim = kv_heads * head_dim
+        _add_linear_params(params, "q_proj.", d, q_dim, qkv_bias)
+        _add_linear_params(params, "k_proj.", d, kv_dim, qkv_bias)
+        _add_linear_params(params, "v_proj.", d, kv_dim, qkv_bias)
+        _add_linear_params(params, "o_proj.", q_dim, d, out_bias)
+        return params, buffers
+
+    if alias == "masked_attention":
+        d = in_shapes["x"][-1]
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (d // heads))
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        bias = bool(args.get("bias", True))
+        q_dim = heads * head_dim
+        kv_dim = kv_heads * head_dim
+        _add_linear_params(params, "q_proj.", d, q_dim, bias)
+        _add_linear_params(params, "k_proj.", d, kv_dim, bias)
+        _add_linear_params(params, "v_proj.", d, kv_dim, bias)
+        _add_linear_params(params, "o_proj.", q_dim, d, bias)
+        qk_norm = str(args.get("qk_norm", "none"))
+        if qk_norm == "rms_norm":
+            params["q_norm.weight"] = (head_dim,)
+            params["k_norm.weight"] = (head_dim,)
+        elif qk_norm == "layer_norm":
+            params["q_norm.weight"] = (head_dim,)
+            params["q_norm.bias"] = (head_dim,)
+            params["k_norm.weight"] = (head_dim,)
+            params["k_norm.bias"] = (head_dim,)
+        return params, buffers
+
+    if alias == "cross_attention":
+        d = in_shapes["x"][-1]
+        d_cross = in_shapes["context"][-1]
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (d // heads))
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        bias = bool(args.get("bias", True))
+        qkv_bias = bias and bool(args.get("qkv_bias", True))
+        out_bias = bias and bool(args.get("out_bias", True))
+        q_dim = heads * head_dim
+        kv_dim = kv_heads * head_dim
+        _add_linear_params(params, "q_proj.", d, q_dim, qkv_bias)
+        _add_linear_params(params, "k_proj.", d_cross, kv_dim, qkv_bias)
+        _add_linear_params(params, "v_proj.", d_cross, kv_dim, qkv_bias)
+        _add_linear_params(params, "o_proj.", q_dim, d, out_bias)
+        if str(args.get("qk_norm", "none")) == "rms_norm":
+            params["q_norm.weight"] = (head_dim,)
+            params["k_norm.weight"] = (head_dim,)
+        return params, buffers
+
+    if alias == "transformer_block":
+        d = in_shapes["x"][-1]
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (d // heads))
+        kv_heads = int(args.get("kv_heads", 0) or heads)
+        bias = bool(args.get("bias", True))
+        qkv_bias = bias and bool(args.get("qkv_bias", True))
+        out_bias = bias and bool(args.get("out_bias", True))
+        norm = str(args.get("norm") or args.get("norm_kind", "layer_norm"))
+        ffn_kind = str(args.get("ffn_kind", "mlp"))
+        mlp_ratio = int(args.get("mlp_ratio", 4))
+        hidden_dim = int(args.get("hidden") or args.get("hidden_dim", 0) or (d * mlp_ratio))
+        if args.get("layer_scale", False):
+            params["gamma1"] = (d,)
+            params["gamma2"] = (d,)
+        norm_names = ("norm1", "norm2", "norm1_post", "norm2_post") if args.get("sandwich_norm", False) else ("norm1", "norm2")
+        for nm in norm_names:
+            params[f"{nm}.weight"] = (d,)
+            if norm != "rms_norm" and bias:
+                params[f"{nm}.bias"] = (d,)
+        q_dim = heads * head_dim
+        kv_dim = kv_heads * head_dim
+        _add_linear_params(params, "attn.q_proj.", d, q_dim, qkv_bias)
+        _add_linear_params(params, "attn.k_proj.", d, kv_dim, qkv_bias)
+        _add_linear_params(params, "attn.v_proj.", d, kv_dim, qkv_bias)
+        _add_linear_params(params, "attn.o_proj.", q_dim, d, out_bias)
+        if str(args.get("qk_norm", "none")) == "rms_norm":
+            params["attn.q_norm.weight"] = (head_dim,)
+            params["attn.k_norm.weight"] = (head_dim,)
+        if ffn_kind == "swiglu":
+            _add_linear_params(params, "ffn.gate.", d, hidden_dim, bias)
+            _add_linear_params(params, "ffn.up.", d, hidden_dim, bias)
+            _add_linear_params(params, "ffn.down.", hidden_dim, d, bias)
+        else:
+            _add_linear_params(params, "ffn.up.", d, hidden_dim, bias)
+            _add_linear_params(params, "ffn.down.", hidden_dim, d, bias)
+        return params, buffers
+
+    if alias == "moe":
+        d = in_shapes["x"][-1]
+        experts = int(args["experts"])
+        hidden = int(args["hidden"])
+        expert_kind = str(args.get("expert_kind", "mlp"))
+        bias = bool(args.get("bias", True))
+        params["router.weight"] = (experts, d)
+        for idx in range(experts):
+            pfx = f"experts.{idx}."
+            if expert_kind == "swiglu":
+                _add_linear_params(params, f"{pfx}gate.", d, hidden, bias)
+                _add_linear_params(params, f"{pfx}up.", d, hidden, bias)
+                _add_linear_params(params, f"{pfx}down.", hidden, d, bias)
+            else:
+                _add_linear_params(params, f"{pfx}up.", d, hidden, bias)
+                _add_linear_params(params, f"{pfx}down.", hidden, d, bias)
+        return params, buffers
+
+    return None
+
+
+def _submodule_prefixes(
+    params: Mapping[str, Any], buffers: Mapping[str, Any]
+) -> set[str]:
+    prefixes: set[str] = set()
+    for name in (*params.keys(), *buffers.keys()):
+        parts = name.split(".")
+        for i in range(1, len(parts)):
+            prefixes.add(".".join(parts[:i]))
+    return prefixes
+
+
+def _try_static_tied_parameter_counts(
+    plan, specs, involved: set[str], seq_lens: Mapping[str, int]
+) -> tuple[dict[str, int], int, int] | None:
+    """Resolve ties analytically for built-in flat ops without importing ``torch``.
+
+    Returns ``None`` on any custom op, structured op, unsupported op, or invalid tie so the
+    caller can fall back to the authoritative meta-device ``hndl.torch`` probe.
+    """
+    node_params: dict[str, dict[str, tuple[tuple[str, str], tuple[int, ...], str]]] = {}
+    node_bufs: dict[str, dict[str, tuple[tuple[str, str], tuple[int, ...], str]]] = {}
+    node_submods: dict[str, set[str]] = {}
+    counts: dict[str, int] = {}
+    seen: set[tuple[str, str]] = set()
+    always_active: set[tuple[str, str]] = set()
+    shared = 0
+    shared_active = 0
+
+    for node in plan.nodes:
+        if node.id not in involved or node.op == LOOP_OP:
+            continue
+        if node.op in STRUCTURED_OPS:
+            return None
+        spec = specs[node.id]
+        if not _is_builtin_spec(spec):
+            return None
+        ins = {p: _resolve_shape(s, 1, seq_lens) for p, s in node.input_shapes.items()}
+        outs = {p: _resolve_shape(s, 1, seq_lens) for p, s in node.output_shapes.items()}
+        state = _static_node_state(spec.alias, node.args, ins, outs)
+        if state is None:
+            return None
+        raw_params, raw_bufs = state
+        cur_params: dict[str, tuple[tuple[str, str], tuple[int, ...], str]] = {
+            name: ((node.id, name), shape, "float") for name, shape in raw_params.items()
+        }
+        cur_bufs: dict[str, tuple[tuple[str, str], tuple[int, ...], str]] = {
+            name: ((node.id, f"buf:{name}"), shape, dtype_tag) for name, (shape, dtype_tag) in raw_bufs.items()
+        }
+        cur_submods = _submodule_prefixes(cur_params, cur_bufs)
+
+        for target_p, source_ref in node.parameter_ties.items():
+            if "." not in source_ref:
+                return None
+            source_node_id, source_p = source_ref.split(".", 1)
+            if source_node_id not in node_params:
+                return None
+            src_params = node_params[source_node_id]
+            src_bufs = node_bufs[source_node_id]
+            src_submods = node_submods[source_node_id]
+
+            if target_p == "*" or target_p.endswith(".*"):
+                if source_p != "*" and not source_p.endswith(".*"):
+                    return None
+                target_prefix = "" if target_p == "*" else target_p[:-1]
+                source_prefix = "" if source_p == "*" else source_p[:-1]
+                if target_prefix and target_prefix[:-1] not in cur_submods:
+                    return None
+                if source_prefix and source_prefix[:-1] not in src_submods:
+                    return None
+                t_params = {
+                    name[len(target_prefix):]: (name, entry)
+                    for name, entry in cur_params.items()
+                    if target_prefix == "" or name.startswith(target_prefix)
+                }
+                s_params = {
+                    name[len(source_prefix):]: (name, entry)
+                    for name, entry in src_params.items()
+                    if source_prefix == "" or name.startswith(source_prefix)
+                }
+                t_bufs = {
+                    name[len(target_prefix):]: (name, entry)
+                    for name, entry in cur_bufs.items()
+                    if target_prefix == "" or name.startswith(target_prefix)
+                }
+                s_bufs = {
+                    name[len(source_prefix):]: (name, entry)
+                    for name, entry in src_bufs.items()
+                    if source_prefix == "" or name.startswith(source_prefix)
+                }
+                if set(t_params) != set(s_params) or set(t_bufs) != set(s_bufs):
+                    return None
+                for t_map, s_map, dst in ((t_params, s_params, cur_params), (t_bufs, s_bufs, cur_bufs)):
+                    for rel, (t_full, (_, t_shape, t_dtype)) in t_map.items():
+                        _, s_entry = s_map[rel]
+                        _, s_shape, s_dtype = s_entry
+                        if s_shape != t_shape or s_dtype != t_dtype:
+                            return None
+                        dst[t_full] = s_entry
+                continue
+
+            if target_p in cur_params and source_p in src_params:
+                _, t_shape, t_dtype = cur_params[target_p]
+                s_entry = src_params[source_p]
+                _, s_shape, s_dtype = s_entry
+                if s_shape != t_shape or s_dtype != t_dtype:
+                    return None
+                cur_params[target_p] = s_entry
+            elif target_p in cur_bufs and source_p in src_bufs:
+                _, t_shape, t_dtype = cur_bufs[target_p]
+                s_entry = src_bufs[source_p]
+                _, s_shape, s_dtype = s_entry
+                if s_shape != t_shape or s_dtype != t_dtype:
+                    return None
+                cur_bufs[target_p] = s_entry
+            else:
+                return None
+
+        node_params[node.id] = cur_params
+        node_bufs[node.id] = cur_bufs
+        node_submods[node.id] = cur_submods
+
+        # Mirror nn.Module.named_parameters(remove_duplicate=True) semantics within each node.
+        local_seen: set[tuple[str, str]] = set()
+        node_total = 0
+        for name, (pid, shape, _) in cur_params.items():
+            if pid in local_seen:
+                continue
+            local_seen.add(pid)
+            numel = math.prod(shape)
+            node_total += numel
+            if pid in seen:
+                shared += numel
+            seen.add(pid)
+            if spec.alias == "moe" and name.startswith("experts.") and node.args["top_k"] < node.args["experts"]:
+                continue
+            if pid in always_active:
+                shared_active += numel
+            always_active.add(pid)
+        counts[node.id] = node_total
+
+    return counts, shared, shared_active
+
+
+def _tied_parameter_counts(plan, registry, specs, seq_lens: Mapping[str, int] | None = None):
     """Probe just the connected tie participants, sharing metadata-only parameters."""
     involved = set()
     for node in plan.nodes:
@@ -1035,7 +2051,11 @@ def _tied_parameter_counts(plan, registry, specs):
     if not involved:
         return {}, 0, 0
 
-    from .torch import DTYPES, MoEBlockModule, construct, _tie_parameters
+    static = _try_static_tied_parameter_counts(plan, specs, involved, seq_lens or {})
+    if static is not None:
+        return static
+
+    from .torch import DTYPES, FlowBlockModule, MoEBlockModule, RouteBlockModule, TTTBlockModule, construct, _tie_parameters
 
     counts = {}
     layers = {}
@@ -1048,6 +2068,12 @@ def _tied_parameter_counts(plan, registry, specs):
             spec = specs[node.id]
             if node.op == MOE_BLOCK_OP:
                 layer = MoEBlockModule(node, device="meta", registry=registry, _allow_meta=True)
+            elif node.op == ROUTE_BLOCK_OP:
+                layer = RouteBlockModule(node, device="meta", registry=registry, _allow_meta=True)
+            elif node.op == TTT_BLOCK_OP:
+                layer = TTTBlockModule(node, device="meta", registry=registry, _allow_meta=True)
+            elif node.op == FLOW_BLOCK_OP:
+                layer = FlowBlockModule(node, device="meta", registry=registry, _allow_meta=True)
             else:
                 layer = construct(spec, node, "meta", DTYPES[plan.dtype])
             _tie_parameters(layer, node, layers, compute_dtype=DTYPES[plan.dtype])
@@ -1058,12 +2084,18 @@ def _tied_parameter_counts(plan, registry, specs):
                 if p in seen:
                     shared += p.numel()
                 seen.add(p)
-                # A routed expert can be inactive at one site and active at
+                # A routed expert or branch can be inactive at one site and active at
                 # another. Only subtract duplicates guaranteed to participate.
                 if (
                     (node.op == MOE_BLOCK_OP or (spec is not None and spec.alias == "moe"))
                     and name.startswith("experts.")
                     and node.args["top_k"] < node.args["experts"]
+                ):
+                    continue
+                if (
+                    node.op == ROUTE_BLOCK_OP
+                    and name.startswith("branches.")
+                    and len(node.branches) > 1
                 ):
                     continue
                 if p in always_active:
@@ -1105,7 +2137,7 @@ def profile_plan(
         dict(_resolved_loop_steps) if _resolved_loop_steps is not None else _resolve_loop_steps(_collect_loop_defaults(plan), loop_steps)
     )
 
-    counts, shared, shared_active = _tied_parameter_counts(plan, registry, specs)
+    counts, shared, shared_active = _tied_parameter_counts(plan, registry, specs, seq_lens)
     public = {entry["ref"] for entry in plan.outputs.values()}
     last_consumer = {ref: i for i, node in enumerate(plan.nodes) for ref in node.inputs.values()}
     ref_bytes = {
@@ -1176,6 +2208,94 @@ def profile_plan(
             state = num_experts * body_prof.kv_cache_bytes
             if top_k == num_experts:
                 reusable += num_experts * body_prof._reusable_kv_bytes
+            peak = max(peak, live + body_prof.peak_activation_bytes)
+        elif node.op == ROUTE_BLOCK_OP:
+            alias = "route_block"
+            granularity = str(node.args["granularity"])
+            x_shape = ins["x"]
+            routed_items = math.prod(x_shape[:-1]) if granularity == "token" else x_shape[0]
+            num_branches = len(node.branches)
+            branch_profs = [
+                profile_plan(
+                    branch,
+                    batch_size=routed_items,
+                    sequence_lengths=seq_lens,
+                    cache_capacity=cache_capacity,
+                    absorbed_mla=absorbed_mla if isinstance(absorbed_mla, bool) else False,
+                    _resolved_loop_steps=loop_step_map,
+                    _prefix=f"{_prefix}{node.id}/branches.{idx}/",
+                )
+                for idx, branch in enumerate(node.branches)
+            ]
+            # Total parameters sum all branches; active parameters and forward FLOPs
+            # report expected per-item cost under balanced 1-of-M dispatch (mean across branches).
+            total = sum(bp.total_parameters for bp in branch_profs)
+            active = round(sum(bp.active_parameters for bp in branch_profs) / num_branches)
+            if node.id in counts:
+                inactive = total - active
+                total = counts[node.id]
+                active = max(0, total - inactive)
+            applied_branches = [
+                bp.applied_parameters if bp.applied_parameters is not None else bp.active_parameters
+                for bp in branch_profs
+            ]
+            applied_total += round(sum(applied_branches) / num_branches)
+            flops = round(sum(bp.forward_flops for bp in branch_profs) / num_branches)
+            state = sum(bp.kv_cache_bytes for bp in branch_profs)
+            if num_branches == 1:
+                reusable += branch_profs[0]._reusable_kv_bytes
+            peak = max(peak, live + max(bp.peak_activation_bytes for bp in branch_profs))
+        elif node.op == TTT_BLOCK_OP:
+            alias = "ttt_block"
+            q_shape = ins["q"]
+            b_size, seq_len = q_shape[0], q_shape[1]
+            body_prof = profile_plan(
+                node.body,
+                batch_size=b_size * seq_len,
+                sequence_lengths=seq_lens,
+                cache_capacity=cache_capacity,
+                absorbed_mla=absorbed_mla if isinstance(absorbed_mla, bool) else False,
+                _resolved_loop_steps=loop_step_map,
+                _prefix=_prefix + node.id + "/",
+            )
+            total = body_prof.total_parameters
+            active = body_prof.active_parameters
+            if node.id in counts:
+                inactive = total - active
+                total = counts[node.id]
+                active = max(0, total - inactive)
+            body_applied = body_prof.applied_parameters if body_prof.applied_parameters is not None else body_prof.active_parameters
+            applied_total += body_applied
+            # Chunk read (1x) + inner forward & backward (2x) ~= 3x memory subgraph FLOPs.
+            flops = 3 * body_prof.forward_flops
+            has_momentum = ("momentum" in node.inputs) or (float(node.args.get("default_momentum", 0.0)) > 0.0)
+            state_copies = 2 if has_momentum else 1
+            state = state_copies * b_size * body_prof.total_parameters * DTYPE_SIZES[plan.dtype]
+            peak = max(peak, live + body_prof.peak_activation_bytes)
+        elif node.op == FLOW_BLOCK_OP:
+            alias = "flow_block"
+            x_shape = ins["x"]
+            body_prof = profile_plan(
+                node.body,
+                batch_size=x_shape[0],
+                sequence_lengths=seq_lens,
+                cache_capacity=cache_capacity,
+                absorbed_mla=absorbed_mla if isinstance(absorbed_mla, bool) else False,
+                _resolved_loop_steps=loop_step_map,
+                _prefix=_prefix + node.id + "/",
+            )
+            total = body_prof.total_parameters
+            active = body_prof.active_parameters
+            if node.id in counts:
+                inactive = total - active
+                total = counts[node.id]
+                active = max(0, total - inactive)
+            body_applied = body_prof.applied_parameters if body_prof.applied_parameters is not None else body_prof.active_parameters
+            applied_total += body_applied
+            active_elems = x_shape[0] * max(0, x_shape[1] - 1) * x_shape[2]
+            affine_flops_per_elem = 8 if node.args.get("scale_clamp") is not None else 5
+            flops = body_prof.forward_flops + affine_flops_per_elem * active_elems
+            state = body_prof.kv_cache_bytes
             peak = max(peak, live + body_prof.peak_activation_bytes)
         else:
             spec = specs[node.id]

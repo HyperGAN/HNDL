@@ -1,0 +1,63 @@
+# Tiny Mixture-of-Transformers (MoT, arXiv:2411.04996) interleaved 3-modality
+# backbone (text=0, image=1, speech=2) composed from higher-order `route(...)`
+# and standalone `sdpa(...)`. All non-embedding parameters (pre-norms, Q/K/V/O
+# projections, and heterogeneous modality FFNs) are decoupled per modality while
+# self-attention runs globally across all interleaved tokens.
+
+D = 64
+HEADS = 4
+KV_HEADS = 2
+KV_DIM = 32
+
+def text_qkv(h):
+    h = rms_norm(h, name="norm")
+    q = linear(h, D, bias=False, name="q")
+    k = linear(h, KV_DIM, bias=False, name="k")
+    v = linear(h, KV_DIM, bias=False, name="v")
+    return q, k, v
+
+def image_qkv(h):
+    h = rms_norm(h, name="norm")
+    q = linear(h, D, bias=False, name="q")
+    k = linear(h, KV_DIM, bias=False, name="k")
+    v = linear(h, KV_DIM, bias=False, name="v")
+    return q, k, v
+
+def speech_qkv(h):
+    h = rms_norm(h, name="norm")
+    q = linear(h, D, bias=False, name="q")
+    k = linear(h, KV_DIM, bias=False, name="k")
+    v = linear(h, KV_DIM, bias=False, name="v")
+    return q, k, v
+
+def modal_o(h):
+    return linear(h, D, bias=False, name="o")
+
+def text_ffn(h):
+    h = rms_norm(h, name="norm")
+    return swiglu(h, 192, bias=False, name="ffn")
+
+def image_ffn(h):
+    h = rms_norm(h, name="norm")
+    return swiglu(h, 160, bias=False, name="ffn")
+
+def speech_ffn(h):
+    h = rms_norm(h, name="norm")
+    return feed_forward(h, 128, activation="gelu", bias=False, name="ffn")
+
+def modal_norm(h):
+    return rms_norm(h, name="norm")
+
+def mot_block(h, modality_ids):
+    q, k, v = route((text_qkv, image_qkv, speech_qkv), h, modality_ids, name="qkv")
+    attn = sdpa(q, k, v, HEADS, kv_heads=KV_HEADS, causal=True, name="attn")
+    o = route((modal_o, modal_o, modal_o), attn, modality_ids, name="o_proj")
+    h = add(h, o)
+    ffn = route((text_ffn, image_ffn, speech_ffn), h, modality_ids, name="ffn")
+    return add(h, ffn)
+
+h = x
+for _ in range(2):
+    h = mot_block(h, modality_ids, name="block")
+
+out = route((modal_norm, modal_norm, modal_norm), h, modality_ids, name="final_norm")

@@ -27,6 +27,8 @@ _ALWAYS_STATELESS_OPS: frozenset[str] = frozenset({
     "adaptive_norm@1",
     "add@1",
     "avg_pool2d@1",
+    "birkhoff_mix@1",
+    "block_sparse_attention@1",
     "broadcast_add@1",
     "broadcast_mul@1",
     "cast@1",
@@ -34,9 +36,12 @@ _ALWAYS_STATELESS_OPS: frozenset[str] = frozenset({
     "clamp@1",
     "concat@1",
     "constant@1",
+    "cumsum@1",
     "dropout@1",
     "elu@1",
     "flatten@1",
+    "flip@1",
+    "fold_batch@1",
     "gather_token@1",
     "gelu@1",
     "global_avg_pool@1",
@@ -50,26 +55,35 @@ _ALWAYS_STATELESS_OPS: frozenset[str] = frozenset({
     "mean@1",
     "mish@1",
     "mul@1",
+    "ngram_hash@1",
     "pad@1",
+    "patch_fold@1",
+    "patch_unfold@1",
     "permute@1",
     "pixel_shuffle@1",
     "pool_tokens@1",
     "quick_gelu@1",
     "relu@1",
     "reshape@1",
-    "rope@1",
     "scale@1",
+    "sdpa@1",
+    "shift@1",
     "sigmoid@1",
     "silu@1",
+    "sinkhorn@1",
     "softmax@1",
     "softplus@1",
     "split@1",
+    "stack@1",
     "stochastic_depth@1",
     "stop_grad@1",
     "sub@1",
     "sum@1",
     "tanh@1",
+    "token_scatter@1",
+    "token_select@1",
     "transpose@1",
+    "unfold_batch@1",
     "upsample@1",
     "where@1",
     "zeros_like@1",
@@ -144,6 +158,10 @@ def _is_stateful_node(node: ResolvedNode) -> bool:
         return bool(node.args.get("affine", False))
     if op == "batch_norm@1":
         return bool(node.args.get("affine", True) or node.args.get("track_running_stats", True))
+    if op == "rope@1":
+        return str(node.args.get("mode", "axial")) != "axial"
+    if op == "quantize@1":
+        return str(node.args.get("mode", "bsq")) == "vq"
     return True
 
 
@@ -189,13 +207,42 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
         dim = int(args.get("dim") or out_s["out"][-1])
         return (op, num_emb, dim)
 
+    if op == "int_remap@1":
+        return (op, int(args["vocab_size"]), int(args["target_size"]))
+
     if op == "pos_embed@1":
         max_len = int(args.get("max_len") or in_s["x"][1])
         dim = int(in_s["x"][-1])
         return (op, max_len, dim)
 
+    if op == "rope@1":
+        mode = str(args.get("mode", "axial"))
+        x_s = in_s["x"]
+        heads = int(args.get("heads", 1))
+        head_dim = int(x_s[3]) if len(x_s) == 4 else (int(x_s[2]) // heads)
+        if "coords" in in_s:
+            coord_dim = int(in_s["coords"][2])
+        elif args.get("grid_shape"):
+            coord_dim = len(args["grid_shape"])
+        elif tuple(args.get("spatial_shape", (0, 0))) != (0, 0):
+            coord_dim = 2
+        else:
+            coord_dim = 1
+        block_size = int(args.get("block_size", 2))
+        return (op, mode, heads, head_dim, coord_dim, block_size)
+
     if op == "cls_token@1":
         return (op, int(in_s["x"][-1]))
+
+    if op == "query_merge@1":
+        return (op, int(in_s["x0"][-1]))
+
+    if op == "quantize@1":
+        mode = str(args.get("mode", "bsq"))
+        d = int(in_s["x"][-1])
+        if mode == "vq":
+            return (op, mode, int(args.get("stages", 1)), int(args.get("num_codes", 256)), d)
+        return (op, mode, d)
 
     if op in ("rms_norm@1", "layer_norm@1"):
         return (op, int(in_s["x"][-1]))
@@ -226,6 +273,14 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
     if op == "hopfield@1":
         return (op, int(args.get("patterns", 1)), int(in_s["x"][-1]))
 
+    if op == "product_key_experts@1":
+        d = int(in_s["x"][-1])
+        subkeys = int(args["subkeys"])
+        heads = int(args.get("heads", 4))
+        key_dim = int(args.get("key_dim", 32))
+        query_norm = str(args.get("query_norm", "layer_norm"))
+        return (op, d, subkeys, heads, key_dim, query_norm)
+
     if op == "spatial_attention@1":
         return (op, int(in_s["x"][1]), int(args.get("reduction", 8)))
 
@@ -243,10 +298,22 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
         heads = int(args["heads"])
         head_dim = int(args.get("head_dim", 0) or (d // heads))
         kv_heads = int(args.get("kv_heads", 0) or heads)
+        output_gate = str(args.get("output_gate", "none"))
         # Even when the table sizes match, changing the grid changes the
         # relative offset represented by each row.
+        if args.get("relative_position_bias") and output_gate != "none":
+            return (op, d, heads, head_dim, kv_heads, tuple(args["spatial_shape"]), output_gate)
         if args.get("relative_position_bias"):
             return (op, d, heads, head_dim, kv_heads, tuple(args["spatial_shape"]))
+        if output_gate != "none":
+            return (op, d, heads, head_dim, kv_heads, output_gate)
+        return (op, d, heads, head_dim, kv_heads)
+
+    if op == "linear_attention@1":
+        d = int(in_s["x"][-1])
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (d // heads))
+        kv_heads = int(args.get("kv_heads", 0) or heads)
         return (op, d, heads, head_dim, kv_heads)
 
     if op == "ark_attention@1":
@@ -284,6 +351,41 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
             body_sig,
         )
 
+    if op == "route_block@1":
+        gran = str(args.get("granularity", "token"))
+        branch_sigs = tuple(
+            tuple((n.op, _param_shape_signature(n)) for n in branch.nodes)
+            for branch in (node.branches or ())
+        )
+        return (
+            op,
+            len(branch_sigs),
+            gran,
+            tuple(args.get("const_ports", ())),
+            tuple(node.outputs),
+            branch_sigs,
+        )
+
+    if op == "ttt_block@1":
+        body_sig = tuple((n.op, _param_shape_signature(n)) for n in node.body.nodes) if node.body is not None else ()
+        return (
+            op,
+            int(in_s["q"][-1]),
+            int(in_s["v"][-1]),
+            body_sig,
+        )
+
+    if op == "flow_block@1":
+        body_sig = tuple((n.op, _param_shape_signature(n)) for n in node.body.nodes) if node.body is not None else ()
+        return (
+            op,
+            bool(args.get("reverse", False)),
+            args.get("scale_clamp"),
+            tuple(args.get("const_ports", ())),
+            tuple(node.body.outputs) if node.body is not None else (),
+            body_sig,
+        )
+
     if op == "cross_attention@1":
         d = int(in_s["x"][-1])
         d_ctx = int(in_s["context"][-1])
@@ -316,6 +418,9 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
         conv_size = int(args.get("conv_size", 4))
         decay_kind = str(args.get("decay_kind", "channel"))
         gate_rank = int(args.get("gate_rank", 0) or max(head_dim, max(1, d // 16)))
+        rule = str(args.get("rule", "delta"))
+        if rule != "delta":
+            return (op, d, heads, head_dim, conv_size, decay_kind, gate_rank, rule)
         return (op, d, heads, head_dim, conv_size, decay_kind, gate_rank)
 
     if op == "ssd@1":
@@ -325,6 +430,16 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
         heads = int(args.get("heads", 8))
         head_dim = int(args.get("head_dim", 64))
         return (op, d_model, d_state, d_conv, heads, head_dim)
+
+    if op == "mamba3@1":
+        d_model = int(args.get("d_model", 0) or in_s["x"][-1])
+        d_state = int(args.get("d_state", 16))
+        expand = int(args.get("expand", 2))
+        heads = int(args.get("heads", 4))
+        head_dim = int(args.get("head_dim", 0) or ((expand * d_model) // heads))
+        mimo_rank = int(args.get("mimo_rank", 1))
+        rotary_state = bool(args.get("rotary_state", True))
+        return (op, d_model, d_state, heads, head_dim, mimo_rank, rotary_state)
 
     if op == "moe@1":
         d = int(in_s["x"][-1])
@@ -360,7 +475,7 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
         return (op, cin, cout, p_pair)
 
     if op == "fourier_features@1":
-        return (op, int(args["num_frequencies"]), int(in_s["x"][-1]))
+        return (op, int(args["num_frequencies"]), int(in_s["x"][-1]), str(args.get("basis", "fourier")))
 
     if op == "sinusoidal_embed@1":
         features = int(args.get("features") or args.get("dim") or out_s["out"][-1])

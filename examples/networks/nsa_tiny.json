@@ -1,0 +1,9 @@
+{
+  "title": "Tiny DeepSeek Native Sparse Attention (NSA) 3-Branch Transformer",
+  "description": "A 32-token GQA transformer (4 query heads, 2 KV heads) implementing DeepSeek Native Sparse Attention (NSA): each block fuses (1) a block-compressed coarse attention branch (strided conv1d -> sdpa), (2) a fine causal top-k block-selection branch (block_sparse_attention with pattern='topk', block_size=4, top_k=2) routed by GQA-averaged compressed-branch importance probabilities p_slc, and (3) a local causal sliding-window branch (sdpa with window_size=8) via learned per-token sigmoid branch gates.",
+  "input_shape": ["B", 32],
+  "output_shape": ["B", 32, 256],
+  "input_dtype": "int64",
+  "parameters": 148166,
+  "reference": "Architecture follows Yuan et al. 2025, \"Native Sparse Attention: Hardware-Aligned and Natively Trainable Sparse Attention\" (DeepSeek-AI, arXiv:2502.11089, ACL 2025 Best Paper); parameter count checked against plain PyTorch: tok_emb 256·64 = 16,384, 2 blocks with (attn_norm 64 + q_proj 4,096 + k_proj 2,048 + v_proj 2,048 + k_cmp 4·32·32 = 4,096 + v_cmp 4·32·32 = 4,096 + gate_proj 64·3+3 = 195 + o_proj 4,096 + ffn_norm 64 + SwiGLU 3·64·192 = 36,864) = 2·57,667 = 115,334, final_norm 64, lm_head 16,384; total 148,166."
+}

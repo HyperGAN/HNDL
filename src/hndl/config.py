@@ -363,6 +363,239 @@ class _Interpreter:
                 _body_builder=_build_moe_body,
                 **kwargs,
             )
+        if kind == "route_block_call":
+            macro_names = expression["macros"]
+            macros = [self.macros[m] for m in macro_names]
+            args = [self.evaluate(item) for item in expression["args"]]
+            kwargs = {name: self.evaluate(value) for name, value in expression["kwargs"]}
+            source = self.where(expression["source"])
+            x_val = _DEFAULT
+            route_ids_val = _DEFAULT
+            if len(args) == 2:
+                x_val, route_ids_val = args
+                if "x" in kwargs:
+                    raise _error("E_BINDING", "Duplicate input binding x", source)
+                if "route_ids" in kwargs:
+                    raise _error("E_BINDING", "Duplicate input binding route_ids", source)
+            elif len(args) == 1:
+                if "x" in kwargs:
+                    raise _error("E_BINDING", "Duplicate input binding x", source)
+                x_val = args[0]
+                if "route_ids" in kwargs:
+                    route_ids_val = kwargs.pop("route_ids")
+            elif len(args) == 0:
+                if "x" in kwargs:
+                    x_val = kwargs.pop("x")
+                if "route_ids" in kwargs:
+                    route_ids_val = kwargs.pop("route_ids")
+            else:
+                raise _error("E_ARGUMENT", "Too many positional arguments for route(branches, x, route_ids, ...)", source)
+            if route_ids_val is _DEFAULT:
+                raise _error("E_ARGUMENT", "route() requires route_ids", source)
+            raw_local_name = kwargs["name"] if "name" in kwargs and isinstance(kwargs["name"], str) else None
+            if "name" in kwargs:
+                kwargs["name"] = self.node_name(kwargs["name"], source)
+            if self.macro_stack:
+                body_index = self.macro_body_counts[-1]
+                self.macro_body_counts[-1] = body_index + 1
+                source = {
+                    **source,
+                    "explicit_name": (raw_local_name is not None) and all(self.macro_explicit_stack),
+                    "local_name": raw_local_name,
+                    "macro_body_index": body_index,
+                }
+
+            def _make_branch_builder(m_name, m_def):
+                def _build_route_branch(body_capture, const_ports):
+                    child = _Interpreter(body_capture)
+                    child.macros = dict(self.macros)
+                    child.constants = dict(self.constants)
+                    params = m_def["params"]
+                    param_set = set(params)
+                    missing_const = [c for c in const_ports if c not in param_set]
+                    if missing_const:
+                        raise _error(
+                            "E_ARGUMENT",
+                            f"Route branch macro {m_name!r} does not declare const parameter(s): {', '.join(missing_const)}",
+                            source,
+                        )
+                    const_set = set(const_ports)
+                    non_const = [p for p in params if p not in const_set]
+                    if non_const:
+                        primary = non_const[0]
+                        if primary != "x":
+                            child.locals.pop("x", None)
+                        child.locals[primary] = body_capture.inputs["x"]
+                        for p in non_const[1:]:
+                            if p in m_def["defaults"]:
+                                child.locals[p] = child.evaluate(m_def["defaults"][p])
+                            else:
+                                raise _error(
+                                    "E_ARGUMENT",
+                                    f"Route branch macro {m_name!r} has unbound parameter {p!r}",
+                                    source,
+                                )
+                    for c in const_ports:
+                        child.locals[c] = body_capture.inputs[c]
+                    for stmt in m_def["body"]:
+                        if stmt["kind"] == "return":
+                            return child.evaluate(stmt["value"]) if stmt["value"] else body_capture.current
+                        child.STATEMENTS[stmt["kind"]](child, stmt)
+                    return body_capture.current
+
+                return _build_route_branch
+
+            builders = tuple(_make_branch_builder(mn, md) for mn, md in zip(macro_names, macros))
+            return self.capture.emit_route(
+                None,
+                x_val,
+                route_ids_val,
+                source=source,
+                _branch_builders=builders,
+                **kwargs,
+            )
+        if kind == "ttt_block_call":
+            macro_name = expression["macro"]
+            macro = self.macros[macro_name]
+            args = [self.evaluate(item) for item in expression["args"]]
+            kwargs = {name: self.evaluate(value) for name, value in expression["kwargs"]}
+            source = self.where(expression["source"])
+            q_val = _DEFAULT
+            k_val = _DEFAULT
+            v_val = _DEFAULT
+            if len(args) > 3:
+                raise _error("E_ARGUMENT", "Too many positional arguments for ttt_memory(memory, q, k, v, ...)", source)
+            pos_names = ("q", "k", "v")
+            bound_pos = {}
+            for pname, pval in zip(pos_names, args):
+                if pname in kwargs:
+                    raise _error("E_BINDING", f"Duplicate input binding {pname}", source)
+                bound_pos[pname] = pval
+            q_val = bound_pos.get("q", kwargs.pop("q", _DEFAULT))
+            k_val = bound_pos.get("k", kwargs.pop("k", _DEFAULT))
+            v_val = bound_pos.get("v", kwargs.pop("v", _DEFAULT))
+            for pname, pval in (("q", q_val), ("k", k_val), ("v", v_val)):
+                if pval is _DEFAULT:
+                    raise _error("E_ARGUMENT", f"ttt_memory() requires {pname}", source)
+            raw_local_name = kwargs["name"] if "name" in kwargs and isinstance(kwargs["name"], str) else None
+            if "name" in kwargs:
+                kwargs["name"] = self.node_name(kwargs["name"], source)
+            if self.macro_stack:
+                body_index = self.macro_body_counts[-1]
+                self.macro_body_counts[-1] = body_index + 1
+                source = {
+                    **source,
+                    "explicit_name": (raw_local_name is not None) and all(self.macro_explicit_stack),
+                    "local_name": raw_local_name,
+                    "macro_body_index": body_index,
+                }
+
+            def _build_ttt_body(body_capture):
+                child = _Interpreter(body_capture)
+                child.macros = dict(self.macros)
+                child.constants = dict(self.constants)
+                params = macro["params"]
+                if params:
+                    primary = params[0]
+                    if primary != "x":
+                        child.locals.pop("x", None)
+                    child.locals[primary] = body_capture.inputs["x"]
+                    for p in params[1:]:
+                        if p in macro["defaults"]:
+                            child.locals[p] = child.evaluate(macro["defaults"][p])
+                        else:
+                            raise _error(
+                                "E_ARGUMENT",
+                                f"ttt_memory() macro {macro_name!r} has unbound parameter {p!r}",
+                                source,
+                            )
+                for stmt in macro["body"]:
+                    if stmt["kind"] == "return":
+                        return child.evaluate(stmt["value"]) if stmt["value"] else body_capture.current
+                    child.STATEMENTS[stmt["kind"]](child, stmt)
+                return body_capture.current
+
+            return self.capture.emit_ttt_memory(
+                None,
+                q_val,
+                k_val,
+                v_val,
+                source=source,
+                _body_builder=_build_ttt_body,
+                **kwargs,
+            )
+        if kind == "flow_block_call":
+            macro_name = expression["macro"]
+            macro = self.macros[macro_name]
+            args = [self.evaluate(item) for item in expression["args"]]
+            kwargs = {name: self.evaluate(value) for name, value in expression["kwargs"]}
+            source = self.where(expression["source"])
+            x_val = _DEFAULT
+            if len(args) == 1:
+                x_val = args.pop(0)
+            elif len(args) > 1:
+                raise _error("E_ARGUMENT", "Too many positional arguments for affine_flow(cond_macro, x, ...)", source)
+            if "x" in kwargs:
+                if x_val is not _DEFAULT:
+                    raise _error("E_BINDING", "Duplicate input binding x", source)
+                x_val = kwargs.pop("x")
+            raw_local_name = kwargs["name"] if "name" in kwargs and isinstance(kwargs["name"], str) else None
+            if "name" in kwargs:
+                kwargs["name"] = self.node_name(kwargs["name"], source)
+            if self.macro_stack:
+                body_index = self.macro_body_counts[-1]
+                self.macro_body_counts[-1] = body_index + 1
+                source = {
+                    **source,
+                    "explicit_name": (raw_local_name is not None) and all(self.macro_explicit_stack),
+                    "local_name": raw_local_name,
+                    "macro_body_index": body_index,
+                }
+
+            def _build_flow_body(body_capture, const_ports):
+                child = _Interpreter(body_capture)
+                child.macros = dict(self.macros)
+                child.constants = dict(self.constants)
+                params = macro["params"]
+                param_set = set(params)
+                missing_const = [c for c in const_ports if c not in param_set]
+                if missing_const:
+                    raise _error(
+                        "E_ARGUMENT",
+                        f"affine_flow conditioner macro {macro_name!r} does not declare const parameter(s): {', '.join(missing_const)}",
+                        source,
+                    )
+                const_set = set(const_ports)
+                non_const = [p for p in params if p not in const_set]
+                if non_const:
+                    primary = non_const[0]
+                    if primary != "x":
+                        child.locals.pop("x", None)
+                    child.locals[primary] = body_capture.inputs["x"]
+                    for p in non_const[1:]:
+                        if p in macro["defaults"]:
+                            child.locals[p] = child.evaluate(macro["defaults"][p])
+                        else:
+                            raise _error(
+                                "E_ARGUMENT",
+                                f"affine_flow conditioner macro {macro_name!r} has unbound parameter {p!r}",
+                                source,
+                            )
+                for c in const_ports:
+                    child.locals[c] = body_capture.inputs[c]
+                for stmt in macro["body"]:
+                    if stmt["kind"] == "return":
+                        return child.evaluate(stmt["value"]) if stmt["value"] else body_capture.current
+                    child.STATEMENTS[stmt["kind"]](child, stmt)
+                return body_capture.current
+
+            return self.capture.emit_affine_flow(
+                None,
+                x_val,
+                source=source,
+                _body_builder=_build_flow_body,
+                **kwargs,
+            )
         if kind == "init_call":
             # A scheme record is plain data: no registry lookup, no emitted node.
             arguments = {name: self.evaluate(value) for name, value in expression["kwargs"]}

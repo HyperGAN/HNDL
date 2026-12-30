@@ -10,20 +10,20 @@ from .errors import HNDLError
 _get_tracing_state = torch._C._get_tracing_state
 
 _TOKENWISE = frozenset({
-    "embedding", "linear", "relu", "gelu", "silu", "sigmoid", "tanh", "elu",
+    "embedding", "int_remap", "linear", "relu", "gelu", "silu", "sigmoid", "tanh", "elu",
     "leaky_relu", "quick_gelu", "hardswish", "mish", "softplus", "clamp",
     "identity", "dropout", "drop_path",
-    "layer_norm", "rms_norm", "l2_norm", "softmax", "dy_tanh", "learned_scale",
+    "layer_norm", "rms_norm", "l2_norm", "softmax", "sinkhorn", "dy_tanh", "learned_scale",
     "scale", "cast", "add", "sub", "mul", "broadcast_mul", "broadcast_add", "where",
-    "zeros_like", "stop_grad",
-    "swiglu", "feed_forward", "moe", "adaptive_norm", "adaln_zero", "split",
-    "chunk", "concat", "sinusoidal_embed",
+    "zeros_like", "stop_grad", "birkhoff_mix", "matmul", "transpose", "sum", "mean",
+    "swiglu", "feed_forward", "moe", "product_key_experts", "adaptive_norm", "adaln_zero", "split",
+    "chunk", "concat", "stack", "flip", "query_merge", "quantize", "sinusoidal_embed", "cumsum", "shift",
 })
 
 
 def _axes_info(model, *, input_axes=None):
-    from .torch import LoopModule, MoEBlockModule
-    from .types import LOOP_OP, MOE_BLOCK_OP
+    from .torch import FlowBlockModule, LoopModule, MoEBlockModule, RouteBlockModule, TTTBlockModule
+    from .types import FLOW_BLOCK_OP, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, TTT_BLOCK_OP
 
     if input_axes is None:
         axes = {}
@@ -76,6 +76,85 @@ def _axes_info(model, *, input_axes=None):
                 raise HNDLError("E_UNSUPPORTED", f"moe_block {node.id!r} must preserve the sequence axis")
             axes[f"node:{node.id}/out"] = 1
             continue
+        if node.op == ROUTE_BLOCK_OP and isinstance(layer, RouteBlockModule):
+            streaming = [port for port, ref in node.inputs.items() if ref in axes]
+            if not streaming:
+                continue
+            if layer.granularity != "token":
+                raise HNDLError(
+                    "E_UNSUPPORTED",
+                    f"route_block {node.id!r} with granularity={layer.granularity!r} has no verified incremental sequence contract",
+                )
+            if "x" not in streaming or "route_ids" not in streaming:
+                raise HNDLError(
+                    "E_UNSUPPORTED",
+                    f"route_block {node.id!r} requires sequence inputs on both 'x' and 'route_ids'",
+                )
+            for port, per_tok in zip(layer.const_ports, layer._const_per_token):
+                if per_tok and port not in streaming:
+                    raise HNDLError(
+                        "E_UNSUPPORTED",
+                        f"route_block {node.id!r} per-token const port {port!r} must carry the sequence axis",
+                    )
+                if not per_tok and port in streaming:
+                    raise HNDLError(
+                        "E_UNSUPPORTED",
+                        f"route_block {node.id!r} per-sample const port {port!r} cannot vary along the sequence axis",
+                    )
+
+            def _check_stateless_branch(graph_mod):
+                for sub in graph_mod.plan.nodes:
+                    sub_layer = graph_mod.nodes["n_" + sub.id]
+                    if getattr(sub_layer, "_supports_inference_cache", False) or sub.op == LOOP_OP:
+                        raise HNDLError(
+                            "E_UNSUPPORTED",
+                            f"route_block {node.id!r} containing stateful or looped branch ops has no incremental sequence contract",
+                        )
+                    if sub.op == MOE_BLOCK_OP and isinstance(sub_layer, MoEBlockModule):
+                        _check_stateless_branch(sub_layer.experts[0])
+                    elif sub.op == ROUTE_BLOCK_OP and isinstance(sub_layer, RouteBlockModule):
+                        for nested_br in sub_layer.branches:
+                            _check_stateless_branch(nested_br)
+                    elif sub.op == TTT_BLOCK_OP and isinstance(sub_layer, TTTBlockModule):
+                        raise HNDLError(
+                            "E_UNSUPPORTED",
+                            f"route_block {node.id!r} containing ttt_block {sub.id!r} has no incremental sequence contract",
+                        )
+                    elif sub.op == FLOW_BLOCK_OP and isinstance(sub_layer, FlowBlockModule):
+                        raise HNDLError(
+                            "E_UNSUPPORTED",
+                            f"route_block {node.id!r} containing flow_block {sub.id!r} has no incremental sequence contract",
+                        )
+
+            for branch in layer.branches:
+                _check_stateless_branch(branch)
+            x_shape = node.input_shapes["x"]
+            for port, out_shape in node.output_shapes.items():
+                if len(out_shape) != 3 or out_shape[1] != x_shape[1]:
+                    raise HNDLError("E_UNSUPPORTED", f"route_block {node.id!r} must preserve the sequence axis")
+                axes[f"node:{node.id}/{port}"] = 1
+            continue
+        if node.op == TTT_BLOCK_OP and isinstance(layer, TTTBlockModule):
+            streaming = [port for port, ref in node.inputs.items() if ref in axes]
+            if not streaming:
+                raise HNDLError("E_UNSUPPORTED", f"cached node {node.id!r} must consume a sequence")
+            if set(streaming) != set(node.inputs):
+                raise HNDLError(
+                    "E_UNSUPPORTED",
+                    f"incremental ttt_block {node.id!r} requires sequence inputs on all connected ports",
+                )
+            q_shape = node.input_shapes["q"]
+            out_shape = node.output_shapes["out"]
+            if len(out_shape) != 3 or out_shape[1] != q_shape[1]:
+                raise HNDLError("E_UNSUPPORTED", f"ttt_block {node.id!r} must preserve the sequence axis")
+            stateful = True
+            axes[f"node:{node.id}/out"] = 1
+            continue
+        if node.op == FLOW_BLOCK_OP and isinstance(layer, FlowBlockModule):
+            raise HNDLError(
+                "E_UNSUPPORTED",
+                f"flow_block {node.id!r} has no incremental forward sequence contract; use block.inverse() or invert_flow() for KV-cached sampling",
+            )
         if getattr(layer, "_subgraph_plan", None) is not None and hasattr(layer, "submodel"):
             streaming = [port for port, ref in node.inputs.items() if ref in axes]
             sub_input_axes = {f"input:{port}": axes[node.inputs[port]] for port in streaming}
@@ -101,18 +180,92 @@ def _axes_info(model, *, input_axes=None):
             if cached:
                 raise HNDLError("E_UNSUPPORTED", f"cached node {node.id!r} must consume a sequence")
             continue
-        if alias in {"split", "chunk", "concat", "softmax", "l2_norm"}:
+        input_shape = node.input_shapes[streaming[0]]
+        if alias == "sdpa":
+            if not getattr(layer, "causal", False):
+                raise HNDLError("E_UNSUPPORTED", f"incremental sdpa {node.id!r} requires causal=True")
+            if "attn_bias" in node.inputs:
+                raise HNDLError("E_UNSUPPORTED", f"incremental sdpa {node.id!r} does not support explicit attn_bias")
+            if set(streaming) != set(node.inputs):
+                raise HNDLError("E_UNSUPPORTED", f"incremental sdpa {node.id!r} requires sequence inputs on all connected ports")
+        elif alias in {"cumsum", "shift"}:
+            if not cached and (layer.dim % len(input_shape)) in {0, 1}:
+                raise HNDLError("E_UNSUPPORTED", f"incremental {alias} cannot mix the batch or sequence axis")
+        elif alias == "flip":
+            if (layer.dim % len(input_shape)) in {0, 1}:
+                raise HNDLError("E_UNSUPPORTED", "incremental flip cannot mix the batch or sequence axis")
+        elif alias == "rope":
+            if (
+                getattr(layer, "spatial_shape", (0, 0)) != (0, 0)
+                or getattr(layer, "grid_shape", ())
+                or getattr(layer, "mode", "axial") != "axial"
+                or getattr(layer, "rope_scaling", "none") == "yarn"
+                or "coords" in node.inputs
+            ):
+                raise HNDLError(
+                    "E_UNSUPPORTED",
+                    f"incremental rope {node.id!r} requires a length-independent, one-dimensional axial frequency schedule",
+                )
+        elif alias in {"split", "chunk", "concat", "softmax", "l2_norm"}:
             axis = getattr(layer, "dim", getattr(layer, "axis", -1))
-            rank = len(node.input_shapes[streaming[0]])
+            rank = len(input_shape)
             if axis % rank in {0, 1}:
                 raise HNDLError("E_UNSUPPORTED", f"incremental {alias} cannot mix the batch or sequence axis")
+            if alias == "concat" and len(streaming) != len(node.inputs):
+                raise HNDLError("E_UNSUPPORTED", f"incremental {alias} requires all inputs to carry the sequence axis")
+        elif alias == "stack":
+            out_rank = len(node.output_shapes["out"])
+            axis = layer.axis + out_rank if layer.axis < 0 else layer.axis
+            if axis in {0, 1}:
+                raise HNDLError("E_UNSUPPORTED", "incremental stack cannot mix the batch or sequence axis")
+            if len(streaming) != len(node.inputs):
+                raise HNDLError("E_UNSUPPORTED", "incremental stack requires all inputs to carry the sequence axis")
+        elif alias == "sinkhorn":
+            if len(input_shape) < 4:
+                raise HNDLError("E_UNSUPPORTED", "incremental sinkhorn cannot mix the batch or sequence axis")
+        elif alias == "birkhoff_mix":
+            if len(input_shape) < 3:
+                raise HNDLError("E_UNSUPPORTED", "incremental birkhoff_mix requires a sequence axis")
+        elif alias == "query_merge":
+            if len(input_shape) < 3 or len(streaming) != len(node.inputs):
+                raise HNDLError("E_UNSUPPORTED", "incremental query_merge requires all inputs to carry the sequence axis")
+        elif alias == "matmul":
+            if len(input_shape) < 4 or len(streaming) != len(node.inputs):
+                raise HNDLError("E_UNSUPPORTED", "incremental matmul cannot mix the batch or sequence axis")
+        elif alias == "transpose":
+            if layer.dim0 in {0, 1} or layer.dim1 in {0, 1}:
+                raise HNDLError("E_UNSUPPORTED", "incremental transpose cannot mix the batch or sequence axis")
+        elif alias in {"sum", "mean"}:
+            if layer.dim in {0, 1}:
+                raise HNDLError("E_UNSUPPORTED", f"incremental {alias} cannot mix the batch or sequence axis")
+        elif alias == "learned_scale":
+            if layer.gamma.ndim >= 2 and layer.gamma.shape[1] != 1:
+                raise HNDLError("E_UNSUPPORTED", "incremental learned_scale cannot depend on sequence length")
+        elif alias == "adaln_zero":
+            if len(node.input_shapes["cond"]) == 3 and len(streaming) != 2:
+                raise HNDLError(
+                    "E_UNSUPPORTED",
+                    f"adaln_zero {node.id!r} with rank-3 cond requires both x and cond to stream along the sequence axis",
+                )
+        elif alias == "conv1d":
+            if not (layer.causal and layer.channels_last and layer.stride[0] == 1):
+                raise HNDLError(
+                    "E_UNSUPPORTED",
+                    "incremental conv1d requires causal=True, channels_last=True, and stride=1",
+                )
         if cached:
             stateful = True
-        input_shape = node.input_shapes[streaming[0]]
         for port, shape in node.output_shapes.items():
             tokenwise_ids = (len(input_shape) == len(shape) == 2
-                             and alias in {"cast", "identity", "dropout"})
-            if (len(shape) != 3 and not tokenwise_ids) or shape[1] != input_shape[1]:
+                             and alias in {"cast", "identity", "dropout", "int_remap", "ngram_hash"})
+            quantize_vq_ids = (
+                alias == "quantize"
+                and port == "indices"
+                and len(shape) == len(input_shape) - 1
+                and len(shape) >= 2
+            )
+            rank_ok = (len(shape) == 3) if alias == "adaptive_norm" else (len(shape) >= 3)
+            if (not rank_ok and not tokenwise_ids and not quantize_vq_ids) or shape[1] != input_shape[1]:
                 raise HNDLError("E_UNSUPPORTED", f"{alias} {node.id!r} must preserve the sequence axis")
             axes[f"node:{node.id}/{port}"] = 1
     return axes, stateful

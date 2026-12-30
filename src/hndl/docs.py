@@ -13,8 +13,9 @@ from .registry import Registry
 
 
 def _pattern_text(port):
+    marker = "*" if port.variadic else ("?" if port.optional else "")
     if port.pattern is None:
-        return port.name + ("*" if port.variadic else "")
+        return port.name + marker
     dims = []
     for dim in port.pattern:
         if dim == ELLIPSIS:
@@ -24,7 +25,7 @@ def _pattern_text(port):
         else:
             dims.append(str(dim))
     suffix = "" if port.dtype == "compute" else f":{port.dtype}"
-    return f"{port.name}[{', '.join(dims)}]{suffix}"
+    return f"{port.name}{marker}[{', '.join(dims)}]{suffix}"
 
 
 def _default_text(arg):
@@ -81,7 +82,8 @@ def render_operator(spec, registry):
     lines += ["", "| Port | Direction | Pattern | dtype |", "| --- | --- | --- | --- |"]
     for port, direction in ports:
         pattern = _pattern_text(port)
-        lines.append(f"| `{port.name}` | {direction} | `{pattern}` | {port.dtype} |")
+        dir_label = f"{direction} (optional)" if port.optional else direction
+        lines.append(f"| `{port.name}` | {dir_label} | `{pattern}` | {port.dtype} |")
     if spec.policies:
         lines += ["", "**Policies:** " + ", ".join(
             f"`policy=\"{alias}\"` ({policy.identity}: " + ", ".join(f"{k}={v}" for k, v in policy.requires.items()) + ")"
@@ -282,6 +284,54 @@ def generate_pyi(registry=None):
         "        trainable: Mapping[str, bool] | bool | None = None,",
         "        tie: Mapping[str, str] | str | None = None,",
         "    ) -> Symbol: ...",
+        "    def route(",
+        "        self,",
+        "        branches: Sequence[Callable[..., Any]],",
+        "        x: Symbol | None = None,",
+        "        route_ids: Symbol | None = None,",
+        "        *,",
+        "        granularity: str = 'token',",
+        "        const: Mapping[str, Symbol] | None = None,",
+        "        name: str | None = None,",
+        "        init: Mapping[str, Any] | None = None,",
+        "        trainable: Mapping[str, bool] | bool | None = None,",
+        "        tie: Mapping[str, str] | str | None = None,",
+        "    ) -> Symbol | tuple[Symbol, ...]: ...",
+        "    def ttt_memory(",
+        "        self,",
+        "        body: Callable[..., Any],",
+        "        q: Symbol,",
+        "        k: Symbol,",
+        "        v: Symbol,",
+        "        *,",
+        "        lr: Symbol | None = None,",
+        "        decay: Symbol | None = None,",
+        "        momentum: Symbol | None = None,",
+        "        chunk_size: int = 16,",
+        "        loss: str = 'l2',",
+        "        huber_delta: float = 1.0,",
+        "        grad_clip: float | None = None,",
+        "        default_lr: float = 0.1,",
+        "        default_decay: float = 0.0,",
+        "        default_momentum: float = 0.0,",
+        "        name: str | None = None,",
+        "        init: Mapping[str, Any] | None = None,",
+        "        trainable: Mapping[str, bool] | bool | None = None,",
+        "        tie: Mapping[str, str] | str | None = None,",
+        "    ) -> Symbol: ...",
+        "    def affine_flow(",
+        "        self,",
+        "        cond_fn: Callable[..., Any],",
+        "        x: Symbol | None = None,",
+        "        *,",
+        "        reverse: bool = False,",
+        "        scale_clamp: float | None = 5.0,",
+        "        const: Mapping[str, Symbol] | None = None,",
+        "        name: str | None = None,",
+        "        init: Mapping[str, Any] | None = None,",
+        "        trainable: Mapping[str, bool] | bool | None = None,",
+        "        tie: Mapping[str, str] | str | None = None,",
+        "    ) -> tuple[Symbol, Symbol]: ...",
     ]
 
     for alias, op in sorted(registry._aliases.items()):
@@ -329,8 +379,13 @@ def generate_pyi(registry=None):
             "tie: Mapping[str, str] | str | None = None",
         ]
 
-        is_unary = len(op.inputs) == 1 and not op.inputs[0].variadic and op.inputs[0].name == "x"
+        is_unary = (
+            len(op.required_input_ports) == 1
+            and not op.inputs[0].variadic
+            and op.required_input_ports[0] == "x"
+        )
         is_variadic = bool(op.inputs and op.inputs[0].variadic)
+        opt_ports = [f"{port.name}: Symbol | None = None" for port in op.inputs if port.optional]
 
         all_kw = kw_args + common_kw
 
@@ -359,12 +414,13 @@ def generate_pyi(registry=None):
                     '        """Block-level Mixture of Experts routing inputs across independent copies of an expert subgraph."""'
                 )
                 lines.append("        ...")
+            unary_kw = [*kw_args, *opt_ports, *common_kw]
             p1 = ["self", "x: Symbol", *pos_args]
-            if all_kw:
-                p1 += ["*", *all_kw]
+            if unary_kw:
+                p1 += ["*", *unary_kw]
             p2 = ["self", *pos_args]
-            if all_kw:
-                p2 += ["*", *all_kw]
+            if unary_kw:
+                p2 += ["*", *unary_kw]
 
             lines.append("    @overload")
             lines.append(f"    def {alias}(" + ", ".join(p1) + f") -> {ret_type}:")
@@ -380,10 +436,12 @@ def generate_pyi(registry=None):
             lines.append(doc)
             lines.append("        ...")
         else:
-            ports = [f"{port.name}: Symbol" for port in op.inputs]
+            ports = [f"{port.name}: Symbol" for port in op.inputs if not port.optional]
+            opt_ports = [f"{port.name}: Symbol | None = None" for port in op.inputs if port.optional]
             p = ["self", *ports, *pos_args]
-            if all_kw:
-                p += ["*", *all_kw]
+            kw = [*opt_ports, *all_kw]
+            if kw:
+                p += ["*", *kw]
             lines.append(f"    def {alias}(" + ", ".join(p) + f") -> {ret_type}:")
             lines.append(doc)
             lines.append("        ...")

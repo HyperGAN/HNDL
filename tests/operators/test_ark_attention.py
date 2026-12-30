@@ -635,6 +635,78 @@ def test_budget_controller_ema_step_and_state_dict():
     assert ctrl3.lambda_budget == pytest.approx(0.75)  # loss() does not mutate controller
 
 
+NAN, INF = float("nan"), float("inf")
+
+
+@pytest.mark.parametrize("name, value", [
+    ("target_kv_ratio", NAN), ("target_kv_ratio", 2.0),
+    ("lambda_init", NAN), ("lambda_init", -1.0), ("lambda_init", 10.5),
+    ("eta", NAN), ("eta", INF), ("eta", -1.0),
+    ("ema_decay", NAN), ("ema_decay", 1.0),
+    ("lambda_max", NAN), ("lambda_max", INF), ("lambda_max", -1.0),
+])
+def test_budget_controller_rejects_invalid_settings(name, value):
+    with pytest.raises(ValueError, match=f"{name} must be"):
+        ArkBudgetController(**{name: value})
+
+
+@pytest.mark.parametrize("value", [NAN, INF, -INF, -0.1, 1.1, torch.tensor(NAN)])
+def test_budget_controller_step_rejects_an_invalid_fraction_and_recovers(value):
+    ctrl = ArkBudgetController(target_kv_ratio=0.1, eta=0.5, ema_decay=0.8, lambda_max=2.0)
+    before = ctrl.state_dict()
+    with pytest.raises(ValueError, match=r"realized_linear_fraction must be in \[0.0, 1.0\]"):
+        ctrl.step(value)
+    assert ctrl.state_dict() == before
+    assert ctrl.step(0.5) == pytest.approx(0.04)
+
+
+@pytest.mark.parametrize("changes, message", [
+    ({"target_kv_ratio": 2.0}, "target_kv_ratio must be"),
+    ({"eta": -1.0}, "eta must be"),
+    ({"eta": NAN}, "eta must be"),
+    ({"ema_decay": 5.0}, "ema_decay must be"),
+    ({"lambda_max": -1.0}, "lambda_max must be"),
+    ({"lambda_max": 0.25}, "lambda_budget must be"),
+    ({"lambda_budget": -0.5}, "lambda_budget must be"),
+    ({"lambda_budget": NAN}, "lambda_budget must be"),
+    ({"ema_deficit": NAN}, "ema_deficit must be"),
+    ({"ema_deficit": -INF}, "ema_deficit must be"),
+])
+def test_budget_controller_load_rejects_an_invalid_state_unchanged(changes, message):
+    ctrl = ArkBudgetController(target_kv_ratio=0.3, lambda_init=0.75, eta=0.2, ema_decay=0.7, lambda_max=3.0)
+    ctrl.step(0.5)
+    before = ctrl.state_dict()
+    # Every other entry is valid and differs from ``ctrl``, so a partial load would show.
+    state = {"target_kv_ratio": 0.1, "lambda_budget": 0.5, "ema_deficit": 0.1,
+             "eta": 0.5, "ema_decay": 0.8, "lambda_max": 2.0}
+    with pytest.raises(ValueError, match=message):
+        ctrl.load_state_dict({**state, **changes})
+    assert ctrl.state_dict() == before
+    ctrl.load_state_dict(state)
+    assert ctrl.state_dict() == state
+
+
+@pytest.mark.parametrize("missing", ["lambda_budget", "ema_deficit"])
+def test_budget_controller_load_names_a_missing_key_and_leaves_the_controller_unchanged(missing):
+    ctrl = ArkBudgetController(target_kv_ratio=0.1)
+    before = ctrl.state_dict()
+    state = {"target_kv_ratio": 0.9, "lambda_budget": 0.5, "ema_deficit": 0.1}
+    del state[missing]
+    with pytest.raises(ValueError, match=f"missing {missing}"):
+        ctrl.load_state_dict(state)
+    assert ctrl.state_dict() == before
+
+
+def test_budget_controller_load_keeps_settings_the_state_omits():
+    ctrl = ArkBudgetController(target_kv_ratio=0.3, eta=0.2, ema_decay=0.7, lambda_max=3.0)
+    ctrl.load_state_dict({"lambda_budget": 2.5, "ema_deficit": -0.1})
+    assert ctrl.state_dict() == {"target_kv_ratio": 0.3, "lambda_budget": 2.5, "ema_deficit": -0.1,
+                                 "eta": 0.2, "ema_decay": 0.7, "lambda_max": 3.0}
+    # The restored budget is held to the controller's own lambda_max when the state has none.
+    with pytest.raises(ValueError, match="lambda_budget must be"):
+        ctrl.load_state_dict({"lambda_budget": 3.5, "ema_deficit": 0.0})
+
+
 def test_router_supervision_cleanup_on_normal_and_exception_exit():
     layer = ArkAttention(heads=4, kv_heads=2, lora_rank=4, D=16)
     x = torch.randn(2, 8, 16)

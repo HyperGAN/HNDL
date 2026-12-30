@@ -1,0 +1,8 @@
+{
+  "title": "Tiny Moshi Hierarchical Temporal + Depth Audio Transformer",
+  "description": "A Moshi-style hierarchical audio foundation backbone over [B, T=8 frames, K=4 codebooks, D=32]: sums per-frame embeddings across depth for a causal Temporal Transformer, shifts previous codebooks and folds T into batch via fold_batch(1) for a frame-parallel causal Depth Transformer over K codebooks, then unfolds to [B, 8, 4, 16] codebook logits.",
+  "input_shape": ["B", 8, 4, 32],
+  "output_shape": ["B", 8, 4, 16],
+  "parameters": 43024,
+  "reference": "Architecture follows Défossez et al. 2024, \"Moshi: a speech-text foundation model for real-time dialogue\" (arXiv:2410.00037, Kyutai); parameter count checked against plain PyTorch: 2 temporal blocks (2·10,320 = 20,640), temporal_norm 32, depth_cond_proj 32·32 = 1,024, depth_pos 4·32 = 128, 2 depth blocks (2·10,320 = 20,640), depth_norm 32, codebook_head 32·16+16 = 528; total = 43,024."
+}

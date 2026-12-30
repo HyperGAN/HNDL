@@ -234,7 +234,13 @@ def _reference(module):
                     blocked = blocked | (diff >= window_size if module.causal else diff.abs() >= window_size)
             scores = scores.masked_fill(blocked, float("-inf"))
         weights = scores.softmax(dim=-1)
-        merged = (weights @ v).transpose(1, 2).reshape(batch, positions, heads * head_dim)
+        out = (weights @ v).transpose(1, 2)
+        output_gate = getattr(module, "output_gate", "none")
+        if output_gate == "head":
+            out = out * torch.sigmoid(module.gate_proj(x)).unsqueeze(-1)
+        merged = out.reshape(batch, positions, heads * head_dim)
+        if output_gate == "elementwise":
+            merged = merged * torch.sigmoid(module.gate_proj(x))
         return module.o_proj(merged)
     return run
 
@@ -310,6 +316,15 @@ def _reference(module):
                              help="Logit soft-capping value C; 0.0 means disabled."),
         "eps": Arg(float, 1e-6, min=0, exclusive_min=True, positional=False, since="0.9.0",
                    help="Epsilon for QK normalization."),
+        "output_gate": Arg(
+            str,
+            "none",
+            choices=("none", "head", "elementwise"),
+            positional=False,
+            since="0.20.0",
+            help="Post-SDPA, pre-o_proj input-dependent sigmoid gate (arXiv:2505.06708 G1): "
+                 "'none' disables gating, 'head' learns one gate per head, 'elementwise' learns one gate per output channel.",
+        ),
     },
     reference=_reference,
     examples=[
@@ -319,6 +334,8 @@ def _reference(module):
                 "Equalized Q/K/V/output projections; softmax and head scaling stay unchanged."),
         Example("attention(2, causal=True)", ("B", 6, 16), ("B", 6, 16),
                 "Causal masking makes the layer autoregressive."),
+        Example('attention(4, causal=True, output_gate="head")', ("B", 8, 32), ("B", 8, 32),
+                "Gated Attention (arXiv:2505.06708): per-head sigmoid gate applied before o_proj."),
         Example("linear(16)\nattention(4, rope=True)\nlinear()", ("B", 10, 8), ("B", 10, 8),
                 "The model width 16 is set by the projection; rotary embeddings need an even head dimension."),
         Example("attention(2, spatial_shape=(4, 4), relative_position_bias=True)", ("B", 16, 16), ("B", 16, 16),
@@ -441,6 +458,15 @@ class Attention(nn.Module):
     ``T == 1`` the only angle is zero, so the layer matches ``rope=False``.
     ``rope`` and ``relative_position_bias`` are independent and compose.
 
+    **Output gating.** With ``output_gate="head"`` or ``"elementwise"``
+    (Qwen Gated Attention, arXiv:2505.06708 G1), a learned linear projection
+    ``gate_proj`` maps the pre-attention input ``x`` through ``sigmoid`` and
+    gates the SDPA output before ``o_proj``: ``o_proj(sdpa_out * sigmoid(gate_proj(x)))``.
+    ``gate_proj`` has width ``heads`` (broadcast across ``head_dim``) under
+    ``"head"`` and ``heads * head_dim`` under ``"elementwise"``, and follows the
+    same ``equalized`` and ``bias and qkv_bias`` settings as the Q/K/V
+    projections.
+
     Everything else stays in the plan compute dtype.
     """
 
@@ -448,7 +474,8 @@ class Attention(nn.Module):
                  qkv_bias=True, out_bias=True, relative_position_bias=False, spatial_shape=(0, 0),
                  equalized=False, kv_heads=0, head_dim=0, qk_norm="none",
                  rope_theta=10000.0, rope_scaling="none", rope_scale=1.0,
-                 window_size=0, window_mode="1d", logit_softcap=0.0, eps=1e-6):
+                 window_size=0, window_mode="1d", logit_softcap=0.0, eps=1e-6,
+                 output_gate="none"):
         super().__init__()
         self.heads = heads
         self.kv_heads = kv_heads if kv_heads > 0 else heads
@@ -483,6 +510,9 @@ class Attention(nn.Module):
         self.window_mode = str(window_mode)
         self.logit_softcap = float(logit_softcap)
         self.eps = float(eps)
+        if output_gate not in ("none", "head", "elementwise"):
+            raise HNDLError("E_ARGUMENT", f"output_gate must be 'none', 'head', or 'elementwise', got {output_gate!r}")
+        self.output_gate = str(output_gate)
 
         height, width = (spatial_shape, spatial_shape) if type(spatial_shape) is int else tuple(spatial_shape)
         self.spatial_shape = (int(height), int(width))
@@ -510,6 +540,10 @@ class Attention(nn.Module):
         self.k_proj = linear(D, kv_dim, bias=bias and qkv_bias)
         self.v_proj = linear(D, kv_dim, bias=bias and qkv_bias)
         self.o_proj = linear(q_dim, D, bias=bias and out_bias)
+        if self.output_gate == "head":
+            self.gate_proj = linear(D, self.heads, bias=bias and qkv_bias)
+        elif self.output_gate == "elementwise":
+            self.gate_proj = linear(D, q_dim, bias=bias and qkv_bias)
 
         if self.qk_norm == "rms_norm":
             self.q_norm = RMSNorm(self.eps, affine=True, D=self.head_dim)
@@ -689,6 +723,16 @@ class Attention(nn.Module):
             ).reshape(batch, heads, positions, head_dim)
         return attended
 
+    def _output_project(self, x, attended):
+        batch, _, positions, _ = attended.shape
+        out = attended.transpose(1, 2)
+        if self.output_gate == "head":
+            out = out * torch.sigmoid(self.gate_proj(x)).unsqueeze(-1)
+        merged = out.reshape(batch, positions, self.heads * self.head_dim)
+        if self.output_gate == "elementwise":
+            merged = merged * torch.sigmoid(self.gate_proj(x))
+        return self.o_proj(merged)
+
     _supports_inference_cache = True
 
     def _forward_cached(self, x, cache, node_id):
@@ -752,7 +796,7 @@ class Attention(nn.Module):
                 owner=self,
             )
             if fused is not None:
-                result = self.o_proj(fused.transpose(1, 2).reshape(batch, count, self.heads * self.head_dim))
+                result = self._output_project(x, fused)
                 if state is not None:
                     state.position = end
                 return result
@@ -778,7 +822,7 @@ class Attention(nn.Module):
                 q, k, v, attn_mask=mask, is_causal=is_causal,
                 enable_gqa=self.kv_heads != self.heads,
             )
-        result = self.o_proj(attended.transpose(1, 2).reshape(batch, count, self.heads * self.head_dim))
+        result = self._output_project(x, attended)
         if state is not None:
             state.position = end
         return result
@@ -902,12 +946,11 @@ class Attention(nn.Module):
                 window_mode=self.window_mode, spatial_shape=self.spatial_shape,
             )
             if fused is not None:
-                return self.o_proj(fused.transpose(1, 2).reshape(batch, positions, self.heads * self.head_dim))
+                return self._output_project(x, fused)
 
         if use_local_2d:
             attended = self._local_window_2d_attention(q, k, v)
-            merged = attended.transpose(1, 2).reshape(batch, positions, self.heads * self.head_dim)
-            return self.o_proj(merged)
+            return self._output_project(x, attended)
 
         if frozen_attn_mask is None and self.window_size > 0 and not window_2d_full:
             if self.window_mode == "2d":
@@ -971,8 +1014,7 @@ class Attention(nn.Module):
                 is_causal=(self.causal and mask is None),
                 enable_gqa=(self.kv_heads != self.heads),
             )
-        merged = attended.transpose(1, 2).reshape(batch, positions, self.heads * self.head_dim)
-        return self.o_proj(merged)
+        return self._output_project(x, attended)
 
     def extra_repr(self):
         grid = f", spatial_shape={self.spatial_shape}" if (
@@ -995,6 +1037,8 @@ class Attention(nn.Module):
                 opts += f", window_mode={self.window_mode!r}"
         if self.logit_softcap > 0.0:
             opts += f", logit_softcap={self.logit_softcap}"
+        if self.output_gate != "none":
+            opts += f", output_gate={self.output_gate!r}"
         return (f"heads={self.heads}, head_dim={self.head_dim}, causal={self.causal}, "
                 f"dropout={self.dropout}, equalized={self.equalized}, rope={self.rope}, "
                 f"relative_position_bias={self.relative_position_bias}{grid}{opts}")

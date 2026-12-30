@@ -1,3 +1,4 @@
+import torch
 from torch import nn
 from torch.nn import functional as F
 from torch.nn.utils import parametrizations
@@ -169,7 +170,36 @@ class Conv1d(nn.Conv1d):
         if spectral_norm:
             parametrizations.spectral_norm(self)
 
-    def forward(self, x):
+    _supports_inference_cache = True
+
+    def forward(self, x, *, cache=None, node_id=None):
+        if cache is not None:
+            if not self.causal or not self.channels_last or self.stride[0] != 1:
+                raise HNDLError(
+                    "E_UNSUPPORTED",
+                    "incremental conv1d requires causal=True, channels_last=True, and stride=1",
+                )
+            state = cache._node(self, node_id, x, "conv1d")
+            x_cl = x.transpose(1, 2)
+            left_pad = self.dilation[0] * (self.kernel_size[0] - 1)
+            if left_pad > 0:
+                history = state.tensors.get("conv_history")
+                if history is None:
+                    history = torch.zeros(
+                        x_cl.shape[0],
+                        x_cl.shape[1],
+                        left_pad,
+                        device=x_cl.device,
+                        dtype=x_cl.dtype,
+                    )
+                    state.tensors["conv_history"] = history
+                window = torch.cat((history, x_cl), dim=-1)
+                out = super().forward(window)
+                history.copy_(window[..., -left_pad:])
+            else:
+                out = super().forward(x_cl)
+            state.position += x.shape[1]
+            return out.transpose(1, 2).contiguous()
         if self.channels_last:
             x = x.transpose(1, 2)
         if self.causal:

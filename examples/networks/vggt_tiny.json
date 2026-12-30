@@ -1,0 +1,8 @@
+{
+  "title": "Tiny VGGT Alternating-Attention Multi-View Geometry Transformer",
+  "description": "A 4-view, 16-token VGGT Alternating-Attention transformer interleaving Frame-wise self-attention (fold_batch(1) -> transformer_block -> unfold_batch(4, 1)) with Global cross-view self-attention (reshape -> transformer_block -> reshape), showing zero-overhead axis-factored sequence modeling over [B, S, M, D].",
+  "input_shape": ["B", 4, 16, 32],
+  "output_shape": ["B", 4, 16, 32],
+  "parameters": 42336,
+  "reference": "Architecture follows Wang et al. 2025, \"VGGT: Visual Geometry Grounded Transformer\" (arXiv:2503.11651, CVPR 2025 Best Paper); parameter count checked against plain PyTorch: 4 transformer blocks (2 frame + 2 global) × (64 norms + 4,096 QKV/O + 16 QK-RMSNorm + 6,144 SwiGLU = 10,320) = 41,280, final_norm 32, head 32·32 = 1,024; total = 42,336."
+}

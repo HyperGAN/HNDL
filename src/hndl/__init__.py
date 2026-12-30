@@ -30,6 +30,7 @@ __all__ = [
     "align_plans",
     "ark_router_supervision",
     "icnr",
+    "invert_flow",
     "kaiming_normal",
     "kaiming_uniform",
     "normal",
@@ -53,6 +54,9 @@ def __getattr__(name: str) -> Any:
     if name == "parameter_roles":
         from .torch import parameter_roles
         return parameter_roles
+    if name == "invert_flow":
+        from .torch import invert_flow
+        return invert_flow
     if name == "prepare_for_export":
         from .export import prepare_for_export
         return prepare_for_export

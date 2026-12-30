@@ -27,17 +27,29 @@ from .operators.attention import (
     _window_bias,
     _window_bias_2d,
 )
+from .operators.block_sparse_attention import (
+    BlockSparseAttention,
+    _block_causal_bias as _bsa_block_causal_bias,
+    _radial_bias as _bsa_radial_bias,
+)
 from .operators.drop_path import DropPath
 from .operators.dropout import Dropout
+from .operators.embedding import Embedding
 from .operators.feed_forward import FeedForward
 from .operators.latent_attention import LatentAttention
+from .operators.linear import Linear
 from .operators.moe import MixtureOfExperts
 from .operators.resblock import ResBlock
-from .operators.rope import RoPE, compute_rope_tables
+from .operators.rope import RoPE, _static_nd_coords, compute_rope_tables
+from .operators.sdpa import (
+    SDPA,
+    _causal_bias as _sdpa_causal_bias,
+    _window_bias as _sdpa_window_bias,
+)
 from .operators.sinusoidal_embed import SinusoidalEmbed
 from .operators.stop_grad import StopGrad
 from .operators.transformer_block import TransformerBlock
-from .types import LOOP_OP, MOE_BLOCK_OP
+from .types import FLOW_BLOCK_OP, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, TTT_BLOCK_OP
 
 __all__ = ["ExportModule", "prepare_for_export"]
 
@@ -440,6 +452,8 @@ def _can_fold_bn_into_producer(producer: nn.Module, bn: nn.Module, producer_out_
         return False
     if isinstance(producer, EqualLinear) and producer.equalized:
         return False
+    if getattr(producer, "weight_norm", "none") != "none":
+        return False
     if isinstance(producer, nn.Conv2d):
         return getattr(producer, "padding_mode", "zeros") == "zeros" and producer.out_channels == bn.num_features
     if isinstance(producer, nn.Conv1d):
@@ -562,6 +576,32 @@ def _fold_equal_linear_module(module: EqualLinear) -> nn.Linear:
 def _fold_equal_linear_recursive(module: nn.Module) -> tuple[nn.Module, bool]:
     if isinstance(module, EqualLinear) and module.equalized and not _has_forward_hooks(module):
         return _fold_equal_linear_module(module), True
+    if isinstance(module, Linear) and module.weight_norm != "none" and not _has_forward_hooks(module):
+        with torch.no_grad():
+            new_w = module.effective_weight().detach().clone().contiguous()
+            new_b = None if module.bias is None else module.bias.detach().clone().contiguous()
+        plain = nn.Linear(
+            module.in_features,
+            module.out_features,
+            bias=(new_b is not None),
+            device=new_w.device,
+            dtype=new_w.dtype,
+        )
+        plain.weight = nn.Parameter(new_w, requires_grad=False)
+        if new_b is not None:
+            plain.bias = nn.Parameter(new_b, requires_grad=False)
+        return plain, True
+    if isinstance(module, Embedding) and module.weight_norm != "none" and not _has_forward_hooks(module):
+        with torch.no_grad():
+            new_w = module.effective_weight().detach().clone().contiguous()
+        plain = nn.Embedding(
+            module.num_embeddings,
+            module.embedding_dim,
+            device=new_w.device,
+            dtype=new_w.dtype,
+        )
+        plain.weight = nn.Parameter(new_w, requires_grad=False)
+        return plain, True
     folded = False
     for name, child in list(module._modules.items()):
         if child is None:
@@ -711,6 +751,33 @@ def _freeze_leaf_caches(
         elif len(x_shape) >= 2 and isinstance(x_shape[1], int):
             seq_len = x_shape[1]
 
+    if isinstance(module, SDPA):
+        q_shape = input_shapes.get("q") if input_shapes else None
+        q_len = q_shape[1] if (q_shape is not None and len(q_shape) >= 2 and isinstance(q_shape[1], int)) else None
+        if q_len is not None:
+            with torch.no_grad():
+                mask = None
+                if module.window_size > 0:
+                    mask = _sdpa_window_bias(q_len, device, dtype, module.window_size, module.causal)
+                elif module.causal and module.logit_softcap > 0.0 and not module._extra_ports:
+                    mask = _sdpa_causal_bias(q_len, device, dtype)
+                if mask is not None:
+                    module.register_buffer("_frozen_attn_mask", mask.detach().clone())
+        module._mask_cache.clear()
+        module._causal_cache.clear()
+        return
+    if isinstance(module, BlockSparseAttention):
+        q_shape = input_shapes.get("q") if input_shapes else None
+        q_len = q_shape[1] if (q_shape is not None and len(q_shape) >= 2 and isinstance(q_shape[1], int)) else None
+        if q_len is not None and module.pattern in ("block_causal", "radial"):
+            with torch.no_grad():
+                if module.pattern == "block_causal":
+                    mask = _bsa_block_causal_bias(module.block_sizes, device, dtype)
+                else:
+                    mask = _bsa_radial_bias(module.grid_shape, module.sink_frames, module.causal, device, dtype)
+                module.register_buffer("_frozen_attn_mask", mask.detach().clone())
+        module._mask_cache.clear()
+        return
     if isinstance(module, Attention):
         _freeze_attention_caches(module, seq_len, device, dtype)
         return
@@ -719,6 +786,17 @@ def _freeze_leaf_caches(
         return
     if isinstance(module, RoPE):
         if x_shape is None or seq_len is None:
+            return
+        if module._has_coords:
+            module._cache.clear()
+            return
+        if module.mode != "axial":
+            dev, dt = _infer_module_device_dtype(module, device, dtype)
+            calc_dtype = torch.float64 if dt == torch.float64 else torch.float32
+            with torch.no_grad():
+                coords = _static_nd_coords(seq_len, module.spatial_shape, module.grid_shape, dev, calc_dtype)
+            module.register_buffer("_frozen_rope_coords", coords.detach().clone())
+            module._cache.clear()
             return
         head_dim = x_shape[3] if len(x_shape) == 4 else (x_shape[2] // module.heads)
         if not isinstance(head_dim, int):
@@ -733,6 +811,7 @@ def _freeze_leaf_caches(
                 rope_scaling=module.rope_scaling,
                 rope_scale=module.rope_scale,
                 spatial_shape=module.spatial_shape,
+                grid_shape=module.grid_shape,
             )
         module.register_buffer("_frozen_rope_cos", cos.detach().clone())
         module.register_buffer("_frozen_rope_sin", sin.detach().clone())
@@ -791,7 +870,7 @@ def _configure_and_lower_graph(
     runtime_dtype: torch.dtype,
     metadata: dict[str, dict[str, Any]],
 ) -> tuple[nn.ModuleDict, dict[str, bool]]:
-    from .torch import GraphModule, LoopModule, MoEBlockModule
+    from .torch import FlowBlockModule, GraphModule, LoopModule, MoEBlockModule, RouteBlockModule, TTTBlockModule
 
     plan = graph_mod.plan
     node_modules: OrderedDict[str, nn.Module] = OrderedDict()
@@ -919,6 +998,113 @@ def _configure_and_lower_graph(
             layer.experts = lowered_experts
             continue
 
+        if node.op == ROUTE_BLOCK_OP and isinstance(layer, RouteBlockModule):
+            layer.configure_dispatch("dense")
+            if strip_checks:
+                layer._skip_bounds_check = True
+            lowered_branches = nn.ModuleList()
+            for idx, branch in enumerate(layer.branches):
+                br_nodes, _ = _configure_and_lower_graph(
+                    branch,
+                    path_prefix=f"{node_path}.branches.{idx}.",
+                    loop_paths=loop_paths,
+                    resolved_loop_steps=resolved_loop_steps,
+                    moe_dispatch=moe_dispatch,
+                    window_2d_mode=window_2d_mode,
+                    unroll_loops=unroll_loops,
+                    fold_weights=fold_weights,
+                    strip_training_ops=strip_training_ops,
+                    strip_checks=strip_checks,
+                    freeze_caches=freeze_caches,
+                    runtime_device=runtime_device,
+                    runtime_dtype=runtime_dtype,
+                    metadata=metadata,
+                )
+                if strip_checks:
+                    br_arg_names = _valid_arg_names(branch._input_names)
+                    br_src = _emit_straight_line_forward(
+                        branch.plan,
+                        branch._port_orders,
+                        branch._input_names,
+                        br_arg_names,
+                        multi_output_as_tuple=not layer._single_out,
+                    )
+                    br_cls = _compile_export_class(_ExportSubgraph, "ExportSubgraph", br_src)
+                    lowered_branches.append(br_cls(br_nodes, branch.plan, runtime_dtype, br_src))
+                else:
+                    _replace_locked_nodes(branch, br_nodes)
+                    branch.rebind_state()
+                    lowered_branches.append(branch)
+            layer.branches = lowered_branches
+            continue
+
+        if node.op == TTT_BLOCK_OP and isinstance(layer, TTTBlockModule):
+            mem_nodes, _ = _configure_and_lower_graph(
+                layer.memory,
+                path_prefix=f"{node_path}.memory.",
+                loop_paths=loop_paths,
+                resolved_loop_steps=resolved_loop_steps,
+                moe_dispatch=moe_dispatch,
+                window_2d_mode=window_2d_mode,
+                unroll_loops=unroll_loops,
+                fold_weights=fold_weights,
+                strip_training_ops=strip_training_ops,
+                strip_checks=strip_checks,
+                freeze_caches=freeze_caches,
+                runtime_device=runtime_device,
+                runtime_dtype=runtime_dtype,
+                metadata=metadata,
+            )
+            if strip_checks:
+                mem_arg_names = _valid_arg_names(layer.memory._input_names)
+                mem_src = _emit_straight_line_forward(
+                    layer.memory.plan,
+                    layer.memory._port_orders,
+                    layer.memory._input_names,
+                    mem_arg_names,
+                    multi_output_as_tuple=False,
+                )
+                mem_cls = _compile_export_class(_ExportSubgraph, "ExportSubgraph", mem_src)
+                layer.memory = mem_cls(mem_nodes, layer.memory.plan, runtime_dtype, mem_src)
+            else:
+                _replace_locked_nodes(layer.memory, mem_nodes)
+                layer.memory.rebind_state()
+            continue
+
+        if node.op == FLOW_BLOCK_OP and isinstance(layer, FlowBlockModule):
+            cond = layer.conditioner
+            cond_nodes, _ = _configure_and_lower_graph(
+                cond,
+                path_prefix=f"{node_path}.conditioner.",
+                loop_paths=loop_paths,
+                resolved_loop_steps=resolved_loop_steps,
+                moe_dispatch=moe_dispatch,
+                window_2d_mode=window_2d_mode,
+                unroll_loops=unroll_loops,
+                fold_weights=fold_weights,
+                strip_training_ops=strip_training_ops,
+                strip_checks=strip_checks,
+                freeze_caches=freeze_caches,
+                runtime_device=runtime_device,
+                runtime_dtype=runtime_dtype,
+                metadata=metadata,
+            )
+            if strip_checks:
+                cond_arg_names = _valid_arg_names(cond._input_names)
+                cond_src = _emit_straight_line_forward(
+                    cond.plan,
+                    cond._port_orders,
+                    cond._input_names,
+                    cond_arg_names,
+                    multi_output_as_tuple=not layer._single_cond_out,
+                )
+                cond_cls = _compile_export_class(_ExportSubgraph, "ExportSubgraph", cond_src)
+                layer.conditioner = cond_cls(cond_nodes, cond.plan, runtime_dtype, cond_src)
+            else:
+                _replace_locked_nodes(cond, cond_nodes)
+                cond.rebind_state()
+            continue
+
         if isinstance(layer, GraphModule):
             sub_nodes, _ = _configure_and_lower_graph(
                 layer,
@@ -964,7 +1150,7 @@ def _configure_and_lower_graph(
         for node in plan.nodes:
             key = f"n_{node.id}"
             layer = node_modules[key]
-            if isinstance(layer, (_UnrolledLoopModule, MoEBlockModule, _ExportSubgraph, GraphModule)):
+            if isinstance(layer, (_UnrolledLoopModule, MoEBlockModule, RouteBlockModule, TTTBlockModule, FlowBlockModule, _ExportSubgraph, GraphModule)):
                 continue
             if _fold_parametrizations_recursive(layer):
                 folded_flags[node.id] = True
@@ -1023,7 +1209,7 @@ def _configure_and_lower_graph(
         for node in plan.nodes:
             key = f"n_{node.id}"
             layer = node_modules[key]
-            if isinstance(layer, (_UnrolledLoopModule, MoEBlockModule, _ExportSubgraph, GraphModule)):
+            if isinstance(layer, (_UnrolledLoopModule, MoEBlockModule, RouteBlockModule, TTTBlockModule, FlowBlockModule, _ExportSubgraph, GraphModule)):
                 continue
             new_layer, stripped = _strip_training_ops_recursive(layer)
             if stripped:
@@ -1034,7 +1220,7 @@ def _configure_and_lower_graph(
     for node in plan.nodes:
         key = f"n_{node.id}"
         layer = node_modules[key]
-        if isinstance(layer, (_UnrolledLoopModule, MoEBlockModule, _ExportSubgraph, GraphModule)):
+        if isinstance(layer, (_UnrolledLoopModule, MoEBlockModule, RouteBlockModule, TTTBlockModule, FlowBlockModule, _ExportSubgraph, GraphModule)):
             continue
         if moe_dispatch == "dense":
             for child in layer.modules():

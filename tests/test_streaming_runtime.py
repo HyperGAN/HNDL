@@ -13,6 +13,7 @@ SOURCES = {
     "gpt": "embedding(32,16); pos_embed(32); transformer_block(4,causal=True); transformer_block(4,causal=True); linear(32)",
     "llama": "rms_norm(); attention(4,kv_heads=2,rope=True,causal=True); swiglu(32); linear(16)",
     "hybrid": "mamba2(16,d_state=8,heads=4,head_dim=8,chunk_size=4); gated_delta_attention(4,head_dim=4,chunk_size=4); latent_attention(4,kv_lora_rank=8,qk_nope_head_dim=4,qk_rope_head_dim=4,v_head_dim=4,causal=True)",
+    "wave3a_ssm_rnn": "mamba3(16,d_state=8,heads=4,head_dim=8,mimo_rank=2,rotary_state=True,chunk_size=4); shift(1); gated_delta_attention(4,head_dim=4,rule='dplr',conv_size=0,chunk_size=4)",
 }
 
 

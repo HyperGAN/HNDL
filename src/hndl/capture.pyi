@@ -81,19 +81,67 @@ class OperatorNamespace:
         trainable: Mapping[str, bool] | bool | None = None,
         tie: Mapping[str, str] | str | None = None,
     ) -> Symbol: ...
+    def route(
+        self,
+        branches: Sequence[Callable[..., Any]],
+        x: Symbol | None = None,
+        route_ids: Symbol | None = None,
+        *,
+        granularity: str = 'token',
+        const: Mapping[str, Symbol] | None = None,
+        name: str | None = None,
+        init: Mapping[str, Any] | None = None,
+        trainable: Mapping[str, bool] | bool | None = None,
+        tie: Mapping[str, str] | str | None = None,
+    ) -> Symbol | tuple[Symbol, ...]: ...
+    def ttt_memory(
+        self,
+        body: Callable[..., Any],
+        q: Symbol,
+        k: Symbol,
+        v: Symbol,
+        *,
+        lr: Symbol | None = None,
+        decay: Symbol | None = None,
+        momentum: Symbol | None = None,
+        chunk_size: int = 16,
+        loss: str = 'l2',
+        huber_delta: float = 1.0,
+        grad_clip: float | None = None,
+        default_lr: float = 0.1,
+        default_decay: float = 0.0,
+        default_momentum: float = 0.0,
+        name: str | None = None,
+        init: Mapping[str, Any] | None = None,
+        trainable: Mapping[str, bool] | bool | None = None,
+        tie: Mapping[str, str] | str | None = None,
+    ) -> Symbol: ...
+    def affine_flow(
+        self,
+        cond_fn: Callable[..., Any],
+        x: Symbol | None = None,
+        *,
+        reverse: bool = False,
+        scale_clamp: float | None = 5.0,
+        const: Mapping[str, Symbol] | None = None,
+        name: str | None = None,
+        init: Mapping[str, Any] | None = None,
+        trainable: Mapping[str, bool] | bool | None = None,
+        tie: Mapping[str, str] | str | None = None,
+    ) -> tuple[Symbol, Symbol]: ...
     def adaln_zero(self, x: Symbol, cond: Symbol, *, eps: float = 1e-06, gate: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
         """Rank-3 adaptive LayerNorm-Zero conditioning modulation for Diffusion Transformers.
 
         Rank-3 adaptive LayerNorm-Zero conditioning modulation for Diffusion Transformers.
 
-Maps a conditioning vector ``cond[B, D_cond]`` through a zero-initialized
-linear layer to produce per-token shift, scale, and optional dimension-wise gate
-parameters:
+Maps a global conditioning vector ``cond[B, D_cond]`` or per-token conditioning
+sequence ``cond[B, T, D_cond]`` through a zero-initialized linear layer to
+produce shift, scale, and optional dimension-wise gate parameters:
 ``shift, scale, gate = Linear(SiLU(cond)).chunk(3, dim=-1)`` (when ``gate=True``)
 ``shift, scale = Linear(SiLU(cond)).chunk(2, dim=-1)`` (when ``gate=False``)
 ``normed = LayerNorm(x, affine=False)``
 ``out = (1 + scale) * normed + shift``
-``gate_out = gate.expand_as(x)``.
+``gate_out = gate`` (broadcast across ``T`` when ``cond`` is rank 2).
         """
         ...
     @overload
@@ -369,7 +417,7 @@ layers: ``q_proj``, ``k_proj``, ``v_proj``, optional ``lin_q_down``,
         """
         ...
     @overload
-    def attention(self, x: Symbol, heads: int, *, causal: bool = False, dropout: float = 0.0, bias: bool = True, equalized: bool = False, qkv_bias: bool = True, out_bias: bool = True, rope: bool = False, relative_position_bias: bool = False, spatial_shape: int | tuple[int, int] = (0, 0), kv_heads: int = 0, head_dim: int = 0, qk_norm: str = "none", rope_theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, window_size: int = 0, window_mode: str = "1d", logit_softcap: float = 0.0, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def attention(self, x: Symbol, heads: int, *, causal: bool = False, dropout: float = 0.0, bias: bool = True, equalized: bool = False, qkv_bias: bool = True, out_bias: bool = True, rope: bool = False, relative_position_bias: bool = False, spatial_shape: int | tuple[int, int] = (0, 0), kv_heads: int = 0, head_dim: int = 0, qk_norm: str = "none", rope_theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, window_size: int = 0, window_mode: str = "1d", logit_softcap: float = 0.0, eps: float = 1e-06, output_gate: str = "none", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Multi-head self-attention over a [B, T, D] sequence.
 
         Multi-head self-attention on a ``[B, T, D]`` sequence: ``B`` examples of
@@ -478,12 +526,21 @@ float32 and cast to the compute dtype, because ``10000 ** (-2i/head_dim)``
 underflows in float16. ``rope`` therefore needs an even ``head_dim``. At
 ``T == 1`` the only angle is zero, so the layer matches ``rope=False``.
 ``rope`` and ``relative_position_bias`` are independent and compose.
+
+**Output gating.** With ``output_gate="head"`` or ``"elementwise"``
+(Qwen Gated Attention, arXiv:2505.06708 G1), a learned linear projection
+``gate_proj`` maps the pre-attention input ``x`` through ``sigmoid`` and
+gates the SDPA output before ``o_proj``: ``o_proj(sdpa_out * sigmoid(gate_proj(x)))``.
+``gate_proj`` has width ``heads`` (broadcast across ``head_dim``) under
+``"head"`` and ``heads * head_dim`` under ``"elementwise"``, and follows the
+same ``equalized`` and ``bias and qkv_bias`` settings as the Q/K/V
+projections.
 
 Everything else stays in the plan compute dtype.
         """
         ...
     @overload
-    def attention(self, heads: int, *, causal: bool = False, dropout: float = 0.0, bias: bool = True, equalized: bool = False, qkv_bias: bool = True, out_bias: bool = True, rope: bool = False, relative_position_bias: bool = False, spatial_shape: int | tuple[int, int] = (0, 0), kv_heads: int = 0, head_dim: int = 0, qk_norm: str = "none", rope_theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, window_size: int = 0, window_mode: str = "1d", logit_softcap: float = 0.0, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def attention(self, heads: int, *, causal: bool = False, dropout: float = 0.0, bias: bool = True, equalized: bool = False, qkv_bias: bool = True, out_bias: bool = True, rope: bool = False, relative_position_bias: bool = False, spatial_shape: int | tuple[int, int] = (0, 0), kv_heads: int = 0, head_dim: int = 0, qk_norm: str = "none", rope_theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, window_size: int = 0, window_mode: str = "1d", logit_softcap: float = 0.0, eps: float = 1e-06, output_gate: str = "none", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Multi-head self-attention over a [B, T, D] sequence.
 
         Multi-head self-attention on a ``[B, T, D]`` sequence: ``B`` examples of
@@ -592,6 +649,15 @@ float32 and cast to the compute dtype, because ``10000 ** (-2i/head_dim)``
 underflows in float16. ``rope`` therefore needs an even ``head_dim``. At
 ``T == 1`` the only angle is zero, so the layer matches ``rope=False``.
 ``rope`` and ``relative_position_bias`` are independent and compose.
+
+**Output gating.** With ``output_gate="head"`` or ``"elementwise"``
+(Qwen Gated Attention, arXiv:2505.06708 G1), a learned linear projection
+``gate_proj`` maps the pre-attention input ``x`` through ``sigmoid`` and
+gates the SDPA output before ``o_proj``: ``o_proj(sdpa_out * sigmoid(gate_proj(x)))``.
+``gate_proj`` has width ``heads`` (broadcast across ``head_dim``) under
+``"head"`` and ``heads * head_dim`` under ``"elementwise"``, and follows the
+same ``equalized`` and ``bias and qkv_bias`` settings as the Q/K/V
+projections.
 
 Everything else stays in the plan compute dtype.
         """
@@ -696,6 +762,111 @@ used in both modes.
 
 Parameters are `weight` and `bias` when `affine` is true, one value per
 channel. Statistics are accumulated in the plan's compute dtype.
+        """
+        ...
+    @overload
+    def birkhoff_mix(self, x: Symbol, n: int = 4, *, temperature: float = 1.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Map permutation logits to an exact doubly-stochastic matrix via Birkhoff-von Neumann mixing.
+
+        Exact Birkhoff-von Neumann parameterization of the Birkhoff polytope
+(as used in mHC-lite, Yang & Gao 2026).
+
+By the Birkhoff-von Neumann theorem, every ``n x n`` doubly-stochastic
+matrix is a convex combination of the ``n!`` permutation matrices
+``{P_0, ..., P_{n!-1}}``. Given mixing logits ``x`` of shape
+``[B, ..., n!]`` (rank 2, 3, or 4) for ``n in {2, 3, 4}`` (``n!`` in
+``{2, 6, 24}``), computes:
+
+```text
+w   = softmax(x / temperature, dim=-1)
+out = sum_k w[..., k] * P_k              # shape [B, ..., n, n]
+```
+
+Permutations follow lexicographic order (``itertools.permutations(range(n))``),
+so index ``0`` is always the identity matrix ``I_n``. The permutation basis
+is stored as a deterministic non-persistent buffer ``perm_basis`` of shape
+``[n!, n * n]`` so the layer remains stateless in ``state_dict()`` while
+following device moves automatically. Softmax and contraction accumulate in
+``float32`` (or ``float64`` for ``float64`` inputs) before casting back to
+the input dtype, yielding exact row and column sums of 1 with zero iterative
+approximation error.
+
+The operator has no learned parameters, behaves identically in train and
+eval mode, supports ``torch.autograd.forward_ad`` and
+``torch.compile(fullgraph=True)``, and acts independently per leading index
+so rank-3/4 sequence inputs ``[B, T, ..., n!]`` are tokenwise streaming-safe.
+        """
+        ...
+    @overload
+    def birkhoff_mix(self, n: int = 4, *, temperature: float = 1.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Map permutation logits to an exact doubly-stochastic matrix via Birkhoff-von Neumann mixing.
+
+        Exact Birkhoff-von Neumann parameterization of the Birkhoff polytope
+(as used in mHC-lite, Yang & Gao 2026).
+
+By the Birkhoff-von Neumann theorem, every ``n x n`` doubly-stochastic
+matrix is a convex combination of the ``n!`` permutation matrices
+``{P_0, ..., P_{n!-1}}``. Given mixing logits ``x`` of shape
+``[B, ..., n!]`` (rank 2, 3, or 4) for ``n in {2, 3, 4}`` (``n!`` in
+``{2, 6, 24}``), computes:
+
+```text
+w   = softmax(x / temperature, dim=-1)
+out = sum_k w[..., k] * P_k              # shape [B, ..., n, n]
+```
+
+Permutations follow lexicographic order (``itertools.permutations(range(n))``),
+so index ``0`` is always the identity matrix ``I_n``. The permutation basis
+is stored as a deterministic non-persistent buffer ``perm_basis`` of shape
+``[n!, n * n]`` so the layer remains stateless in ``state_dict()`` while
+following device moves automatically. Softmax and contraction accumulate in
+``float32`` (or ``float64`` for ``float64`` inputs) before casting back to
+the input dtype, yielding exact row and column sums of 1 with zero iterative
+approximation error.
+
+The operator has no learned parameters, behaves identically in train and
+eval mode, supports ``torch.autograd.forward_ad`` and
+``torch.compile(fullgraph=True)``, and acts independently per leading index
+so rank-3/4 sequence inputs ``[B, T, ..., n!]`` are tokenwise streaming-safe.
+        """
+        ...
+    def block_sparse_attention(self, q: Symbol, k: Symbol, v: Symbol, heads: int, *, block_scores: Symbol | None = None, kv_heads: int = 0, head_dim: int = 0, pattern: str = "topk", block_size: int = 16, top_k: int = 2, block_sizes: int | Sequence[int] = (), grid_shape: int | Sequence[int] = (), sink_frames: int = 1, causal: bool = True, qk_scale: float = 0.0, logit_softcap: float = 0.0, dropout: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Unified composable block-sparse attention on pre-projected Q, K, V supporting MoBA/NSA top-k, VAR/Infinity block-causal, and MIT Radial 3D patterns.
+
+        Unified composable block-sparse attention on pre-projected sequences
+``q[B, T, heads*head_dim]``, ``k[B, T, kv_heads*head_dim]``, and
+``v[B, T, kv_heads*head_dim]``.
+
+Supports three general block-sparsity patterns covering five SOTA families:
+
+- **``pattern="topk"`` (Moonshot MoBA arXiv:2502.13189 & DeepSeek NSA arXiv:2502.11089)**:
+  partitions ``K, V`` into ``N_blk = ceil(T / block_size)`` blocks. When
+  ``block_scores`` is omitted, computes mean-pooled block key centroids
+  ``mean(K_b)`` (normalized by valid token count on non-divisible trailing
+  blocks) and GQA-group-averaged query-centroid scores. When ``block_scores``
+  is supplied (``[B, kv_heads, T, N_blk]`` or ``[B, heads, T, N_blk]``),
+  groups per-head scores across GQA head groups. With ``causal=True``, each
+  query token ``t`` in block ``b_t = t // block_size`` masks future blocks
+  ``b > b_t``, selects top-``min(top_k, b_t)`` completed past blocks
+  ``b < b_t``, always includes its current block ``b_t`` with intra-block
+  causal masking ``j <= t``, and executes true block-gathered sparse GQA
+  attention without materializing a dense ``[T, T]`` matrix. With
+  ``causal=False``, selects top-``min(top_k, N_blk)`` global blocks.
+- **``pattern="block_causal"`` (VAR arXiv:2404.02905 & Infinity arXiv:2412.04431)**:
+  requires ``sum(block_sizes) == T`` and ``causal=True``. Applies the exact
+  block-lower-triangular mask ``block(j) <= block(i)`` (bidirectional within
+  each block/scale, causal across earlier blocks).
+- **``pattern="radial"`` (MIT Radial Attention arXiv:2506.19852)**:
+  requires 3D ``grid_shape=(F, H, W)`` with ``F * H * W == T``. For frame
+  pair ``(f_i, f_j)``, assigns log-distance band
+  ``b = floor(log2(max(|f_i - f_j|, 1)))`` and attends whenever
+  ``f_j < sink_frames`` (static attention sinks), ``f_i == f_j`` (full
+  intra-frame), or ``(r_i, c_i)`` and ``(r_j, c_j)`` share the band's
+  ``2^-b``-shrunk 2D spatial tile. Setting ``causal=True`` additionally
+  masks future positions ``j > i``.
+
+The operator is parameter-free and does not support incremental
+``InferenceCache`` streaming.
         """
         ...
     def broadcast_add(self, a: Symbol, b: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
@@ -1197,6 +1368,52 @@ the same arithmetic done by hand.
         """
         ...
     @overload
+    def cumsum(self, x: Symbol, dim: int = 1, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Cumulative sum along one non-batch axis, with streaming accumulator support along axis 1.
+
+        Cumulative sum ``torch.cumsum(x, dim=dim)`` over a non-batch axis for
+tensors of rank 2 through 5.
+
+```text
+out[..., i, ...] = sum_{k <= i} x[..., k, ...]
+```
+
+Positive and negative axis indices are accepted as long as the resolved axis
+is not the batch axis ``0`` (rejected with ``E_ARGUMENT``). Shape, rank,
+and dtype are preserved with zero learned parameters.
+
+**Incremental streaming.** On rank-3 ``[B, T, D]`` sequences with resolved
+``dim == 1`` (sequence axis), ``Cumsum`` supports ``InferenceCache`` by
+retaining a running accumulator ``[B, 1, D]`` across chunks so prefill and
+token-by-token decoding match full-sequence ``cumsum`` identically. When
+operating on the feature axis (resolved ``dim == 2``), ``Cumsum`` is
+stateless and tokenwise.
+        """
+        ...
+    @overload
+    def cumsum(self, dim: int = 1, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Cumulative sum along one non-batch axis, with streaming accumulator support along axis 1.
+
+        Cumulative sum ``torch.cumsum(x, dim=dim)`` over a non-batch axis for
+tensors of rank 2 through 5.
+
+```text
+out[..., i, ...] = sum_{k <= i} x[..., k, ...]
+```
+
+Positive and negative axis indices are accepted as long as the resolved axis
+is not the batch axis ``0`` (rejected with ``E_ARGUMENT``). Shape, rank,
+and dtype are preserved with zero learned parameters.
+
+**Incremental streaming.** On rank-3 ``[B, T, D]`` sequences with resolved
+``dim == 1`` (sequence axis), ``Cumsum`` supports ``InferenceCache`` by
+retaining a running accumulator ``[B, 1, D]`` across chunks so prefill and
+token-by-token decoding match full-sequence ``cumsum`` identically. When
+operating on the feature axis (resolved ``dim == 2``), ``Cumsum`` is
+stateless and tokenwise.
+        """
+        ...
+    @overload
     def deconv(self, x: Symbol, out_channels: int | None = None, *, in_channels: int | None = None, kernel_size: int | tuple[int, int] = ..., stride: int | tuple[int, int] = (1, 1), padding: int | tuple[int, int] = (0, 0), dilation: int | tuple[int, int] = (1, 1), output_padding: int | tuple[int, int] = (0, 0), groups: int = 1, bias: bool = True, spectral_norm: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Transposed two-dimensional convolution, typically for upsampling.
 
@@ -1444,7 +1661,7 @@ The operation is computed out of place in the activation dtype
 parameters, and behaves identically in train and eval mode.
         """
         ...
-    def embedding(self, ids: Symbol, num_embeddings: int, dim: int | None = None, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def embedding(self, ids: Symbol, num_embeddings: int, dim: int | None = None, *, weight_norm: str = "none", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Look up a learned vector for every integer token id.
 
         A learned lookup table: row ``i`` of ``weight`` is the vector for token
@@ -1469,9 +1686,12 @@ is the ``[B, T, D]`` sequence those tokens embed to. Every id must satisfy
 CPU-side indexing fault, not a shape error, because ids are data.
 
 The single parameter is ``weight`` of shape ``[num_embeddings, dim]``,
-initialized from the standard normal distribution. It is dense: the whole
-table receives a gradient contribution on every step. There is no padding
-index and no norm clipping; train and eval behave identically.
+initialized from the standard normal distribution. With
+``weight_norm="l2"``, every retrieved row is L2-normalized along ``dim=-1``
+(``eps=1e-12``, accumulated in ``float32`` for ``float16``/``bfloat16``
+stability) so all embeddings lie on the unit hypersphere without renaming
+``weight`` or requiring a custom optimizer hook. Train and eval behave
+identically.
         """
         ...
     @overload
@@ -1579,55 +1799,161 @@ backward only through the element count when the other axes are known.
         """
         ...
     @overload
-    def fourier_features(self, x: Symbol, num_frequencies: int, *, scale: float = 8.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
-        """Encode coordinates with a fixed random Fourier frequency table.
+    def flip(self, x: Symbol, dim: int = 1, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Reverse the order of elements along one non-batch axis.
 
-        With fixed ``frequencies ~ Normal(0, scale)``, compute
-``p = x @ frequencies.T`` and ``concat(sin(p), cos(p), dim=-1)``.
-No extra 2*pi factor is applied. Frequencies have shape [F,D] and are
-a persistent buffer, not trainable parameters. Initialization uses the
-construction RNG; forward draws nothing. To share one table between
-two sets of coordinates, concatenate them before this operator and
-split their features afterwards. Gradients flow to the coordinates.
+        ``torch.flip(x, dims=(dim,))`` along one non-batch axis ``dim``.
+
+Supports ranks 2 through 5 and negative axis indexing, while rejecting the
+batch axis (``dim=0`` or a negative index resolving to 0). Stateless with
+zero parameters and zero FLOPs; exact self-inverse (``flip(flip(x, d), d) == x``).
+
+Composes with ``permute``, ``reshape``, ``concat(axis=0)``, ``mamba2``, and
+``chunk(dim=0)`` to express multi-directional 2D cross-scans (VMamba,
+Vision-LSTM) and alternating scan reversals (TarFlow / STARFlow) without
+monolithic scan operators.
         """
         ...
     @overload
-    def fourier_features(self, num_frequencies: int, *, scale: float = 8.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
-        """Encode coordinates with a fixed random Fourier frequency table.
+    def flip(self, dim: int = 1, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Reverse the order of elements along one non-batch axis.
 
-        With fixed ``frequencies ~ Normal(0, scale)``, compute
-``p = x @ frequencies.T`` and ``concat(sin(p), cos(p), dim=-1)``.
-No extra 2*pi factor is applied. Frequencies have shape [F,D] and are
-a persistent buffer, not trainable parameters. Initialization uses the
-construction RNG; forward draws nothing. To share one table between
-two sets of coordinates, concatenate them before this operator and
-split their features afterwards. Gradients flow to the coordinates.
+        ``torch.flip(x, dims=(dim,))`` along one non-batch axis ``dim``.
+
+Supports ranks 2 through 5 and negative axis indexing, while rejecting the
+batch axis (``dim=0`` or a negative index resolving to 0). Stateless with
+zero parameters and zero FLOPs; exact self-inverse (``flip(flip(x, d), d) == x``).
+
+Composes with ``permute``, ``reshape``, ``concat(axis=0)``, ``mamba2``, and
+``chunk(dim=0)`` to express multi-directional 2D cross-scans (VMamba,
+Vision-LSTM) and alternating scan reversals (TarFlow / STARFlow) without
+monolithic scan operators.
         """
         ...
     @overload
-    def gated_delta_attention(self, x: Symbol, heads: int, *, head_dim: int = 0, decay_kind: str = "channel", gate_rank: int = 0, conv_size: int = 4, chunk_size: int = 64, bias: bool = False, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def fold_batch(self, x: Symbol, axis: int = 1, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Fold one static non-batch axis into the batch axis (axis 0).
+
+        Folds a static non-batch axis ``axis`` of extent ``k`` into axis 0,
+multiplying the symbolic batch dimension (e.g. ``[B, S, M, D]`` with
+``axis=1`` becomes ``[S*B, M, D]``).
+
+Moves ``axis`` adjacent to axis 0 via ``movedim(axis, 1)`` before merging
+axes 0 and 1, so ``unfold_batch(k, axis)`` is its exact lossless inverse
+while preserving the relative order of all remaining axes. Supports stacking
+already-multiplied batches (``[m*B, S, ...] -> [(m*S)*B, ...]``) up to
+HNDL's batch multiple limit and trivially squeezes unit axes (``S == 1``).
+
+Pairing ``fold_batch`` with ``unfold_batch`` lets any existing 1D HNDL
+sequence operator (``attention``, ``transformer_block``, ``mamba2``,
+``gated_delta_attention``, ``sdpa``, ``linear_attention``) execute over any
+axis of rank-4 or rank-5 multi-view, video, audio-codebook, or
+time-frequency tensors.
+        """
+        ...
+    @overload
+    def fold_batch(self, axis: int = 1, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Fold one static non-batch axis into the batch axis (axis 0).
+
+        Folds a static non-batch axis ``axis`` of extent ``k`` into axis 0,
+multiplying the symbolic batch dimension (e.g. ``[B, S, M, D]`` with
+``axis=1`` becomes ``[S*B, M, D]``).
+
+Moves ``axis`` adjacent to axis 0 via ``movedim(axis, 1)`` before merging
+axes 0 and 1, so ``unfold_batch(k, axis)`` is its exact lossless inverse
+while preserving the relative order of all remaining axes. Supports stacking
+already-multiplied batches (``[m*B, S, ...] -> [(m*S)*B, ...]``) up to
+HNDL's batch multiple limit and trivially squeezes unit axes (``S == 1``).
+
+Pairing ``fold_batch`` with ``unfold_batch`` lets any existing 1D HNDL
+sequence operator (``attention``, ``transformer_block``, ``mamba2``,
+``gated_delta_attention``, ``sdpa``, ``linear_attention``) execute over any
+axis of rank-4 or rank-5 multi-view, video, audio-codebook, or
+time-frequency tensors.
+        """
+        ...
+    @overload
+    def fourier_features(self, x: Symbol, num_frequencies: int, *, scale: float = 8.0, basis: str = "fourier", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Encode coordinates with random Fourier features or separable N-D DCT cosine harmonics.
+
+        Encode coordinates with either random Fourier features (``basis="fourier"``)
+or separable N-D DCT-Basis cosine harmonics (``basis="dct"``).
+
+With ``basis="fourier"`` (default): fixed ``frequencies ~ Normal(0, scale)`` of
+shape ``[F, D]`` compute ``p = x @ frequencies.T`` and ``concat(sin(p), cos(p), dim=-1)``
+with width ``2 * F`` (no extra ``2*pi`` factor).
+
+With ``basis="dct"`` (PixNerd DCT-Basis PE): deterministic harmonics
+``k * pi`` for ``k = 1..F`` compute separable N-D tensor-product cosines
+``prod_{d=0}^{D-1} cos(k_d * pi * x_d)`` in lexicographic order with width
+``F ** D`` (1D: ``F``, 2D: ``F^2``, N-D: ``F^D``).
+
+Frequencies are a persistent buffer, not trainable parameters. Forward draws
+no randomness and gradients flow smoothly to the coordinates.
+        """
+        ...
+    @overload
+    def fourier_features(self, num_frequencies: int, *, scale: float = 8.0, basis: str = "fourier", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Encode coordinates with random Fourier features or separable N-D DCT cosine harmonics.
+
+        Encode coordinates with either random Fourier features (``basis="fourier"``)
+or separable N-D DCT-Basis cosine harmonics (``basis="dct"``).
+
+With ``basis="fourier"`` (default): fixed ``frequencies ~ Normal(0, scale)`` of
+shape ``[F, D]`` compute ``p = x @ frequencies.T`` and ``concat(sin(p), cos(p), dim=-1)``
+with width ``2 * F`` (no extra ``2*pi`` factor).
+
+With ``basis="dct"`` (PixNerd DCT-Basis PE): deterministic harmonics
+``k * pi`` for ``k = 1..F`` compute separable N-D tensor-product cosines
+``prod_{d=0}^{D-1} cos(k_d * pi * x_d)`` in lexicographic order with width
+``F ** D`` (1D: ``F``, 2D: ``F^2``, N-D: ``F^D``).
+
+Frequencies are a persistent buffer, not trainable parameters. Forward draws
+no randomness and gradients flow smoothly to the coordinates.
+        """
+        ...
+    @overload
+    def gated_delta_attention(self, x: Symbol, heads: int, *, head_dim: int = 0, decay_kind: str = "channel", gate_rank: int = 0, conv_size: int = 4, chunk_size: int = 64, bias: bool = False, eps: float = 1e-06, rule: str = "delta", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Kimi Delta Attention (KDA) and Gated DeltaNet with chunkwise parallel WY evaluation.
 
-        Kimi Delta Attention (KDA) and Gated DeltaNet associative memory attention.
+        Kimi Delta Attention (KDA), Gated DeltaNet, and RWKV-7 DPLR associative memory.
 
-Evaluates associative memory updates with error-correction delta rule:
-residual error ``e_t = v_t - S_{t-1}^T k_t`` is written into memory state ``S_t``.
-In ``forward()``, native PyTorch Tensor Core chunkwise parallel WY representation
-evaluates intra-chunk dependencies via ``torch.linalg.solve_triangular``, while
-inter-chunk states are propagated across chunks.
+Under ``rule="delta"`` (default), evaluates associative memory updates with
+error-correction delta rule: residual error ``e_t = v_t - S_{t-1}^T k_t`` is
+written into memory state ``S_t``. Under ``rule="dplr"`` (RWKV-7 "Goose",
+arXiv:2503.14456), evaluates generalized diagonal-plus-low-rank state
+evolution with separate L2-normalized removal key ``kappa_t``, replacement
+key ``k_t``, bounded decay ``w_t = exp(-exp(A_log) * softplus(...))``, and
+per-channel vector in-context learning rate ``a_t = sigmoid(...)``:
+
+``S_t = S_{t-1} (diag(w_t) - kappa_t^T (a_t * kappa_t)) + v_t^T k_t``
+
+In ``forward()``, native PyTorch Tensor Core chunkwise parallel WY
+representation evaluates intra-chunk dependencies via
+``torch.linalg.solve_triangular``, while inter-chunk states are propagated
+across chunks.
         """
         ...
     @overload
-    def gated_delta_attention(self, heads: int, *, head_dim: int = 0, decay_kind: str = "channel", gate_rank: int = 0, conv_size: int = 4, chunk_size: int = 64, bias: bool = False, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def gated_delta_attention(self, heads: int, *, head_dim: int = 0, decay_kind: str = "channel", gate_rank: int = 0, conv_size: int = 4, chunk_size: int = 64, bias: bool = False, eps: float = 1e-06, rule: str = "delta", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Kimi Delta Attention (KDA) and Gated DeltaNet with chunkwise parallel WY evaluation.
 
-        Kimi Delta Attention (KDA) and Gated DeltaNet associative memory attention.
+        Kimi Delta Attention (KDA), Gated DeltaNet, and RWKV-7 DPLR associative memory.
 
-Evaluates associative memory updates with error-correction delta rule:
-residual error ``e_t = v_t - S_{t-1}^T k_t`` is written into memory state ``S_t``.
-In ``forward()``, native PyTorch Tensor Core chunkwise parallel WY representation
-evaluates intra-chunk dependencies via ``torch.linalg.solve_triangular``, while
-inter-chunk states are propagated across chunks.
+Under ``rule="delta"`` (default), evaluates associative memory updates with
+error-correction delta rule: residual error ``e_t = v_t - S_{t-1}^T k_t`` is
+written into memory state ``S_t``. Under ``rule="dplr"`` (RWKV-7 "Goose",
+arXiv:2503.14456), evaluates generalized diagonal-plus-low-rank state
+evolution with separate L2-normalized removal key ``kappa_t``, replacement
+key ``k_t``, bounded decay ``w_t = exp(-exp(A_log) * softplus(...))``, and
+per-channel vector in-context learning rate ``a_t = sigmoid(...)``:
+
+``S_t = S_{t-1} (diag(w_t) - kappa_t^T (a_t * kappa_t)) + v_t^T k_t``
+
+In ``forward()``, native PyTorch Tensor Core chunkwise parallel WY
+representation evaluates intra-chunk dependencies via
+``torch.linalg.solve_triangular``, while inter-chunk states are propagated
+across chunks.
         """
         ...
     def gather_token(self, x: Symbol, ids: Symbol, *, mode: str = "argmax", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
@@ -2101,6 +2427,26 @@ Statistics are computed in the plan's compute dtype. A constant channel
 normalizes to zero, up to `eps`.
         """
         ...
+    def int_remap(self, ids: Symbol, vocab_size: int, target_size: int, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Remap integer token IDs through a deterministic non-trainable lookup table.
+
+        Deterministic integer vocabulary remapping / canonicalization lookup
+``out = table[ids]`` (for example tokenizer compression ``P: V -> V'`` in
+DeepSeek Engram, arXiv:2601.07372).
+
+Accepts ``int64`` tensors of rank 2, 3, or 4 with entries in
+``[0, vocab_size)`` and returns an ``int64`` tensor of identical shape with
+entries in ``[0, target_size)``.
+
+The mapping is stored in a persistent, non-trainable ``int64`` buffer
+``table`` of shape ``[vocab_size]``, deterministically initialized to
+``arange(vocab_size) % target_size``. Callers can install any custom
+tokenizer canonicalization table via ``module.set_table(mapping)`` or
+standard ``load_state_dict()``. The operator has zero trainable
+parameters, behaves identically in train and eval mode, and is tokenwise
+streaming-safe under ``InferenceCache``.
+        """
+        ...
     def joint_attention(self, x: Symbol, context: Symbol, heads: int, *, head_dim: int = 0, qk_norm: str = "none", bias: bool = True, dropout: float = 0.0, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
         """Dual-stream MMDiT joint self-attention across image and context streams.
 
@@ -2294,7 +2640,7 @@ not learned.
         """
         ...
     @overload
-    def linear(self, x: Symbol, out_features: int | None = None, *, in_features: int | None = None, bias: bool = True, spectral_norm: bool = False, equalized: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def linear(self, x: Symbol, out_features: int | None = None, *, in_features: int | None = None, bias: bool = True, spectral_norm: bool = False, equalized: bool = False, weight_norm: str = "none", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Fully connected layer: a learned affine map on the last axis.
 
         Computes ``out = x @ weight.T + bias`` with ``weight`` of shape
@@ -2309,7 +2655,20 @@ Every forward uses ``weight / sqrt(in_features)``; bias remains unscaled.
 Gain and learning-rate multiplier are both one; activations remain separate.
 Parameter names and shapes are unchanged, but checkpoints and ``init=``
 contain raw weights. Loading ordinary linear weights directly therefore
-changes their effective scale. This option cannot combine with spectral norm.
+changes their effective scale. This option cannot combine with spectral norm
+or ``weight_norm``.
+
+## Hyperspherical weight normalization
+
+``weight_norm="l2_in"`` normalizes every row of ``weight[out, in]`` along
+``dim=1`` (unit vectors in input space), and ``weight_norm="l2_out"``
+normalizes every column along ``dim=0`` (unit vectors in output space), via
+``F.normalize(weight, p=2, dim=..., eps=1e-12)`` at forward time (accumulated
+in ``float32`` for ``float16``/``bfloat16`` stability). Parameter names and
+shapes remain unchanged (``weight`` and optional ``bias``), preserving weight
+tying, optimizer independence, ``torch.autograd.forward_ad``, and
+``torch.compile(fullgraph=True)``. Cannot combine with ``spectral_norm=True``
+or ``equalized=True``.
 
 ## Spectral normalization
 
@@ -2331,7 +2690,7 @@ function of the stored state.
         """
         ...
     @overload
-    def linear(self, out_features: int | None = None, *, in_features: int | None = None, bias: bool = True, spectral_norm: bool = False, equalized: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def linear(self, out_features: int | None = None, *, in_features: int | None = None, bias: bool = True, spectral_norm: bool = False, equalized: bool = False, weight_norm: str = "none", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Fully connected layer: a learned affine map on the last axis.
 
         Computes ``out = x @ weight.T + bias`` with ``weight`` of shape
@@ -2346,7 +2705,20 @@ Every forward uses ``weight / sqrt(in_features)``; bias remains unscaled.
 Gain and learning-rate multiplier are both one; activations remain separate.
 Parameter names and shapes are unchanged, but checkpoints and ``init=``
 contain raw weights. Loading ordinary linear weights directly therefore
-changes their effective scale. This option cannot combine with spectral norm.
+changes their effective scale. This option cannot combine with spectral norm
+or ``weight_norm``.
+
+## Hyperspherical weight normalization
+
+``weight_norm="l2_in"`` normalizes every row of ``weight[out, in]`` along
+``dim=1`` (unit vectors in input space), and ``weight_norm="l2_out"``
+normalizes every column along ``dim=0`` (unit vectors in output space), via
+``F.normalize(weight, p=2, dim=..., eps=1e-12)`` at forward time (accumulated
+in ``float32`` for ``float16``/``bfloat16`` stability). Parameter names and
+shapes remain unchanged (``weight`` and optional ``bias``), preserving weight
+tying, optimizer independence, ``torch.autograd.forward_ad``, and
+``torch.compile(fullgraph=True)``. Cannot combine with ``spectral_norm=True``
+or ``equalized=True``.
 
 ## Spectral normalization
 
@@ -2365,6 +2737,70 @@ overrides must therefore target ``parametrizations.weight.original``
 instead of ``weight``; ``bias`` is unaffected. The power iteration
 refreshes the buffers in training mode only, so evaluation is a pure
 function of the stored state.
+        """
+        ...
+    @overload
+    def linear_attention(self, x: Symbol, heads: int, *, kv_heads: int = 0, head_dim: int = 0, feature_map: str = "relu", causal: bool = False, qkv_bias: bool = False, out_bias: bool = True, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Associative O(N) kernelized linear self-attention over a [B, T, D] sequence.
+
+        Associative O(N) kernelized linear self-attention on ``[B, T, D]`` sequences.
+
+Applies a kernel feature map ``phi`` to queries and keys and evaluates the
+associative contraction in float32 (or float64 for float64 inputs) for
+fp16/bf16 numerical stability:
+
+```text
+# Non-causal (exact SANA when feature_map="relu"):
+S     = phi(K)^T @ V                        # [B, kv_heads, head_dim, head_dim]
+z     = sum_j phi(K_j)                      # [B, kv_heads, head_dim]
+out_i = (phi(Q_i) @ S) / denom(phi(Q_i) . z, eps)
+
+# Causal prefix sums (chunkwise parallel forward, O(1) recurrent step with InferenceCache):
+S_t   = sum_{j <= t} phi(K_j)^T V_j
+z_t   = sum_{j <= t} phi(K_j)
+out_t = (phi(Q_t) @ S_t) / denom(phi(Q_t) . z_t, eps)
+```
+
+For non-negative maps (``"relu"`` and ``"elu_plus_one"``), ``denom(d, eps) = d + eps``.
+For signed ``"silu"``, ``denom(d, eps) = max(|d|, 1) + eps`` prevents pole instabilities
+and near-zero cancellation spikes when positive and negative kernel terms cancel.
+
+Submodules are ``q_proj``, ``k_proj``, ``v_proj``, and ``o_proj`` (``nn.Linear``).
+When ``causal=True``, ``_supports_inference_cache`` is enabled and ``InferenceCache``
+stores constant-size running ``S[B, kv_heads, head_dim, head_dim]`` and
+``z[B, kv_heads, head_dim]`` tensors in accumulation precision.
+        """
+        ...
+    @overload
+    def linear_attention(self, heads: int, *, kv_heads: int = 0, head_dim: int = 0, feature_map: str = "relu", causal: bool = False, qkv_bias: bool = False, out_bias: bool = True, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Associative O(N) kernelized linear self-attention over a [B, T, D] sequence.
+
+        Associative O(N) kernelized linear self-attention on ``[B, T, D]`` sequences.
+
+Applies a kernel feature map ``phi`` to queries and keys and evaluates the
+associative contraction in float32 (or float64 for float64 inputs) for
+fp16/bf16 numerical stability:
+
+```text
+# Non-causal (exact SANA when feature_map="relu"):
+S     = phi(K)^T @ V                        # [B, kv_heads, head_dim, head_dim]
+z     = sum_j phi(K_j)                      # [B, kv_heads, head_dim]
+out_i = (phi(Q_i) @ S) / denom(phi(Q_i) . z, eps)
+
+# Causal prefix sums (chunkwise parallel forward, O(1) recurrent step with InferenceCache):
+S_t   = sum_{j <= t} phi(K_j)^T V_j
+z_t   = sum_{j <= t} phi(K_j)
+out_t = (phi(Q_t) @ S_t) / denom(phi(Q_t) . z_t, eps)
+```
+
+For non-negative maps (``"relu"`` and ``"elu_plus_one"``), ``denom(d, eps) = d + eps``.
+For signed ``"silu"``, ``denom(d, eps) = max(|d|, 1) + eps`` prevents pole instabilities
+and near-zero cancellation spikes when positive and negative kernel terms cancel.
+
+Submodules are ``q_proj``, ``k_proj``, ``v_proj``, and ``o_proj`` (``nn.Linear``).
+When ``causal=True``, ``_supports_inference_cache`` is enabled and ``InferenceCache``
+stores constant-size running ``S[B, kv_heads, head_dim, head_dim]`` and
+``z[B, kv_heads, head_dim]`` tensors in accumulation precision.
         """
         ...
     @overload
@@ -2379,6 +2815,68 @@ function of the stored state.
         """State Space Duality (SSD) block from Mamba-2.
 
         Mamba-2 State Space Duality (SSD) layer.
+        """
+        ...
+    @overload
+    def mamba3(self, x: Symbol, d_model: int | None = None, *, d_state: int = 16, expand: int = 2, heads: int = 4, head_dim: int = 0, mimo_rank: int = 1, rotary_state: bool = True, chunk_size: int = 64, bias: bool = False, eps: float = 1e-05, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Mamba-3 SSM with exponential-trapezoidal discretization, 2x2 rotational state, and rank-R MIMO updates.
+
+        Mamba-3 state-space layer (arXiv:2603.15569).
+
+Combines three architectural advances over Mamba-2 in pure real arithmetic:
+
+1. **Exponential-trapezoidal discretization** with data-dependent blending
+   ``lambda_t = sigmoid(...)`` in ``(0, 1)``, replacing an external short
+   depthwise convolution:
+
+   ``h_t = alpha_t * R(phi_t) h_{t-1} + beta_t * R(phi_t) (X_{t-1} B_{t-1}^T) + gamma_t * (X_t B_t^T)``
+
+   with ``alpha_t = exp(dt_t * A)``, ``beta_t = (1 - lambda_t) * dt_t * alpha_t``,
+   and ``gamma_t = lambda_t * dt_t``.
+2. **2x2 rotational complex state transitions ("RoPE trick")** when
+   ``rotary_state=True``: data-dependent angle increments ``phi_t = dt_t * theta_t``
+   are absorbed into ``B_t`` and ``C_t`` via cumulative phase ``Phi_t = sum_{tau<=t} phi_tau``
+   so the chunked parallel SSD scan remains purely scalar real decay while
+   matching the explicit step-by-step 2x2 rotational recurrence identically.
+3. **Rank-R MIMO updates** (``mimo_rank >= 1``) projecting ``X_t[P, R]``,
+   ``B_t[N, R]``, ``C_t[N, R]`` to update the same constant-size ``[P, N]``
+   recurrent state and combine rank outputs back to ``P`` before RMSNorm +
+   SiLU gating and ``out_proj``.
+
+Supports O(1) incremental decoding via ``InferenceCache`` retaining
+``recurrent [B, H, P, N]``, ``bx_prev [B, H, P, N]``, and (when
+``rotary_state=True``) ``theta_acc [B, H, N // 2]`` in fp32/fp64.
+        """
+        ...
+    @overload
+    def mamba3(self, d_model: int | None = None, *, d_state: int = 16, expand: int = 2, heads: int = 4, head_dim: int = 0, mimo_rank: int = 1, rotary_state: bool = True, chunk_size: int = 64, bias: bool = False, eps: float = 1e-05, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Mamba-3 SSM with exponential-trapezoidal discretization, 2x2 rotational state, and rank-R MIMO updates.
+
+        Mamba-3 state-space layer (arXiv:2603.15569).
+
+Combines three architectural advances over Mamba-2 in pure real arithmetic:
+
+1. **Exponential-trapezoidal discretization** with data-dependent blending
+   ``lambda_t = sigmoid(...)`` in ``(0, 1)``, replacing an external short
+   depthwise convolution:
+
+   ``h_t = alpha_t * R(phi_t) h_{t-1} + beta_t * R(phi_t) (X_{t-1} B_{t-1}^T) + gamma_t * (X_t B_t^T)``
+
+   with ``alpha_t = exp(dt_t * A)``, ``beta_t = (1 - lambda_t) * dt_t * alpha_t``,
+   and ``gamma_t = lambda_t * dt_t``.
+2. **2x2 rotational complex state transitions ("RoPE trick")** when
+   ``rotary_state=True``: data-dependent angle increments ``phi_t = dt_t * theta_t``
+   are absorbed into ``B_t`` and ``C_t`` via cumulative phase ``Phi_t = sum_{tau<=t} phi_tau``
+   so the chunked parallel SSD scan remains purely scalar real decay while
+   matching the explicit step-by-step 2x2 rotational recurrence identically.
+3. **Rank-R MIMO updates** (``mimo_rank >= 1``) projecting ``X_t[P, R]``,
+   ``B_t[N, R]``, ``C_t[N, R]`` to update the same constant-size ``[P, N]``
+   recurrent state and combine rank outputs back to ``P`` before RMSNorm +
+   SiLU gating and ``out_proj``.
+
+Supports O(1) incremental decoding via ``InferenceCache`` retaining
+``recurrent [B, H, P, N]``, ``bx_prev [B, H, P, N]``, and (when
+``rotary_state=True``) ``theta_acc [B, H, N // 2]`` in fp32/fp64.
         """
         ...
     def masked_attention(self, x: Symbol, mask: Symbol, heads: int, *, kv_heads: int = 0, head_dim: int = 0, causal: bool = False, dropout: float = 0.0, bias: bool = True, qk_norm: str = "none", eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
@@ -2647,6 +3145,38 @@ is computed in the plan compute dtype. Both tensor inputs must be supplied
 explicitly. Use ``scale`` instead to multiply by a constant.
         """
         ...
+    def ngram_hash(self, ids: Symbol, ngram: int = 2, buckets: int = ..., *, heads: int = 1, pad_id: int = 0, mode: str = "xor", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
+        """Causal deterministic multi-head suffix N-gram hashing over integer token IDs.
+
+        Causal deterministic multi-head suffix N-gram hashing over ``int64``
+token IDs ``ids[B, T]`` (as used in DeepSeek Engram conditional memory,
+arXiv:2601.07372).
+
+At every sequence position ``t``, forms the causal suffix window
+``(x_t, x_{t-1}, ..., x_{t-n+1})`` left-padded with ``pad_id`` for
+``t < n - 1``. For each head ``m in [0, heads)``, mixes the window with
+distinct deterministic odd primes ``primes[m, k]`` and reduces modulo
+``buckets`` via non-negative remainder:
+
+```text
+xor:  out_m[b, t] = (XOR_{k=0}^{n-1} (x_{t-k} * primes[m, k])) mod buckets
+poly: out_m[b, t] = (SUM_{k=0}^{n-1} (x_{t-k} * primes[m, k])) mod buckets
+```
+
+Each of the ``heads`` outputs has shape ``[B, T]`` and dtype ``int64`` with
+values guaranteed in ``[0, buckets)``, plugging directly into per-head
+``embedding(buckets, d_head)`` layers. Like ``chunk``, ``ngram_hash``
+always returns a tuple of ``heads`` tensors (a 1-tuple when ``heads=1``)
+and clears the implicit current tensor.
+
+The module has zero trainable parameters; ``primes`` is registered as a
+non-persistent ``int64`` buffer so ``state_dict()`` stays empty while
+device transfers follow the module automatically. Under an
+``InferenceCache``, maintains a ``[B, ngram - 1]`` ``int64`` causal history
+buffer initialized with ``pad_id`` so incremental token-by-token decoding
+produces bit-identical indices to full-sequence prefill.
+        """
+        ...
     @overload
     def pad(self, x: Symbol, padding: int | Sequence[int] = (), *, value: float = 0.0, mode: str = "constant", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Enlarge trailing axes with constant, reflected, or replicated borders.
@@ -2793,6 +3323,92 @@ those explicitly. Behavior is identical in train and eval mode. The single
 submodule is ``proj``, whose parameters are ``proj.weight`` of shape
 ``[dim, in_channels, patch_size, patch_size]`` and ``proj.bias``. The
 projection runs entirely in the plan compute dtype.
+        """
+        ...
+    @overload
+    def patch_fold(self, x: Symbol, patch_size: int | tuple[int, int], *, spatial_shape: int | tuple[int, int] = (0, 0), name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Fold [B, T, C*p_h*p_w] patch tokens back into a [B, C, H, W] image.
+
+        Parameter-free lossless rearrangement from ``[B, T, C * p_h * p_w]`` patch
+token sequences back to ``[B, C, H, W]`` images, exact spatial inverse of
+``patch_unfold``.
+
+Token ``r * (W // p_w) + q`` populates spatial tile
+``[r*p_h:(r+1)*p_h, q*p_w:(q+1)*p_w]`` with channels ordered ``(C, p_h, p_w)``,
+matching ``F.fold(x.transpose(1, 2), output_size=(H, W), kernel_size=(p_h, p_w), stride=(p_h, p_w))``:
+
+```text
+out[b, c, r * p_h + i, q * p_w + j] == x[b, r * (W // p_w) + q, c * (p_h * p_w) + i * p_w + j]
+```
+
+When ``spatial_shape=(0, 0)`` (the default), ``(H, W)`` is inferred from the
+output contract or any downstream spatial constraint; if neither spatial axis
+is constrained and ``T > 1``, the resolver reports ``E_AMBIGUOUS`` instead of
+guessing. Zero parameters, zero arithmetic, identical in train and eval mode,
+and fully compatible with forward-mode AD and ``torch.compile``.
+        """
+        ...
+    @overload
+    def patch_fold(self, patch_size: int | tuple[int, int], *, spatial_shape: int | tuple[int, int] = (0, 0), name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Fold [B, T, C*p_h*p_w] patch tokens back into a [B, C, H, W] image.
+
+        Parameter-free lossless rearrangement from ``[B, T, C * p_h * p_w]`` patch
+token sequences back to ``[B, C, H, W]`` images, exact spatial inverse of
+``patch_unfold``.
+
+Token ``r * (W // p_w) + q`` populates spatial tile
+``[r*p_h:(r+1)*p_h, q*p_w:(q+1)*p_w]`` with channels ordered ``(C, p_h, p_w)``,
+matching ``F.fold(x.transpose(1, 2), output_size=(H, W), kernel_size=(p_h, p_w), stride=(p_h, p_w))``:
+
+```text
+out[b, c, r * p_h + i, q * p_w + j] == x[b, r * (W // p_w) + q, c * (p_h * p_w) + i * p_w + j]
+```
+
+When ``spatial_shape=(0, 0)`` (the default), ``(H, W)`` is inferred from the
+output contract or any downstream spatial constraint; if neither spatial axis
+is constrained and ``T > 1``, the resolver reports ``E_AMBIGUOUS`` instead of
+guessing. Zero parameters, zero arithmetic, identical in train and eval mode,
+and fully compatible with forward-mode AD and ``torch.compile``.
+        """
+        ...
+    @overload
+    def patch_unfold(self, x: Symbol, patch_size: int | tuple[int, int], *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Unfold a [B, C, H, W] image into non-overlapping [B, T, C*p_h*p_w] patch tokens.
+
+        Parameter-free lossless rearrangement from ``[B, C, H, W]`` images to
+``[B, T, C * p_h * p_w]`` patch token sequences, exact spatial inverse of
+``patch_fold``.
+
+Patches are ordered row-major over the ``(H // p_h) x (W // p_w)`` patch
+grid and elements within each patch follow ``(C, p_h, p_w)`` order, matching
+``F.unfold(x, kernel_size=(p_h, p_w), stride=(p_h, p_w)).transpose(1, 2)``:
+
+```text
+out[b, r * (W // p_w) + q, c * (p_h * p_w) + i * p_w + j] == x[b, c, r * p_h + i, q * p_w + j]
+```
+
+Zero parameters, zero arithmetic, identical in train and eval mode, and
+fully compatible with forward-mode AD and ``torch.compile``.
+        """
+        ...
+    @overload
+    def patch_unfold(self, patch_size: int | tuple[int, int], *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Unfold a [B, C, H, W] image into non-overlapping [B, T, C*p_h*p_w] patch tokens.
+
+        Parameter-free lossless rearrangement from ``[B, C, H, W]`` images to
+``[B, T, C * p_h * p_w]`` patch token sequences, exact spatial inverse of
+``patch_fold``.
+
+Patches are ordered row-major over the ``(H // p_h) x (W // p_w)`` patch
+grid and elements within each patch follow ``(C, p_h, p_w)`` order, matching
+``F.unfold(x, kernel_size=(p_h, p_w), stride=(p_h, p_w)).transpose(1, 2)``:
+
+```text
+out[b, r * (W // p_w) + q, c * (p_h * p_w) + i * p_w + j] == x[b, c, r * p_h + i, q * p_w + j]
+```
+
+Zero parameters, zero arithmetic, identical in train and eval mode, and
+fully compatible with forward-mode AD and ``torch.compile``.
         """
         ...
     @overload
@@ -3218,6 +3834,191 @@ transformers or timm checkpoints, which select ``output=``.
         """
         ...
     @overload
+    def product_key_experts(self, x: Symbol, subkeys: int, *, heads: int = 4, top_k: int = 8, key_dim: int = 32, activation: str = "gelu", query_norm: str = "layer_norm", eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """O(sqrt(N)) 2D product-key routing over N = subkeys**2 sparse singleton rank-1 experts (PEER).
+
+        Parameter Efficient Expert Retrieval (PEER, arXiv:2407.04153) layer
+performing exact $O(\sqrt{N})$ 2D product-key top-k routing over
+$N = \text{subkeys}^2$ singleton rank-1 experts.
+
+For each input token $x \in \mathbb{R}^D$:
+
+```text
+q = query_norm(query_proj(x).view(..., heads, key_dim))
+q1, q2 = split(q, key_dim // 2, dim=-1)
+s1 = q1 @ keys_a.T                                # [..., heads, subkeys]
+s2 = q2 @ keys_b.T                                # [..., heads, subkeys]
+top_scores, idx = product_key_topk(s1, s2, top_k) # exact global top-k of N = subkeys**2 sums
+PEER(x) = sum_{h=1..heads} sum_{m=1..top_k} softmax_m(top_scores[h, m])
+          * act(u_weights[idx[h, m]] . x) * v_weights[idx[h, m]]
+```
+
+Taking the top $k_{\text{sub}} = \min(\text{top\_k}, \text{subkeys})$
+entries from each sub-key bank, forming their $k_{\text{sub}}^2$ Cartesian
+sums, and selecting the top ``top_k`` pairs is mathematically guaranteed to
+return the exact global top-``top_k`` composite keys among all
+$N = \text{subkeys}^2$ product keys while reducing router cost from $O(N)$
+to $O(\sqrt{N})$.
+
+Only the ``heads * top_k`` retrieved rows of ``u_weights[N, D]`` and
+``v_weights[N, D]`` are fetched via ``F.embedding`` per token, allowing
+scaling to millions of singleton experts (e.g., ``subkeys=1024`` for
+$N = 1,048,576$) with sparse compute and active parameters.
+
+Operates independently per token on ``[B, D]`` and ``[B, T, D]`` inputs
+(tokenwise streaming-safe with zero ``InferenceCache`` overhead).
+        """
+        ...
+    @overload
+    def product_key_experts(self, subkeys: int, *, heads: int = 4, top_k: int = 8, key_dim: int = 32, activation: str = "gelu", query_norm: str = "layer_norm", eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """O(sqrt(N)) 2D product-key routing over N = subkeys**2 sparse singleton rank-1 experts (PEER).
+
+        Parameter Efficient Expert Retrieval (PEER, arXiv:2407.04153) layer
+performing exact $O(\sqrt{N})$ 2D product-key top-k routing over
+$N = \text{subkeys}^2$ singleton rank-1 experts.
+
+For each input token $x \in \mathbb{R}^D$:
+
+```text
+q = query_norm(query_proj(x).view(..., heads, key_dim))
+q1, q2 = split(q, key_dim // 2, dim=-1)
+s1 = q1 @ keys_a.T                                # [..., heads, subkeys]
+s2 = q2 @ keys_b.T                                # [..., heads, subkeys]
+top_scores, idx = product_key_topk(s1, s2, top_k) # exact global top-k of N = subkeys**2 sums
+PEER(x) = sum_{h=1..heads} sum_{m=1..top_k} softmax_m(top_scores[h, m])
+          * act(u_weights[idx[h, m]] . x) * v_weights[idx[h, m]]
+```
+
+Taking the top $k_{\text{sub}} = \min(\text{top\_k}, \text{subkeys})$
+entries from each sub-key bank, forming their $k_{\text{sub}}^2$ Cartesian
+sums, and selecting the top ``top_k`` pairs is mathematically guaranteed to
+return the exact global top-``top_k`` composite keys among all
+$N = \text{subkeys}^2$ product keys while reducing router cost from $O(N)$
+to $O(\sqrt{N})$.
+
+Only the ``heads * top_k`` retrieved rows of ``u_weights[N, D]`` and
+``v_weights[N, D]`` are fetched via ``F.embedding`` per token, allowing
+scaling to millions of singleton experts (e.g., ``subkeys=1024`` for
+$N = 1,048,576$) with sparse compute and active parameters.
+
+Operates independently per token on ``[B, D]`` and ``[B, T, D]`` inputs
+(tokenwise streaming-safe with zero ``InferenceCache`` overhead).
+        """
+        ...
+    @overload
+    def quantize(self, x: Symbol, mode: str = "bsq", *, levels: int | Sequence[int] = (), num_codes: int = 256, stages: int = 1, eps: float = 1e-06, return_indices: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
+        """Differentiable Straight-Through Estimator (STE) quantization supporting BSQ, LFQ, FSQ, and Residual VQ.
+
+        Differentiable Straight-Through Estimator (STE) quantization on the last
+axis of rank 2--5 tensors ``x[B, ..., D]``.
+
+Four unified modes cover parameter-free bitwise/scalar quantizers and
+learned multi-stage residual codebooks:
+
+- **``mode="bsq"`` (Binary Spherical Quantization, Infinity arXiv:2412.04431)**:
+  L2-normalizes ``u = x / (||x||_2 + eps)``, quantizes each coordinate to
+  ``q = sign_{>=0}(u) / sqrt(D)`` (where ``>= 0 -> +1`` and ``< 0 -> -1``),
+  and applies the STE ``out = u + (q - u).detach()``. Zero parameters.
+- **``mode="lfq"`` (Lookup-Free Quantization)**:
+  quantizes ``q = sign_{>=0}(x)`` in ``{-1, +1}`` with STE
+  ``out = x + (q - x).detach()``. Zero parameters.
+- **``mode="fsq"`` (Finite Scalar Quantization)**:
+  requires ``levels`` of length ``D`` with each ``L_i >= 2``. Sets
+  ``half = (L - 1) / 2``, bounds via ``z_norm = tanh(x)``, rounds shifted
+  bins ``bin = round(half * z_norm + half)`` in ``[0, L - 1]``, rescales
+  ``q = (bin - half) / half`` in ``[-1, 1]``, and applies STE
+  ``out = z_norm + (q - z_norm).detach()``. Zero parameters.
+- **``mode="vq"`` (Vector Quantization / Residual VQ, VAR & Mimi Split-RVQ)**:
+  learns ``codebooks`` of shape ``[stages, num_codes, D]`` (parameter role
+  ``embedding``). Sequentially matches the nearest L2 entry ``e_{s, k*}``
+  to residual ``r_s``, accumulates ``q += e_{s, k*}``, updates
+  ``r_{s+1} = r_s - e_{s, k*}``, and returns STE ``out = x + (q - x).detach()``.
+
+**Discrete indices.** Setting ``return_indices=True`` emits ``(out, indices)``
+where ``indices`` is ``int64``:
+
+- ``bsq`` / ``lfq``: ``[B, ..., D]`` binary bits in ``{0, 1}``.
+- ``fsq``: ``[B, ..., D]`` integer bins in ``[0, L_i - 1]``.
+- ``vq`` (``stages == 1``): ``[B, ...]`` codebook ids in ``[0, num_codes - 1]``
+  (requires input rank ``>= 3`` so ``indices`` has rank ``>= 2``).
+- ``vq`` (``stages > 1``): ``[B, ..., stages]`` per-stage codebook ids.
+
+The operator is strictly tokenwise along every non-feature axis and is safe
+for incremental ``InferenceCache`` streaming.
+        """
+        ...
+    @overload
+    def quantize(self, mode: str = "bsq", *, levels: int | Sequence[int] = (), num_codes: int = 256, stages: int = 1, eps: float = 1e-06, return_indices: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
+        """Differentiable Straight-Through Estimator (STE) quantization supporting BSQ, LFQ, FSQ, and Residual VQ.
+
+        Differentiable Straight-Through Estimator (STE) quantization on the last
+axis of rank 2--5 tensors ``x[B, ..., D]``.
+
+Four unified modes cover parameter-free bitwise/scalar quantizers and
+learned multi-stage residual codebooks:
+
+- **``mode="bsq"`` (Binary Spherical Quantization, Infinity arXiv:2412.04431)**:
+  L2-normalizes ``u = x / (||x||_2 + eps)``, quantizes each coordinate to
+  ``q = sign_{>=0}(u) / sqrt(D)`` (where ``>= 0 -> +1`` and ``< 0 -> -1``),
+  and applies the STE ``out = u + (q - u).detach()``. Zero parameters.
+- **``mode="lfq"`` (Lookup-Free Quantization)**:
+  quantizes ``q = sign_{>=0}(x)`` in ``{-1, +1}`` with STE
+  ``out = x + (q - x).detach()``. Zero parameters.
+- **``mode="fsq"`` (Finite Scalar Quantization)**:
+  requires ``levels`` of length ``D`` with each ``L_i >= 2``. Sets
+  ``half = (L - 1) / 2``, bounds via ``z_norm = tanh(x)``, rounds shifted
+  bins ``bin = round(half * z_norm + half)`` in ``[0, L - 1]``, rescales
+  ``q = (bin - half) / half`` in ``[-1, 1]``, and applies STE
+  ``out = z_norm + (q - z_norm).detach()``. Zero parameters.
+- **``mode="vq"`` (Vector Quantization / Residual VQ, VAR & Mimi Split-RVQ)**:
+  learns ``codebooks`` of shape ``[stages, num_codes, D]`` (parameter role
+  ``embedding``). Sequentially matches the nearest L2 entry ``e_{s, k*}``
+  to residual ``r_s``, accumulates ``q += e_{s, k*}``, updates
+  ``r_{s+1} = r_s - e_{s, k*}``, and returns STE ``out = x + (q - x).detach()``.
+
+**Discrete indices.** Setting ``return_indices=True`` emits ``(out, indices)``
+where ``indices`` is ``int64``:
+
+- ``bsq`` / ``lfq``: ``[B, ..., D]`` binary bits in ``{0, 1}``.
+- ``fsq``: ``[B, ..., D]`` integer bins in ``[0, L_i - 1]``.
+- ``vq`` (``stages == 1``): ``[B, ...]`` codebook ids in ``[0, num_codes - 1]``
+  (requires input rank ``>= 3`` so ``indices`` has rank ``>= 2``).
+- ``vq`` (``stages > 1``): ``[B, ..., stages]`` per-stage codebook ids.
+
+The operator is strictly tokenwise along every non-feature axis and is safe
+for incremental ``InferenceCache`` streaming.
+        """
+        ...
+    def query_merge(self, *x: Symbol, input_count: int = ..., norm: str = "rms_norm", eps: float = 1e-06, temperature: float = 1.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Content-dependent softmax attention pooling across equal-shape branch or depth tensors.
+
+        Content-dependent softmax attention pooling across ``input_count``
+equal-shape branch tensors ``x_0, ..., x_{K-1}`` of shape ``[B, ..., D]``,
+implementing the depth-wise Attention Residuals (AttnRes, Kimi Team 2026)
+primitive.
+
+```text
+V = stack([x_0, ..., x_{K-1}], dim=-2)       # [B, ..., K, D]
+K = RMSNorm(V, eps) if norm == "rms_norm" else V
+alpha = softmax((K @ query) / temperature, dim=-1)   # [B, ..., K]
+out = sum_i alpha[..., i] * x_i              # [B, ..., D]
+```
+
+The sole learned parameter is the pseudo-query vector ``query`` of shape
+``[D]`` (role ``residual_gate``), initialized to zeros so that training
+starts with uniform ``1/K`` weights across all branches, preventing early
+depth collapse. Key normalization (``norm="rms_norm"`` by default) stops
+branches with larger activation norms from dominating the softmax logits.
+
+Normalization, scoring, softmax, and weighted summation accumulate in
+``float32`` (or ``float64`` for ``float64`` inputs) before casting back to
+the input dtype, supporting ``float16``/``bfloat16`` stability,
+``torch.autograd.forward_ad``, and ``torch.compile(fullgraph=True)``.
+There are no buffers, train and eval behave identically, and pooling acts
+independently per token so sequence graphs remain streaming-safe.
+        """
+        ...
+    @overload
     def quick_gelu(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """CLIP's fast GELU approximation, x * sigmoid(1.702 * x).
 
@@ -3436,25 +4237,59 @@ true. There are no running statistics, so train and eval behave identically.
         """
         ...
     @overload
-    def rope(self, x: Symbol, heads: int = 1, *, theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, spatial_shape: int | tuple[int, int] = (0, 0), name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
-        """Standalone rotary position embedding over a [B, T, D] or [B, H, T, D_h] sequence.
+    def rope(self, x: Symbol, heads: int = 1, *, theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, spatial_shape: int | tuple[int, int] = (0, 0), grid_shape: int | Sequence[int] = (), mode: str = "axial", block_size: int = 2, coords: Symbol | None = None, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Standalone rotary position embedding supporting 1D, N-D axial, RoPE-ViT Mixed, and ComRoPE Lie-group modes.
 
-        Standalone rotary position embedding (RoPE) for [B, T, D] or [B, H, T, D_h] sequences.
+        Standalone rotary position embedding (RoPE) for ``[B, T, D]`` or
+``[B, H, T, D_h]`` sequences, supporting 1D, N-D static ``grid_shape``,
+dynamic N-D ``coords[B, T, N]``, and four rotary parameterizations:
 
-Applies rotary position embeddings independently to each head of dimension
-``head_dim = D // heads`` along the sequence length axis:
-``out = x * cos + rotate_half(x) * sin``.
+- ``mode="axial"`` (default): fixed 1D/2D/N-D axial rotary embeddings
+  splitting feature pairs evenly across the ``N`` coordinate axes (exact
+  generalization to 3D M-RoPE / Wan2.1 / arbitrary N-D).
+- ``mode="mixed"`` (RoPE-ViT Mixed, arXiv:2403.13298): learnable per-head
+  N-D frequency vectors ``freqs[H, D_h // 2, N]`` computing angle
+  ``sum_i x_i * theta_{h, k, i}`` for each 2D rotation plane.
+- ``mode="commuting_ap"`` (ComRoPE-AP, arXiv:2506.03737): trainable
+  commuting block-diagonal skew-symmetric Lie-algebra generators
+  ``R(x) = exp(sum_i x_i A_i)`` with ``B_{ij} = P_j - P_j^T`` for
+  ``j == i (mod N)`` and ``0`` otherwise, using ``b x b`` blocks
+  (``block_size`` even, dividing ``head_dim``).
+- ``mode="commuting_ld"`` (ComRoPE-LD, arXiv:2506.03737): trainable
+  linearly-dependent commuting generators ``B_{ij} = theta_{ij} (P_j - P_j^T)``
+  with shared skew base per block so ``[A_i, A_k] = 0`` and exact relative
+  invariance ``R(x)^T R(y) = R(y - x)`` hold identically.
+
+Matrix exponentials for commuting modes execute in float32 (float64 for
+float64 inputs) and cast back to the compute dtype.
         """
         ...
     @overload
-    def rope(self, heads: int = 1, *, theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, spatial_shape: int | tuple[int, int] = (0, 0), name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
-        """Standalone rotary position embedding over a [B, T, D] or [B, H, T, D_h] sequence.
+    def rope(self, heads: int = 1, *, theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, spatial_shape: int | tuple[int, int] = (0, 0), grid_shape: int | Sequence[int] = (), mode: str = "axial", block_size: int = 2, coords: Symbol | None = None, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Standalone rotary position embedding supporting 1D, N-D axial, RoPE-ViT Mixed, and ComRoPE Lie-group modes.
 
-        Standalone rotary position embedding (RoPE) for [B, T, D] or [B, H, T, D_h] sequences.
+        Standalone rotary position embedding (RoPE) for ``[B, T, D]`` or
+``[B, H, T, D_h]`` sequences, supporting 1D, N-D static ``grid_shape``,
+dynamic N-D ``coords[B, T, N]``, and four rotary parameterizations:
 
-Applies rotary position embeddings independently to each head of dimension
-``head_dim = D // heads`` along the sequence length axis:
-``out = x * cos + rotate_half(x) * sin``.
+- ``mode="axial"`` (default): fixed 1D/2D/N-D axial rotary embeddings
+  splitting feature pairs evenly across the ``N`` coordinate axes (exact
+  generalization to 3D M-RoPE / Wan2.1 / arbitrary N-D).
+- ``mode="mixed"`` (RoPE-ViT Mixed, arXiv:2403.13298): learnable per-head
+  N-D frequency vectors ``freqs[H, D_h // 2, N]`` computing angle
+  ``sum_i x_i * theta_{h, k, i}`` for each 2D rotation plane.
+- ``mode="commuting_ap"`` (ComRoPE-AP, arXiv:2506.03737): trainable
+  commuting block-diagonal skew-symmetric Lie-algebra generators
+  ``R(x) = exp(sum_i x_i A_i)`` with ``B_{ij} = P_j - P_j^T`` for
+  ``j == i (mod N)`` and ``0`` otherwise, using ``b x b`` blocks
+  (``block_size`` even, dividing ``head_dim``).
+- ``mode="commuting_ld"`` (ComRoPE-LD, arXiv:2506.03737): trainable
+  linearly-dependent commuting generators ``B_{ij} = theta_{ij} (P_j - P_j^T)``
+  with shared skew base per block so ``[A_i, A_k] = 0`` and exact relative
+  invariance ``R(x)^T R(y) = R(y - x)`` hold identically.
+
+Matrix exponentials for commuting modes execute in float32 (float64 for
+float64 inputs) and cast back to the compute dtype.
         """
         ...
     @overload
@@ -3479,6 +4314,103 @@ a learned value, so the gradient is ``factor * grad_out`` and the behavior
 is identical in train and eval mode. The multiplication happens in the
 input dtype; a large ``factor`` can overflow float16, so keep the product
 inside the representable range for the plan's compute dtype.
+        """
+        ...
+    def sdpa(self, q: Symbol, k: Symbol, v: Symbol, heads: int, *, attn_bias: Symbol | None = None, log_decay: Symbol | None = None, kv_heads: int = 0, head_dim: int = 0, v_head_dim: int = 0, causal: bool = False, window_size: int = 0, qk_scale: float = 0.0, logit_softcap: float = 0.0, dropout: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Standalone scaled dot-product attention on pre-projected Q, K, V sequences with optional bias and causal log-decay.
+
+        Standalone Scaled Dot-Product Attention on pre-projected sequences
+``q[B, T, heads*head_dim]``, ``k[B, T_kv, kv_heads*head_dim]``, and
+``v[B, T_kv, kv_heads*v_head_dim]``.
+
+```text
+Q -> [B, heads, T, head_dim]
+K -> [B, kv_heads, T_kv, head_dim]
+V -> [B, kv_heads, T_kv, v_head_dim]
+S = scale * (Q @ K^T)                                    # scale = qk_scale or 1/sqrt(head_dim)
+S = C * tanh(S / C)                                      # when logit_softcap > 0
+S = S + attn_bias + D(log_decay) + mask
+out = (softmax(S, dim=-1) @ V) -> [B, T, heads*v_head_dim]
+```
+
+Decoupling SDPA from its surrounding projections unlocks composable
+attention architectures without specialized monoliths:
+
+- **Gated Attention (arXiv:2505.06708)**: apply a learned sigmoid gate
+  between ``sdpa`` and the output projection.
+- **Forgetting Transformer / FoX (arXiv:2503.02130)**: connect per-head
+  ``log_decay[B, T, heads]`` (with ``causal=True``) to inject the
+  factorized causal log-forget bias ``D[i, j] = c[i] - c[j]`` where
+  ``c[t] = sum_{tau <= t} log_decay[tau]``, accumulated in float32 (or
+  float64 for float64 inputs) to avoid reduced-precision drift.
+- **Differential Transformer (arXiv:2410.05258)**: run two ``sdpa`` heads
+  with half-width ``Q_1, K_1`` and ``Q_2, K_2`` sharing full-width ``V``
+  (``v_head_dim = 2 * head_dim``) and subtract with a learned scale.
+- **Value Residual / ResFormer (arXiv:2410.17897)**: blend current-layer
+  and layer-0 values before ``sdpa``.
+- **nGPT cosine attention (arXiv:2410.01131)**: L2-normalize and scale
+  queries/keys and set ``qk_scale=1.0``.
+
+**Optional ports.** ``attn_bias`` adds an explicit additive logit bias of
+shape ``[B, T, T_kv]``, ``[B, 1, T, T_kv]``, or ``[B, heads, T, T_kv]``.
+``log_decay`` requires ``causal=True`` and ``T_kv == T`` and accepts shape
+``[B, T, heads]``.
+
+**Incremental decoding.** With ``causal=True`` and without ``attn_bias``,
+``SDPA`` supports ``InferenceCache``, caching head-major ``(K, V)``
+(window-bounded when ``window_size > 0``) plus the running scalar
+``c_t[B, heads, 1]`` and per-key cumulative log-decay values when
+``log_decay`` is connected.
+        """
+        ...
+    @overload
+    def shift(self, x: Symbol, steps: int = 1, *, dim: int = 1, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Causal right-shift (lag) along a non-batch axis by steps positions, zero-padding the leading entries.
+
+        Causal right-shift (lag) along a non-batch axis ``dim`` by ``steps``
+positions, zero-padding the first ``steps`` positions and dropping the last
+``steps`` positions so the tensor shape is preserved:
+
+```text
+out[..., t, ...] = 0                 for t < steps
+out[..., t, ...] = x[..., t - steps, ...]   for t >= steps
+```
+
+Supports ranks 2 through 5 with zero learned parameters. When
+``steps >= x.shape[dim]``, returns zeros of the same shape and dtype while
+preserving autograd connectivity (zero input gradients).
+
+**Incremental streaming.** On rank-3 ``[B, T, D]`` sequences with resolved
+``dim == 1`` (sequence axis), ``Shift`` supports ``InferenceCache`` by
+maintaining a ``steps``-token history buffer ``[B, steps, D]`` so arbitrary
+chunked prefill and token-by-token decoding match full-sequence ``shift``
+identically. When operating on the feature axis (resolved ``dim == 2``),
+``Shift`` is stateless and tokenwise.
+        """
+        ...
+    @overload
+    def shift(self, steps: int = 1, *, dim: int = 1, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Causal right-shift (lag) along a non-batch axis by steps positions, zero-padding the leading entries.
+
+        Causal right-shift (lag) along a non-batch axis ``dim`` by ``steps``
+positions, zero-padding the first ``steps`` positions and dropping the last
+``steps`` positions so the tensor shape is preserved:
+
+```text
+out[..., t, ...] = 0                 for t < steps
+out[..., t, ...] = x[..., t - steps, ...]   for t >= steps
+```
+
+Supports ranks 2 through 5 with zero learned parameters. When
+``steps >= x.shape[dim]``, returns zeros of the same shape and dtype while
+preserving autograd connectivity (zero input gradients).
+
+**Incremental streaming.** On rank-3 ``[B, T, D]`` sequences with resolved
+``dim == 1`` (sequence axis), ``Shift`` supports ``InferenceCache`` by
+maintaining a ``steps``-token history buffer ``[B, steps, D]`` so arbitrary
+chunked prefill and token-by-token decoding match full-sequence ``shift``
+identically. When operating on the feature axis (resolved ``dim == 2``),
+``Shift`` is stateless and tokenwise.
         """
         ...
     @overload
@@ -3551,6 +4483,66 @@ The operator is elementwise and shape preserving on ``[B, F]``,
 ``[B, T, D]`` and ``[B, C, H, W]`` tensors, has no parameters, behaves
 identically in train and eval mode, and is computed out of place in the
 plan's compute dtype.
+        """
+        ...
+    @overload
+    def sinkhorn(self, x: Symbol, iters: int = 20, *, temperature: float = 1.0, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Project square logit matrices onto the Birkhoff polytope of doubly-stochastic matrices.
+
+        Log-domain Sinkhorn-Knopp projection onto the Birkhoff polytope of
+doubly-stochastic matrices (non-negative entries with every row and column
+summing to 1).
+
+Given square logit matrices ``x`` of shape ``[B, ..., N, N]`` (rank 3, 4,
+or 5), initializes ``log_p = x / temperature`` in ``float32`` (or
+``float64`` for ``float64`` inputs) and runs ``iters`` alternating row
+(``dim=-1``) and column (``dim=-2``) shifted log-sum-exp normalizations:
+
+```text
+log_p <- log_p - logsumexp(log_p, dim=-1, keepdim=True)
+log_p <- log_p - logsumexp(log_p, dim=-2, keepdim=True)
+out    = exp(log_p)
+```
+
+Intermediate reductions accumulate in ``float32`` for ``float16`` and
+``bfloat16`` numerical stability before casting back to the input dtype.
+Max shifts are detached so forward-mode AD (``torch.autograd.forward_ad``),
+double backward, and ``torch.compile(fullgraph=True)`` all remain exact
+even under tied maxima.
+
+The operator has no parameters and no buffers, behaves identically in train
+and eval mode, and acts independently per leading index so rank-4/5
+sequences ``[B, T, ..., N, N]`` are tokenwise streaming-safe.
+        """
+        ...
+    @overload
+    def sinkhorn(self, iters: int = 20, *, temperature: float = 1.0, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Project square logit matrices onto the Birkhoff polytope of doubly-stochastic matrices.
+
+        Log-domain Sinkhorn-Knopp projection onto the Birkhoff polytope of
+doubly-stochastic matrices (non-negative entries with every row and column
+summing to 1).
+
+Given square logit matrices ``x`` of shape ``[B, ..., N, N]`` (rank 3, 4,
+or 5), initializes ``log_p = x / temperature`` in ``float32`` (or
+``float64`` for ``float64`` inputs) and runs ``iters`` alternating row
+(``dim=-1``) and column (``dim=-2``) shifted log-sum-exp normalizations:
+
+```text
+log_p <- log_p - logsumexp(log_p, dim=-1, keepdim=True)
+log_p <- log_p - logsumexp(log_p, dim=-2, keepdim=True)
+out    = exp(log_p)
+```
+
+Intermediate reductions accumulate in ``float32`` for ``float16`` and
+``bfloat16`` numerical stability before casting back to the input dtype.
+Max shifts are detached so forward-mode AD (``torch.autograd.forward_ad``),
+double backward, and ``torch.compile(fullgraph=True)`` all remain exact
+even under tied maxima.
+
+The operator has no parameters and no buffers, behaves identically in train
+and eval mode, and acts independently per leading index so rank-4/5
+sequences ``[B, T, ..., N, N]`` are tokenwise streaming-safe.
         """
         ...
     @overload
@@ -3819,6 +4811,31 @@ a repeated chunking. After ``split`` there is no single current tensor, so
 the next operation must name its input.
         """
         ...
+    def stack(self, *x: Symbol, input_count: int = ..., axis: int = -2, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Stack two or more equal-shape tensors along a new non-batch axis.
+
+        ``torch.stack(inputs, dim=axis)``: joins ``input_count`` tensors of
+identical shape along a newly inserted non-batch axis, raising the rank by
+one.
+
+Peer of ``concat``: whereas ``concat`` joins tensors along an existing
+axis without changing rank, ``stack`` creates a new branch or stream axis
+of extent ``input_count`` (between 2 and 32). Negative ``axis`` indices
+count backward from the output rank, so the default ``axis=-2`` stacks
+``[B, T, D]`` sequences into ``[B, T, K, D]`` and ``[B, D]`` vectors into
+``[B, K, D]``.
+
+Inserting at the batch axis ``0`` (whether via ``axis=0`` or a negative
+index that resolves to ``0``) is rejected with ``E_ARGUMENT`` so the batch
+axis always remains axis 0. Stacking rank-5 tensors would exceed HNDL's
+maximum supported rank of 5 and is rejected with ``E_CONSTRAINT``.
+
+Shape inference is bidirectional across all inputs and the output. The
+operator has no parameters and no buffers, behaves identically in train
+and eval mode, and is tokenwise streaming-safe whenever the inserted axis
+is at least 2 (preserving the sequence axis 1).
+        """
+        ...
     @overload
     def stop_grad(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Pass values through unchanged while stopping gradient flow (explicit detach for truncated BPTT).
@@ -4008,6 +5025,77 @@ incoming dtype, with no upcasting.
         """Hyperbolic tangent, squashing values into (-1, 1).
 
         Elementwise ``tanh(x)``.
+        """
+        ...
+    def token_scatter(self, base: Symbol, update: Symbol, indices: Symbol, *, weights: Symbol | None = None, mode: str = "add", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Scatter processed active tokens back into a full sequence via residual add or out-of-place replace.
+
+        Inverse of ``token_select``: merges a packed active token tensor
+``update[B, K, D]`` back into the untouched residual stream
+``base[B, T, D]`` at positions ``indices[B, K]:int64``.
+
+```text
+weighted = update * weights if weights is bound else update
+out = base.scatter_add(1, indices, weighted)    # mode="add" (default)
+out = base.scatter(1, indices, weighted)        # mode="replace"
+```
+
+When the optional ``weights`` port (shape ``[B, K, 1]`` or ``[B, K]``) is
+connected, ``update`` is scaled elementwise by ``weights`` before
+scattering, placing the router weight cleanly on the residual output path
+so gradients propagate into ``base``, ``update``, ``weights``, and upstream
+router logits.
+
+- ``mode="add"`` adds ``weighted`` into ``base`` at ``indices``, leaving
+  unselected positions equal to ``base`` (Mixture-of-Depths and
+  Mixture-of-Recursions residual routing).
+- ``mode="replace"`` overwrites the selected slots of ``base`` out of place
+  with ``weighted`` while preserving all unselected positions of ``base``.
+  Positions in ``indices`` should be unique per batch element in replace
+  mode.
+
+The operator is stateless with zero learnable parameters and supports
+reverse-mode autograd, forward-mode AD (``fwAD``), ``torch.compile``,
+``prepare_for_export``, and standalone PyTorch export.
+        """
+        ...
+    def token_select(self, x: Symbol, scores: Symbol, k: int, *, preserve_order: bool = True, gate: str = "sigmoid", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
+        """Select top-k tokens per sequence from router logits, returning packed tokens, positions, and router weights.
+
+        Expert-choice static-capacity token selector for dynamic token compute
+architectures such as Mixture-of-Depths (MoD, arXiv:2404.02258) and
+Mixture-of-Recursions (MoR, arXiv:2507.10524).
+
+Given a sequence ``x[B, T, D]`` and per-token scalar router logits
+``scores[B, T, 1]`` (or ``[B, T]``), selects the ``k`` highest-scoring
+positions per batch element and returns three tensors:
+
+```text
+top_idx = topk(scores, k, dim=1).indices             # [B, k]
+indices = sort(top_idx, dim=1) if preserve_order else top_idx
+packed  = gather(x, dim=1, index=indices)            # [B, k, D]
+weights = gate(scores)[indices]                      # [B, k, 1]
+```
+
+When ``preserve_order=True`` (the default), ``indices`` is sorted in
+strictly ascending temporal order along axis 1 so downstream causal
+attention or recurrent blocks operating on ``packed[B, k, D]`` never leak
+future token information into earlier positions.
+
+``gate`` controls how router weights are computed from ``scores``:
+
+- ``"sigmoid"``: ``sigmoid(scores[b, indices[b, j]])`` independently per
+  selected token.
+- ``"softmax"``: ``softmax(scores, dim=1)[b, indices[b, j]]`` normalized
+  over all ``T`` positions before gathering the selected ``k`` weights.
+- ``"none"``: unit weights ``ones([B, k, 1])`` in ``x.dtype`` (hard
+  selection with no gradient path into ``scores``).
+
+The operator is stateless with zero learnable parameters. Gradients flow
+through ``packed`` into the selected positions of ``x`` and through
+``weights`` into ``scores`` (when ``gate != "none"``). Pair with
+``token_scatter`` to merge processed active tokens back into the full
+``[B, T, D]`` residual stream.
         """
         ...
     @overload
@@ -4228,6 +5316,34 @@ non-contiguous inputs; ``reshape`` and ``flatten`` copy when they must.
 There are no parameters, no buffers, and no difference between train and
 eval mode. The computation is a stride permutation, so it is exact in
 every compute dtype.
+        """
+        ...
+    @overload
+    def unfold_batch(self, x: Symbol, size: int, axis: int = 1, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Unfold a static factor out of the batch axis (axis 0) into a new non-batch axis.
+
+        Exact inverse of ``fold_batch``: splits a static factor ``size`` out of
+symbolic axis 0 (``(size*m)*B -> m*B`` or ``size*B -> B``) into a new
+non-batch axis at ``axis``.
+
+Implemented as ``x.reshape(x.shape[0] // size, size, *x.shape[1:])``
+followed by ``movedim(1, axis)`` when ``axis != 1``. Shape inference is
+fully bidirectional: a known output shape ``[B, S, M, D]`` propagates
+``[S*B, M, D]`` backward to upstream layers.
+        """
+        ...
+    @overload
+    def unfold_batch(self, size: int, axis: int = 1, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Unfold a static factor out of the batch axis (axis 0) into a new non-batch axis.
+
+        Exact inverse of ``fold_batch``: splits a static factor ``size`` out of
+symbolic axis 0 (``(size*m)*B -> m*B`` or ``size*B -> B``) into a new
+non-batch axis at ``axis``.
+
+Implemented as ``x.reshape(x.shape[0] // size, size, *x.shape[1:])``
+followed by ``movedim(1, axis)`` when ``axis != 1``. Shape inference is
+fully bidirectional: a known output shape ``[B, S, M, D]`` propagates
+``[S*B, M, D]`` backward to upstream layers.
         """
         ...
     @overload

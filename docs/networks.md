@@ -66,6 +66,103 @@ lm_head     linear         x=node:final_norm/out:[B, 64, 128]                   
 
 Parameters: 950,024. Bick et al., "Not Every Token Deserves Softmax" (arXiv:2612.06276, 2026); 4-layer 128-wide Ark decoder (950,024 parameters).
 
+## Tiny Kimi Block AttnRes Causal Decoder
+
+A 64-token causal language model implementing Kimi Block Attention Residuals (Block AttnRes): 4 transformer layers (8 RoPE attention and SwiGLU sublayers) partitioned into 2 blocks of 4 sublayers each, accumulating intra-block residuals additively while replacing fixed inter-block depth sums with RMSNorm-keyed query_merge softmax attention over completed block summaries and the active partial block.
+
+`examples/networks/attnres_transformer_tiny.hndl`
+
+```python
+# Kimi Block Attention Residuals (Block AttnRes, arXiv:2603.15031) causal
+# decoder at toy scale: 4 transformer layers (8 sublayers) partitioned into
+# 2 blocks of 4 sublayers each, using additive partial sums inside each block
+# and RMSNorm-keyed softmax depth attention (query_merge) over completed block
+# summaries plus the current partial block.
+
+def attn_sublayer(h):
+    return attention(rms_norm(h, name="norm"), 4, causal=True, rope=True, bias=False, name="attn")
+
+
+def ffn_sublayer(h):
+    return swiglu(rms_norm(h, name="norm"), 384, bias=False, name="ffn")
+
+
+# Block 0: token embedding
+b0 = embedding(256, 128, name="tok_emb")
+
+# Block 1: layers 0 and 1 (4 sublayers), attending over [b0] + partial
+p1 = attn_sublayer(b0, name="l0_attn")
+
+h = query_merge(b0, p1, name="l0_ffn_res")
+p1 = add(p1, ffn_sublayer(h, name="l0_ffn"), name="l0_ffn_acc")
+
+h = query_merge(b0, p1, name="l1_attn_res")
+p1 = add(p1, attn_sublayer(h, name="l1_attn"), name="l1_attn_acc")
+
+h = query_merge(b0, p1, name="l1_ffn_res")
+b1 = add(p1, ffn_sublayer(h, name="l1_ffn"), name="l1_ffn_acc")
+
+# Block 2: layers 2 and 3 (4 sublayers), attending over [b0, b1] + partial
+h = query_merge(b0, b1, name="l2_attn_res")
+p2 = attn_sublayer(h, name="l2_attn")
+
+h = query_merge(b0, b1, p2, name="l2_ffn_res")
+p2 = add(p2, ffn_sublayer(h, name="l2_ffn"), name="l2_ffn_acc")
+
+h = query_merge(b0, b1, p2, name="l3_attn_res")
+p2 = add(p2, attn_sublayer(h, name="l3_attn"), name="l3_attn_acc")
+
+h = query_merge(b0, b1, p2, name="l3_ffn_res")
+b2 = add(p2, ffn_sublayer(h, name="l3_ffn"), name="l3_ffn_acc")
+
+# Final readout aggregates all completed block summaries [b0, b1, b2]
+h = query_merge(b0, b1, b2, name="final_res")
+rms_norm(h, name="final_norm")
+linear(bias=False, name="lm_head")
+```
+
+Input `['B', 64]` (`input_dtype="int64"`) → output `['B', 64, 256]`.
+
+```text
+Network: [B, 64] -> [B, 64, 256]  dtype=float32  input_dtype=int64
+name          operation    input shapes                                                                                                  output shapes
+tok_emb       embedding    ids=input:x:[B, 64]                                                                                           out=[B, 64, 128]
+l0_attn_norm  rms_norm     x=node:tok_emb/out:[B, 64, 128]                                                                               out=[B, 64, 128]
+l0_attn_attn  attention    x=node:l0_attn_norm/out:[B, 64, 128]                                                                          out=[B, 64, 128]
+l0_ffn_res    query_merge  x0=node:tok_emb/out:[B, 64, 128], x1=node:l0_attn_attn/out:[B, 64, 128]                                       out=[B, 64, 128]
+l0_ffn_norm   rms_norm     x=node:l0_ffn_res/out:[B, 64, 128]                                                                            out=[B, 64, 128]
+l0_ffn_ffn    swiglu       x=node:l0_ffn_norm/out:[B, 64, 128]                                                                           out=[B, 64, 128]
+l0_ffn_acc    add          a=node:l0_attn_attn/out:[B, 64, 128], b=node:l0_ffn_ffn/out:[B, 64, 128]                                      out=[B, 64, 128]
+l1_attn_res   query_merge  x0=node:tok_emb/out:[B, 64, 128], x1=node:l0_ffn_acc/out:[B, 64, 128]                                         out=[B, 64, 128]
+l1_attn_norm  rms_norm     x=node:l1_attn_res/out:[B, 64, 128]                                                                           out=[B, 64, 128]
+l1_attn_attn  attention    x=node:l1_attn_norm/out:[B, 64, 128]                                                                          out=[B, 64, 128]
+l1_attn_acc   add          a=node:l0_ffn_acc/out:[B, 64, 128], b=node:l1_attn_attn/out:[B, 64, 128]                                      out=[B, 64, 128]
+l1_ffn_res    query_merge  x0=node:tok_emb/out:[B, 64, 128], x1=node:l1_attn_acc/out:[B, 64, 128]                                        out=[B, 64, 128]
+l1_ffn_norm   rms_norm     x=node:l1_ffn_res/out:[B, 64, 128]                                                                            out=[B, 64, 128]
+l1_ffn_ffn    swiglu       x=node:l1_ffn_norm/out:[B, 64, 128]                                                                           out=[B, 64, 128]
+l1_ffn_acc    add          a=node:l1_attn_acc/out:[B, 64, 128], b=node:l1_ffn_ffn/out:[B, 64, 128]                                       out=[B, 64, 128]
+l2_attn_res   query_merge  x0=node:tok_emb/out:[B, 64, 128], x1=node:l1_ffn_acc/out:[B, 64, 128]                                         out=[B, 64, 128]
+l2_attn_norm  rms_norm     x=node:l2_attn_res/out:[B, 64, 128]                                                                           out=[B, 64, 128]
+l2_attn_attn  attention    x=node:l2_attn_norm/out:[B, 64, 128]                                                                          out=[B, 64, 128]
+l2_ffn_res    query_merge  x0=node:tok_emb/out:[B, 64, 128], x1=node:l1_ffn_acc/out:[B, 64, 128], x2=node:l2_attn_attn/out:[B, 64, 128]  out=[B, 64, 128]
+l2_ffn_norm   rms_norm     x=node:l2_ffn_res/out:[B, 64, 128]                                                                            out=[B, 64, 128]
+l2_ffn_ffn    swiglu       x=node:l2_ffn_norm/out:[B, 64, 128]                                                                           out=[B, 64, 128]
+l2_ffn_acc    add          a=node:l2_attn_attn/out:[B, 64, 128], b=node:l2_ffn_ffn/out:[B, 64, 128]                                      out=[B, 64, 128]
+l3_attn_res   query_merge  x0=node:tok_emb/out:[B, 64, 128], x1=node:l1_ffn_acc/out:[B, 64, 128], x2=node:l2_ffn_acc/out:[B, 64, 128]    out=[B, 64, 128]
+l3_attn_norm  rms_norm     x=node:l3_attn_res/out:[B, 64, 128]                                                                           out=[B, 64, 128]
+l3_attn_attn  attention    x=node:l3_attn_norm/out:[B, 64, 128]                                                                          out=[B, 64, 128]
+l3_attn_acc   add          a=node:l2_ffn_acc/out:[B, 64, 128], b=node:l3_attn_attn/out:[B, 64, 128]                                      out=[B, 64, 128]
+l3_ffn_res    query_merge  x0=node:tok_emb/out:[B, 64, 128], x1=node:l1_ffn_acc/out:[B, 64, 128], x2=node:l3_attn_acc/out:[B, 64, 128]   out=[B, 64, 128]
+l3_ffn_norm   rms_norm     x=node:l3_ffn_res/out:[B, 64, 128]                                                                            out=[B, 64, 128]
+l3_ffn_ffn    swiglu       x=node:l3_ffn_norm/out:[B, 64, 128]                                                                           out=[B, 64, 128]
+l3_ffn_acc    add          a=node:l3_attn_acc/out:[B, 64, 128], b=node:l3_ffn_ffn/out:[B, 64, 128]                                       out=[B, 64, 128]
+final_res     query_merge  x0=node:tok_emb/out:[B, 64, 128], x1=node:l1_ffn_acc/out:[B, 64, 128], x2=node:l3_ffn_acc/out:[B, 64, 128]    out=[B, 64, 128]
+final_norm    rms_norm     x=node:final_res/out:[B, 64, 128]                                                                             out=[B, 64, 128]
+lm_head       linear       x=node:final_norm/out:[B, 64, 128]                                                                            out=[B, 64, 256]
+```
+
+Parameters: 919,680. Architecture follows Chen et al. 2026 (Kimi Team / Moonshot AI), "Attention Residuals" (arXiv:2603.15031); parameter count: embedding 256·128 = 32,768, 4 layers with (RMSNorm 128 + 4·128·128 attention + RMSNorm 128 + 3·128·384 SwiGLU) = 4·213,248 = 852,992, 8 query_merge pseudo-queries = 8·128 = 1,024, final RMSNorm 128, head 128·256 = 32,768; total 919,680.
+
 ## Fully connected autoencoder
 
 Compress a 28×28 image through a 32-unit bottleneck and reconstruct it. The decoder's final width is inferred from the reshape target and the output contract.
@@ -460,6 +557,110 @@ index  name       operation   input shape       output shape
 
 Parameters: 12,658,435. Radford, Metz & Chintala 2015 (DCGAN), figure 1: project and reshape to 4×4×1024, then 8×8×512, 16×16×256, 32×32×128, 64×64×3. The count was checked by building the same stack in plain torch — Linear(100, 16384, bias=False), four ConvTranspose2d(kernel 4, stride 2, padding 1) with bias=False under each of the four BatchNorm2d layers and bias=True on the final RGB stage — which also gives 12,658,435. The PyTorch DCGAN tutorial differs: it starts from a 100×1×1 ConvTranspose2d rather than a linear projection, and its ngf=64 feature maps make the stack 512/256/128/64/3 instead of the paper's 1024/512/256/128/3.
 
+## Tiny Decoupled Diffusion Transformer (DDT / RAE DiT^DH)
+
+A 32×32 Decoupled Diffusion Transformer (DDT / RAE DiT^DH): 4×4 patch_unfold feeds a 3-block semantic encoder (width 64) producing per-token semantic features z_t[B, 64, 64], fused with global conditioning to modulate a wider 2-block velocity decoder (width 96) via rank-3 per-token AdaLN-Zero, then folded back to pixels with patch_fold.
+
+`examples/networks/ddt_tiny.hndl`
+
+```python
+# Decoupled Diffusion Transformer (DDT, arXiv:2504.05741) / RAE DiT^DH (arXiv:2510.11690)
+# at 32x32 scale: a 3-block semantic encoder produces per-token representations z_t[B, 64, 64],
+# fused with global conditioning cond[B, 64] to modulate a wider 2-block velocity decoder
+# via rank-3 per-token AdaLN-Zero, then folded back to pixels with patch_fold.
+
+patches = patch_unfold(x, 4, name="patch_unfold")
+enc = linear(patches, 64, name="enc_stem")
+enc = pos_embed(enc, 64, name="enc_pos")
+
+for _ in range(3):
+    n_a, g_a = adaln_zero(enc, cond, name="enc_attn_adaln")
+    a = attention(n_a, 4, qk_norm="rms_norm", name="enc_attn")
+    enc = add(enc, mul(a, g_a), name="enc_attn_res")
+
+    n_f, g_f = adaln_zero(enc, cond, name="enc_ffn_adaln")
+    f = swiglu(n_f, 192, bias=False, name="enc_ffn")
+    enc = add(enc, mul(f, g_f), name="enc_ffn_res")
+
+cond_tok = reshape(cond, 1, 64, name="cond_expand")
+z_cond = broadcast_add(enc, cond_tok, name="fuse_cond")
+
+dec = linear(patches, 96, name="dec_stem")
+dec = pos_embed(dec, 64, name="dec_pos")
+
+for _ in range(2):
+    dn_a, dg_a = adaln_zero(dec, z_cond, name="dec_attn_adaln")
+    da = attention(dn_a, 4, qk_norm="rms_norm", name="dec_attn")
+    dec = add(dec, mul(da, dg_a), name="dec_attn_res")
+
+    dn_f, dg_f = adaln_zero(dec, z_cond, name="dec_ffn_adaln")
+    df = swiglu(dn_f, 256, bias=False, name="dec_ffn")
+    dec = add(dec, mul(df, dg_f), name="dec_ffn_res")
+
+dec_out = adaln_zero(dec, z_cond, gate=False, name="final_adaln")
+vel_patches = linear(dec_out, 48, name="vel_head")
+patch_fold(vel_patches, 4, name="to_pixels")
+```
+
+Input `x=['B', 3, 32, 32]`, `cond=['B', 64]` → output `['B', 3, 32, 32]`.
+
+```text
+Network: x=[B, 3, 32, 32], cond=[B, 64] -> [B, 3, 32, 32]  dtype=float32
+name             operation      input shapes                                                               output shapes
+patch_unfold     patch_unfold   x=input:x:[B, 3, 32, 32]                                                   out=[B, 64, 48]
+enc_stem         linear         x=node:patch_unfold/out:[B, 64, 48]                                        out=[B, 64, 64]
+enc_pos          pos_embed      x=node:enc_stem/out:[B, 64, 64]                                            out=[B, 64, 64]
+enc_attn_adaln0  adaln_zero     x=node:enc_pos/out:[B, 64, 64], cond=input:cond:[B, 64]                    out=[B, 64, 64], gate=[B, 64, 64]
+enc_attn0        attention      x=node:enc_attn_adaln0/out:[B, 64, 64]                                     out=[B, 64, 64]
+n5               mul            a=node:enc_attn0/out:[B, 64, 64], b=node:enc_attn_adaln0/gate:[B, 64, 64]  out=[B, 64, 64]
+enc_attn_res0    add            a=node:enc_pos/out:[B, 64, 64], b=node:n5/out:[B, 64, 64]                  out=[B, 64, 64]
+enc_ffn_adaln0   adaln_zero     x=node:enc_attn_res0/out:[B, 64, 64], cond=input:cond:[B, 64]              out=[B, 64, 64], gate=[B, 64, 64]
+enc_ffn0         swiglu         x=node:enc_ffn_adaln0/out:[B, 64, 64]                                      out=[B, 64, 64]
+n9               mul            a=node:enc_ffn0/out:[B, 64, 64], b=node:enc_ffn_adaln0/gate:[B, 64, 64]    out=[B, 64, 64]
+enc_ffn_res0     add            a=node:enc_attn_res0/out:[B, 64, 64], b=node:n9/out:[B, 64, 64]            out=[B, 64, 64]
+enc_attn_adaln1  adaln_zero     x=node:enc_ffn_res0/out:[B, 64, 64], cond=input:cond:[B, 64]               out=[B, 64, 64], gate=[B, 64, 64]
+enc_attn1        attention      x=node:enc_attn_adaln1/out:[B, 64, 64]                                     out=[B, 64, 64]
+n13              mul            a=node:enc_attn1/out:[B, 64, 64], b=node:enc_attn_adaln1/gate:[B, 64, 64]  out=[B, 64, 64]
+enc_attn_res1    add            a=node:enc_ffn_res0/out:[B, 64, 64], b=node:n13/out:[B, 64, 64]            out=[B, 64, 64]
+enc_ffn_adaln1   adaln_zero     x=node:enc_attn_res1/out:[B, 64, 64], cond=input:cond:[B, 64]              out=[B, 64, 64], gate=[B, 64, 64]
+enc_ffn1         swiglu         x=node:enc_ffn_adaln1/out:[B, 64, 64]                                      out=[B, 64, 64]
+n17              mul            a=node:enc_ffn1/out:[B, 64, 64], b=node:enc_ffn_adaln1/gate:[B, 64, 64]    out=[B, 64, 64]
+enc_ffn_res1     add            a=node:enc_attn_res1/out:[B, 64, 64], b=node:n17/out:[B, 64, 64]           out=[B, 64, 64]
+enc_attn_adaln2  adaln_zero     x=node:enc_ffn_res1/out:[B, 64, 64], cond=input:cond:[B, 64]               out=[B, 64, 64], gate=[B, 64, 64]
+enc_attn2        attention      x=node:enc_attn_adaln2/out:[B, 64, 64]                                     out=[B, 64, 64]
+n21              mul            a=node:enc_attn2/out:[B, 64, 64], b=node:enc_attn_adaln2/gate:[B, 64, 64]  out=[B, 64, 64]
+enc_attn_res2    add            a=node:enc_ffn_res1/out:[B, 64, 64], b=node:n21/out:[B, 64, 64]            out=[B, 64, 64]
+enc_ffn_adaln2   adaln_zero     x=node:enc_attn_res2/out:[B, 64, 64], cond=input:cond:[B, 64]              out=[B, 64, 64], gate=[B, 64, 64]
+enc_ffn2         swiglu         x=node:enc_ffn_adaln2/out:[B, 64, 64]                                      out=[B, 64, 64]
+n25              mul            a=node:enc_ffn2/out:[B, 64, 64], b=node:enc_ffn_adaln2/gate:[B, 64, 64]    out=[B, 64, 64]
+enc_ffn_res2     add            a=node:enc_attn_res2/out:[B, 64, 64], b=node:n25/out:[B, 64, 64]           out=[B, 64, 64]
+cond_expand      reshape        x=input:cond:[B, 64]                                                       out=[B, 1, 64]
+fuse_cond        broadcast_add  a=node:enc_ffn_res2/out:[B, 64, 64], b=node:cond_expand/out:[B, 1, 64]     out=[B, 64, 64]
+dec_stem         linear         x=node:patch_unfold/out:[B, 64, 48]                                        out=[B, 64, 96]
+dec_pos          pos_embed      x=node:dec_stem/out:[B, 64, 96]                                            out=[B, 64, 96]
+dec_attn_adaln0  adaln_zero     x=node:dec_pos/out:[B, 64, 96], cond=node:fuse_cond/out:[B, 64, 64]        out=[B, 64, 96], gate=[B, 64, 96]
+dec_attn0        attention      x=node:dec_attn_adaln0/out:[B, 64, 96]                                     out=[B, 64, 96]
+n33              mul            a=node:dec_attn0/out:[B, 64, 96], b=node:dec_attn_adaln0/gate:[B, 64, 96]  out=[B, 64, 96]
+dec_attn_res0    add            a=node:dec_pos/out:[B, 64, 96], b=node:n33/out:[B, 64, 96]                 out=[B, 64, 96]
+dec_ffn_adaln0   adaln_zero     x=node:dec_attn_res0/out:[B, 64, 96], cond=node:fuse_cond/out:[B, 64, 64]  out=[B, 64, 96], gate=[B, 64, 96]
+dec_ffn0         swiglu         x=node:dec_ffn_adaln0/out:[B, 64, 96]                                      out=[B, 64, 96]
+n37              mul            a=node:dec_ffn0/out:[B, 64, 96], b=node:dec_ffn_adaln0/gate:[B, 64, 96]    out=[B, 64, 96]
+dec_ffn_res0     add            a=node:dec_attn_res0/out:[B, 64, 96], b=node:n37/out:[B, 64, 96]           out=[B, 64, 96]
+dec_attn_adaln1  adaln_zero     x=node:dec_ffn_res0/out:[B, 64, 96], cond=node:fuse_cond/out:[B, 64, 64]   out=[B, 64, 96], gate=[B, 64, 96]
+dec_attn1        attention      x=node:dec_attn_adaln1/out:[B, 64, 96]                                     out=[B, 64, 96]
+n41              mul            a=node:dec_attn1/out:[B, 64, 96], b=node:dec_attn_adaln1/gate:[B, 64, 96]  out=[B, 64, 96]
+dec_attn_res1    add            a=node:dec_ffn_res0/out:[B, 64, 96], b=node:n41/out:[B, 64, 96]            out=[B, 64, 96]
+dec_ffn_adaln1   adaln_zero     x=node:dec_attn_res1/out:[B, 64, 96], cond=node:fuse_cond/out:[B, 64, 64]  out=[B, 64, 96], gate=[B, 64, 96]
+dec_ffn1         swiglu         x=node:dec_ffn_adaln1/out:[B, 64, 96]                                      out=[B, 64, 96]
+n45              mul            a=node:dec_ffn1/out:[B, 64, 96], b=node:dec_ffn_adaln1/gate:[B, 64, 96]    out=[B, 64, 96]
+dec_ffn_res1     add            a=node:dec_attn_res1/out:[B, 64, 96], b=node:n45/out:[B, 64, 96]           out=[B, 64, 96]
+final_adaln      adaln_zero     x=node:dec_ffn_res1/out:[B, 64, 96], cond=node:fuse_cond/out:[B, 64, 64]   out=[B, 64, 96]
+vel_head         linear         x=node:final_adaln/out:[B, 64, 96]                                         out=[B, 64, 48]
+to_pixels        patch_fold     x=node:vel_head/out:[B, 64, 48]                                            out=[B, 3, 32, 32]
+```
+
+Parameters: 567,632. Architecture follows Wang et al. 2025, "DDT: Decoupled Diffusion Transformers" (arXiv:2504.05741) and Zheng et al. 2025, "Diffusion Transformers with Representation Autoencoders" (RAE / DiT^DH, arXiv:2510.11690); parameter count checked against plain PyTorch: enc_stem 48·64+64 = 3,136, enc_pos 64·64 = 4,096, 3 encoder blocks each (2·12,480 + 16,672 + 36,864 = 78,496) = 235,488, dec_stem 48·96+96 = 4,704, dec_pos 64·96 = 6,144, 2 decoder blocks each (2·18,720 + 37,296 + 73,728 = 148,464) = 296,928, final_adaln 64·192+192 = 12,480, vel_head 96·48+48 = 4,656, patch_unfold/patch_fold 0; total = 567,632.
+
 ## Tiny DeepSeekMoE Causal Decoder
 
 A 32-token hybrid shared and routed mixture-of-experts causal decoder: learned token embeddings, 2 transformer layers pairing pre-RMSNorm and RoPE attention with parallel shared SwiGLU and top-2-of-4 routed experts, a final RMSNorm, and an untied vocabulary head whose width comes from the output contract.
@@ -511,6 +712,202 @@ lm_head          linear     x=node:final_norm/out:[B, 32, 128]                  
 ```
 
 Parameters: 1,181,312. Architecture follows Dai et al. 2024, "DeepSeekMoE: Towards Ultimate Expert Specialization in Mixture-of-Experts Language Models" (arXiv:2401.06066); parameter count checked against plain PyTorch: embedding 256·128 = 32,768, 2 layers with (RMSNorm 128 + 4·(128·128) attention + RMSNorm 128 + 3·(128·256) shared SwiGLU + router 128·4 + 4·3·(128·256) routed SwiGLU experts) = 2·557,824 = 1,115,648, final RMSNorm 128, head 128·256 = 32,768; total 32,768 + 1,115,648 + 128 + 32,768 = 1,181,312.
+
+## Tiny Differential Transformer + Value Residual (ResFormer) Causal Decoder
+
+A 64-token causal decoder composing Differential Attention (half-width paired Q/K heads over full-width V via decoupled sdpa, learned differential subtraction, and tied per-head SubLN RMSNorm) with ResFormer cross-layer Value Residual connections blending layer-0 values v0 into deeper layers.
+
+`examples/networks/diff_resformer_tiny.hndl`
+
+```python
+# Tiny Differential Transformer (arXiv:2410.05258) + Value Residual / ResFormer
+# (arXiv:2410.17897) causal decoder composed purely from standalone `sdpa` and
+# existing HNDL primitives.
+# Each differential head uses half-width Q1, Q2, K1, K2 (head_dim=16) over full-width
+# V (v_head_dim=32), subtracts lambda * SDPA(Q2, K2, V) from SDPA(Q1, K1, V), and
+# applies shared per-head RMSNorm (SubLN) scaled by (1 - lambda_init). Layers 1..3
+# blend their local value projection with layer 0's value tensor v0.
+
+D = 128
+HEADS = 4
+HALF_D = 64
+FFN = 384
+
+def diff_attn_core(q_raw, k_raw, v, lam_init):
+    q1, q2 = split(q_raw, HALF_D, dim=2)
+    k1, k2 = split(k_raw, HALF_D, dim=2)
+    q1 = rope(q1, heads=HEADS)
+    q2 = rope(q2, heads=HEADS)
+    k1 = rope(k1, heads=HEADS)
+    k2 = rope(k2, heads=HEADS)
+    a1 = sdpa(q1, k1, v, HEADS, causal=True, name="sdpa1")
+    a2 = sdpa(q2, k2, v, HEADS, causal=True, name="sdpa2")
+    diff = sub(a1, learned_scale(a2, init_value=lam_init, name="lambda"))
+    c0, c1, c2, c3 = chunk(diff, 4, dim=2)
+    n0 = rms_norm(c0, name="subln0")
+    n1 = rms_norm(c1, tie="subln0")
+    n2 = rms_norm(c2, tie="subln0")
+    n3 = rms_norm(c3, tie="subln0")
+    normed = scale(concat(n0, n1, n2, n3, axis=2), 1.0 - lam_init)
+    return linear(normed, D, bias=False, name="o_proj")
+
+def diff_first_block(x, lam_init):
+    h = rms_norm(x, name="attn_norm")
+    q_raw = linear(h, D, bias=False, name="q_proj")
+    k_raw = linear(h, D, bias=False, name="k_proj")
+    v0 = linear(h, D, bias=False, name="v_proj")
+    o = diff_attn_core(q_raw, k_raw, v0, lam_init, name="diff_attn")
+    x = add(x, o)
+    x = add(x, swiglu(rms_norm(x, name="ffn_norm"), FFN, bias=False, name="ffn"))
+    return x, v0
+
+def diff_resformer_block(x, v0, lam_init):
+    h = rms_norm(x, name="attn_norm")
+    q_raw = linear(h, D, bias=False, name="q_proj")
+    k_raw = linear(h, D, bias=False, name="k_proj")
+    v_cur = linear(h, D, bias=False, name="v_proj")
+    v_mix = add(
+        learned_scale(v_cur, init_value=0.5, name="v_cur_scale"),
+        learned_scale(v0, init_value=0.5, name="v0_scale"),
+    )
+    o = diff_attn_core(q_raw, k_raw, v_mix, lam_init, name="diff_attn")
+    x = add(x, o)
+    return add(x, swiglu(rms_norm(x, name="ffn_norm"), FFN, bias=False, name="ffn"))
+
+x = embedding(256, D, name="tok_emb")
+x, v0 = diff_first_block(x, 0.8, name="block0")
+
+for lam_init in (0.644, 0.529, 0.443):
+    x = diff_resformer_block(x, v0, lam_init, name="block")
+
+rms_norm(x, name="final_norm")
+linear(bias=False, name="lm_head")
+```
+
+Input `['B', 64]` (`input_dtype="int64"`) → output `['B', 64, 256]`.
+
+```text
+Network: [B, 64] -> [B, 64, 256]  dtype=float32  input_dtype=int64
+name                      operation      input shapes                                                                                                                                                                                      output shapes
+tok_emb                   embedding      ids=input:x:[B, 64]                                                                                                                                                                               out=[B, 64, 128]
+block0_attn_norm          rms_norm       x=node:tok_emb/out:[B, 64, 128]                                                                                                                                                                   out=[B, 64, 128]
+block0_q_proj             linear         x=node:block0_attn_norm/out:[B, 64, 128]                                                                                                                                                          out=[B, 64, 128]
+block0_k_proj             linear         x=node:block0_attn_norm/out:[B, 64, 128]                                                                                                                                                          out=[B, 64, 128]
+block0_v_proj             linear         x=node:block0_attn_norm/out:[B, 64, 128]                                                                                                                                                          out=[B, 64, 128]
+block0_diff_attn_n5       split          x=node:block0_q_proj/out:[B, 64, 128]                                                                                                                                                             first=[B, 64, 64], rest=[B, 64, 64]
+block0_diff_attn_n6       split          x=node:block0_k_proj/out:[B, 64, 128]                                                                                                                                                             first=[B, 64, 64], rest=[B, 64, 64]
+block0_diff_attn_n7       rope           x=node:block0_diff_attn_n5/first:[B, 64, 64]                                                                                                                                                      out=[B, 64, 64]
+block0_diff_attn_n8       rope           x=node:block0_diff_attn_n5/rest:[B, 64, 64]                                                                                                                                                       out=[B, 64, 64]
+block0_diff_attn_n9       rope           x=node:block0_diff_attn_n6/first:[B, 64, 64]                                                                                                                                                      out=[B, 64, 64]
+block0_diff_attn_n10      rope           x=node:block0_diff_attn_n6/rest:[B, 64, 64]                                                                                                                                                       out=[B, 64, 64]
+block0_diff_attn_sdpa1    sdpa           q=node:block0_diff_attn_n7/out:[B, 64, 64], k=node:block0_diff_attn_n9/out:[B, 64, 64], v=node:block0_v_proj/out:[B, 64, 128]                                                                     out=[B, 64, 128]
+block0_diff_attn_sdpa2    sdpa           q=node:block0_diff_attn_n8/out:[B, 64, 64], k=node:block0_diff_attn_n10/out:[B, 64, 64], v=node:block0_v_proj/out:[B, 64, 128]                                                                    out=[B, 64, 128]
+block0_diff_attn_lambda   learned_scale  x=node:block0_diff_attn_sdpa2/out:[B, 64, 128]                                                                                                                                                    out=[B, 64, 128]
+block0_diff_attn_n14      sub            a=node:block0_diff_attn_sdpa1/out:[B, 64, 128], b=node:block0_diff_attn_lambda/out:[B, 64, 128]                                                                                                   out=[B, 64, 128]
+block0_diff_attn_n15      chunk          x=node:block0_diff_attn_n14/out:[B, 64, 128]                                                                                                                                                      out0=[B, 64, 32], out1=[B, 64, 32], out2=[B, 64, 32], out3=[B, 64, 32]
+block0_diff_attn_subln0   rms_norm       x=node:block0_diff_attn_n15/out0:[B, 64, 32]                                                                                                                                                      out=[B, 64, 32]
+block0_diff_attn_n17      rms_norm       x=node:block0_diff_attn_n15/out1:[B, 64, 32]                                                                                                                                                      out=[B, 64, 32]
+block0_diff_attn_n18      rms_norm       x=node:block0_diff_attn_n15/out2:[B, 64, 32]                                                                                                                                                      out=[B, 64, 32]
+block0_diff_attn_n19      rms_norm       x=node:block0_diff_attn_n15/out3:[B, 64, 32]                                                                                                                                                      out=[B, 64, 32]
+block0_diff_attn_n20      concat         x0=node:block0_diff_attn_subln0/out:[B, 64, 32], x1=node:block0_diff_attn_n17/out:[B, 64, 32], x2=node:block0_diff_attn_n18/out:[B, 64, 32], x3=node:block0_diff_attn_n19/out:[B, 64, 32]         out=[B, 64, 128]
+block0_diff_attn_n21      scale          x=node:block0_diff_attn_n20/out:[B, 64, 128]                                                                                                                                                      out=[B, 64, 128]
+block0_diff_attn_o_proj   linear         x=node:block0_diff_attn_n21/out:[B, 64, 128]                                                                                                                                                      out=[B, 64, 128]
+block0_n23                add            a=node:tok_emb/out:[B, 64, 128], b=node:block0_diff_attn_o_proj/out:[B, 64, 128]                                                                                                                  out=[B, 64, 128]
+block0_ffn_norm           rms_norm       x=node:block0_n23/out:[B, 64, 128]                                                                                                                                                                out=[B, 64, 128]
+block0_ffn                swiglu         x=node:block0_ffn_norm/out:[B, 64, 128]                                                                                                                                                           out=[B, 64, 128]
+block0_n26                add            a=node:block0_n23/out:[B, 64, 128], b=node:block0_ffn/out:[B, 64, 128]                                                                                                                            out=[B, 64, 128]
+block_0_attn_norm         rms_norm       x=node:block0_n26/out:[B, 64, 128]                                                                                                                                                                out=[B, 64, 128]
+block_0_q_proj            linear         x=node:block_0_attn_norm/out:[B, 64, 128]                                                                                                                                                         out=[B, 64, 128]
+block_0_k_proj            linear         x=node:block_0_attn_norm/out:[B, 64, 128]                                                                                                                                                         out=[B, 64, 128]
+block_0_v_proj            linear         x=node:block_0_attn_norm/out:[B, 64, 128]                                                                                                                                                         out=[B, 64, 128]
+block_0_v_cur_scale       learned_scale  x=node:block_0_v_proj/out:[B, 64, 128]                                                                                                                                                            out=[B, 64, 128]
+block_0_v0_scale          learned_scale  x=node:block0_v_proj/out:[B, 64, 128]                                                                                                                                                             out=[B, 64, 128]
+block_0_n33               add            a=node:block_0_v_cur_scale/out:[B, 64, 128], b=node:block_0_v0_scale/out:[B, 64, 128]                                                                                                             out=[B, 64, 128]
+block_0_diff_attn_n34     split          x=node:block_0_q_proj/out:[B, 64, 128]                                                                                                                                                            first=[B, 64, 64], rest=[B, 64, 64]
+block_0_diff_attn_n35     split          x=node:block_0_k_proj/out:[B, 64, 128]                                                                                                                                                            first=[B, 64, 64], rest=[B, 64, 64]
+block_0_diff_attn_n36     rope           x=node:block_0_diff_attn_n34/first:[B, 64, 64]                                                                                                                                                    out=[B, 64, 64]
+block_0_diff_attn_n37     rope           x=node:block_0_diff_attn_n34/rest:[B, 64, 64]                                                                                                                                                     out=[B, 64, 64]
+block_0_diff_attn_n38     rope           x=node:block_0_diff_attn_n35/first:[B, 64, 64]                                                                                                                                                    out=[B, 64, 64]
+block_0_diff_attn_n39     rope           x=node:block_0_diff_attn_n35/rest:[B, 64, 64]                                                                                                                                                     out=[B, 64, 64]
+block_0_diff_attn_sdpa1   sdpa           q=node:block_0_diff_attn_n36/out:[B, 64, 64], k=node:block_0_diff_attn_n38/out:[B, 64, 64], v=node:block_0_n33/out:[B, 64, 128]                                                                   out=[B, 64, 128]
+block_0_diff_attn_sdpa2   sdpa           q=node:block_0_diff_attn_n37/out:[B, 64, 64], k=node:block_0_diff_attn_n39/out:[B, 64, 64], v=node:block_0_n33/out:[B, 64, 128]                                                                   out=[B, 64, 128]
+block_0_diff_attn_lambda  learned_scale  x=node:block_0_diff_attn_sdpa2/out:[B, 64, 128]                                                                                                                                                   out=[B, 64, 128]
+block_0_diff_attn_n43     sub            a=node:block_0_diff_attn_sdpa1/out:[B, 64, 128], b=node:block_0_diff_attn_lambda/out:[B, 64, 128]                                                                                                 out=[B, 64, 128]
+block_0_diff_attn_n44     chunk          x=node:block_0_diff_attn_n43/out:[B, 64, 128]                                                                                                                                                     out0=[B, 64, 32], out1=[B, 64, 32], out2=[B, 64, 32], out3=[B, 64, 32]
+block_0_diff_attn_subln0  rms_norm       x=node:block_0_diff_attn_n44/out0:[B, 64, 32]                                                                                                                                                     out=[B, 64, 32]
+block_0_diff_attn_n46     rms_norm       x=node:block_0_diff_attn_n44/out1:[B, 64, 32]                                                                                                                                                     out=[B, 64, 32]
+block_0_diff_attn_n47     rms_norm       x=node:block_0_diff_attn_n44/out2:[B, 64, 32]                                                                                                                                                     out=[B, 64, 32]
+block_0_diff_attn_n48     rms_norm       x=node:block_0_diff_attn_n44/out3:[B, 64, 32]                                                                                                                                                     out=[B, 64, 32]
+block_0_diff_attn_n49     concat         x0=node:block_0_diff_attn_subln0/out:[B, 64, 32], x1=node:block_0_diff_attn_n46/out:[B, 64, 32], x2=node:block_0_diff_attn_n47/out:[B, 64, 32], x3=node:block_0_diff_attn_n48/out:[B, 64, 32]     out=[B, 64, 128]
+block_0_diff_attn_n50     scale          x=node:block_0_diff_attn_n49/out:[B, 64, 128]                                                                                                                                                     out=[B, 64, 128]
+block_0_diff_attn_o_proj  linear         x=node:block_0_diff_attn_n50/out:[B, 64, 128]                                                                                                                                                     out=[B, 64, 128]
+block_0_n52               add            a=node:block0_n26/out:[B, 64, 128], b=node:block_0_diff_attn_o_proj/out:[B, 64, 128]                                                                                                              out=[B, 64, 128]
+block_0_ffn_norm          rms_norm       x=node:block_0_n52/out:[B, 64, 128]                                                                                                                                                               out=[B, 64, 128]
+block_0_ffn               swiglu         x=node:block_0_ffn_norm/out:[B, 64, 128]                                                                                                                                                          out=[B, 64, 128]
+block_0_n55               add            a=node:block_0_n52/out:[B, 64, 128], b=node:block_0_ffn/out:[B, 64, 128]                                                                                                                          out=[B, 64, 128]
+block_1_attn_norm         rms_norm       x=node:block_0_n55/out:[B, 64, 128]                                                                                                                                                               out=[B, 64, 128]
+block_1_q_proj            linear         x=node:block_1_attn_norm/out:[B, 64, 128]                                                                                                                                                         out=[B, 64, 128]
+block_1_k_proj            linear         x=node:block_1_attn_norm/out:[B, 64, 128]                                                                                                                                                         out=[B, 64, 128]
+block_1_v_proj            linear         x=node:block_1_attn_norm/out:[B, 64, 128]                                                                                                                                                         out=[B, 64, 128]
+block_1_v_cur_scale       learned_scale  x=node:block_1_v_proj/out:[B, 64, 128]                                                                                                                                                            out=[B, 64, 128]
+block_1_v0_scale          learned_scale  x=node:block0_v_proj/out:[B, 64, 128]                                                                                                                                                             out=[B, 64, 128]
+block_1_n62               add            a=node:block_1_v_cur_scale/out:[B, 64, 128], b=node:block_1_v0_scale/out:[B, 64, 128]                                                                                                             out=[B, 64, 128]
+block_1_diff_attn_n63     split          x=node:block_1_q_proj/out:[B, 64, 128]                                                                                                                                                            first=[B, 64, 64], rest=[B, 64, 64]
+block_1_diff_attn_n64     split          x=node:block_1_k_proj/out:[B, 64, 128]                                                                                                                                                            first=[B, 64, 64], rest=[B, 64, 64]
+block_1_diff_attn_n65     rope           x=node:block_1_diff_attn_n63/first:[B, 64, 64]                                                                                                                                                    out=[B, 64, 64]
+block_1_diff_attn_n66     rope           x=node:block_1_diff_attn_n63/rest:[B, 64, 64]                                                                                                                                                     out=[B, 64, 64]
+block_1_diff_attn_n67     rope           x=node:block_1_diff_attn_n64/first:[B, 64, 64]                                                                                                                                                    out=[B, 64, 64]
+block_1_diff_attn_n68     rope           x=node:block_1_diff_attn_n64/rest:[B, 64, 64]                                                                                                                                                     out=[B, 64, 64]
+block_1_diff_attn_sdpa1   sdpa           q=node:block_1_diff_attn_n65/out:[B, 64, 64], k=node:block_1_diff_attn_n67/out:[B, 64, 64], v=node:block_1_n62/out:[B, 64, 128]                                                                   out=[B, 64, 128]
+block_1_diff_attn_sdpa2   sdpa           q=node:block_1_diff_attn_n66/out:[B, 64, 64], k=node:block_1_diff_attn_n68/out:[B, 64, 64], v=node:block_1_n62/out:[B, 64, 128]                                                                   out=[B, 64, 128]
+block_1_diff_attn_lambda  learned_scale  x=node:block_1_diff_attn_sdpa2/out:[B, 64, 128]                                                                                                                                                   out=[B, 64, 128]
+block_1_diff_attn_n72     sub            a=node:block_1_diff_attn_sdpa1/out:[B, 64, 128], b=node:block_1_diff_attn_lambda/out:[B, 64, 128]                                                                                                 out=[B, 64, 128]
+block_1_diff_attn_n73     chunk          x=node:block_1_diff_attn_n72/out:[B, 64, 128]                                                                                                                                                     out0=[B, 64, 32], out1=[B, 64, 32], out2=[B, 64, 32], out3=[B, 64, 32]
+block_1_diff_attn_subln0  rms_norm       x=node:block_1_diff_attn_n73/out0:[B, 64, 32]                                                                                                                                                     out=[B, 64, 32]
+block_1_diff_attn_n75     rms_norm       x=node:block_1_diff_attn_n73/out1:[B, 64, 32]                                                                                                                                                     out=[B, 64, 32]
+block_1_diff_attn_n76     rms_norm       x=node:block_1_diff_attn_n73/out2:[B, 64, 32]                                                                                                                                                     out=[B, 64, 32]
+block_1_diff_attn_n77     rms_norm       x=node:block_1_diff_attn_n73/out3:[B, 64, 32]                                                                                                                                                     out=[B, 64, 32]
+block_1_diff_attn_n78     concat         x0=node:block_1_diff_attn_subln0/out:[B, 64, 32], x1=node:block_1_diff_attn_n75/out:[B, 64, 32], x2=node:block_1_diff_attn_n76/out:[B, 64, 32], x3=node:block_1_diff_attn_n77/out:[B, 64, 32]     out=[B, 64, 128]
+block_1_diff_attn_n79     scale          x=node:block_1_diff_attn_n78/out:[B, 64, 128]                                                                                                                                                     out=[B, 64, 128]
+block_1_diff_attn_o_proj  linear         x=node:block_1_diff_attn_n79/out:[B, 64, 128]                                                                                                                                                     out=[B, 64, 128]
+block_1_n81               add            a=node:block_0_n55/out:[B, 64, 128], b=node:block_1_diff_attn_o_proj/out:[B, 64, 128]                                                                                                             out=[B, 64, 128]
+block_1_ffn_norm          rms_norm       x=node:block_1_n81/out:[B, 64, 128]                                                                                                                                                               out=[B, 64, 128]
+block_1_ffn               swiglu         x=node:block_1_ffn_norm/out:[B, 64, 128]                                                                                                                                                          out=[B, 64, 128]
+block_1_n84               add            a=node:block_1_n81/out:[B, 64, 128], b=node:block_1_ffn/out:[B, 64, 128]                                                                                                                          out=[B, 64, 128]
+block_2_attn_norm         rms_norm       x=node:block_1_n84/out:[B, 64, 128]                                                                                                                                                               out=[B, 64, 128]
+block_2_q_proj            linear         x=node:block_2_attn_norm/out:[B, 64, 128]                                                                                                                                                         out=[B, 64, 128]
+block_2_k_proj            linear         x=node:block_2_attn_norm/out:[B, 64, 128]                                                                                                                                                         out=[B, 64, 128]
+block_2_v_proj            linear         x=node:block_2_attn_norm/out:[B, 64, 128]                                                                                                                                                         out=[B, 64, 128]
+block_2_v_cur_scale       learned_scale  x=node:block_2_v_proj/out:[B, 64, 128]                                                                                                                                                            out=[B, 64, 128]
+block_2_v0_scale          learned_scale  x=node:block0_v_proj/out:[B, 64, 128]                                                                                                                                                             out=[B, 64, 128]
+block_2_n91               add            a=node:block_2_v_cur_scale/out:[B, 64, 128], b=node:block_2_v0_scale/out:[B, 64, 128]                                                                                                             out=[B, 64, 128]
+block_2_diff_attn_n92     split          x=node:block_2_q_proj/out:[B, 64, 128]                                                                                                                                                            first=[B, 64, 64], rest=[B, 64, 64]
+block_2_diff_attn_n93     split          x=node:block_2_k_proj/out:[B, 64, 128]                                                                                                                                                            first=[B, 64, 64], rest=[B, 64, 64]
+block_2_diff_attn_n94     rope           x=node:block_2_diff_attn_n92/first:[B, 64, 64]                                                                                                                                                    out=[B, 64, 64]
+block_2_diff_attn_n95     rope           x=node:block_2_diff_attn_n92/rest:[B, 64, 64]                                                                                                                                                     out=[B, 64, 64]
+block_2_diff_attn_n96     rope           x=node:block_2_diff_attn_n93/first:[B, 64, 64]                                                                                                                                                    out=[B, 64, 64]
+block_2_diff_attn_n97     rope           x=node:block_2_diff_attn_n93/rest:[B, 64, 64]                                                                                                                                                     out=[B, 64, 64]
+block_2_diff_attn_sdpa1   sdpa           q=node:block_2_diff_attn_n94/out:[B, 64, 64], k=node:block_2_diff_attn_n96/out:[B, 64, 64], v=node:block_2_n91/out:[B, 64, 128]                                                                   out=[B, 64, 128]
+block_2_diff_attn_sdpa2   sdpa           q=node:block_2_diff_attn_n95/out:[B, 64, 64], k=node:block_2_diff_attn_n97/out:[B, 64, 64], v=node:block_2_n91/out:[B, 64, 128]                                                                   out=[B, 64, 128]
+block_2_diff_attn_lambda  learned_scale  x=node:block_2_diff_attn_sdpa2/out:[B, 64, 128]                                                                                                                                                   out=[B, 64, 128]
+block_2_diff_attn_n101    sub            a=node:block_2_diff_attn_sdpa1/out:[B, 64, 128], b=node:block_2_diff_attn_lambda/out:[B, 64, 128]                                                                                                 out=[B, 64, 128]
+block_2_diff_attn_n102    chunk          x=node:block_2_diff_attn_n101/out:[B, 64, 128]                                                                                                                                                    out0=[B, 64, 32], out1=[B, 64, 32], out2=[B, 64, 32], out3=[B, 64, 32]
+block_2_diff_attn_subln0  rms_norm       x=node:block_2_diff_attn_n102/out0:[B, 64, 32]                                                                                                                                                    out=[B, 64, 32]
+block_2_diff_attn_n104    rms_norm       x=node:block_2_diff_attn_n102/out1:[B, 64, 32]                                                                                                                                                    out=[B, 64, 32]
+block_2_diff_attn_n105    rms_norm       x=node:block_2_diff_attn_n102/out2:[B, 64, 32]                                                                                                                                                    out=[B, 64, 32]
+block_2_diff_attn_n106    rms_norm       x=node:block_2_diff_attn_n102/out3:[B, 64, 32]                                                                                                                                                    out=[B, 64, 32]
+block_2_diff_attn_n107    concat         x0=node:block_2_diff_attn_subln0/out:[B, 64, 32], x1=node:block_2_diff_attn_n104/out:[B, 64, 32], x2=node:block_2_diff_attn_n105/out:[B, 64, 32], x3=node:block_2_diff_attn_n106/out:[B, 64, 32]  out=[B, 64, 128]
+block_2_diff_attn_n108    scale          x=node:block_2_diff_attn_n107/out:[B, 64, 128]                                                                                                                                                    out=[B, 64, 128]
+block_2_diff_attn_o_proj  linear         x=node:block_2_diff_attn_n108/out:[B, 64, 128]                                                                                                                                                    out=[B, 64, 128]
+block_2_n110              add            a=node:block_1_n84/out:[B, 64, 128], b=node:block_2_diff_attn_o_proj/out:[B, 64, 128]                                                                                                             out=[B, 64, 128]
+block_2_ffn_norm          rms_norm       x=node:block_2_n110/out:[B, 64, 128]                                                                                                                                                              out=[B, 64, 128]
+block_2_ffn               swiglu         x=node:block_2_ffn_norm/out:[B, 64, 128]                                                                                                                                                          out=[B, 64, 128]
+block_2_n113              add            a=node:block_2_n110/out:[B, 64, 128], b=node:block_2_ffn/out:[B, 64, 128]                                                                                                                         out=[B, 64, 128]
+final_norm                rms_norm       x=node:block_2_n113/out:[B, 64, 128]                                                                                                                                                              out=[B, 64, 128]
+lm_head                   linear         x=node:final_norm/out:[B, 64, 128]                                                                                                                                                                out=[B, 64, 256]
+```
+
+Parameters: 918,794. Architecture combines Ye et al. 2024/2025, "Differential Transformer" (arXiv:2410.05258) and Zhou et al. 2024/2025, "Value Residual Learning For Alleviating Attention Concentration In Transformers" (ResFormer, arXiv:2410.17897); parameter count checked against plain PyTorch: embedding 256·128 = 32,768, block0 (attn_norm 128 + q/k/v/o 4·16,384 + lambda 1 + tied per-head subln 32 + ffn_norm 128 + SwiGLU 147,456 = 213,281), 3 ResFormer blocks each (213,281 + 2 value-residual scales = 213,283) = 639,849, final RMSNorm 128, lm_head 32,768; total 918,794.
 
 ## Tiny Diffusion Transformer (DiT)
 
@@ -620,6 +1017,114 @@ index  name       operation  input shape    output shape
 
 Parameters: 83,009. Architecture follows Défossez et al. 2022, "High Fidelity Neural Audio Compression" (EnCodec, arXiv:2210.13438) and Ziying et al. 2020, "Neural Additive Models / Snake" (arXiv:2006.08195); parameter count checked against plain PyTorch: encoder (enc_conv1 32·1·7+32 = 256, enc_act1 32, enc_conv2 64·32·4+64 = 8,256, enc_act2 64, enc_conv3 128·64·4+128 = 32,896, enc_act3 128) + decoder (dec_conv1 128·64·4+64 = 32,832, dec_act1 64, dec_conv2 64·32·4+32 = 8,224, dec_act2 32, dec_conv3 1·32·7+1 = 225); total = 256 + 32 + 8,256 + 64 + 32,896 + 128 + 32,832 + 64 + 8,224 + 32 + 225 = 83,009.
 
+## Tiny DeepSeek Engram Conditional-Memory Transformer
+
+A 32-token causal language model implementing DeepSeek Engram conditional memory: raw token IDs are canonicalized with int_remap (256 -> 192) and hashed into 2-gram (131 buckets x 2 heads) and 3-gram (137 buckets x 2 heads) suffix indices via ngram_hash, retrieved through per-head embeddings, gated by context-aware RMSNorm dot-product sigmoid attention against the contextualized layer-0 hidden state, and smoothed by a causal depthwise conv1d + SiLU residual between two causal RoPE Transformer layers.
+
+`examples/networks/engram_tiny.hndl`
+
+```python
+# DeepSeek Engram (Conditional Memory via Scalable Lookup, arXiv:2601.07372)
+# causal language model at toy scale: tokenizer vocabulary canonicalization
+# (int_remap 256 -> 192), multi-head causal suffix 2-gram and 3-gram XOR prime
+# hashing (ngram_hash), multi-head embedding retrieval, context-aware RMSNorm
+# dot-product sigmoid gating, and causal depthwise Conv1D + SiLU smoothing
+# residual inside a 2-layer causal RoPE Transformer.
+
+def transformer_layer(h):
+    h = add(h, attention(rms_norm(h, name="attn_norm"), 4, causal=True, rope=True, bias=False, name="attn"))
+    h = add(h, swiglu(rms_norm(h, name="ffn_norm"), 192, bias=False, name="ffn"))
+    return h
+
+
+def engram_memory(h, canon):
+    h2_0, h2_1 = ngram_hash(canon, 2, 131, heads=2, mode="xor", name="hash_2g")
+    h3_0, h3_1 = ngram_hash(canon, 3, 137, heads=2, mode="xor", name="hash_3g")
+    e2_0 = embedding(h2_0, 131, 16, name="emb_2g_0")
+    e2_1 = embedding(h2_1, 131, 16, name="emb_2g_1")
+    e3_0 = embedding(h3_0, 137, 16, name="emb_3g_0")
+    e3_1 = embedding(h3_1, 137, 16, name="emb_3g_1")
+    e = concat(e2_0, e2_1, e3_0, e3_1, axis=2)
+
+    k = linear(e, 64, bias=False, name="engram_k")
+    v = linear(e, 64, bias=False, name="engram_v")
+    h_n = rms_norm(h, name="engram_q_norm")
+    k_n = rms_norm(k, name="engram_k_norm")
+    alpha = sigmoid(scale(sum(mul(h_n, k_n), dim=2, keepdim=True), 0.125))
+    v_gated = broadcast_mul(v, alpha)
+
+    v_conv = silu(
+        conv1d(
+            rms_norm(v_gated, name="engram_conv_norm"),
+            64,
+            kernel_size=4,
+            groups=64,
+            causal=True,
+            channels_last=True,
+            bias=False,
+            name="engram_conv",
+        )
+    )
+    return add(h, add(v_conv, v_gated))
+
+
+canon = int_remap(x, 256, 192, name="vocab_remap")
+h = embedding(x, 256, 64, name="tok_emb")
+
+h = transformer_layer(h, name="layer0")
+h = engram_memory(h, canon, name="engram")
+h = transformer_layer(h, name="layer1")
+
+rms_norm(h, name="final_norm")
+linear(256, bias=False, name="lm_head")
+```
+
+Input `['B', 32]` (`input_dtype="int64"`) → output `['B', 32, 256]`.
+
+```text
+Network: [B, 32] -> [B, 32, 256]  dtype=float32  input_dtype=int64
+name                     operation      input shapes                                                                                                                                                        output shapes
+vocab_remap              int_remap      ids=input:x:[B, 32]                                                                                                                                                 out=[B, 32]
+tok_emb                  embedding      ids=input:x:[B, 32]                                                                                                                                                 out=[B, 32, 64]
+layer0_attn_norm         rms_norm       x=node:tok_emb/out:[B, 32, 64]                                                                                                                                      out=[B, 32, 64]
+layer0_attn              attention      x=node:layer0_attn_norm/out:[B, 32, 64]                                                                                                                             out=[B, 32, 64]
+layer0_n4                add            a=node:tok_emb/out:[B, 32, 64], b=node:layer0_attn/out:[B, 32, 64]                                                                                                  out=[B, 32, 64]
+layer0_ffn_norm          rms_norm       x=node:layer0_n4/out:[B, 32, 64]                                                                                                                                    out=[B, 32, 64]
+layer0_ffn               swiglu         x=node:layer0_ffn_norm/out:[B, 32, 64]                                                                                                                              out=[B, 32, 64]
+layer0_n7                add            a=node:layer0_n4/out:[B, 32, 64], b=node:layer0_ffn/out:[B, 32, 64]                                                                                                 out=[B, 32, 64]
+engram_hash_2g           ngram_hash     ids=node:vocab_remap/out:[B, 32]                                                                                                                                    out0=[B, 32], out1=[B, 32]
+engram_hash_3g           ngram_hash     ids=node:vocab_remap/out:[B, 32]                                                                                                                                    out0=[B, 32], out1=[B, 32]
+engram_emb_2g_0          embedding      ids=node:engram_hash_2g/out0:[B, 32]                                                                                                                                out=[B, 32, 16]
+engram_emb_2g_1          embedding      ids=node:engram_hash_2g/out1:[B, 32]                                                                                                                                out=[B, 32, 16]
+engram_emb_3g_0          embedding      ids=node:engram_hash_3g/out0:[B, 32]                                                                                                                                out=[B, 32, 16]
+engram_emb_3g_1          embedding      ids=node:engram_hash_3g/out1:[B, 32]                                                                                                                                out=[B, 32, 16]
+engram_n14               concat         x0=node:engram_emb_2g_0/out:[B, 32, 16], x1=node:engram_emb_2g_1/out:[B, 32, 16], x2=node:engram_emb_3g_0/out:[B, 32, 16], x3=node:engram_emb_3g_1/out:[B, 32, 16]  out=[B, 32, 64]
+engram_engram_k          linear         x=node:engram_n14/out:[B, 32, 64]                                                                                                                                   out=[B, 32, 64]
+engram_engram_v          linear         x=node:engram_n14/out:[B, 32, 64]                                                                                                                                   out=[B, 32, 64]
+engram_engram_q_norm     rms_norm       x=node:layer0_n7/out:[B, 32, 64]                                                                                                                                    out=[B, 32, 64]
+engram_engram_k_norm     rms_norm       x=node:engram_engram_k/out:[B, 32, 64]                                                                                                                              out=[B, 32, 64]
+engram_n19               mul            a=node:engram_engram_q_norm/out:[B, 32, 64], b=node:engram_engram_k_norm/out:[B, 32, 64]                                                                            out=[B, 32, 64]
+engram_n20               sum            x=node:engram_n19/out:[B, 32, 64]                                                                                                                                   out=[B, 32, 1]
+engram_n21               scale          x=node:engram_n20/out:[B, 32, 1]                                                                                                                                    out=[B, 32, 1]
+engram_n22               sigmoid        x=node:engram_n21/out:[B, 32, 1]                                                                                                                                    out=[B, 32, 1]
+engram_n23               broadcast_mul  a=node:engram_engram_v/out:[B, 32, 64], b=node:engram_n22/out:[B, 32, 1]                                                                                            out=[B, 32, 64]
+engram_engram_conv_norm  rms_norm       x=node:engram_n23/out:[B, 32, 64]                                                                                                                                   out=[B, 32, 64]
+engram_engram_conv       conv1d         x=node:engram_engram_conv_norm/out:[B, 32, 64]                                                                                                                      out=[B, 32, 64]
+engram_n26               silu           x=node:engram_engram_conv/out:[B, 32, 64]                                                                                                                           out=[B, 32, 64]
+engram_n27               add            a=node:engram_n26/out:[B, 32, 64], b=node:engram_n23/out:[B, 32, 64]                                                                                                out=[B, 32, 64]
+engram_n28               add            a=node:layer0_n7/out:[B, 32, 64], b=node:engram_n27/out:[B, 32, 64]                                                                                                 out=[B, 32, 64]
+layer1_attn_norm         rms_norm       x=node:engram_n28/out:[B, 32, 64]                                                                                                                                   out=[B, 32, 64]
+layer1_attn              attention      x=node:layer1_attn_norm/out:[B, 32, 64]                                                                                                                             out=[B, 32, 64]
+layer1_n31               add            a=node:engram_n28/out:[B, 32, 64], b=node:layer1_attn/out:[B, 32, 64]                                                                                               out=[B, 32, 64]
+layer1_ffn_norm          rms_norm       x=node:layer1_n31/out:[B, 32, 64]                                                                                                                                   out=[B, 32, 64]
+layer1_ffn               swiglu         x=node:layer1_ffn_norm/out:[B, 32, 64]                                                                                                                              out=[B, 32, 64]
+layer1_n34               add            a=node:layer1_n31/out:[B, 32, 64], b=node:layer1_ffn/out:[B, 32, 64]                                                                                                out=[B, 32, 64]
+final_norm               rms_norm       x=node:layer1_n34/out:[B, 32, 64]                                                                                                                                   out=[B, 32, 64]
+lm_head                  linear         x=node:final_norm/out:[B, 32, 64]                                                                                                                                   out=[B, 32, 256]
+```
+
+Parameters: 156,800. Architecture follows Cheng et al. 2026 (DeepSeek-AI & Peking Univ.), "Conditional Memory via Scalable Lookup: A New Axis of Sparsity for Large Language Models" (arXiv:2601.07372); parameter count: tok_emb 256·64 = 16,384, 2 transformer layers (each 64 + 4·64·64 + 64 + 3·64·192 = 53,376 -> 106,752), Engram memory (2·131·16 + 2·137·16 + 2·64·64 + 3·64 + 64·4 = 17,216), final RMSNorm 64, lm_head 64·256 = 16,384; total 156,800.
+
 ## ESPCN 2x Super-Resolution Network
 
 An Efficient Sub-Pixel Convolutional Neural Network for 2× image super-resolution: feature extraction convolutions at low resolution followed by a sub-pixel convolution layer with pixel_shuffle(2) where output channel width (12 = 3 × 2²) is automatically inferred backward by HNDL's constraint solver.
@@ -653,6 +1158,130 @@ index  name           operation      input shape      output shape
 ```
 
 Parameters: 26,796. Architecture follows Shi et al. 2016, "Real-Time Single Image and Video Super-Resolution Using an Efficient Sub-Pixel Convolutional Neural Network" (CVPR 2016, arXiv:1609.05158); parameter count checked against plain PyTorch: conv1 64·3·5·5+64 = 4,864, conv2 32·64·3·3+32 = 18,464, subpixel_conv 12·32·3·3+12 = 3,468, pixel_shuffle 0; total 4,864 + 18,464 + 3,468 = 26,796.
+
+## Tiny Forgetting Transformer (FoX) + Gated Attention Causal Decoder
+
+A 64-token NoPE causal decoder composing Forgetting Transformer (FoX) per-head forget gates (factorized causal log-decay D[i, j] = c[i] - c[j] via -softplus(-f_proj(h)) into standalone sdpa) with Qwen Gated Attention (G1 post-SDPA / pre-o_proj sigmoid gate), GQA (4 query heads, 2 KV heads), pre-RMSNorm, and bias-free SwiGLU blocks.
+
+`examples/networks/fox_gated_tiny.hndl`
+
+```python
+# Tiny Forgetting Transformer (FoX, arXiv:2503.02130) + Qwen Gated Attention
+# (arXiv:2505.06708 G1) causal decoder composed from standalone `sdpa`.
+# No positional embeddings (NoPE): per-head forget gates inject factorized
+# causal log-decay D[i, j] = c[i] - c[j] directly into SDPA logits, and an
+# input-dependent sigmoid gate modulates SDPA outputs before o_proj.
+
+D = 128
+HEADS = 4
+KV_HEADS = 2
+KV_DIM = 64
+FFN = 384
+
+def fox_gated_block(x):
+    h = rms_norm(x, name="attn_norm")
+    q = linear(h, D, bias=False, name="q_proj")
+    k = linear(h, KV_DIM, bias=False, name="k_proj")
+    v = linear(h, KV_DIM, bias=False, name="v_proj")
+    # Exact log-sigmoid forget gate: log(sigmoid(u)) = -softplus(-u)
+    f_logits = linear(h, HEADS, bias=True, name="f_proj")
+    log_f = scale(softplus(scale(f_logits, -1.0)), -1.0)
+    y = sdpa(q, k, v, HEADS, kv_heads=KV_HEADS, log_decay=log_f, causal=True, name="attn")
+    # G1 post-SDPA / pre-o_proj input-dependent sigmoid gate
+    g = sigmoid(linear(h, D, bias=False, name="gate_proj"))
+    o = linear(mul(y, g), D, bias=False, name="o_proj")
+    x = add(x, o)
+    h2 = rms_norm(x, name="ffn_norm")
+    return add(x, swiglu(h2, FFN, bias=False, name="ffn"))
+
+x = embedding(256, D, name="tok_emb")
+
+for _ in range(4):
+    x = fox_gated_block(x, name="block")
+
+rms_norm(x, name="final_norm")
+linear(bias=False, name="lm_head")
+```
+
+Input `['B', 64]` (`input_dtype="int64"`) → output `['B', 64, 256]`.
+
+```text
+Network: [B, 64] -> [B, 64, 256]  dtype=float32  input_dtype=int64
+name               operation  input shapes                                                                                                                                                     output shapes
+tok_emb            embedding  ids=input:x:[B, 64]                                                                                                                                              out=[B, 64, 128]
+block_0_attn_norm  rms_norm   x=node:tok_emb/out:[B, 64, 128]                                                                                                                                  out=[B, 64, 128]
+block_0_q_proj     linear     x=node:block_0_attn_norm/out:[B, 64, 128]                                                                                                                        out=[B, 64, 128]
+block_0_k_proj     linear     x=node:block_0_attn_norm/out:[B, 64, 128]                                                                                                                        out=[B, 64, 64]
+block_0_v_proj     linear     x=node:block_0_attn_norm/out:[B, 64, 128]                                                                                                                        out=[B, 64, 64]
+block_0_f_proj     linear     x=node:block_0_attn_norm/out:[B, 64, 128]                                                                                                                        out=[B, 64, 4]
+block_0_n6         scale      x=node:block_0_f_proj/out:[B, 64, 4]                                                                                                                             out=[B, 64, 4]
+block_0_n7         softplus   x=node:block_0_n6/out:[B, 64, 4]                                                                                                                                 out=[B, 64, 4]
+block_0_n8         scale      x=node:block_0_n7/out:[B, 64, 4]                                                                                                                                 out=[B, 64, 4]
+block_0_attn       sdpa       q=node:block_0_q_proj/out:[B, 64, 128], k=node:block_0_k_proj/out:[B, 64, 64], v=node:block_0_v_proj/out:[B, 64, 64], log_decay=node:block_0_n8/out:[B, 64, 4]   out=[B, 64, 128]
+block_0_gate_proj  linear     x=node:block_0_attn_norm/out:[B, 64, 128]                                                                                                                        out=[B, 64, 128]
+block_0_n11        sigmoid    x=node:block_0_gate_proj/out:[B, 64, 128]                                                                                                                        out=[B, 64, 128]
+block_0_n12        mul        a=node:block_0_attn/out:[B, 64, 128], b=node:block_0_n11/out:[B, 64, 128]                                                                                        out=[B, 64, 128]
+block_0_o_proj     linear     x=node:block_0_n12/out:[B, 64, 128]                                                                                                                              out=[B, 64, 128]
+block_0_n14        add        a=node:tok_emb/out:[B, 64, 128], b=node:block_0_o_proj/out:[B, 64, 128]                                                                                          out=[B, 64, 128]
+block_0_ffn_norm   rms_norm   x=node:block_0_n14/out:[B, 64, 128]                                                                                                                              out=[B, 64, 128]
+block_0_ffn        swiglu     x=node:block_0_ffn_norm/out:[B, 64, 128]                                                                                                                         out=[B, 64, 128]
+block_0_n17        add        a=node:block_0_n14/out:[B, 64, 128], b=node:block_0_ffn/out:[B, 64, 128]                                                                                         out=[B, 64, 128]
+block_1_attn_norm  rms_norm   x=node:block_0_n17/out:[B, 64, 128]                                                                                                                              out=[B, 64, 128]
+block_1_q_proj     linear     x=node:block_1_attn_norm/out:[B, 64, 128]                                                                                                                        out=[B, 64, 128]
+block_1_k_proj     linear     x=node:block_1_attn_norm/out:[B, 64, 128]                                                                                                                        out=[B, 64, 64]
+block_1_v_proj     linear     x=node:block_1_attn_norm/out:[B, 64, 128]                                                                                                                        out=[B, 64, 64]
+block_1_f_proj     linear     x=node:block_1_attn_norm/out:[B, 64, 128]                                                                                                                        out=[B, 64, 4]
+block_1_n23        scale      x=node:block_1_f_proj/out:[B, 64, 4]                                                                                                                             out=[B, 64, 4]
+block_1_n24        softplus   x=node:block_1_n23/out:[B, 64, 4]                                                                                                                                out=[B, 64, 4]
+block_1_n25        scale      x=node:block_1_n24/out:[B, 64, 4]                                                                                                                                out=[B, 64, 4]
+block_1_attn       sdpa       q=node:block_1_q_proj/out:[B, 64, 128], k=node:block_1_k_proj/out:[B, 64, 64], v=node:block_1_v_proj/out:[B, 64, 64], log_decay=node:block_1_n25/out:[B, 64, 4]  out=[B, 64, 128]
+block_1_gate_proj  linear     x=node:block_1_attn_norm/out:[B, 64, 128]                                                                                                                        out=[B, 64, 128]
+block_1_n28        sigmoid    x=node:block_1_gate_proj/out:[B, 64, 128]                                                                                                                        out=[B, 64, 128]
+block_1_n29        mul        a=node:block_1_attn/out:[B, 64, 128], b=node:block_1_n28/out:[B, 64, 128]                                                                                        out=[B, 64, 128]
+block_1_o_proj     linear     x=node:block_1_n29/out:[B, 64, 128]                                                                                                                              out=[B, 64, 128]
+block_1_n31        add        a=node:block_0_n17/out:[B, 64, 128], b=node:block_1_o_proj/out:[B, 64, 128]                                                                                      out=[B, 64, 128]
+block_1_ffn_norm   rms_norm   x=node:block_1_n31/out:[B, 64, 128]                                                                                                                              out=[B, 64, 128]
+block_1_ffn        swiglu     x=node:block_1_ffn_norm/out:[B, 64, 128]                                                                                                                         out=[B, 64, 128]
+block_1_n34        add        a=node:block_1_n31/out:[B, 64, 128], b=node:block_1_ffn/out:[B, 64, 128]                                                                                         out=[B, 64, 128]
+block_2_attn_norm  rms_norm   x=node:block_1_n34/out:[B, 64, 128]                                                                                                                              out=[B, 64, 128]
+block_2_q_proj     linear     x=node:block_2_attn_norm/out:[B, 64, 128]                                                                                                                        out=[B, 64, 128]
+block_2_k_proj     linear     x=node:block_2_attn_norm/out:[B, 64, 128]                                                                                                                        out=[B, 64, 64]
+block_2_v_proj     linear     x=node:block_2_attn_norm/out:[B, 64, 128]                                                                                                                        out=[B, 64, 64]
+block_2_f_proj     linear     x=node:block_2_attn_norm/out:[B, 64, 128]                                                                                                                        out=[B, 64, 4]
+block_2_n40        scale      x=node:block_2_f_proj/out:[B, 64, 4]                                                                                                                             out=[B, 64, 4]
+block_2_n41        softplus   x=node:block_2_n40/out:[B, 64, 4]                                                                                                                                out=[B, 64, 4]
+block_2_n42        scale      x=node:block_2_n41/out:[B, 64, 4]                                                                                                                                out=[B, 64, 4]
+block_2_attn       sdpa       q=node:block_2_q_proj/out:[B, 64, 128], k=node:block_2_k_proj/out:[B, 64, 64], v=node:block_2_v_proj/out:[B, 64, 64], log_decay=node:block_2_n42/out:[B, 64, 4]  out=[B, 64, 128]
+block_2_gate_proj  linear     x=node:block_2_attn_norm/out:[B, 64, 128]                                                                                                                        out=[B, 64, 128]
+block_2_n45        sigmoid    x=node:block_2_gate_proj/out:[B, 64, 128]                                                                                                                        out=[B, 64, 128]
+block_2_n46        mul        a=node:block_2_attn/out:[B, 64, 128], b=node:block_2_n45/out:[B, 64, 128]                                                                                        out=[B, 64, 128]
+block_2_o_proj     linear     x=node:block_2_n46/out:[B, 64, 128]                                                                                                                              out=[B, 64, 128]
+block_2_n48        add        a=node:block_1_n34/out:[B, 64, 128], b=node:block_2_o_proj/out:[B, 64, 128]                                                                                      out=[B, 64, 128]
+block_2_ffn_norm   rms_norm   x=node:block_2_n48/out:[B, 64, 128]                                                                                                                              out=[B, 64, 128]
+block_2_ffn        swiglu     x=node:block_2_ffn_norm/out:[B, 64, 128]                                                                                                                         out=[B, 64, 128]
+block_2_n51        add        a=node:block_2_n48/out:[B, 64, 128], b=node:block_2_ffn/out:[B, 64, 128]                                                                                         out=[B, 64, 128]
+block_3_attn_norm  rms_norm   x=node:block_2_n51/out:[B, 64, 128]                                                                                                                              out=[B, 64, 128]
+block_3_q_proj     linear     x=node:block_3_attn_norm/out:[B, 64, 128]                                                                                                                        out=[B, 64, 128]
+block_3_k_proj     linear     x=node:block_3_attn_norm/out:[B, 64, 128]                                                                                                                        out=[B, 64, 64]
+block_3_v_proj     linear     x=node:block_3_attn_norm/out:[B, 64, 128]                                                                                                                        out=[B, 64, 64]
+block_3_f_proj     linear     x=node:block_3_attn_norm/out:[B, 64, 128]                                                                                                                        out=[B, 64, 4]
+block_3_n57        scale      x=node:block_3_f_proj/out:[B, 64, 4]                                                                                                                             out=[B, 64, 4]
+block_3_n58        softplus   x=node:block_3_n57/out:[B, 64, 4]                                                                                                                                out=[B, 64, 4]
+block_3_n59        scale      x=node:block_3_n58/out:[B, 64, 4]                                                                                                                                out=[B, 64, 4]
+block_3_attn       sdpa       q=node:block_3_q_proj/out:[B, 64, 128], k=node:block_3_k_proj/out:[B, 64, 64], v=node:block_3_v_proj/out:[B, 64, 64], log_decay=node:block_3_n59/out:[B, 64, 4]  out=[B, 64, 128]
+block_3_gate_proj  linear     x=node:block_3_attn_norm/out:[B, 64, 128]                                                                                                                        out=[B, 64, 128]
+block_3_n62        sigmoid    x=node:block_3_gate_proj/out:[B, 64, 128]                                                                                                                        out=[B, 64, 128]
+block_3_n63        mul        a=node:block_3_attn/out:[B, 64, 128], b=node:block_3_n62/out:[B, 64, 128]                                                                                        out=[B, 64, 128]
+block_3_o_proj     linear     x=node:block_3_n63/out:[B, 64, 128]                                                                                                                              out=[B, 64, 128]
+block_3_n65        add        a=node:block_2_n51/out:[B, 64, 128], b=node:block_3_o_proj/out:[B, 64, 128]                                                                                      out=[B, 64, 128]
+block_3_ffn_norm   rms_norm   x=node:block_3_n65/out:[B, 64, 128]                                                                                                                              out=[B, 64, 128]
+block_3_ffn        swiglu     x=node:block_3_ffn_norm/out:[B, 64, 128]                                                                                                                         out=[B, 64, 128]
+block_3_n68        add        a=node:block_3_n65/out:[B, 64, 128], b=node:block_3_ffn/out:[B, 64, 128]                                                                                         out=[B, 64, 128]
+final_norm         rms_norm   x=node:block_3_n68/out:[B, 64, 128]                                                                                                                              out=[B, 64, 128]
+lm_head            linear     x=node:final_norm/out:[B, 64, 128]                                                                                                                               out=[B, 64, 256]
+```
+
+Parameters: 920,720. Architecture combines Lin et al. 2025, "Forgetting Transformer: Softmax Attention with a Forget Gate" (FoX, arXiv:2503.02130) and Qiu et al. 2025, "Gated Attention for Large Language Models: Non-linearity, Sparsity, and Attention-Sink-Free" (arXiv:2505.06708); parameter count checked against plain PyTorch: embedding 256·128 = 32,768, 4 blocks with (attn_norm 128 + q_proj 16,384 + k_proj 8,192 + v_proj 8,192 + f_proj 128·4+4 = 516 + gate_proj 16,384 + o_proj 16,384 + ffn_norm 128 + SwiGLU 3·128·384 = 147,456) = 4·213,764 = 855,056, final RMSNorm 128, lm_head 32,768; total 920,720.
 
 ## Tiny GPT
 
@@ -1012,6 +1641,462 @@ lm_head     linear             x=node:final_norm/out:[B, 64, 128]               
 
 Parameters: 706,945. Louapre, "Looped Transformers" (Hugging Face Space, 2026) and Geiping et al., "Scaling up Test-Time Compute with Latent Reasoning" (Huginn, 2025); 1 prelude + 1 shared core (default 4 passes) + 1 coda at width 128 (706,945 stored parameters, 1,349,764 applied parameters at 4 passes).
 
+## Tiny Mamba-3 Rotational MIMO Language Model
+
+A 64-token attention-free Mamba-3 language model: learned token embeddings followed by 4 pre-RMSNorm Mamba-3 blocks with exponential-trapezoidal discretization, 2x2 rotational complex state transitions (absorbed cumulative phase), and rank-2 MIMO state updates paired with SwiGLU FFNs, final RMSNorm, and a linear LM head. Supports constant-memory O(1) InferenceCache streaming.
+
+`examples/networks/mamba3_tiny.hndl`
+
+```python
+# Mamba-3 (arXiv:2603.15569) causal language model combining exponential-trapezoidal
+# discretization, 2x2 rotational complex state transitions, and rank-2 MIMO updates
+# with SwiGLU feed-forward blocks (zero attention, O(1) recurrent InferenceCache).
+
+def mamba3_block(h):
+    h = add(h, mamba3(rms_norm(h, name="ssm_norm"), d_state=16, expand=2, heads=4, mimo_rank=2, rotary_state=True, chunk_size=16, name="ssm"))
+    h = add(h, swiglu(rms_norm(h, name="ffn_norm"), 192, bias=False, name="ffn"))
+    return h
+
+h = embedding(256, 64, name="tok_emb")
+for _ in range(4):
+    h = mamba3_block(h)
+rms_norm(h, name="final_norm")
+linear(bias=False, name="lm_head")
+```
+
+Input `['B', 64]` (`input_dtype="int64"`) → output `['B', 64, 256]`.
+
+```text
+Network: [B, 64] -> [B, 64, 256]  dtype=float32  input_dtype=int64
+name                      operation  input shapes                                                                           output shapes
+tok_emb                   embedding  ids=input:x:[B, 64]                                                                    out=[B, 64, 64]
+mamba3_block_0_ssm_norm0  rms_norm   x=node:tok_emb/out:[B, 64, 64]                                                         out=[B, 64, 64]
+mamba3_block_0_ssm0       mamba3     x=node:mamba3_block_0_ssm_norm0/out:[B, 64, 64]                                        out=[B, 64, 64]
+mamba3_block_0_n3         add        a=node:tok_emb/out:[B, 64, 64], b=node:mamba3_block_0_ssm0/out:[B, 64, 64]             out=[B, 64, 64]
+mamba3_block_0_ffn_norm0  rms_norm   x=node:mamba3_block_0_n3/out:[B, 64, 64]                                               out=[B, 64, 64]
+mamba3_block_0_ffn0       swiglu     x=node:mamba3_block_0_ffn_norm0/out:[B, 64, 64]                                        out=[B, 64, 64]
+mamba3_block_0_n6         add        a=node:mamba3_block_0_n3/out:[B, 64, 64], b=node:mamba3_block_0_ffn0/out:[B, 64, 64]   out=[B, 64, 64]
+mamba3_block_1_ssm_norm1  rms_norm   x=node:mamba3_block_0_n6/out:[B, 64, 64]                                               out=[B, 64, 64]
+mamba3_block_1_ssm1       mamba3     x=node:mamba3_block_1_ssm_norm1/out:[B, 64, 64]                                        out=[B, 64, 64]
+mamba3_block_1_n9         add        a=node:mamba3_block_0_n6/out:[B, 64, 64], b=node:mamba3_block_1_ssm1/out:[B, 64, 64]   out=[B, 64, 64]
+mamba3_block_1_ffn_norm1  rms_norm   x=node:mamba3_block_1_n9/out:[B, 64, 64]                                               out=[B, 64, 64]
+mamba3_block_1_ffn1       swiglu     x=node:mamba3_block_1_ffn_norm1/out:[B, 64, 64]                                        out=[B, 64, 64]
+mamba3_block_1_n12        add        a=node:mamba3_block_1_n9/out:[B, 64, 64], b=node:mamba3_block_1_ffn1/out:[B, 64, 64]   out=[B, 64, 64]
+mamba3_block_2_ssm_norm2  rms_norm   x=node:mamba3_block_1_n12/out:[B, 64, 64]                                              out=[B, 64, 64]
+mamba3_block_2_ssm2       mamba3     x=node:mamba3_block_2_ssm_norm2/out:[B, 64, 64]                                        out=[B, 64, 64]
+mamba3_block_2_n15        add        a=node:mamba3_block_1_n12/out:[B, 64, 64], b=node:mamba3_block_2_ssm2/out:[B, 64, 64]  out=[B, 64, 64]
+mamba3_block_2_ffn_norm2  rms_norm   x=node:mamba3_block_2_n15/out:[B, 64, 64]                                              out=[B, 64, 64]
+mamba3_block_2_ffn2       swiglu     x=node:mamba3_block_2_ffn_norm2/out:[B, 64, 64]                                        out=[B, 64, 64]
+mamba3_block_2_n18        add        a=node:mamba3_block_2_n15/out:[B, 64, 64], b=node:mamba3_block_2_ffn2/out:[B, 64, 64]  out=[B, 64, 64]
+mamba3_block_3_ssm_norm3  rms_norm   x=node:mamba3_block_2_n18/out:[B, 64, 64]                                              out=[B, 64, 64]
+mamba3_block_3_ssm3       mamba3     x=node:mamba3_block_3_ssm_norm3/out:[B, 64, 64]                                        out=[B, 64, 64]
+mamba3_block_3_n21        add        a=node:mamba3_block_2_n18/out:[B, 64, 64], b=node:mamba3_block_3_ssm3/out:[B, 64, 64]  out=[B, 64, 64]
+mamba3_block_3_ffn_norm3  rms_norm   x=node:mamba3_block_3_n21/out:[B, 64, 64]                                              out=[B, 64, 64]
+mamba3_block_3_ffn3       swiglu     x=node:mamba3_block_3_ffn_norm3/out:[B, 64, 64]                                        out=[B, 64, 64]
+mamba3_block_3_n24        add        a=node:mamba3_block_3_n21/out:[B, 64, 64], b=node:mamba3_block_3_ffn3/out:[B, 64, 64]  out=[B, 64, 64]
+final_norm                rms_norm   x=node:mamba3_block_3_n24/out:[B, 64, 64]                                              out=[B, 64, 64]
+lm_head                   linear     x=node:final_norm/out:[B, 64, 64]                                                      out=[B, 64, 256]
+```
+
+Parameters: 389,376. Architecture follows Lahoti, Li, Chen, Wang, Bick, Kolter, Dao, and Gu 2026, "Mamba-3: Improved Sequence Modeling using State Space Principles" (arXiv:2603.15569); parameter count checked against plain PyTorch: tok_emb 256·64 = 16,384, 4 blocks each (ssm_norm 64 + mamba3 52,144 + ffn_norm 64 + SwiGLU 36,864 = 89,136) = 356,544, final_norm 64, lm_head 64·256 = 16,384; total 16,384 + 356,544 + 64 + 16,384 = 389,376.
+
+## Tiny DeepSeek mHC Causal Decoder
+
+A 64-token causal language model using DeepSeek Manifold-Constrained Hyper-Connections (mHC) with n=4 parallel residual streams: reusable mhc_pre/mhc_post macros project stream-mixing matrices onto the Birkhoff polytope via 20-step log-domain sinkhorn iterations around 4 layers of RoPE causal attention and SwiGLU feed-forward sublayers, followed by mean stream pooling, final RMSNorm, and an untied vocabulary head.
+
+`examples/networks/mhc_transformer_tiny.hndl`
+
+```python
+# DeepSeek mHC (Manifold-Constrained Hyper-Connections, arXiv:2512.24880)
+# causal decoder at toy scale: n=4 parallel residual streams with
+# Sinkhorn-Knopp doubly-stochastic stream mixing (H_res), non-negative
+# pre/post stream mappings (H_pre, H_post), 4-head RoPE causal attention,
+# and bias-free SwiGLU feed-forward sublayers.
+
+def mhc_pre(s0, s1, s2, s3):
+    x_flat = concat(s0, s1, s2, s3, axis=2)
+    x_norm = rms_norm(x_flat, affine=False)
+    pre_logits = linear(learned_scale(x_norm, init_value=0.01, name="alpha_pre"), 4, name="phi_pre")
+    post_logits = linear(learned_scale(x_norm, init_value=0.01, name="alpha_post"), 4, name="phi_post")
+    res_logits = linear(learned_scale(x_norm, init_value=0.01, name="alpha_res"), 16, name="phi_res")
+    h_pre = sigmoid(pre_logits)
+    h_post = scale(sigmoid(post_logits), 2.0)
+    r0, r1, r2, r3 = chunk(res_logits, 4, dim=2)
+    h_res = sinkhorn(stack(r0, r1, r2, r3, axis=-2), iters=20, name="h_res")
+    x_stack = stack(s0, s1, s2, s3, axis=-2)
+    mixed = matmul(h_res, x_stack)
+    p0, p1, p2, p3 = chunk(h_pre, 4, dim=2)
+    sub_in = add(
+        add(broadcast_mul(s0, p0), broadcast_mul(s1, p1)),
+        add(broadcast_mul(s2, p2), broadcast_mul(s3, p3)),
+    )
+    return sub_in, mixed, h_post
+
+
+def mhc_post(mixed, h_post, y):
+    m0, m1, m2, m3 = chunk(mixed, 4, dim=2)
+    q0, q1, q2, q3 = chunk(h_post, 4, dim=2)
+    o0 = add(sum(m0, dim=2), broadcast_mul(y, q0))
+    o1 = add(sum(m1, dim=2), broadcast_mul(y, q1))
+    o2 = add(sum(m2, dim=2), broadcast_mul(y, q2))
+    o3 = add(sum(m3, dim=2), broadcast_mul(y, q3))
+    return o0, o1, o2, o3
+
+
+e = embedding(256, 128, name="tok_emb")
+s0 = e
+s1 = e
+s2 = e
+s3 = e
+
+for _ in range(4):
+    u_a, mixed_a, post_a = mhc_pre(s0, s1, s2, s3, name="attn_mhc_pre")
+    y_a = attention(rms_norm(u_a, name="attn_norm"), 4, causal=True, rope=True, bias=False, name="attn")
+    s0, s1, s2, s3 = mhc_post(mixed_a, post_a, y_a, name="attn_mhc_post")
+
+    u_f, mixed_f, post_f = mhc_pre(s0, s1, s2, s3, name="ffn_mhc_pre")
+    y_f = swiglu(rms_norm(u_f, name="ffn_norm"), 384, bias=False, name="ffn")
+    s0, s1, s2, s3 = mhc_post(mixed_f, post_f, y_f, name="ffn_mhc_post")
+
+h = mean(stack(s0, s1, s2, s3, axis=-2), dim=2, name="stream_pool")
+rms_norm(h, name="final_norm")
+linear(bias=False, name="lm_head")
+```
+
+Input `['B', 64]` (`input_dtype="int64"`) → output `['B', 64, 256]`.
+
+```text
+Network: [B, 64] -> [B, 64, 256]  dtype=float32  input_dtype=int64
+name                       operation      input shapes                                                                                                                                                                                output shapes
+tok_emb                    embedding      ids=input:x:[B, 64]                                                                                                                                                                         out=[B, 64, 128]
+attn_mhc_pre_0_n1          concat         x0=node:tok_emb/out:[B, 64, 128], x1=node:tok_emb/out:[B, 64, 128], x2=node:tok_emb/out:[B, 64, 128], x3=node:tok_emb/out:[B, 64, 128]                                                      out=[B, 64, 512]
+attn_mhc_pre_0_n2          rms_norm       x=node:attn_mhc_pre_0_n1/out:[B, 64, 512]                                                                                                                                                   out=[B, 64, 512]
+attn_mhc_pre_0_alpha_pre   learned_scale  x=node:attn_mhc_pre_0_n2/out:[B, 64, 512]                                                                                                                                                   out=[B, 64, 512]
+attn_mhc_pre_0_phi_pre     linear         x=node:attn_mhc_pre_0_alpha_pre/out:[B, 64, 512]                                                                                                                                            out=[B, 64, 4]
+attn_mhc_pre_0_alpha_post  learned_scale  x=node:attn_mhc_pre_0_n2/out:[B, 64, 512]                                                                                                                                                   out=[B, 64, 512]
+attn_mhc_pre_0_phi_post    linear         x=node:attn_mhc_pre_0_alpha_post/out:[B, 64, 512]                                                                                                                                           out=[B, 64, 4]
+attn_mhc_pre_0_alpha_res   learned_scale  x=node:attn_mhc_pre_0_n2/out:[B, 64, 512]                                                                                                                                                   out=[B, 64, 512]
+attn_mhc_pre_0_phi_res     linear         x=node:attn_mhc_pre_0_alpha_res/out:[B, 64, 512]                                                                                                                                            out=[B, 64, 16]
+attn_mhc_pre_0_n9          sigmoid        x=node:attn_mhc_pre_0_phi_pre/out:[B, 64, 4]                                                                                                                                                out=[B, 64, 4]
+attn_mhc_pre_0_n10         sigmoid        x=node:attn_mhc_pre_0_phi_post/out:[B, 64, 4]                                                                                                                                               out=[B, 64, 4]
+attn_mhc_pre_0_n11         scale          x=node:attn_mhc_pre_0_n10/out:[B, 64, 4]                                                                                                                                                    out=[B, 64, 4]
+attn_mhc_pre_0_n12         chunk          x=node:attn_mhc_pre_0_phi_res/out:[B, 64, 16]                                                                                                                                               out0=[B, 64, 4], out1=[B, 64, 4], out2=[B, 64, 4], out3=[B, 64, 4]
+attn_mhc_pre_0_n13         stack          x0=node:attn_mhc_pre_0_n12/out0:[B, 64, 4], x1=node:attn_mhc_pre_0_n12/out1:[B, 64, 4], x2=node:attn_mhc_pre_0_n12/out2:[B, 64, 4], x3=node:attn_mhc_pre_0_n12/out3:[B, 64, 4]              out=[B, 64, 4, 4]
+attn_mhc_pre_0_h_res       sinkhorn       x=node:attn_mhc_pre_0_n13/out:[B, 64, 4, 4]                                                                                                                                                 out=[B, 64, 4, 4]
+attn_mhc_pre_0_n15         stack          x0=node:tok_emb/out:[B, 64, 128], x1=node:tok_emb/out:[B, 64, 128], x2=node:tok_emb/out:[B, 64, 128], x3=node:tok_emb/out:[B, 64, 128]                                                      out=[B, 64, 4, 128]
+attn_mhc_pre_0_n16         matmul         a=node:attn_mhc_pre_0_h_res/out:[B, 64, 4, 4], b=node:attn_mhc_pre_0_n15/out:[B, 64, 4, 128]                                                                                                out=[B, 64, 4, 128]
+attn_mhc_pre_0_n17         chunk          x=node:attn_mhc_pre_0_n9/out:[B, 64, 4]                                                                                                                                                     out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+attn_mhc_pre_0_n18         broadcast_mul  a=node:tok_emb/out:[B, 64, 128], b=node:attn_mhc_pre_0_n17/out0:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_pre_0_n19         broadcast_mul  a=node:tok_emb/out:[B, 64, 128], b=node:attn_mhc_pre_0_n17/out1:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_pre_0_n20         add            a=node:attn_mhc_pre_0_n18/out:[B, 64, 128], b=node:attn_mhc_pre_0_n19/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+attn_mhc_pre_0_n21         broadcast_mul  a=node:tok_emb/out:[B, 64, 128], b=node:attn_mhc_pre_0_n17/out2:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_pre_0_n22         broadcast_mul  a=node:tok_emb/out:[B, 64, 128], b=node:attn_mhc_pre_0_n17/out3:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_pre_0_n23         add            a=node:attn_mhc_pre_0_n21/out:[B, 64, 128], b=node:attn_mhc_pre_0_n22/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+attn_mhc_pre_0_n24         add            a=node:attn_mhc_pre_0_n20/out:[B, 64, 128], b=node:attn_mhc_pre_0_n23/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+attn_norm0                 rms_norm       x=node:attn_mhc_pre_0_n24/out:[B, 64, 128]                                                                                                                                                  out=[B, 64, 128]
+attn0                      attention      x=node:attn_norm0/out:[B, 64, 128]                                                                                                                                                          out=[B, 64, 128]
+attn_mhc_post_0_n27        chunk          x=node:attn_mhc_pre_0_n16/out:[B, 64, 4, 128]                                                                                                                                               out0=[B, 64, 1, 128], out1=[B, 64, 1, 128], out2=[B, 64, 1, 128], out3=[B, 64, 1, 128]
+attn_mhc_post_0_n28        chunk          x=node:attn_mhc_pre_0_n11/out:[B, 64, 4]                                                                                                                                                    out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+attn_mhc_post_0_n29        sum            x=node:attn_mhc_post_0_n27/out0:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+attn_mhc_post_0_n30        broadcast_mul  a=node:attn0/out:[B, 64, 128], b=node:attn_mhc_post_0_n28/out0:[B, 64, 1]                                                                                                                   out=[B, 64, 128]
+attn_mhc_post_0_n31        add            a=node:attn_mhc_post_0_n29/out:[B, 64, 128], b=node:attn_mhc_post_0_n30/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+attn_mhc_post_0_n32        sum            x=node:attn_mhc_post_0_n27/out1:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+attn_mhc_post_0_n33        broadcast_mul  a=node:attn0/out:[B, 64, 128], b=node:attn_mhc_post_0_n28/out1:[B, 64, 1]                                                                                                                   out=[B, 64, 128]
+attn_mhc_post_0_n34        add            a=node:attn_mhc_post_0_n32/out:[B, 64, 128], b=node:attn_mhc_post_0_n33/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+attn_mhc_post_0_n35        sum            x=node:attn_mhc_post_0_n27/out2:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+attn_mhc_post_0_n36        broadcast_mul  a=node:attn0/out:[B, 64, 128], b=node:attn_mhc_post_0_n28/out2:[B, 64, 1]                                                                                                                   out=[B, 64, 128]
+attn_mhc_post_0_n37        add            a=node:attn_mhc_post_0_n35/out:[B, 64, 128], b=node:attn_mhc_post_0_n36/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+attn_mhc_post_0_n38        sum            x=node:attn_mhc_post_0_n27/out3:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+attn_mhc_post_0_n39        broadcast_mul  a=node:attn0/out:[B, 64, 128], b=node:attn_mhc_post_0_n28/out3:[B, 64, 1]                                                                                                                   out=[B, 64, 128]
+attn_mhc_post_0_n40        add            a=node:attn_mhc_post_0_n38/out:[B, 64, 128], b=node:attn_mhc_post_0_n39/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+ffn_mhc_pre_0_n41          concat         x0=node:attn_mhc_post_0_n31/out:[B, 64, 128], x1=node:attn_mhc_post_0_n34/out:[B, 64, 128], x2=node:attn_mhc_post_0_n37/out:[B, 64, 128], x3=node:attn_mhc_post_0_n40/out:[B, 64, 128]      out=[B, 64, 512]
+ffn_mhc_pre_0_n42          rms_norm       x=node:ffn_mhc_pre_0_n41/out:[B, 64, 512]                                                                                                                                                   out=[B, 64, 512]
+ffn_mhc_pre_0_alpha_pre    learned_scale  x=node:ffn_mhc_pre_0_n42/out:[B, 64, 512]                                                                                                                                                   out=[B, 64, 512]
+ffn_mhc_pre_0_phi_pre      linear         x=node:ffn_mhc_pre_0_alpha_pre/out:[B, 64, 512]                                                                                                                                             out=[B, 64, 4]
+ffn_mhc_pre_0_alpha_post   learned_scale  x=node:ffn_mhc_pre_0_n42/out:[B, 64, 512]                                                                                                                                                   out=[B, 64, 512]
+ffn_mhc_pre_0_phi_post     linear         x=node:ffn_mhc_pre_0_alpha_post/out:[B, 64, 512]                                                                                                                                            out=[B, 64, 4]
+ffn_mhc_pre_0_alpha_res    learned_scale  x=node:ffn_mhc_pre_0_n42/out:[B, 64, 512]                                                                                                                                                   out=[B, 64, 512]
+ffn_mhc_pre_0_phi_res      linear         x=node:ffn_mhc_pre_0_alpha_res/out:[B, 64, 512]                                                                                                                                             out=[B, 64, 16]
+ffn_mhc_pre_0_n49          sigmoid        x=node:ffn_mhc_pre_0_phi_pre/out:[B, 64, 4]                                                                                                                                                 out=[B, 64, 4]
+ffn_mhc_pre_0_n50          sigmoid        x=node:ffn_mhc_pre_0_phi_post/out:[B, 64, 4]                                                                                                                                                out=[B, 64, 4]
+ffn_mhc_pre_0_n51          scale          x=node:ffn_mhc_pre_0_n50/out:[B, 64, 4]                                                                                                                                                     out=[B, 64, 4]
+ffn_mhc_pre_0_n52          chunk          x=node:ffn_mhc_pre_0_phi_res/out:[B, 64, 16]                                                                                                                                                out0=[B, 64, 4], out1=[B, 64, 4], out2=[B, 64, 4], out3=[B, 64, 4]
+ffn_mhc_pre_0_n53          stack          x0=node:ffn_mhc_pre_0_n52/out0:[B, 64, 4], x1=node:ffn_mhc_pre_0_n52/out1:[B, 64, 4], x2=node:ffn_mhc_pre_0_n52/out2:[B, 64, 4], x3=node:ffn_mhc_pre_0_n52/out3:[B, 64, 4]                  out=[B, 64, 4, 4]
+ffn_mhc_pre_0_h_res        sinkhorn       x=node:ffn_mhc_pre_0_n53/out:[B, 64, 4, 4]                                                                                                                                                  out=[B, 64, 4, 4]
+ffn_mhc_pre_0_n55          stack          x0=node:attn_mhc_post_0_n31/out:[B, 64, 128], x1=node:attn_mhc_post_0_n34/out:[B, 64, 128], x2=node:attn_mhc_post_0_n37/out:[B, 64, 128], x3=node:attn_mhc_post_0_n40/out:[B, 64, 128]      out=[B, 64, 4, 128]
+ffn_mhc_pre_0_n56          matmul         a=node:ffn_mhc_pre_0_h_res/out:[B, 64, 4, 4], b=node:ffn_mhc_pre_0_n55/out:[B, 64, 4, 128]                                                                                                  out=[B, 64, 4, 128]
+ffn_mhc_pre_0_n57          chunk          x=node:ffn_mhc_pre_0_n49/out:[B, 64, 4]                                                                                                                                                     out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+ffn_mhc_pre_0_n58          broadcast_mul  a=node:attn_mhc_post_0_n31/out:[B, 64, 128], b=node:ffn_mhc_pre_0_n57/out0:[B, 64, 1]                                                                                                       out=[B, 64, 128]
+ffn_mhc_pre_0_n59          broadcast_mul  a=node:attn_mhc_post_0_n34/out:[B, 64, 128], b=node:ffn_mhc_pre_0_n57/out1:[B, 64, 1]                                                                                                       out=[B, 64, 128]
+ffn_mhc_pre_0_n60          add            a=node:ffn_mhc_pre_0_n58/out:[B, 64, 128], b=node:ffn_mhc_pre_0_n59/out:[B, 64, 128]                                                                                                        out=[B, 64, 128]
+ffn_mhc_pre_0_n61          broadcast_mul  a=node:attn_mhc_post_0_n37/out:[B, 64, 128], b=node:ffn_mhc_pre_0_n57/out2:[B, 64, 1]                                                                                                       out=[B, 64, 128]
+ffn_mhc_pre_0_n62          broadcast_mul  a=node:attn_mhc_post_0_n40/out:[B, 64, 128], b=node:ffn_mhc_pre_0_n57/out3:[B, 64, 1]                                                                                                       out=[B, 64, 128]
+ffn_mhc_pre_0_n63          add            a=node:ffn_mhc_pre_0_n61/out:[B, 64, 128], b=node:ffn_mhc_pre_0_n62/out:[B, 64, 128]                                                                                                        out=[B, 64, 128]
+ffn_mhc_pre_0_n64          add            a=node:ffn_mhc_pre_0_n60/out:[B, 64, 128], b=node:ffn_mhc_pre_0_n63/out:[B, 64, 128]                                                                                                        out=[B, 64, 128]
+ffn_norm0                  rms_norm       x=node:ffn_mhc_pre_0_n64/out:[B, 64, 128]                                                                                                                                                   out=[B, 64, 128]
+ffn0                       swiglu         x=node:ffn_norm0/out:[B, 64, 128]                                                                                                                                                           out=[B, 64, 128]
+ffn_mhc_post_0_n67         chunk          x=node:ffn_mhc_pre_0_n56/out:[B, 64, 4, 128]                                                                                                                                                out0=[B, 64, 1, 128], out1=[B, 64, 1, 128], out2=[B, 64, 1, 128], out3=[B, 64, 1, 128]
+ffn_mhc_post_0_n68         chunk          x=node:ffn_mhc_pre_0_n51/out:[B, 64, 4]                                                                                                                                                     out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+ffn_mhc_post_0_n69         sum            x=node:ffn_mhc_post_0_n67/out0:[B, 64, 1, 128]                                                                                                                                              out=[B, 64, 128]
+ffn_mhc_post_0_n70         broadcast_mul  a=node:ffn0/out:[B, 64, 128], b=node:ffn_mhc_post_0_n68/out0:[B, 64, 1]                                                                                                                     out=[B, 64, 128]
+ffn_mhc_post_0_n71         add            a=node:ffn_mhc_post_0_n69/out:[B, 64, 128], b=node:ffn_mhc_post_0_n70/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+ffn_mhc_post_0_n72         sum            x=node:ffn_mhc_post_0_n67/out1:[B, 64, 1, 128]                                                                                                                                              out=[B, 64, 128]
+ffn_mhc_post_0_n73         broadcast_mul  a=node:ffn0/out:[B, 64, 128], b=node:ffn_mhc_post_0_n68/out1:[B, 64, 1]                                                                                                                     out=[B, 64, 128]
+ffn_mhc_post_0_n74         add            a=node:ffn_mhc_post_0_n72/out:[B, 64, 128], b=node:ffn_mhc_post_0_n73/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+ffn_mhc_post_0_n75         sum            x=node:ffn_mhc_post_0_n67/out2:[B, 64, 1, 128]                                                                                                                                              out=[B, 64, 128]
+ffn_mhc_post_0_n76         broadcast_mul  a=node:ffn0/out:[B, 64, 128], b=node:ffn_mhc_post_0_n68/out2:[B, 64, 1]                                                                                                                     out=[B, 64, 128]
+ffn_mhc_post_0_n77         add            a=node:ffn_mhc_post_0_n75/out:[B, 64, 128], b=node:ffn_mhc_post_0_n76/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+ffn_mhc_post_0_n78         sum            x=node:ffn_mhc_post_0_n67/out3:[B, 64, 1, 128]                                                                                                                                              out=[B, 64, 128]
+ffn_mhc_post_0_n79         broadcast_mul  a=node:ffn0/out:[B, 64, 128], b=node:ffn_mhc_post_0_n68/out3:[B, 64, 1]                                                                                                                     out=[B, 64, 128]
+ffn_mhc_post_0_n80         add            a=node:ffn_mhc_post_0_n78/out:[B, 64, 128], b=node:ffn_mhc_post_0_n79/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+attn_mhc_pre_1_n81         concat         x0=node:ffn_mhc_post_0_n71/out:[B, 64, 128], x1=node:ffn_mhc_post_0_n74/out:[B, 64, 128], x2=node:ffn_mhc_post_0_n77/out:[B, 64, 128], x3=node:ffn_mhc_post_0_n80/out:[B, 64, 128]          out=[B, 64, 512]
+attn_mhc_pre_1_n82         rms_norm       x=node:attn_mhc_pre_1_n81/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+attn_mhc_pre_1_alpha_pre   learned_scale  x=node:attn_mhc_pre_1_n82/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+attn_mhc_pre_1_phi_pre     linear         x=node:attn_mhc_pre_1_alpha_pre/out:[B, 64, 512]                                                                                                                                            out=[B, 64, 4]
+attn_mhc_pre_1_alpha_post  learned_scale  x=node:attn_mhc_pre_1_n82/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+attn_mhc_pre_1_phi_post    linear         x=node:attn_mhc_pre_1_alpha_post/out:[B, 64, 512]                                                                                                                                           out=[B, 64, 4]
+attn_mhc_pre_1_alpha_res   learned_scale  x=node:attn_mhc_pre_1_n82/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+attn_mhc_pre_1_phi_res     linear         x=node:attn_mhc_pre_1_alpha_res/out:[B, 64, 512]                                                                                                                                            out=[B, 64, 16]
+attn_mhc_pre_1_n89         sigmoid        x=node:attn_mhc_pre_1_phi_pre/out:[B, 64, 4]                                                                                                                                                out=[B, 64, 4]
+attn_mhc_pre_1_n90         sigmoid        x=node:attn_mhc_pre_1_phi_post/out:[B, 64, 4]                                                                                                                                               out=[B, 64, 4]
+attn_mhc_pre_1_n91         scale          x=node:attn_mhc_pre_1_n90/out:[B, 64, 4]                                                                                                                                                    out=[B, 64, 4]
+attn_mhc_pre_1_n92         chunk          x=node:attn_mhc_pre_1_phi_res/out:[B, 64, 16]                                                                                                                                               out0=[B, 64, 4], out1=[B, 64, 4], out2=[B, 64, 4], out3=[B, 64, 4]
+attn_mhc_pre_1_n93         stack          x0=node:attn_mhc_pre_1_n92/out0:[B, 64, 4], x1=node:attn_mhc_pre_1_n92/out1:[B, 64, 4], x2=node:attn_mhc_pre_1_n92/out2:[B, 64, 4], x3=node:attn_mhc_pre_1_n92/out3:[B, 64, 4]              out=[B, 64, 4, 4]
+attn_mhc_pre_1_h_res       sinkhorn       x=node:attn_mhc_pre_1_n93/out:[B, 64, 4, 4]                                                                                                                                                 out=[B, 64, 4, 4]
+attn_mhc_pre_1_n95         stack          x0=node:ffn_mhc_post_0_n71/out:[B, 64, 128], x1=node:ffn_mhc_post_0_n74/out:[B, 64, 128], x2=node:ffn_mhc_post_0_n77/out:[B, 64, 128], x3=node:ffn_mhc_post_0_n80/out:[B, 64, 128]          out=[B, 64, 4, 128]
+attn_mhc_pre_1_n96         matmul         a=node:attn_mhc_pre_1_h_res/out:[B, 64, 4, 4], b=node:attn_mhc_pre_1_n95/out:[B, 64, 4, 128]                                                                                                out=[B, 64, 4, 128]
+attn_mhc_pre_1_n97         chunk          x=node:attn_mhc_pre_1_n89/out:[B, 64, 4]                                                                                                                                                    out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+attn_mhc_pre_1_n98         broadcast_mul  a=node:ffn_mhc_post_0_n71/out:[B, 64, 128], b=node:attn_mhc_pre_1_n97/out0:[B, 64, 1]                                                                                                       out=[B, 64, 128]
+attn_mhc_pre_1_n99         broadcast_mul  a=node:ffn_mhc_post_0_n74/out:[B, 64, 128], b=node:attn_mhc_pre_1_n97/out1:[B, 64, 1]                                                                                                       out=[B, 64, 128]
+attn_mhc_pre_1_n100        add            a=node:attn_mhc_pre_1_n98/out:[B, 64, 128], b=node:attn_mhc_pre_1_n99/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+attn_mhc_pre_1_n101        broadcast_mul  a=node:ffn_mhc_post_0_n77/out:[B, 64, 128], b=node:attn_mhc_pre_1_n97/out2:[B, 64, 1]                                                                                                       out=[B, 64, 128]
+attn_mhc_pre_1_n102        broadcast_mul  a=node:ffn_mhc_post_0_n80/out:[B, 64, 128], b=node:attn_mhc_pre_1_n97/out3:[B, 64, 1]                                                                                                       out=[B, 64, 128]
+attn_mhc_pre_1_n103        add            a=node:attn_mhc_pre_1_n101/out:[B, 64, 128], b=node:attn_mhc_pre_1_n102/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+attn_mhc_pre_1_n104        add            a=node:attn_mhc_pre_1_n100/out:[B, 64, 128], b=node:attn_mhc_pre_1_n103/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+attn_norm1                 rms_norm       x=node:attn_mhc_pre_1_n104/out:[B, 64, 128]                                                                                                                                                 out=[B, 64, 128]
+attn1                      attention      x=node:attn_norm1/out:[B, 64, 128]                                                                                                                                                          out=[B, 64, 128]
+attn_mhc_post_1_n107       chunk          x=node:attn_mhc_pre_1_n96/out:[B, 64, 4, 128]                                                                                                                                               out0=[B, 64, 1, 128], out1=[B, 64, 1, 128], out2=[B, 64, 1, 128], out3=[B, 64, 1, 128]
+attn_mhc_post_1_n108       chunk          x=node:attn_mhc_pre_1_n91/out:[B, 64, 4]                                                                                                                                                    out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+attn_mhc_post_1_n109       sum            x=node:attn_mhc_post_1_n107/out0:[B, 64, 1, 128]                                                                                                                                            out=[B, 64, 128]
+attn_mhc_post_1_n110       broadcast_mul  a=node:attn1/out:[B, 64, 128], b=node:attn_mhc_post_1_n108/out0:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_post_1_n111       add            a=node:attn_mhc_post_1_n109/out:[B, 64, 128], b=node:attn_mhc_post_1_n110/out:[B, 64, 128]                                                                                                  out=[B, 64, 128]
+attn_mhc_post_1_n112       sum            x=node:attn_mhc_post_1_n107/out1:[B, 64, 1, 128]                                                                                                                                            out=[B, 64, 128]
+attn_mhc_post_1_n113       broadcast_mul  a=node:attn1/out:[B, 64, 128], b=node:attn_mhc_post_1_n108/out1:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_post_1_n114       add            a=node:attn_mhc_post_1_n112/out:[B, 64, 128], b=node:attn_mhc_post_1_n113/out:[B, 64, 128]                                                                                                  out=[B, 64, 128]
+attn_mhc_post_1_n115       sum            x=node:attn_mhc_post_1_n107/out2:[B, 64, 1, 128]                                                                                                                                            out=[B, 64, 128]
+attn_mhc_post_1_n116       broadcast_mul  a=node:attn1/out:[B, 64, 128], b=node:attn_mhc_post_1_n108/out2:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_post_1_n117       add            a=node:attn_mhc_post_1_n115/out:[B, 64, 128], b=node:attn_mhc_post_1_n116/out:[B, 64, 128]                                                                                                  out=[B, 64, 128]
+attn_mhc_post_1_n118       sum            x=node:attn_mhc_post_1_n107/out3:[B, 64, 1, 128]                                                                                                                                            out=[B, 64, 128]
+attn_mhc_post_1_n119       broadcast_mul  a=node:attn1/out:[B, 64, 128], b=node:attn_mhc_post_1_n108/out3:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_post_1_n120       add            a=node:attn_mhc_post_1_n118/out:[B, 64, 128], b=node:attn_mhc_post_1_n119/out:[B, 64, 128]                                                                                                  out=[B, 64, 128]
+ffn_mhc_pre_1_n121         concat         x0=node:attn_mhc_post_1_n111/out:[B, 64, 128], x1=node:attn_mhc_post_1_n114/out:[B, 64, 128], x2=node:attn_mhc_post_1_n117/out:[B, 64, 128], x3=node:attn_mhc_post_1_n120/out:[B, 64, 128]  out=[B, 64, 512]
+ffn_mhc_pre_1_n122         rms_norm       x=node:ffn_mhc_pre_1_n121/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+ffn_mhc_pre_1_alpha_pre    learned_scale  x=node:ffn_mhc_pre_1_n122/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+ffn_mhc_pre_1_phi_pre      linear         x=node:ffn_mhc_pre_1_alpha_pre/out:[B, 64, 512]                                                                                                                                             out=[B, 64, 4]
+ffn_mhc_pre_1_alpha_post   learned_scale  x=node:ffn_mhc_pre_1_n122/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+ffn_mhc_pre_1_phi_post     linear         x=node:ffn_mhc_pre_1_alpha_post/out:[B, 64, 512]                                                                                                                                            out=[B, 64, 4]
+ffn_mhc_pre_1_alpha_res    learned_scale  x=node:ffn_mhc_pre_1_n122/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+ffn_mhc_pre_1_phi_res      linear         x=node:ffn_mhc_pre_1_alpha_res/out:[B, 64, 512]                                                                                                                                             out=[B, 64, 16]
+ffn_mhc_pre_1_n129         sigmoid        x=node:ffn_mhc_pre_1_phi_pre/out:[B, 64, 4]                                                                                                                                                 out=[B, 64, 4]
+ffn_mhc_pre_1_n130         sigmoid        x=node:ffn_mhc_pre_1_phi_post/out:[B, 64, 4]                                                                                                                                                out=[B, 64, 4]
+ffn_mhc_pre_1_n131         scale          x=node:ffn_mhc_pre_1_n130/out:[B, 64, 4]                                                                                                                                                    out=[B, 64, 4]
+ffn_mhc_pre_1_n132         chunk          x=node:ffn_mhc_pre_1_phi_res/out:[B, 64, 16]                                                                                                                                                out0=[B, 64, 4], out1=[B, 64, 4], out2=[B, 64, 4], out3=[B, 64, 4]
+ffn_mhc_pre_1_n133         stack          x0=node:ffn_mhc_pre_1_n132/out0:[B, 64, 4], x1=node:ffn_mhc_pre_1_n132/out1:[B, 64, 4], x2=node:ffn_mhc_pre_1_n132/out2:[B, 64, 4], x3=node:ffn_mhc_pre_1_n132/out3:[B, 64, 4]              out=[B, 64, 4, 4]
+ffn_mhc_pre_1_h_res        sinkhorn       x=node:ffn_mhc_pre_1_n133/out:[B, 64, 4, 4]                                                                                                                                                 out=[B, 64, 4, 4]
+ffn_mhc_pre_1_n135         stack          x0=node:attn_mhc_post_1_n111/out:[B, 64, 128], x1=node:attn_mhc_post_1_n114/out:[B, 64, 128], x2=node:attn_mhc_post_1_n117/out:[B, 64, 128], x3=node:attn_mhc_post_1_n120/out:[B, 64, 128]  out=[B, 64, 4, 128]
+ffn_mhc_pre_1_n136         matmul         a=node:ffn_mhc_pre_1_h_res/out:[B, 64, 4, 4], b=node:ffn_mhc_pre_1_n135/out:[B, 64, 4, 128]                                                                                                 out=[B, 64, 4, 128]
+ffn_mhc_pre_1_n137         chunk          x=node:ffn_mhc_pre_1_n129/out:[B, 64, 4]                                                                                                                                                    out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+ffn_mhc_pre_1_n138         broadcast_mul  a=node:attn_mhc_post_1_n111/out:[B, 64, 128], b=node:ffn_mhc_pre_1_n137/out0:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+ffn_mhc_pre_1_n139         broadcast_mul  a=node:attn_mhc_post_1_n114/out:[B, 64, 128], b=node:ffn_mhc_pre_1_n137/out1:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+ffn_mhc_pre_1_n140         add            a=node:ffn_mhc_pre_1_n138/out:[B, 64, 128], b=node:ffn_mhc_pre_1_n139/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+ffn_mhc_pre_1_n141         broadcast_mul  a=node:attn_mhc_post_1_n117/out:[B, 64, 128], b=node:ffn_mhc_pre_1_n137/out2:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+ffn_mhc_pre_1_n142         broadcast_mul  a=node:attn_mhc_post_1_n120/out:[B, 64, 128], b=node:ffn_mhc_pre_1_n137/out3:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+ffn_mhc_pre_1_n143         add            a=node:ffn_mhc_pre_1_n141/out:[B, 64, 128], b=node:ffn_mhc_pre_1_n142/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+ffn_mhc_pre_1_n144         add            a=node:ffn_mhc_pre_1_n140/out:[B, 64, 128], b=node:ffn_mhc_pre_1_n143/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+ffn_norm1                  rms_norm       x=node:ffn_mhc_pre_1_n144/out:[B, 64, 128]                                                                                                                                                  out=[B, 64, 128]
+ffn1                       swiglu         x=node:ffn_norm1/out:[B, 64, 128]                                                                                                                                                           out=[B, 64, 128]
+ffn_mhc_post_1_n147        chunk          x=node:ffn_mhc_pre_1_n136/out:[B, 64, 4, 128]                                                                                                                                               out0=[B, 64, 1, 128], out1=[B, 64, 1, 128], out2=[B, 64, 1, 128], out3=[B, 64, 1, 128]
+ffn_mhc_post_1_n148        chunk          x=node:ffn_mhc_pre_1_n131/out:[B, 64, 4]                                                                                                                                                    out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+ffn_mhc_post_1_n149        sum            x=node:ffn_mhc_post_1_n147/out0:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+ffn_mhc_post_1_n150        broadcast_mul  a=node:ffn1/out:[B, 64, 128], b=node:ffn_mhc_post_1_n148/out0:[B, 64, 1]                                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_1_n151        add            a=node:ffn_mhc_post_1_n149/out:[B, 64, 128], b=node:ffn_mhc_post_1_n150/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_1_n152        sum            x=node:ffn_mhc_post_1_n147/out1:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+ffn_mhc_post_1_n153        broadcast_mul  a=node:ffn1/out:[B, 64, 128], b=node:ffn_mhc_post_1_n148/out1:[B, 64, 1]                                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_1_n154        add            a=node:ffn_mhc_post_1_n152/out:[B, 64, 128], b=node:ffn_mhc_post_1_n153/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_1_n155        sum            x=node:ffn_mhc_post_1_n147/out2:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+ffn_mhc_post_1_n156        broadcast_mul  a=node:ffn1/out:[B, 64, 128], b=node:ffn_mhc_post_1_n148/out2:[B, 64, 1]                                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_1_n157        add            a=node:ffn_mhc_post_1_n155/out:[B, 64, 128], b=node:ffn_mhc_post_1_n156/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_1_n158        sum            x=node:ffn_mhc_post_1_n147/out3:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+ffn_mhc_post_1_n159        broadcast_mul  a=node:ffn1/out:[B, 64, 128], b=node:ffn_mhc_post_1_n148/out3:[B, 64, 1]                                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_1_n160        add            a=node:ffn_mhc_post_1_n158/out:[B, 64, 128], b=node:ffn_mhc_post_1_n159/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+attn_mhc_pre_2_n161        concat         x0=node:ffn_mhc_post_1_n151/out:[B, 64, 128], x1=node:ffn_mhc_post_1_n154/out:[B, 64, 128], x2=node:ffn_mhc_post_1_n157/out:[B, 64, 128], x3=node:ffn_mhc_post_1_n160/out:[B, 64, 128]      out=[B, 64, 512]
+attn_mhc_pre_2_n162        rms_norm       x=node:attn_mhc_pre_2_n161/out:[B, 64, 512]                                                                                                                                                 out=[B, 64, 512]
+attn_mhc_pre_2_alpha_pre   learned_scale  x=node:attn_mhc_pre_2_n162/out:[B, 64, 512]                                                                                                                                                 out=[B, 64, 512]
+attn_mhc_pre_2_phi_pre     linear         x=node:attn_mhc_pre_2_alpha_pre/out:[B, 64, 512]                                                                                                                                            out=[B, 64, 4]
+attn_mhc_pre_2_alpha_post  learned_scale  x=node:attn_mhc_pre_2_n162/out:[B, 64, 512]                                                                                                                                                 out=[B, 64, 512]
+attn_mhc_pre_2_phi_post    linear         x=node:attn_mhc_pre_2_alpha_post/out:[B, 64, 512]                                                                                                                                           out=[B, 64, 4]
+attn_mhc_pre_2_alpha_res   learned_scale  x=node:attn_mhc_pre_2_n162/out:[B, 64, 512]                                                                                                                                                 out=[B, 64, 512]
+attn_mhc_pre_2_phi_res     linear         x=node:attn_mhc_pre_2_alpha_res/out:[B, 64, 512]                                                                                                                                            out=[B, 64, 16]
+attn_mhc_pre_2_n169        sigmoid        x=node:attn_mhc_pre_2_phi_pre/out:[B, 64, 4]                                                                                                                                                out=[B, 64, 4]
+attn_mhc_pre_2_n170        sigmoid        x=node:attn_mhc_pre_2_phi_post/out:[B, 64, 4]                                                                                                                                               out=[B, 64, 4]
+attn_mhc_pre_2_n171        scale          x=node:attn_mhc_pre_2_n170/out:[B, 64, 4]                                                                                                                                                   out=[B, 64, 4]
+attn_mhc_pre_2_n172        chunk          x=node:attn_mhc_pre_2_phi_res/out:[B, 64, 16]                                                                                                                                               out0=[B, 64, 4], out1=[B, 64, 4], out2=[B, 64, 4], out3=[B, 64, 4]
+attn_mhc_pre_2_n173        stack          x0=node:attn_mhc_pre_2_n172/out0:[B, 64, 4], x1=node:attn_mhc_pre_2_n172/out1:[B, 64, 4], x2=node:attn_mhc_pre_2_n172/out2:[B, 64, 4], x3=node:attn_mhc_pre_2_n172/out3:[B, 64, 4]          out=[B, 64, 4, 4]
+attn_mhc_pre_2_h_res       sinkhorn       x=node:attn_mhc_pre_2_n173/out:[B, 64, 4, 4]                                                                                                                                                out=[B, 64, 4, 4]
+attn_mhc_pre_2_n175        stack          x0=node:ffn_mhc_post_1_n151/out:[B, 64, 128], x1=node:ffn_mhc_post_1_n154/out:[B, 64, 128], x2=node:ffn_mhc_post_1_n157/out:[B, 64, 128], x3=node:ffn_mhc_post_1_n160/out:[B, 64, 128]      out=[B, 64, 4, 128]
+attn_mhc_pre_2_n176        matmul         a=node:attn_mhc_pre_2_h_res/out:[B, 64, 4, 4], b=node:attn_mhc_pre_2_n175/out:[B, 64, 4, 128]                                                                                               out=[B, 64, 4, 128]
+attn_mhc_pre_2_n177        chunk          x=node:attn_mhc_pre_2_n169/out:[B, 64, 4]                                                                                                                                                   out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+attn_mhc_pre_2_n178        broadcast_mul  a=node:ffn_mhc_post_1_n151/out:[B, 64, 128], b=node:attn_mhc_pre_2_n177/out0:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+attn_mhc_pre_2_n179        broadcast_mul  a=node:ffn_mhc_post_1_n154/out:[B, 64, 128], b=node:attn_mhc_pre_2_n177/out1:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+attn_mhc_pre_2_n180        add            a=node:attn_mhc_pre_2_n178/out:[B, 64, 128], b=node:attn_mhc_pre_2_n179/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+attn_mhc_pre_2_n181        broadcast_mul  a=node:ffn_mhc_post_1_n157/out:[B, 64, 128], b=node:attn_mhc_pre_2_n177/out2:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+attn_mhc_pre_2_n182        broadcast_mul  a=node:ffn_mhc_post_1_n160/out:[B, 64, 128], b=node:attn_mhc_pre_2_n177/out3:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+attn_mhc_pre_2_n183        add            a=node:attn_mhc_pre_2_n181/out:[B, 64, 128], b=node:attn_mhc_pre_2_n182/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+attn_mhc_pre_2_n184        add            a=node:attn_mhc_pre_2_n180/out:[B, 64, 128], b=node:attn_mhc_pre_2_n183/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+attn_norm2                 rms_norm       x=node:attn_mhc_pre_2_n184/out:[B, 64, 128]                                                                                                                                                 out=[B, 64, 128]
+attn2                      attention      x=node:attn_norm2/out:[B, 64, 128]                                                                                                                                                          out=[B, 64, 128]
+attn_mhc_post_2_n187       chunk          x=node:attn_mhc_pre_2_n176/out:[B, 64, 4, 128]                                                                                                                                              out0=[B, 64, 1, 128], out1=[B, 64, 1, 128], out2=[B, 64, 1, 128], out3=[B, 64, 1, 128]
+attn_mhc_post_2_n188       chunk          x=node:attn_mhc_pre_2_n171/out:[B, 64, 4]                                                                                                                                                   out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+attn_mhc_post_2_n189       sum            x=node:attn_mhc_post_2_n187/out0:[B, 64, 1, 128]                                                                                                                                            out=[B, 64, 128]
+attn_mhc_post_2_n190       broadcast_mul  a=node:attn2/out:[B, 64, 128], b=node:attn_mhc_post_2_n188/out0:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_post_2_n191       add            a=node:attn_mhc_post_2_n189/out:[B, 64, 128], b=node:attn_mhc_post_2_n190/out:[B, 64, 128]                                                                                                  out=[B, 64, 128]
+attn_mhc_post_2_n192       sum            x=node:attn_mhc_post_2_n187/out1:[B, 64, 1, 128]                                                                                                                                            out=[B, 64, 128]
+attn_mhc_post_2_n193       broadcast_mul  a=node:attn2/out:[B, 64, 128], b=node:attn_mhc_post_2_n188/out1:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_post_2_n194       add            a=node:attn_mhc_post_2_n192/out:[B, 64, 128], b=node:attn_mhc_post_2_n193/out:[B, 64, 128]                                                                                                  out=[B, 64, 128]
+attn_mhc_post_2_n195       sum            x=node:attn_mhc_post_2_n187/out2:[B, 64, 1, 128]                                                                                                                                            out=[B, 64, 128]
+attn_mhc_post_2_n196       broadcast_mul  a=node:attn2/out:[B, 64, 128], b=node:attn_mhc_post_2_n188/out2:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_post_2_n197       add            a=node:attn_mhc_post_2_n195/out:[B, 64, 128], b=node:attn_mhc_post_2_n196/out:[B, 64, 128]                                                                                                  out=[B, 64, 128]
+attn_mhc_post_2_n198       sum            x=node:attn_mhc_post_2_n187/out3:[B, 64, 1, 128]                                                                                                                                            out=[B, 64, 128]
+attn_mhc_post_2_n199       broadcast_mul  a=node:attn2/out:[B, 64, 128], b=node:attn_mhc_post_2_n188/out3:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_post_2_n200       add            a=node:attn_mhc_post_2_n198/out:[B, 64, 128], b=node:attn_mhc_post_2_n199/out:[B, 64, 128]                                                                                                  out=[B, 64, 128]
+ffn_mhc_pre_2_n201         concat         x0=node:attn_mhc_post_2_n191/out:[B, 64, 128], x1=node:attn_mhc_post_2_n194/out:[B, 64, 128], x2=node:attn_mhc_post_2_n197/out:[B, 64, 128], x3=node:attn_mhc_post_2_n200/out:[B, 64, 128]  out=[B, 64, 512]
+ffn_mhc_pre_2_n202         rms_norm       x=node:ffn_mhc_pre_2_n201/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+ffn_mhc_pre_2_alpha_pre    learned_scale  x=node:ffn_mhc_pre_2_n202/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+ffn_mhc_pre_2_phi_pre      linear         x=node:ffn_mhc_pre_2_alpha_pre/out:[B, 64, 512]                                                                                                                                             out=[B, 64, 4]
+ffn_mhc_pre_2_alpha_post   learned_scale  x=node:ffn_mhc_pre_2_n202/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+ffn_mhc_pre_2_phi_post     linear         x=node:ffn_mhc_pre_2_alpha_post/out:[B, 64, 512]                                                                                                                                            out=[B, 64, 4]
+ffn_mhc_pre_2_alpha_res    learned_scale  x=node:ffn_mhc_pre_2_n202/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+ffn_mhc_pre_2_phi_res      linear         x=node:ffn_mhc_pre_2_alpha_res/out:[B, 64, 512]                                                                                                                                             out=[B, 64, 16]
+ffn_mhc_pre_2_n209         sigmoid        x=node:ffn_mhc_pre_2_phi_pre/out:[B, 64, 4]                                                                                                                                                 out=[B, 64, 4]
+ffn_mhc_pre_2_n210         sigmoid        x=node:ffn_mhc_pre_2_phi_post/out:[B, 64, 4]                                                                                                                                                out=[B, 64, 4]
+ffn_mhc_pre_2_n211         scale          x=node:ffn_mhc_pre_2_n210/out:[B, 64, 4]                                                                                                                                                    out=[B, 64, 4]
+ffn_mhc_pre_2_n212         chunk          x=node:ffn_mhc_pre_2_phi_res/out:[B, 64, 16]                                                                                                                                                out0=[B, 64, 4], out1=[B, 64, 4], out2=[B, 64, 4], out3=[B, 64, 4]
+ffn_mhc_pre_2_n213         stack          x0=node:ffn_mhc_pre_2_n212/out0:[B, 64, 4], x1=node:ffn_mhc_pre_2_n212/out1:[B, 64, 4], x2=node:ffn_mhc_pre_2_n212/out2:[B, 64, 4], x3=node:ffn_mhc_pre_2_n212/out3:[B, 64, 4]              out=[B, 64, 4, 4]
+ffn_mhc_pre_2_h_res        sinkhorn       x=node:ffn_mhc_pre_2_n213/out:[B, 64, 4, 4]                                                                                                                                                 out=[B, 64, 4, 4]
+ffn_mhc_pre_2_n215         stack          x0=node:attn_mhc_post_2_n191/out:[B, 64, 128], x1=node:attn_mhc_post_2_n194/out:[B, 64, 128], x2=node:attn_mhc_post_2_n197/out:[B, 64, 128], x3=node:attn_mhc_post_2_n200/out:[B, 64, 128]  out=[B, 64, 4, 128]
+ffn_mhc_pre_2_n216         matmul         a=node:ffn_mhc_pre_2_h_res/out:[B, 64, 4, 4], b=node:ffn_mhc_pre_2_n215/out:[B, 64, 4, 128]                                                                                                 out=[B, 64, 4, 128]
+ffn_mhc_pre_2_n217         chunk          x=node:ffn_mhc_pre_2_n209/out:[B, 64, 4]                                                                                                                                                    out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+ffn_mhc_pre_2_n218         broadcast_mul  a=node:attn_mhc_post_2_n191/out:[B, 64, 128], b=node:ffn_mhc_pre_2_n217/out0:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+ffn_mhc_pre_2_n219         broadcast_mul  a=node:attn_mhc_post_2_n194/out:[B, 64, 128], b=node:ffn_mhc_pre_2_n217/out1:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+ffn_mhc_pre_2_n220         add            a=node:ffn_mhc_pre_2_n218/out:[B, 64, 128], b=node:ffn_mhc_pre_2_n219/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+ffn_mhc_pre_2_n221         broadcast_mul  a=node:attn_mhc_post_2_n197/out:[B, 64, 128], b=node:ffn_mhc_pre_2_n217/out2:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+ffn_mhc_pre_2_n222         broadcast_mul  a=node:attn_mhc_post_2_n200/out:[B, 64, 128], b=node:ffn_mhc_pre_2_n217/out3:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+ffn_mhc_pre_2_n223         add            a=node:ffn_mhc_pre_2_n221/out:[B, 64, 128], b=node:ffn_mhc_pre_2_n222/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+ffn_mhc_pre_2_n224         add            a=node:ffn_mhc_pre_2_n220/out:[B, 64, 128], b=node:ffn_mhc_pre_2_n223/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+ffn_norm2                  rms_norm       x=node:ffn_mhc_pre_2_n224/out:[B, 64, 128]                                                                                                                                                  out=[B, 64, 128]
+ffn2                       swiglu         x=node:ffn_norm2/out:[B, 64, 128]                                                                                                                                                           out=[B, 64, 128]
+ffn_mhc_post_2_n227        chunk          x=node:ffn_mhc_pre_2_n216/out:[B, 64, 4, 128]                                                                                                                                               out0=[B, 64, 1, 128], out1=[B, 64, 1, 128], out2=[B, 64, 1, 128], out3=[B, 64, 1, 128]
+ffn_mhc_post_2_n228        chunk          x=node:ffn_mhc_pre_2_n211/out:[B, 64, 4]                                                                                                                                                    out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+ffn_mhc_post_2_n229        sum            x=node:ffn_mhc_post_2_n227/out0:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+ffn_mhc_post_2_n230        broadcast_mul  a=node:ffn2/out:[B, 64, 128], b=node:ffn_mhc_post_2_n228/out0:[B, 64, 1]                                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_2_n231        add            a=node:ffn_mhc_post_2_n229/out:[B, 64, 128], b=node:ffn_mhc_post_2_n230/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_2_n232        sum            x=node:ffn_mhc_post_2_n227/out1:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+ffn_mhc_post_2_n233        broadcast_mul  a=node:ffn2/out:[B, 64, 128], b=node:ffn_mhc_post_2_n228/out1:[B, 64, 1]                                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_2_n234        add            a=node:ffn_mhc_post_2_n232/out:[B, 64, 128], b=node:ffn_mhc_post_2_n233/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_2_n235        sum            x=node:ffn_mhc_post_2_n227/out2:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+ffn_mhc_post_2_n236        broadcast_mul  a=node:ffn2/out:[B, 64, 128], b=node:ffn_mhc_post_2_n228/out2:[B, 64, 1]                                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_2_n237        add            a=node:ffn_mhc_post_2_n235/out:[B, 64, 128], b=node:ffn_mhc_post_2_n236/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_2_n238        sum            x=node:ffn_mhc_post_2_n227/out3:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+ffn_mhc_post_2_n239        broadcast_mul  a=node:ffn2/out:[B, 64, 128], b=node:ffn_mhc_post_2_n228/out3:[B, 64, 1]                                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_2_n240        add            a=node:ffn_mhc_post_2_n238/out:[B, 64, 128], b=node:ffn_mhc_post_2_n239/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+attn_mhc_pre_3_n241        concat         x0=node:ffn_mhc_post_2_n231/out:[B, 64, 128], x1=node:ffn_mhc_post_2_n234/out:[B, 64, 128], x2=node:ffn_mhc_post_2_n237/out:[B, 64, 128], x3=node:ffn_mhc_post_2_n240/out:[B, 64, 128]      out=[B, 64, 512]
+attn_mhc_pre_3_n242        rms_norm       x=node:attn_mhc_pre_3_n241/out:[B, 64, 512]                                                                                                                                                 out=[B, 64, 512]
+attn_mhc_pre_3_alpha_pre   learned_scale  x=node:attn_mhc_pre_3_n242/out:[B, 64, 512]                                                                                                                                                 out=[B, 64, 512]
+attn_mhc_pre_3_phi_pre     linear         x=node:attn_mhc_pre_3_alpha_pre/out:[B, 64, 512]                                                                                                                                            out=[B, 64, 4]
+attn_mhc_pre_3_alpha_post  learned_scale  x=node:attn_mhc_pre_3_n242/out:[B, 64, 512]                                                                                                                                                 out=[B, 64, 512]
+attn_mhc_pre_3_phi_post    linear         x=node:attn_mhc_pre_3_alpha_post/out:[B, 64, 512]                                                                                                                                           out=[B, 64, 4]
+attn_mhc_pre_3_alpha_res   learned_scale  x=node:attn_mhc_pre_3_n242/out:[B, 64, 512]                                                                                                                                                 out=[B, 64, 512]
+attn_mhc_pre_3_phi_res     linear         x=node:attn_mhc_pre_3_alpha_res/out:[B, 64, 512]                                                                                                                                            out=[B, 64, 16]
+attn_mhc_pre_3_n249        sigmoid        x=node:attn_mhc_pre_3_phi_pre/out:[B, 64, 4]                                                                                                                                                out=[B, 64, 4]
+attn_mhc_pre_3_n250        sigmoid        x=node:attn_mhc_pre_3_phi_post/out:[B, 64, 4]                                                                                                                                               out=[B, 64, 4]
+attn_mhc_pre_3_n251        scale          x=node:attn_mhc_pre_3_n250/out:[B, 64, 4]                                                                                                                                                   out=[B, 64, 4]
+attn_mhc_pre_3_n252        chunk          x=node:attn_mhc_pre_3_phi_res/out:[B, 64, 16]                                                                                                                                               out0=[B, 64, 4], out1=[B, 64, 4], out2=[B, 64, 4], out3=[B, 64, 4]
+attn_mhc_pre_3_n253        stack          x0=node:attn_mhc_pre_3_n252/out0:[B, 64, 4], x1=node:attn_mhc_pre_3_n252/out1:[B, 64, 4], x2=node:attn_mhc_pre_3_n252/out2:[B, 64, 4], x3=node:attn_mhc_pre_3_n252/out3:[B, 64, 4]          out=[B, 64, 4, 4]
+attn_mhc_pre_3_h_res       sinkhorn       x=node:attn_mhc_pre_3_n253/out:[B, 64, 4, 4]                                                                                                                                                out=[B, 64, 4, 4]
+attn_mhc_pre_3_n255        stack          x0=node:ffn_mhc_post_2_n231/out:[B, 64, 128], x1=node:ffn_mhc_post_2_n234/out:[B, 64, 128], x2=node:ffn_mhc_post_2_n237/out:[B, 64, 128], x3=node:ffn_mhc_post_2_n240/out:[B, 64, 128]      out=[B, 64, 4, 128]
+attn_mhc_pre_3_n256        matmul         a=node:attn_mhc_pre_3_h_res/out:[B, 64, 4, 4], b=node:attn_mhc_pre_3_n255/out:[B, 64, 4, 128]                                                                                               out=[B, 64, 4, 128]
+attn_mhc_pre_3_n257        chunk          x=node:attn_mhc_pre_3_n249/out:[B, 64, 4]                                                                                                                                                   out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+attn_mhc_pre_3_n258        broadcast_mul  a=node:ffn_mhc_post_2_n231/out:[B, 64, 128], b=node:attn_mhc_pre_3_n257/out0:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+attn_mhc_pre_3_n259        broadcast_mul  a=node:ffn_mhc_post_2_n234/out:[B, 64, 128], b=node:attn_mhc_pre_3_n257/out1:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+attn_mhc_pre_3_n260        add            a=node:attn_mhc_pre_3_n258/out:[B, 64, 128], b=node:attn_mhc_pre_3_n259/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+attn_mhc_pre_3_n261        broadcast_mul  a=node:ffn_mhc_post_2_n237/out:[B, 64, 128], b=node:attn_mhc_pre_3_n257/out2:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+attn_mhc_pre_3_n262        broadcast_mul  a=node:ffn_mhc_post_2_n240/out:[B, 64, 128], b=node:attn_mhc_pre_3_n257/out3:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+attn_mhc_pre_3_n263        add            a=node:attn_mhc_pre_3_n261/out:[B, 64, 128], b=node:attn_mhc_pre_3_n262/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+attn_mhc_pre_3_n264        add            a=node:attn_mhc_pre_3_n260/out:[B, 64, 128], b=node:attn_mhc_pre_3_n263/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+attn_norm3                 rms_norm       x=node:attn_mhc_pre_3_n264/out:[B, 64, 128]                                                                                                                                                 out=[B, 64, 128]
+attn3                      attention      x=node:attn_norm3/out:[B, 64, 128]                                                                                                                                                          out=[B, 64, 128]
+attn_mhc_post_3_n267       chunk          x=node:attn_mhc_pre_3_n256/out:[B, 64, 4, 128]                                                                                                                                              out0=[B, 64, 1, 128], out1=[B, 64, 1, 128], out2=[B, 64, 1, 128], out3=[B, 64, 1, 128]
+attn_mhc_post_3_n268       chunk          x=node:attn_mhc_pre_3_n251/out:[B, 64, 4]                                                                                                                                                   out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+attn_mhc_post_3_n269       sum            x=node:attn_mhc_post_3_n267/out0:[B, 64, 1, 128]                                                                                                                                            out=[B, 64, 128]
+attn_mhc_post_3_n270       broadcast_mul  a=node:attn3/out:[B, 64, 128], b=node:attn_mhc_post_3_n268/out0:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_post_3_n271       add            a=node:attn_mhc_post_3_n269/out:[B, 64, 128], b=node:attn_mhc_post_3_n270/out:[B, 64, 128]                                                                                                  out=[B, 64, 128]
+attn_mhc_post_3_n272       sum            x=node:attn_mhc_post_3_n267/out1:[B, 64, 1, 128]                                                                                                                                            out=[B, 64, 128]
+attn_mhc_post_3_n273       broadcast_mul  a=node:attn3/out:[B, 64, 128], b=node:attn_mhc_post_3_n268/out1:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_post_3_n274       add            a=node:attn_mhc_post_3_n272/out:[B, 64, 128], b=node:attn_mhc_post_3_n273/out:[B, 64, 128]                                                                                                  out=[B, 64, 128]
+attn_mhc_post_3_n275       sum            x=node:attn_mhc_post_3_n267/out2:[B, 64, 1, 128]                                                                                                                                            out=[B, 64, 128]
+attn_mhc_post_3_n276       broadcast_mul  a=node:attn3/out:[B, 64, 128], b=node:attn_mhc_post_3_n268/out2:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_post_3_n277       add            a=node:attn_mhc_post_3_n275/out:[B, 64, 128], b=node:attn_mhc_post_3_n276/out:[B, 64, 128]                                                                                                  out=[B, 64, 128]
+attn_mhc_post_3_n278       sum            x=node:attn_mhc_post_3_n267/out3:[B, 64, 1, 128]                                                                                                                                            out=[B, 64, 128]
+attn_mhc_post_3_n279       broadcast_mul  a=node:attn3/out:[B, 64, 128], b=node:attn_mhc_post_3_n268/out3:[B, 64, 1]                                                                                                                  out=[B, 64, 128]
+attn_mhc_post_3_n280       add            a=node:attn_mhc_post_3_n278/out:[B, 64, 128], b=node:attn_mhc_post_3_n279/out:[B, 64, 128]                                                                                                  out=[B, 64, 128]
+ffn_mhc_pre_3_n281         concat         x0=node:attn_mhc_post_3_n271/out:[B, 64, 128], x1=node:attn_mhc_post_3_n274/out:[B, 64, 128], x2=node:attn_mhc_post_3_n277/out:[B, 64, 128], x3=node:attn_mhc_post_3_n280/out:[B, 64, 128]  out=[B, 64, 512]
+ffn_mhc_pre_3_n282         rms_norm       x=node:ffn_mhc_pre_3_n281/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+ffn_mhc_pre_3_alpha_pre    learned_scale  x=node:ffn_mhc_pre_3_n282/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+ffn_mhc_pre_3_phi_pre      linear         x=node:ffn_mhc_pre_3_alpha_pre/out:[B, 64, 512]                                                                                                                                             out=[B, 64, 4]
+ffn_mhc_pre_3_alpha_post   learned_scale  x=node:ffn_mhc_pre_3_n282/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+ffn_mhc_pre_3_phi_post     linear         x=node:ffn_mhc_pre_3_alpha_post/out:[B, 64, 512]                                                                                                                                            out=[B, 64, 4]
+ffn_mhc_pre_3_alpha_res    learned_scale  x=node:ffn_mhc_pre_3_n282/out:[B, 64, 512]                                                                                                                                                  out=[B, 64, 512]
+ffn_mhc_pre_3_phi_res      linear         x=node:ffn_mhc_pre_3_alpha_res/out:[B, 64, 512]                                                                                                                                             out=[B, 64, 16]
+ffn_mhc_pre_3_n289         sigmoid        x=node:ffn_mhc_pre_3_phi_pre/out:[B, 64, 4]                                                                                                                                                 out=[B, 64, 4]
+ffn_mhc_pre_3_n290         sigmoid        x=node:ffn_mhc_pre_3_phi_post/out:[B, 64, 4]                                                                                                                                                out=[B, 64, 4]
+ffn_mhc_pre_3_n291         scale          x=node:ffn_mhc_pre_3_n290/out:[B, 64, 4]                                                                                                                                                    out=[B, 64, 4]
+ffn_mhc_pre_3_n292         chunk          x=node:ffn_mhc_pre_3_phi_res/out:[B, 64, 16]                                                                                                                                                out0=[B, 64, 4], out1=[B, 64, 4], out2=[B, 64, 4], out3=[B, 64, 4]
+ffn_mhc_pre_3_n293         stack          x0=node:ffn_mhc_pre_3_n292/out0:[B, 64, 4], x1=node:ffn_mhc_pre_3_n292/out1:[B, 64, 4], x2=node:ffn_mhc_pre_3_n292/out2:[B, 64, 4], x3=node:ffn_mhc_pre_3_n292/out3:[B, 64, 4]              out=[B, 64, 4, 4]
+ffn_mhc_pre_3_h_res        sinkhorn       x=node:ffn_mhc_pre_3_n293/out:[B, 64, 4, 4]                                                                                                                                                 out=[B, 64, 4, 4]
+ffn_mhc_pre_3_n295         stack          x0=node:attn_mhc_post_3_n271/out:[B, 64, 128], x1=node:attn_mhc_post_3_n274/out:[B, 64, 128], x2=node:attn_mhc_post_3_n277/out:[B, 64, 128], x3=node:attn_mhc_post_3_n280/out:[B, 64, 128]  out=[B, 64, 4, 128]
+ffn_mhc_pre_3_n296         matmul         a=node:ffn_mhc_pre_3_h_res/out:[B, 64, 4, 4], b=node:ffn_mhc_pre_3_n295/out:[B, 64, 4, 128]                                                                                                 out=[B, 64, 4, 128]
+ffn_mhc_pre_3_n297         chunk          x=node:ffn_mhc_pre_3_n289/out:[B, 64, 4]                                                                                                                                                    out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+ffn_mhc_pre_3_n298         broadcast_mul  a=node:attn_mhc_post_3_n271/out:[B, 64, 128], b=node:ffn_mhc_pre_3_n297/out0:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+ffn_mhc_pre_3_n299         broadcast_mul  a=node:attn_mhc_post_3_n274/out:[B, 64, 128], b=node:ffn_mhc_pre_3_n297/out1:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+ffn_mhc_pre_3_n300         add            a=node:ffn_mhc_pre_3_n298/out:[B, 64, 128], b=node:ffn_mhc_pre_3_n299/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+ffn_mhc_pre_3_n301         broadcast_mul  a=node:attn_mhc_post_3_n277/out:[B, 64, 128], b=node:ffn_mhc_pre_3_n297/out2:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+ffn_mhc_pre_3_n302         broadcast_mul  a=node:attn_mhc_post_3_n280/out:[B, 64, 128], b=node:ffn_mhc_pre_3_n297/out3:[B, 64, 1]                                                                                                     out=[B, 64, 128]
+ffn_mhc_pre_3_n303         add            a=node:ffn_mhc_pre_3_n301/out:[B, 64, 128], b=node:ffn_mhc_pre_3_n302/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+ffn_mhc_pre_3_n304         add            a=node:ffn_mhc_pre_3_n300/out:[B, 64, 128], b=node:ffn_mhc_pre_3_n303/out:[B, 64, 128]                                                                                                      out=[B, 64, 128]
+ffn_norm3                  rms_norm       x=node:ffn_mhc_pre_3_n304/out:[B, 64, 128]                                                                                                                                                  out=[B, 64, 128]
+ffn3                       swiglu         x=node:ffn_norm3/out:[B, 64, 128]                                                                                                                                                           out=[B, 64, 128]
+ffn_mhc_post_3_n307        chunk          x=node:ffn_mhc_pre_3_n296/out:[B, 64, 4, 128]                                                                                                                                               out0=[B, 64, 1, 128], out1=[B, 64, 1, 128], out2=[B, 64, 1, 128], out3=[B, 64, 1, 128]
+ffn_mhc_post_3_n308        chunk          x=node:ffn_mhc_pre_3_n291/out:[B, 64, 4]                                                                                                                                                    out0=[B, 64, 1], out1=[B, 64, 1], out2=[B, 64, 1], out3=[B, 64, 1]
+ffn_mhc_post_3_n309        sum            x=node:ffn_mhc_post_3_n307/out0:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+ffn_mhc_post_3_n310        broadcast_mul  a=node:ffn3/out:[B, 64, 128], b=node:ffn_mhc_post_3_n308/out0:[B, 64, 1]                                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_3_n311        add            a=node:ffn_mhc_post_3_n309/out:[B, 64, 128], b=node:ffn_mhc_post_3_n310/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_3_n312        sum            x=node:ffn_mhc_post_3_n307/out1:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+ffn_mhc_post_3_n313        broadcast_mul  a=node:ffn3/out:[B, 64, 128], b=node:ffn_mhc_post_3_n308/out1:[B, 64, 1]                                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_3_n314        add            a=node:ffn_mhc_post_3_n312/out:[B, 64, 128], b=node:ffn_mhc_post_3_n313/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_3_n315        sum            x=node:ffn_mhc_post_3_n307/out2:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+ffn_mhc_post_3_n316        broadcast_mul  a=node:ffn3/out:[B, 64, 128], b=node:ffn_mhc_post_3_n308/out2:[B, 64, 1]                                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_3_n317        add            a=node:ffn_mhc_post_3_n315/out:[B, 64, 128], b=node:ffn_mhc_post_3_n316/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_3_n318        sum            x=node:ffn_mhc_post_3_n307/out3:[B, 64, 1, 128]                                                                                                                                             out=[B, 64, 128]
+ffn_mhc_post_3_n319        broadcast_mul  a=node:ffn3/out:[B, 64, 128], b=node:ffn_mhc_post_3_n308/out3:[B, 64, 1]                                                                                                                    out=[B, 64, 128]
+ffn_mhc_post_3_n320        add            a=node:ffn_mhc_post_3_n318/out:[B, 64, 128], b=node:ffn_mhc_post_3_n319/out:[B, 64, 128]                                                                                                    out=[B, 64, 128]
+n321                       stack          x0=node:ffn_mhc_post_3_n311/out:[B, 64, 128], x1=node:ffn_mhc_post_3_n314/out:[B, 64, 128], x2=node:ffn_mhc_post_3_n317/out:[B, 64, 128], x3=node:ffn_mhc_post_3_n320/out:[B, 64, 128]      out=[B, 64, 4, 128]
+stream_pool                mean           x=node:n321/out:[B, 64, 4, 128]                                                                                                                                                             out=[B, 64, 128]
+final_norm                 rms_norm       x=node:stream_pool/out:[B, 64, 128]                                                                                                                                                         out=[B, 64, 128]
+lm_head                    linear         x=node:final_norm/out:[B, 64, 128]                                                                                                                                                          out=[B, 64, 256]
+```
+
+Parameters: 1,017,176. Architecture follows Xie et al. 2025 (DeepSeek-AI), "mHC: Manifold-Constrained Hyper-Connections" (arXiv:2512.24880); parameter count: embedding 256·128 = 32,768, 4 layers with 2 mHC wrappers (each 3 scalar gates + 512·4+4 + 512·4+4 + 512·16+16 = 12,315 -> 24,630 per layer) + (RMSNorm 128 + 4·128·128 attention + RMSNorm 128 + 3·128·384 SwiGLU = 213,248) = 4·237,878 = 951,512, final RMSNorm 128, head 128·256 = 32,768; total 1,017,176.
+
 ## Multilayer perceptron
 
 Flatten a 28×28 image and classify it with two ReLU hidden layers. The final width is inferred from the output contract.
@@ -1108,6 +2193,235 @@ lm_head               linear      x=node:final_norm/out:[B, 32, 64]             
 
 Parameters: 181,888. Top-k expert routing follows Shazeer et al. 2017 ("Outrageously Large Neural Networks") and the Switch Transformer (Fedus et al. 2021); the count was checked against an equivalent plain-PyTorch build: embedding 100·64 = 6,400, positions 32·64 = 2,048, five layer norms 5·128 = 640, two attentions 2·4·(64·64+64) = 33,280, two MoE layers 2·(4·64 + 4·(128·64+128 + 64·128+64)) = 133,120, head 100·64 = 6,400, total 181,888.
 
+## Tiny Mixture-of-Recursions (MoR) Transformer
+
+A causal language model implementing Mixture-of-Recursions (MoR) with a Prelude -> Shared Recursive Core -> Coda topology. Inside loop(), an expert-choice router selects the top k=8 of T=16 tokens (50% static capacity) via token_select(preserve_order=True, gate="sigmoid"), executes the shared causal RoPE+SwiGLU transformer_block exclusively on the packed active subset, and merges gated residual deltas back into the full stream via token_scatter(mode="add").
+
+`examples/networks/mor_tiny.hndl`
+
+```python
+# Tiny Mixture-of-Recursions (MoR, arXiv:2507.10524) causal language model.
+# Composes Prelude -> Shared Recursive Core via loop() with expert-choice
+# token capacity routing (token_select / token_scatter) -> Coda.
+# At each recursion step, only the top k=8 of T=16 tokens (50% capacity) enter
+# the shared transformer_block in ascending temporal order (strictly causal!),
+# while unselected tokens bypass untouched on the residual highway.
+
+def mor_step(h):
+    scores = linear(h, 1, bias=False, name="router")
+    active, idx, weights = token_select(
+        h, scores, 8, preserve_order=True, gate="sigmoid", name="select",
+    )
+    y = transformer_block(
+        active, 4, hidden=192, ffn_kind="swiglu", norm="rms_norm",
+        causal=True, rope=True, bias=False, name="block",
+    )
+    delta = sub(y, active, name="delta")
+    return token_scatter(h, delta, idx, weights=weights, mode="add", name="scatter")
+
+tok_emb = embedding(256, 64, name="tok_emb")
+h0 = transformer_block(
+    tok_emb, 4, hidden=192, ffn_kind="swiglu", norm="rms_norm",
+    causal=True, rope=True, bias=False, name="prelude",
+)
+h = loop(mor_step, h0, steps=3, name="mor_core")
+h = transformer_block(
+    h, 4, hidden=192, ffn_kind="swiglu", norm="rms_norm",
+    causal=True, rope=True, bias=False, name="coda",
+)
+rms_norm(h, name="final_norm")
+linear(bias=False, name="lm_head")
+```
+
+Input `['B', 16]` (`input_dtype="int64"`) → output `['B', 16, 256]`.
+
+```text
+Network: [B, 16] -> [B, 16, 256]  dtype=float32  input_dtype=int64
+index  name        operation          input shape  output shape
+0      tok_emb     embedding          [B, 16]      [B, 16, 64]
+1      prelude     transformer_block  [B, 16, 64]  [B, 16, 64]
+2      mor_core    loop(x3)           [B, 16, 64]  [B, 16, 64]
+3      coda        transformer_block  [B, 16, 64]  [B, 16, 64]
+4      final_norm  rms_norm           [B, 16, 64]  [B, 16, 64]
+5      lm_head     linear             [B, 16, 64]  [B, 16, 256]
+```
+
+Parameters: 193,024. Bae et al., "Mixture-of-Recursions: Learning Dynamic Recursive Depths for Adaptive Token-Level Computation" (arXiv:2507.10524, NeurIPS 2025); embedding 256*64=16,384 + prelude 53,376 + shared core (router 64 + block 53,376 = 53,440, executed 3 times on 50% active tokens) + coda 53,376 + final_norm 64 + lm_head 16,384 = 193,024 stored parameters.
+
+## Tiny Moshi Hierarchical Temporal + Depth Audio Transformer
+
+A Moshi-style hierarchical audio foundation backbone over [B, T=8 frames, K=4 codebooks, D=32]: sums per-frame embeddings across depth for a causal Temporal Transformer, shifts previous codebooks and folds T into batch via fold_batch(1) for a frame-parallel causal Depth Transformer over K codebooks, then unfolds to [B, 8, 4, 16] codebook logits.
+
+`examples/networks/moshi_tiny.hndl`
+
+```python
+# Moshi (arXiv:2410.00037, Kyutai) hierarchical Temporal Transformer + Depth Transformer
+# over multi-codebook audio frames [B, T=8 frames, K=4 codebooks, D=32]:
+# Sums embeddings across depth for a causal Temporal Transformer, then folds T into batch
+# via fold_batch(1) for a frame-parallel causal Depth Transformer over the K codebooks,
+# unfolding back to [B, T, K, V=16] logits with unfold_batch(8, 1).
+
+frame_emb = sum(x, 2, name="frame_sum")
+
+h_temp = frame_emb
+for _ in range(2):
+    h_temp = transformer_block(
+        h_temp,
+        4,
+        mlp_ratio=2,
+        norm="rms_norm",
+        ffn_kind="swiglu",
+        causal=True,
+        rope=True,
+        qk_norm="rms_norm",
+        bias=False,
+        name="temporal_block",
+    )
+h_temp = rms_norm(h_temp, name="temporal_norm")
+
+h_cond = reshape(linear(h_temp, 32, bias=False, name="depth_cond_proj"), 8, 1, 32, name="depth_cond_view")
+prev_cb = shift(x, 1, dim=2, name="depth_shift")
+depth_in = broadcast_add(prev_cb, h_cond, name="depth_fuse")
+
+d = fold_batch(depth_in, 1, name="depth_fold")
+d = pos_embed(d, 4, name="depth_pos")
+
+for _ in range(2):
+    d = transformer_block(
+        d,
+        4,
+        mlp_ratio=2,
+        norm="rms_norm",
+        ffn_kind="swiglu",
+        causal=True,
+        qk_norm="rms_norm",
+        bias=False,
+        name="depth_block",
+    )
+
+d = rms_norm(d, name="depth_norm")
+logits = linear(d, 16, name="codebook_head")
+unfold_batch(logits, 8, 1, name="depth_unfold")
+```
+
+Input `['B', 8, 4, 32]` → output `['B', 8, 4, 16]`.
+
+```text
+Network: [B, 8, 4, 32] -> [B, 8, 4, 16]  dtype=float32
+name             operation          input shapes                                                                    output shapes
+frame_sum        sum                x=input:x:[B, 8, 4, 32]                                                         out=[B, 8, 32]
+temporal_block0  transformer_block  x=node:frame_sum/out:[B, 8, 32]                                                 out=[B, 8, 32]
+temporal_block1  transformer_block  x=node:temporal_block0/out:[B, 8, 32]                                           out=[B, 8, 32]
+temporal_norm    rms_norm           x=node:temporal_block1/out:[B, 8, 32]                                           out=[B, 8, 32]
+depth_cond_proj  linear             x=node:temporal_norm/out:[B, 8, 32]                                             out=[B, 8, 32]
+depth_cond_view  reshape            x=node:depth_cond_proj/out:[B, 8, 32]                                           out=[B, 8, 1, 32]
+depth_shift      shift              x=input:x:[B, 8, 4, 32]                                                         out=[B, 8, 4, 32]
+depth_fuse       broadcast_add      a=node:depth_shift/out:[B, 8, 4, 32], b=node:depth_cond_view/out:[B, 8, 1, 32]  out=[B, 8, 4, 32]
+depth_fold       fold_batch         x=node:depth_fuse/out:[B, 8, 4, 32]                                             out=[8*B, 4, 32]
+depth_pos        pos_embed          x=node:depth_fold/out:[8*B, 4, 32]                                              out=[8*B, 4, 32]
+depth_block0     transformer_block  x=node:depth_pos/out:[8*B, 4, 32]                                               out=[8*B, 4, 32]
+depth_block1     transformer_block  x=node:depth_block0/out:[8*B, 4, 32]                                            out=[8*B, 4, 32]
+depth_norm       rms_norm           x=node:depth_block1/out:[8*B, 4, 32]                                            out=[8*B, 4, 32]
+codebook_head    linear             x=node:depth_norm/out:[8*B, 4, 32]                                              out=[8*B, 4, 16]
+depth_unfold     unfold_batch       x=node:codebook_head/out:[8*B, 4, 16]                                           out=[B, 8, 4, 16]
+```
+
+Parameters: 43,024. Architecture follows Défossez et al. 2024, "Moshi: a speech-text foundation model for real-time dialogue" (arXiv:2410.00037, Kyutai); parameter count checked against plain PyTorch: 2 temporal blocks (2·10,320 = 20,640), temporal_norm 32, depth_cond_proj 32·32 = 1,024, depth_pos 4·32 = 128, 2 depth blocks (2·10,320 = 20,640), depth_norm 32, codebook_head 32·16+16 = 528; total = 43,024.
+
+## Tiny Mixture-of-Transformers (MoT) Multimodal Backbone
+
+A 2-layer interleaved 3-modality (text=0, image=1, speech=2) Mixture-of-Transformers backbone built with higher-order route(...) deterministic dispatch and shared global causal GQA sdpa(...). Decouples all non-embedding parameters (pre-RMSNorm, Q/K/V projections, O projections, heterogeneous SwiGLU/MLP FFNs, and final norms) per modality while skipping absent modalities with zero wasted FLOPs.
+
+`examples/networks/mot_tiny.hndl`
+
+```python
+# Tiny Mixture-of-Transformers (MoT, arXiv:2411.04996) interleaved 3-modality
+# backbone (text=0, image=1, speech=2) composed from higher-order `route(...)`
+# and standalone `sdpa(...)`. All non-embedding parameters (pre-norms, Q/K/V/O
+# projections, and heterogeneous modality FFNs) are decoupled per modality while
+# self-attention runs globally across all interleaved tokens.
+
+D = 64
+HEADS = 4
+KV_HEADS = 2
+KV_DIM = 32
+
+def text_qkv(h):
+    h = rms_norm(h, name="norm")
+    q = linear(h, D, bias=False, name="q")
+    k = linear(h, KV_DIM, bias=False, name="k")
+    v = linear(h, KV_DIM, bias=False, name="v")
+    return q, k, v
+
+def image_qkv(h):
+    h = rms_norm(h, name="norm")
+    q = linear(h, D, bias=False, name="q")
+    k = linear(h, KV_DIM, bias=False, name="k")
+    v = linear(h, KV_DIM, bias=False, name="v")
+    return q, k, v
+
+def speech_qkv(h):
+    h = rms_norm(h, name="norm")
+    q = linear(h, D, bias=False, name="q")
+    k = linear(h, KV_DIM, bias=False, name="k")
+    v = linear(h, KV_DIM, bias=False, name="v")
+    return q, k, v
+
+def modal_o(h):
+    return linear(h, D, bias=False, name="o")
+
+def text_ffn(h):
+    h = rms_norm(h, name="norm")
+    return swiglu(h, 192, bias=False, name="ffn")
+
+def image_ffn(h):
+    h = rms_norm(h, name="norm")
+    return swiglu(h, 160, bias=False, name="ffn")
+
+def speech_ffn(h):
+    h = rms_norm(h, name="norm")
+    return feed_forward(h, 128, activation="gelu", bias=False, name="ffn")
+
+def modal_norm(h):
+    return rms_norm(h, name="norm")
+
+def mot_block(h, modality_ids):
+    q, k, v = route((text_qkv, image_qkv, speech_qkv), h, modality_ids, name="qkv")
+    attn = sdpa(q, k, v, HEADS, kv_heads=KV_HEADS, causal=True, name="attn")
+    o = route((modal_o, modal_o, modal_o), attn, modality_ids, name="o_proj")
+    h = add(h, o)
+    ffn = route((text_ffn, image_ffn, speech_ffn), h, modality_ids, name="ffn")
+    return add(h, ffn)
+
+h = x
+for _ in range(2):
+    h = mot_block(h, modality_ids, name="block")
+
+out = route((modal_norm, modal_norm, modal_norm), h, modality_ids, name="final_norm")
+```
+
+Input `x=['B', 32, 64]`, `modality_ids=['B', 32]` (`input_dtype="{'modality_ids': 'int64'}"`) → output `['B', 32, 64]`.
+
+```text
+Network: x=[B, 32, 64], modality_ids=[B, 32] -> [B, 32, 64]  dtype=float32  input_dtype=modality_ids=int64
+name            operation               input shapes                                                                                                   output shapes
+block_0_qkv     route_block(3x, token)  x=input:x:[B, 32, 64], route_ids=input:modality_ids:[B, 32]                                                    out0=[B, 32, 64], out1=[B, 32, 32], out2=[B, 32, 32]
+block_0_attn    sdpa                    q=node:block_0_qkv/out0:[B, 32, 64], k=node:block_0_qkv/out1:[B, 32, 32], v=node:block_0_qkv/out2:[B, 32, 32]  out=[B, 32, 64]
+block_0_o_proj  route_block(3x, token)  x=node:block_0_attn/out:[B, 32, 64], route_ids=input:modality_ids:[B, 32]                                      out=[B, 32, 64]
+block_0_n3      add                     a=input:x:[B, 32, 64], b=node:block_0_o_proj/out:[B, 32, 64]                                                   out=[B, 32, 64]
+block_0_ffn     route_block(3x, token)  x=node:block_0_n3/out:[B, 32, 64], route_ids=input:modality_ids:[B, 32]                                        out=[B, 32, 64]
+block_0_n5      add                     a=node:block_0_n3/out:[B, 32, 64], b=node:block_0_ffn/out:[B, 32, 64]                                          out=[B, 32, 64]
+block_1_qkv     route_block(3x, token)  x=node:block_0_n5/out:[B, 32, 64], route_ids=input:modality_ids:[B, 32]                                        out0=[B, 32, 64], out1=[B, 32, 32], out2=[B, 32, 32]
+block_1_attn    sdpa                    q=node:block_1_qkv/out0:[B, 32, 64], k=node:block_1_qkv/out1:[B, 32, 32], v=node:block_1_qkv/out2:[B, 32, 32]  out=[B, 32, 64]
+block_1_o_proj  route_block(3x, token)  x=node:block_1_attn/out:[B, 32, 64], route_ids=input:modality_ids:[B, 32]                                      out=[B, 32, 64]
+block_1_n9      add                     a=node:block_0_n5/out:[B, 32, 64], b=node:block_1_o_proj/out:[B, 32, 64]                                       out=[B, 32, 64]
+block_1_ffn     route_block(3x, token)  x=node:block_1_n9/out:[B, 32, 64], route_ids=input:modality_ids:[B, 32]                                        out=[B, 32, 64]
+block_1_n11     add                     a=node:block_1_n9/out:[B, 32, 64], b=node:block_1_ffn/out:[B, 32, 64]                                          out=[B, 32, 64]
+final_norm      route_block(3x, token)  x=node:block_1_n11/out:[B, 32, 64], route_ids=input:modality_ids:[B, 32]                                       out=[B, 32, 64]
+```
+
+Parameters: 242,624. Architecture follows Liang et al. 2024, "Mixture-of-Transformers: A Sparse and Scalable Architecture for Multi-Modal Foundation Models" (MoT, arXiv:2411.04996) and the MoT backbone of Deng et al. 2025 (BAGEL, arXiv:2505.14683); parameter count checked against plain PyTorch: 2 blocks x (3x QKV [64 + 4096 + 2048 + 2048] = 24,768 + 3x O [4096] = 12,288 + heterogeneous FFNs [text SwiGLU-192: 36,928 + image SwiGLU-160: 30,784 + speech GELU-MLP-128: 16,448 = 84,160] = 121,216) = 242,432, plus 3x final RMSNorm (192); total 242,624.
+
 ## NeRF Continuous Coordinate Radiance Field
 
 A neural radiance field coordinate network: combined random Fourier and log-spaced sinusoidal positional features on 3D spatial coordinates, MLP trunk with rotary embeddings, and split outputs for RGB color and volume density.
@@ -1157,6 +2471,471 @@ density_act  relu              x=node:n11/rest:[B, 1]                          o
 ```
 
 Parameters: 8,075. Architecture follows Mildenhall et al. 2020, "NeRF: Representing Scenes as Neural Radiance Fields for View Synthesis" (arXiv:2003.08934) and Tancik et al. 2020, "Fourier Features Let Networks Learn High Frequency Functions in Low Dimensional Domains" (NeurIPS 2020); parameter count checked against plain PyTorch: trunk1 56·64+64 = 3,648, trunk2 64·64+64 = 4,160, head 64·4+4 = 260, rgb_act dy_tanh(dim=3, affine=True) 1 + 3 + 3 = 7; total = 3,648 + 4,160 + 260 + 7 = 8,075.
+
+## Tiny NVIDIA nGPT Hyperspherical Normalized Transformer
+
+A 32-token, 4-layer hyperspherical causal language model with zero LayerNorm or RMSNorm layers: unit-norm token embeddings (embedding weight_norm="l2"), causal RoPE attention with L2-normalized Q/K (qk_norm="l2_norm"), unit-row/unit-column hyperspherical SwiGLU MLP projections (linear weight_norm="l2_in" and "l2_out") with sqrt(d_model) SiLU gate scaling, geodesic LERP residual updates l2_norm(h + alpha * (h_sub - h)) using per-channel eigen-learning-rates, and a unit-row LM head with per-token-class logit scaling.
+
+`examples/networks/ngpt_tiny.hndl`
+
+```python
+# NVIDIA nGPT (Normalized Transformer with Representation Learning on the
+# Hypersphere, arXiv:2410.01131, ICLR 2025) causal decoder at toy scale:
+# zero LayerNorm/RMSNorm layers, unit-hypersphere embeddings (weight_norm="l2"),
+# cosine QK RoPE attention (qk_norm="l2_norm"), unit-norm MLP and LM projections
+# (weight_norm="l2_in" / "l2_out"), geodesic LERP residual updates
+# l2_norm(h + alpha * (h_sub - h)), and learned output logit scaling.
+
+def ngpt_block(h):
+    h_a = l2_norm(attention(h, 4, causal=True, rope=True, qk_norm="l2_norm", bias=False, name="attn"))
+    h = l2_norm(add(h, learned_scale(sub(h_a, h), per_channel=True, init_value=0.05, name="alpha_a")))
+
+    u = learned_scale(
+        linear(h, 192, bias=False, weight_norm="l2_in", name="mlp_u"),
+        per_channel=True,
+        init_value=1.0,
+        name="s_u",
+    )
+    v = scale(
+        learned_scale(
+            linear(h, 192, bias=False, weight_norm="l2_in", name="mlp_v"),
+            per_channel=True,
+            init_value=1.0,
+            name="s_v",
+        ),
+        8.0,
+    )
+    h_m = l2_norm(linear(mul(u, silu(v)), 64, bias=False, weight_norm="l2_out", name="mlp_o"))
+    return l2_norm(add(h, learned_scale(sub(h_m, h), per_channel=True, init_value=0.05, name="alpha_m")))
+
+
+h = embedding(256, 64, weight_norm="l2", name="tok_emb")
+for _ in range(4):
+    h = ngpt_block(h)
+
+learned_scale(
+    linear(h, 256, bias=False, weight_norm="l2_in", name="lm_head"),
+    per_channel=True,
+    init_value=1.0,
+    name="s_z",
+)
+```
+
+Input `['B', 32]` (`input_dtype="int64"`) → output `['B', 32, 256]`.
+
+```text
+Network: [B, 32] -> [B, 32, 256]  dtype=float32  input_dtype=int64
+name                   operation      input shapes                                                                           output shapes
+tok_emb                embedding      ids=input:x:[B, 32]                                                                    out=[B, 32, 64]
+ngpt_block_0_attn0     attention      x=node:tok_emb/out:[B, 32, 64]                                                         out=[B, 32, 64]
+ngpt_block_0_n2        l2_norm        x=node:ngpt_block_0_attn0/out:[B, 32, 64]                                              out=[B, 32, 64]
+ngpt_block_0_n3        sub            a=node:ngpt_block_0_n2/out:[B, 32, 64], b=node:tok_emb/out:[B, 32, 64]                 out=[B, 32, 64]
+ngpt_block_0_alpha_a0  learned_scale  x=node:ngpt_block_0_n3/out:[B, 32, 64]                                                 out=[B, 32, 64]
+ngpt_block_0_n5        add            a=node:tok_emb/out:[B, 32, 64], b=node:ngpt_block_0_alpha_a0/out:[B, 32, 64]           out=[B, 32, 64]
+ngpt_block_0_n6        l2_norm        x=node:ngpt_block_0_n5/out:[B, 32, 64]                                                 out=[B, 32, 64]
+ngpt_block_0_mlp_u0    linear         x=node:ngpt_block_0_n6/out:[B, 32, 64]                                                 out=[B, 32, 192]
+ngpt_block_0_s_u0      learned_scale  x=node:ngpt_block_0_mlp_u0/out:[B, 32, 192]                                            out=[B, 32, 192]
+ngpt_block_0_mlp_v0    linear         x=node:ngpt_block_0_n6/out:[B, 32, 64]                                                 out=[B, 32, 192]
+ngpt_block_0_s_v0      learned_scale  x=node:ngpt_block_0_mlp_v0/out:[B, 32, 192]                                            out=[B, 32, 192]
+ngpt_block_0_n11       scale          x=node:ngpt_block_0_s_v0/out:[B, 32, 192]                                              out=[B, 32, 192]
+ngpt_block_0_n12       silu           x=node:ngpt_block_0_n11/out:[B, 32, 192]                                               out=[B, 32, 192]
+ngpt_block_0_n13       mul            a=node:ngpt_block_0_s_u0/out:[B, 32, 192], b=node:ngpt_block_0_n12/out:[B, 32, 192]    out=[B, 32, 192]
+ngpt_block_0_mlp_o0    linear         x=node:ngpt_block_0_n13/out:[B, 32, 192]                                               out=[B, 32, 64]
+ngpt_block_0_n15       l2_norm        x=node:ngpt_block_0_mlp_o0/out:[B, 32, 64]                                             out=[B, 32, 64]
+ngpt_block_0_n16       sub            a=node:ngpt_block_0_n15/out:[B, 32, 64], b=node:ngpt_block_0_n6/out:[B, 32, 64]        out=[B, 32, 64]
+ngpt_block_0_alpha_m0  learned_scale  x=node:ngpt_block_0_n16/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_0_n18       add            a=node:ngpt_block_0_n6/out:[B, 32, 64], b=node:ngpt_block_0_alpha_m0/out:[B, 32, 64]   out=[B, 32, 64]
+ngpt_block_0_n19       l2_norm        x=node:ngpt_block_0_n18/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_1_attn1     attention      x=node:ngpt_block_0_n19/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_1_n21       l2_norm        x=node:ngpt_block_1_attn1/out:[B, 32, 64]                                              out=[B, 32, 64]
+ngpt_block_1_n22       sub            a=node:ngpt_block_1_n21/out:[B, 32, 64], b=node:ngpt_block_0_n19/out:[B, 32, 64]       out=[B, 32, 64]
+ngpt_block_1_alpha_a1  learned_scale  x=node:ngpt_block_1_n22/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_1_n24       add            a=node:ngpt_block_0_n19/out:[B, 32, 64], b=node:ngpt_block_1_alpha_a1/out:[B, 32, 64]  out=[B, 32, 64]
+ngpt_block_1_n25       l2_norm        x=node:ngpt_block_1_n24/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_1_mlp_u1    linear         x=node:ngpt_block_1_n25/out:[B, 32, 64]                                                out=[B, 32, 192]
+ngpt_block_1_s_u1      learned_scale  x=node:ngpt_block_1_mlp_u1/out:[B, 32, 192]                                            out=[B, 32, 192]
+ngpt_block_1_mlp_v1    linear         x=node:ngpt_block_1_n25/out:[B, 32, 64]                                                out=[B, 32, 192]
+ngpt_block_1_s_v1      learned_scale  x=node:ngpt_block_1_mlp_v1/out:[B, 32, 192]                                            out=[B, 32, 192]
+ngpt_block_1_n30       scale          x=node:ngpt_block_1_s_v1/out:[B, 32, 192]                                              out=[B, 32, 192]
+ngpt_block_1_n31       silu           x=node:ngpt_block_1_n30/out:[B, 32, 192]                                               out=[B, 32, 192]
+ngpt_block_1_n32       mul            a=node:ngpt_block_1_s_u1/out:[B, 32, 192], b=node:ngpt_block_1_n31/out:[B, 32, 192]    out=[B, 32, 192]
+ngpt_block_1_mlp_o1    linear         x=node:ngpt_block_1_n32/out:[B, 32, 192]                                               out=[B, 32, 64]
+ngpt_block_1_n34       l2_norm        x=node:ngpt_block_1_mlp_o1/out:[B, 32, 64]                                             out=[B, 32, 64]
+ngpt_block_1_n35       sub            a=node:ngpt_block_1_n34/out:[B, 32, 64], b=node:ngpt_block_1_n25/out:[B, 32, 64]       out=[B, 32, 64]
+ngpt_block_1_alpha_m1  learned_scale  x=node:ngpt_block_1_n35/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_1_n37       add            a=node:ngpt_block_1_n25/out:[B, 32, 64], b=node:ngpt_block_1_alpha_m1/out:[B, 32, 64]  out=[B, 32, 64]
+ngpt_block_1_n38       l2_norm        x=node:ngpt_block_1_n37/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_2_attn2     attention      x=node:ngpt_block_1_n38/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_2_n40       l2_norm        x=node:ngpt_block_2_attn2/out:[B, 32, 64]                                              out=[B, 32, 64]
+ngpt_block_2_n41       sub            a=node:ngpt_block_2_n40/out:[B, 32, 64], b=node:ngpt_block_1_n38/out:[B, 32, 64]       out=[B, 32, 64]
+ngpt_block_2_alpha_a2  learned_scale  x=node:ngpt_block_2_n41/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_2_n43       add            a=node:ngpt_block_1_n38/out:[B, 32, 64], b=node:ngpt_block_2_alpha_a2/out:[B, 32, 64]  out=[B, 32, 64]
+ngpt_block_2_n44       l2_norm        x=node:ngpt_block_2_n43/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_2_mlp_u2    linear         x=node:ngpt_block_2_n44/out:[B, 32, 64]                                                out=[B, 32, 192]
+ngpt_block_2_s_u2      learned_scale  x=node:ngpt_block_2_mlp_u2/out:[B, 32, 192]                                            out=[B, 32, 192]
+ngpt_block_2_mlp_v2    linear         x=node:ngpt_block_2_n44/out:[B, 32, 64]                                                out=[B, 32, 192]
+ngpt_block_2_s_v2      learned_scale  x=node:ngpt_block_2_mlp_v2/out:[B, 32, 192]                                            out=[B, 32, 192]
+ngpt_block_2_n49       scale          x=node:ngpt_block_2_s_v2/out:[B, 32, 192]                                              out=[B, 32, 192]
+ngpt_block_2_n50       silu           x=node:ngpt_block_2_n49/out:[B, 32, 192]                                               out=[B, 32, 192]
+ngpt_block_2_n51       mul            a=node:ngpt_block_2_s_u2/out:[B, 32, 192], b=node:ngpt_block_2_n50/out:[B, 32, 192]    out=[B, 32, 192]
+ngpt_block_2_mlp_o2    linear         x=node:ngpt_block_2_n51/out:[B, 32, 192]                                               out=[B, 32, 64]
+ngpt_block_2_n53       l2_norm        x=node:ngpt_block_2_mlp_o2/out:[B, 32, 64]                                             out=[B, 32, 64]
+ngpt_block_2_n54       sub            a=node:ngpt_block_2_n53/out:[B, 32, 64], b=node:ngpt_block_2_n44/out:[B, 32, 64]       out=[B, 32, 64]
+ngpt_block_2_alpha_m2  learned_scale  x=node:ngpt_block_2_n54/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_2_n56       add            a=node:ngpt_block_2_n44/out:[B, 32, 64], b=node:ngpt_block_2_alpha_m2/out:[B, 32, 64]  out=[B, 32, 64]
+ngpt_block_2_n57       l2_norm        x=node:ngpt_block_2_n56/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_3_attn3     attention      x=node:ngpt_block_2_n57/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_3_n59       l2_norm        x=node:ngpt_block_3_attn3/out:[B, 32, 64]                                              out=[B, 32, 64]
+ngpt_block_3_n60       sub            a=node:ngpt_block_3_n59/out:[B, 32, 64], b=node:ngpt_block_2_n57/out:[B, 32, 64]       out=[B, 32, 64]
+ngpt_block_3_alpha_a3  learned_scale  x=node:ngpt_block_3_n60/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_3_n62       add            a=node:ngpt_block_2_n57/out:[B, 32, 64], b=node:ngpt_block_3_alpha_a3/out:[B, 32, 64]  out=[B, 32, 64]
+ngpt_block_3_n63       l2_norm        x=node:ngpt_block_3_n62/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_3_mlp_u3    linear         x=node:ngpt_block_3_n63/out:[B, 32, 64]                                                out=[B, 32, 192]
+ngpt_block_3_s_u3      learned_scale  x=node:ngpt_block_3_mlp_u3/out:[B, 32, 192]                                            out=[B, 32, 192]
+ngpt_block_3_mlp_v3    linear         x=node:ngpt_block_3_n63/out:[B, 32, 64]                                                out=[B, 32, 192]
+ngpt_block_3_s_v3      learned_scale  x=node:ngpt_block_3_mlp_v3/out:[B, 32, 192]                                            out=[B, 32, 192]
+ngpt_block_3_n68       scale          x=node:ngpt_block_3_s_v3/out:[B, 32, 192]                                              out=[B, 32, 192]
+ngpt_block_3_n69       silu           x=node:ngpt_block_3_n68/out:[B, 32, 192]                                               out=[B, 32, 192]
+ngpt_block_3_n70       mul            a=node:ngpt_block_3_s_u3/out:[B, 32, 192], b=node:ngpt_block_3_n69/out:[B, 32, 192]    out=[B, 32, 192]
+ngpt_block_3_mlp_o3    linear         x=node:ngpt_block_3_n70/out:[B, 32, 192]                                               out=[B, 32, 64]
+ngpt_block_3_n72       l2_norm        x=node:ngpt_block_3_mlp_o3/out:[B, 32, 64]                                             out=[B, 32, 64]
+ngpt_block_3_n73       sub            a=node:ngpt_block_3_n72/out:[B, 32, 64], b=node:ngpt_block_3_n63/out:[B, 32, 64]       out=[B, 32, 64]
+ngpt_block_3_alpha_m3  learned_scale  x=node:ngpt_block_3_n73/out:[B, 32, 64]                                                out=[B, 32, 64]
+ngpt_block_3_n75       add            a=node:ngpt_block_3_n63/out:[B, 32, 64], b=node:ngpt_block_3_alpha_m3/out:[B, 32, 64]  out=[B, 32, 64]
+ngpt_block_3_n76       l2_norm        x=node:ngpt_block_3_n75/out:[B, 32, 64]                                                out=[B, 32, 64]
+lm_head                linear         x=node:ngpt_block_3_n76/out:[B, 32, 64]                                                out=[B, 32, 256]
+s_z                    learned_scale  x=node:lm_head/out:[B, 32, 256]                                                        out=[B, 32, 256]
+```
+
+Parameters: 248,064. Architecture follows Loshchilov et al. 2024 (NVIDIA, ICLR 2025), "nGPT: Normalized Transformer with Representation Learning on the Hypersphere" (arXiv:2410.01131); parameter count: tok_emb 256·64 = 16,384, 4 blocks (each 4·64·64 attention + 64 alpha_a + 64·192 mlp_u + 192 s_u + 64·192 mlp_v + 192 s_v + 192·64 mlp_o + 64 alpha_m = 53,760 -> 215,040), lm_head 64·256 = 16,384, s_z 256; total 248,064.
+
+## Tiny DeepSeek Native Sparse Attention (NSA) 3-Branch Transformer
+
+A 32-token GQA transformer (4 query heads, 2 KV heads) implementing DeepSeek Native Sparse Attention (NSA): each block fuses (1) a block-compressed coarse attention branch (strided conv1d -> sdpa), (2) a fine causal top-k block-selection branch (block_sparse_attention with pattern='topk', block_size=4, top_k=2) routed by GQA-averaged compressed-branch importance probabilities p_slc, and (3) a local causal sliding-window branch (sdpa with window_size=8) via learned per-token sigmoid branch gates.
+
+`examples/networks/nsa_tiny.hndl`
+
+```python
+# Tiny DeepSeek Native Sparse Attention (NSA, arXiv:2502.11089, ACL '25 Best Paper)
+# 3-branch hierarchical sparse attention decoder composing:
+#   1. Compressed coarse branch: block-strided conv1d -> sdpa
+#   2. Fine block selection branch: GQA-aligned block_sparse_attention(pattern="topk")
+#      driven by compressed-branch block importance probabilities p_slc
+#   3. Local sliding-window branch: sdpa(causal=True, window_size=8)
+# fused per token by learned sigmoid branch gates before o_proj.
+
+VOCAB = 256
+T = 32
+D = 64
+HEADS = 4
+KV_HEADS = 2
+HEAD_DIM = 16
+KV_DIM = 32
+BLK = 4
+N_BLK = 8
+TOP_K = 2
+WIN = 8
+FFN = 192
+
+def nsa_block(x):
+    h = rms_norm(x, name="attn_norm")
+    q = linear(h, D, bias=False, name="q_proj")
+    k = linear(h, KV_DIM, bias=False, name="k_proj")
+    v = linear(h, KV_DIM, bias=False, name="v_proj")
+
+    # Branch 1: compressed coarse KV blocks [B, N_BLK, KV_DIM]
+    k_cmp = conv1d(k, KV_DIM, kernel_size=BLK, stride=BLK, channels_last=True, bias=False, name="k_cmp")
+    v_cmp = conv1d(v, KV_DIM, kernel_size=BLK, stride=BLK, channels_last=True, bias=False, name="v_cmp")
+    y_cmp = sdpa(q, k_cmp, v_cmp, HEADS, kv_heads=KV_HEADS, name="cmp_attn")
+
+    # Derive GQA-group-averaged compressed importance probabilities [B, KV_HEADS, T, N_BLK]
+    q_grp = transpose(mean(reshape(q, T, KV_HEADS, 2, HEAD_DIM), 3), 1, 2)
+    k_cmp_t = permute(reshape(k_cmp, N_BLK, KV_HEADS, HEAD_DIM), 2, 3, 1)
+    p_slc = softmax(scale(matmul(q_grp, k_cmp_t), 0.25), -1)
+
+    # Branch 2: fine causal top-k block-selected attention using p_slc
+    y_slc = block_sparse_attention(
+        q,
+        k,
+        v,
+        HEADS,
+        kv_heads=KV_HEADS,
+        pattern="topk",
+        block_size=BLK,
+        top_k=TOP_K,
+        causal=True,
+        block_scores=p_slc,
+        name="slc_attn",
+    )
+
+    # Branch 3: local causal sliding-window attention
+    y_swa = sdpa(q, k, v, HEADS, kv_heads=KV_HEADS, causal=True, window_size=WIN, name="swa_attn")
+
+    # Learned sigmoid branch gates: o_t = g_cmp * y_cmp + g_slc * y_slc + g_swa * y_swa
+    g_cmp, g_slc, g_swa = chunk(sigmoid(linear(h, 3, bias=True, name="gate_proj")), 3, dim=2)
+    y_fused = add(
+        add(broadcast_mul(y_cmp, g_cmp), broadcast_mul(y_slc, g_slc)),
+        broadcast_mul(y_swa, g_swa),
+    )
+    x = add(x, linear(y_fused, D, bias=False, name="o_proj"))
+    return add(x, swiglu(rms_norm(x, name="ffn_norm"), FFN, bias=False, name="ffn"))
+
+x = embedding(VOCAB, D, name="tok_emb")
+
+for _ in range(2):
+    x = nsa_block(x, name="block")
+
+rms_norm(x, name="final_norm")
+linear(bias=False, name="lm_head")
+```
+
+Input `['B', 32]` (`input_dtype="int64"`) → output `['B', 32, 256]`.
+
+```text
+Network: [B, 32] -> [B, 32, 256]  dtype=float32  input_dtype=int64
+name               operation               input shapes                                                                                                                                                          output shapes
+tok_emb            embedding               ids=input:x:[B, 32]                                                                                                                                                   out=[B, 32, 64]
+block_0_attn_norm  rms_norm                x=node:tok_emb/out:[B, 32, 64]                                                                                                                                        out=[B, 32, 64]
+block_0_q_proj     linear                  x=node:block_0_attn_norm/out:[B, 32, 64]                                                                                                                              out=[B, 32, 64]
+block_0_k_proj     linear                  x=node:block_0_attn_norm/out:[B, 32, 64]                                                                                                                              out=[B, 32, 32]
+block_0_v_proj     linear                  x=node:block_0_attn_norm/out:[B, 32, 64]                                                                                                                              out=[B, 32, 32]
+block_0_k_cmp      conv1d                  x=node:block_0_k_proj/out:[B, 32, 32]                                                                                                                                 out=[B, 8, 32]
+block_0_v_cmp      conv1d                  x=node:block_0_v_proj/out:[B, 32, 32]                                                                                                                                 out=[B, 8, 32]
+block_0_cmp_attn   sdpa                    q=node:block_0_q_proj/out:[B, 32, 64], k=node:block_0_k_cmp/out:[B, 8, 32], v=node:block_0_v_cmp/out:[B, 8, 32]                                                       out=[B, 32, 64]
+block_0_n8         reshape                 x=node:block_0_q_proj/out:[B, 32, 64]                                                                                                                                 out=[B, 32, 2, 2, 16]
+block_0_n9         mean                    x=node:block_0_n8/out:[B, 32, 2, 2, 16]                                                                                                                               out=[B, 32, 2, 16]
+block_0_n10        transpose               x=node:block_0_n9/out:[B, 32, 2, 16]                                                                                                                                  out=[B, 2, 32, 16]
+block_0_n11        reshape                 x=node:block_0_k_cmp/out:[B, 8, 32]                                                                                                                                   out=[B, 8, 2, 16]
+block_0_n12        permute                 x=node:block_0_n11/out:[B, 8, 2, 16]                                                                                                                                  out=[B, 2, 16, 8]
+block_0_n13        matmul                  a=node:block_0_n10/out:[B, 2, 32, 16], b=node:block_0_n12/out:[B, 2, 16, 8]                                                                                           out=[B, 2, 32, 8]
+block_0_n14        scale                   x=node:block_0_n13/out:[B, 2, 32, 8]                                                                                                                                  out=[B, 2, 32, 8]
+block_0_n15        softmax                 x=node:block_0_n14/out:[B, 2, 32, 8]                                                                                                                                  out=[B, 2, 32, 8]
+block_0_slc_attn   block_sparse_attention  q=node:block_0_q_proj/out:[B, 32, 64], k=node:block_0_k_proj/out:[B, 32, 32], v=node:block_0_v_proj/out:[B, 32, 32], block_scores=node:block_0_n15/out:[B, 2, 32, 8]  out=[B, 32, 64]
+block_0_swa_attn   sdpa                    q=node:block_0_q_proj/out:[B, 32, 64], k=node:block_0_k_proj/out:[B, 32, 32], v=node:block_0_v_proj/out:[B, 32, 32]                                                   out=[B, 32, 64]
+block_0_gate_proj  linear                  x=node:block_0_attn_norm/out:[B, 32, 64]                                                                                                                              out=[B, 32, 3]
+block_0_n19        sigmoid                 x=node:block_0_gate_proj/out:[B, 32, 3]                                                                                                                               out=[B, 32, 3]
+block_0_n20        chunk                   x=node:block_0_n19/out:[B, 32, 3]                                                                                                                                     out0=[B, 32, 1], out1=[B, 32, 1], out2=[B, 32, 1]
+block_0_n21        broadcast_mul           a=node:block_0_cmp_attn/out:[B, 32, 64], b=node:block_0_n20/out0:[B, 32, 1]                                                                                           out=[B, 32, 64]
+block_0_n22        broadcast_mul           a=node:block_0_slc_attn/out:[B, 32, 64], b=node:block_0_n20/out1:[B, 32, 1]                                                                                           out=[B, 32, 64]
+block_0_n23        add                     a=node:block_0_n21/out:[B, 32, 64], b=node:block_0_n22/out:[B, 32, 64]                                                                                                out=[B, 32, 64]
+block_0_n24        broadcast_mul           a=node:block_0_swa_attn/out:[B, 32, 64], b=node:block_0_n20/out2:[B, 32, 1]                                                                                           out=[B, 32, 64]
+block_0_n25        add                     a=node:block_0_n23/out:[B, 32, 64], b=node:block_0_n24/out:[B, 32, 64]                                                                                                out=[B, 32, 64]
+block_0_o_proj     linear                  x=node:block_0_n25/out:[B, 32, 64]                                                                                                                                    out=[B, 32, 64]
+block_0_n27        add                     a=node:tok_emb/out:[B, 32, 64], b=node:block_0_o_proj/out:[B, 32, 64]                                                                                                 out=[B, 32, 64]
+block_0_ffn_norm   rms_norm                x=node:block_0_n27/out:[B, 32, 64]                                                                                                                                    out=[B, 32, 64]
+block_0_ffn        swiglu                  x=node:block_0_ffn_norm/out:[B, 32, 64]                                                                                                                               out=[B, 32, 64]
+block_0_n30        add                     a=node:block_0_n27/out:[B, 32, 64], b=node:block_0_ffn/out:[B, 32, 64]                                                                                                out=[B, 32, 64]
+block_1_attn_norm  rms_norm                x=node:block_0_n30/out:[B, 32, 64]                                                                                                                                    out=[B, 32, 64]
+block_1_q_proj     linear                  x=node:block_1_attn_norm/out:[B, 32, 64]                                                                                                                              out=[B, 32, 64]
+block_1_k_proj     linear                  x=node:block_1_attn_norm/out:[B, 32, 64]                                                                                                                              out=[B, 32, 32]
+block_1_v_proj     linear                  x=node:block_1_attn_norm/out:[B, 32, 64]                                                                                                                              out=[B, 32, 32]
+block_1_k_cmp      conv1d                  x=node:block_1_k_proj/out:[B, 32, 32]                                                                                                                                 out=[B, 8, 32]
+block_1_v_cmp      conv1d                  x=node:block_1_v_proj/out:[B, 32, 32]                                                                                                                                 out=[B, 8, 32]
+block_1_cmp_attn   sdpa                    q=node:block_1_q_proj/out:[B, 32, 64], k=node:block_1_k_cmp/out:[B, 8, 32], v=node:block_1_v_cmp/out:[B, 8, 32]                                                       out=[B, 32, 64]
+block_1_n38        reshape                 x=node:block_1_q_proj/out:[B, 32, 64]                                                                                                                                 out=[B, 32, 2, 2, 16]
+block_1_n39        mean                    x=node:block_1_n38/out:[B, 32, 2, 2, 16]                                                                                                                              out=[B, 32, 2, 16]
+block_1_n40        transpose               x=node:block_1_n39/out:[B, 32, 2, 16]                                                                                                                                 out=[B, 2, 32, 16]
+block_1_n41        reshape                 x=node:block_1_k_cmp/out:[B, 8, 32]                                                                                                                                   out=[B, 8, 2, 16]
+block_1_n42        permute                 x=node:block_1_n41/out:[B, 8, 2, 16]                                                                                                                                  out=[B, 2, 16, 8]
+block_1_n43        matmul                  a=node:block_1_n40/out:[B, 2, 32, 16], b=node:block_1_n42/out:[B, 2, 16, 8]                                                                                           out=[B, 2, 32, 8]
+block_1_n44        scale                   x=node:block_1_n43/out:[B, 2, 32, 8]                                                                                                                                  out=[B, 2, 32, 8]
+block_1_n45        softmax                 x=node:block_1_n44/out:[B, 2, 32, 8]                                                                                                                                  out=[B, 2, 32, 8]
+block_1_slc_attn   block_sparse_attention  q=node:block_1_q_proj/out:[B, 32, 64], k=node:block_1_k_proj/out:[B, 32, 32], v=node:block_1_v_proj/out:[B, 32, 32], block_scores=node:block_1_n45/out:[B, 2, 32, 8]  out=[B, 32, 64]
+block_1_swa_attn   sdpa                    q=node:block_1_q_proj/out:[B, 32, 64], k=node:block_1_k_proj/out:[B, 32, 32], v=node:block_1_v_proj/out:[B, 32, 32]                                                   out=[B, 32, 64]
+block_1_gate_proj  linear                  x=node:block_1_attn_norm/out:[B, 32, 64]                                                                                                                              out=[B, 32, 3]
+block_1_n49        sigmoid                 x=node:block_1_gate_proj/out:[B, 32, 3]                                                                                                                               out=[B, 32, 3]
+block_1_n50        chunk                   x=node:block_1_n49/out:[B, 32, 3]                                                                                                                                     out0=[B, 32, 1], out1=[B, 32, 1], out2=[B, 32, 1]
+block_1_n51        broadcast_mul           a=node:block_1_cmp_attn/out:[B, 32, 64], b=node:block_1_n50/out0:[B, 32, 1]                                                                                           out=[B, 32, 64]
+block_1_n52        broadcast_mul           a=node:block_1_slc_attn/out:[B, 32, 64], b=node:block_1_n50/out1:[B, 32, 1]                                                                                           out=[B, 32, 64]
+block_1_n53        add                     a=node:block_1_n51/out:[B, 32, 64], b=node:block_1_n52/out:[B, 32, 64]                                                                                                out=[B, 32, 64]
+block_1_n54        broadcast_mul           a=node:block_1_swa_attn/out:[B, 32, 64], b=node:block_1_n50/out2:[B, 32, 1]                                                                                           out=[B, 32, 64]
+block_1_n55        add                     a=node:block_1_n53/out:[B, 32, 64], b=node:block_1_n54/out:[B, 32, 64]                                                                                                out=[B, 32, 64]
+block_1_o_proj     linear                  x=node:block_1_n55/out:[B, 32, 64]                                                                                                                                    out=[B, 32, 64]
+block_1_n57        add                     a=node:block_0_n30/out:[B, 32, 64], b=node:block_1_o_proj/out:[B, 32, 64]                                                                                             out=[B, 32, 64]
+block_1_ffn_norm   rms_norm                x=node:block_1_n57/out:[B, 32, 64]                                                                                                                                    out=[B, 32, 64]
+block_1_ffn        swiglu                  x=node:block_1_ffn_norm/out:[B, 32, 64]                                                                                                                               out=[B, 32, 64]
+block_1_n60        add                     a=node:block_1_n57/out:[B, 32, 64], b=node:block_1_ffn/out:[B, 32, 64]                                                                                                out=[B, 32, 64]
+final_norm         rms_norm                x=node:block_1_n60/out:[B, 32, 64]                                                                                                                                    out=[B, 32, 64]
+lm_head            linear                  x=node:final_norm/out:[B, 32, 64]                                                                                                                                     out=[B, 32, 256]
+```
+
+Parameters: 148,166. Architecture follows Yuan et al. 2025, "Native Sparse Attention: Hardware-Aligned and Natively Trainable Sparse Attention" (DeepSeek-AI, arXiv:2502.11089, ACL 2025 Best Paper); parameter count checked against plain PyTorch: tok_emb 256·64 = 16,384, 2 blocks with (attn_norm 64 + q_proj 4,096 + k_proj 2,048 + v_proj 2,048 + k_cmp 4·32·32 = 4,096 + v_cmp 4·32·32 = 4,096 + gate_proj 64·3+3 = 195 + o_proj 4,096 + ffn_norm 64 + SwiGLU 3·64·192 = 36,864) = 2·57,667 = 115,334, final_norm 64, lm_head 16,384; total 148,166.
+
+## Tiny DeepMind PEER Product-Key Expert Transformer
+
+A 2-layer causal RoPE Transformer replacing dense feed-forward blocks with DeepMind PEER product_key_experts memory layers (subkeys=32 yielding 1,024 singleton rank-1 experts per layer, heads=4, top_k=8, key_dim=32, LayerNorm queries, GELU experts) for O(sqrt(N)) product-key routing and sparse F.embedding evaluation with full InferenceCache tokenwise streaming support.
+
+`examples/networks/peer_tiny.hndl`
+
+```python
+# Tiny DeepMind PEER (Mixture of A Million Experts, arXiv:2407.04153) causal
+# Transformer replacing dense FFN blocks with O(sqrt(N)) 2D product-key
+# singleton rank-1 expert memory layers (subkeys=32 -> 1,024 singleton experts
+# per layer, heads=4, top_k=8 -> 32 sparse active experts per token).
+
+def peer_block(x):
+    h = rms_norm(x, name="attn_norm")
+    a = attention(h, 4, causal=True, rope=True, bias=False, name="attn")
+    r = add(x, a, name="attn_res")
+    h2 = rms_norm(r, name="peer_norm")
+    p = product_key_experts(
+        h2, 32, heads=4, top_k=8, key_dim=32,
+        activation="gelu", query_norm="layer_norm", name="peer",
+    )
+    return add(r, p, name="peer_res")
+
+h = embedding(256, 64, name="tok_emb")
+for _ in range(2):
+    h = peer_block(h)
+rms_norm(h, name="final_norm")
+linear(bias=False, name="lm_head")
+```
+
+Input `['B', 16]` (`input_dtype="int64"`) → output `['B', 16, 256]`.
+
+```text
+Network: [B, 16] -> [B, 16, 256]  dtype=float32  input_dtype=int64
+name                     operation            input shapes                                                                              output shapes
+tok_emb                  embedding            ids=input:x:[B, 16]                                                                       out=[B, 16, 64]
+peer_block_0_attn_norm0  rms_norm             x=node:tok_emb/out:[B, 16, 64]                                                            out=[B, 16, 64]
+peer_block_0_attn0       attention            x=node:peer_block_0_attn_norm0/out:[B, 16, 64]                                            out=[B, 16, 64]
+peer_block_0_attn_res0   add                  a=node:tok_emb/out:[B, 16, 64], b=node:peer_block_0_attn0/out:[B, 16, 64]                 out=[B, 16, 64]
+peer_block_0_peer_norm0  rms_norm             x=node:peer_block_0_attn_res0/out:[B, 16, 64]                                             out=[B, 16, 64]
+peer_block_0_peer0       product_key_experts  x=node:peer_block_0_peer_norm0/out:[B, 16, 64]                                            out=[B, 16, 64]
+peer_block_0_peer_res0   add                  a=node:peer_block_0_attn_res0/out:[B, 16, 64], b=node:peer_block_0_peer0/out:[B, 16, 64]  out=[B, 16, 64]
+peer_block_1_attn_norm1  rms_norm             x=node:peer_block_0_peer_res0/out:[B, 16, 64]                                             out=[B, 16, 64]
+peer_block_1_attn1       attention            x=node:peer_block_1_attn_norm1/out:[B, 16, 64]                                            out=[B, 16, 64]
+peer_block_1_attn_res1   add                  a=node:peer_block_0_peer_res0/out:[B, 16, 64], b=node:peer_block_1_attn1/out:[B, 16, 64]  out=[B, 16, 64]
+peer_block_1_peer_norm1  rms_norm             x=node:peer_block_1_attn_res1/out:[B, 16, 64]                                             out=[B, 16, 64]
+peer_block_1_peer1       product_key_experts  x=node:peer_block_1_peer_norm1/out:[B, 16, 64]                                            out=[B, 16, 64]
+peer_block_1_peer_res1   add                  a=node:peer_block_1_attn_res1/out:[B, 16, 64], b=node:peer_block_1_peer1/out:[B, 16, 64]  out=[B, 16, 64]
+final_norm               rms_norm             x=node:peer_block_1_peer_res1/out:[B, 16, 64]                                             out=[B, 16, 64]
+lm_head                  linear               x=node:final_norm/out:[B, 16, 64]                                                         out=[B, 16, 256]
+```
+
+Parameters: 352,704. He, "Mixture of A Million Experts" (Google DeepMind, arXiv:2407.04153, 2024); tok_emb 16,384 + 2*(attn_norm 64 + attn 16,384 + peer_norm 64 + peer [query_proj 8,192 + q_norm 64 + subkeys 4,096 + u/v tables 131,072 = 143,424]) + final_norm 64 + lm_head 16,384 = 352,704 total stored parameters (98,752 active per token).
+
+## Tiny PixelDiT Dual-Level Diffusion Transformer
+
+A 16×16 VAE-free PixelDiT dual-level Diffusion Transformer: 2 patch-level semantic DiT blocks over 4×4 patches expand into per-pixel conditioning tokens modulating 2 pixel-level DiT blocks via rank-3 per-token AdaLN-Zero and Pixel Token Compaction (PTC), reconstructed with patch_fold.
+
+`examples/networks/pixeldit_tiny.hndl`
+
+```python
+# PixelDiT (arXiv:2511.20645, CVPR 2026 Oral) dual-level patch + pixel Diffusion Transformer
+# at 16x16 scale (patch_size=4 -> 16 coarse patch tokens, 256 fine pixel tokens):
+# 2 patch-level semantic DiT blocks expand via patch_fold(4) -> patch_unfold(1) into per-pixel
+# conditioning tokens modulating 2 pixel-level DiT blocks via rank-3 per-token AdaLN-Zero and
+# Pixel Token Compaction (PTC), then reconstruct pixels with patch_fold(1).
+
+p_raw = patch_unfold(x, 4, name="patch_unfold")
+s = linear(p_raw, 64, name="patch_stem")
+s = pos_embed(s, 16, name="patch_pos")
+
+for _ in range(2):
+    sn_a, sg_a = adaln_zero(s, cond, name="patch_attn_adaln")
+    sa = attention(sn_a, 4, qk_norm="rms_norm", name="patch_attn")
+    s = add(s, mul(sa, sg_a), name="patch_attn_res")
+
+    sn_f, sg_f = adaln_zero(s, cond, name="patch_ffn_adaln")
+    sf = swiglu(sn_f, 192, bias=False, name="patch_ffn")
+    s = add(s, mul(sf, sg_f), name="patch_ffn_res")
+
+cond_tok = reshape(cond, 1, 64, name="cond_expand")
+s_cond = broadcast_add(s, cond_tok, name="patch_cond_fuse")
+pix_cond_map = patch_fold(linear(s_cond, 256, name="pix_cond_expand"), 4, spatial_shape=(16, 16), name="pix_cond_fold")
+pix_cond = patch_unfold(pix_cond_map, 1, name="pix_cond_tokens")
+
+px = linear(patch_unfold(x, 1, name="pix_unfold"), 16, name="pix_stem")
+px = pos_embed(px, 256, name="pix_pos")
+
+for _ in range(2):
+    pn_a, pg_a = adaln_zero(px, pix_cond, name="pix_attn_adaln")
+    compact_in = patch_unfold(patch_fold(pn_a, 1, spatial_shape=(16, 16), name="ptc_to_2d"), 4, name="ptc_pack")
+    compact = linear(compact_in, 64, name="ptc_down")
+    compact_attn = attention(compact, 4, qk_norm="rms_norm", name="pix_attn")
+    expanded = patch_unfold(
+        patch_fold(linear(compact_attn, 256, name="ptc_up"), 4, spatial_shape=(16, 16), name="ptc_to_pix"),
+        1,
+        name="ptc_unpack",
+    )
+    px = add(px, mul(expanded, pg_a), name="pix_attn_res")
+
+    pn_f, pg_f = adaln_zero(px, pix_cond, name="pix_ffn_adaln")
+    pf = swiglu(pn_f, 32, bias=False, name="pix_ffn")
+    px = add(px, mul(pf, pg_f), name="pix_ffn_res")
+
+px_out = adaln_zero(px, pix_cond, gate=False, name="pix_final_adaln")
+rgb_tok = linear(px_out, 3, name="pix_head")
+patch_fold(rgb_tok, 1, name="to_pixels")
+```
+
+Input `x=['B', 3, 16, 16]`, `cond=['B', 64]` → output `['B', 3, 16, 16]`.
+
+```text
+Network: x=[B, 3, 16, 16], cond=[B, 64] -> [B, 3, 16, 16]  dtype=float32
+name               operation      input shapes                                                                       output shapes
+patch_unfold       patch_unfold   x=input:x:[B, 3, 16, 16]                                                           out=[B, 16, 48]
+patch_stem         linear         x=node:patch_unfold/out:[B, 16, 48]                                                out=[B, 16, 64]
+patch_pos          pos_embed      x=node:patch_stem/out:[B, 16, 64]                                                  out=[B, 16, 64]
+patch_attn_adaln0  adaln_zero     x=node:patch_pos/out:[B, 16, 64], cond=input:cond:[B, 64]                          out=[B, 16, 64], gate=[B, 16, 64]
+patch_attn0        attention      x=node:patch_attn_adaln0/out:[B, 16, 64]                                           out=[B, 16, 64]
+n5                 mul            a=node:patch_attn0/out:[B, 16, 64], b=node:patch_attn_adaln0/gate:[B, 16, 64]      out=[B, 16, 64]
+patch_attn_res0    add            a=node:patch_pos/out:[B, 16, 64], b=node:n5/out:[B, 16, 64]                        out=[B, 16, 64]
+patch_ffn_adaln0   adaln_zero     x=node:patch_attn_res0/out:[B, 16, 64], cond=input:cond:[B, 64]                    out=[B, 16, 64], gate=[B, 16, 64]
+patch_ffn0         swiglu         x=node:patch_ffn_adaln0/out:[B, 16, 64]                                            out=[B, 16, 64]
+n9                 mul            a=node:patch_ffn0/out:[B, 16, 64], b=node:patch_ffn_adaln0/gate:[B, 16, 64]        out=[B, 16, 64]
+patch_ffn_res0     add            a=node:patch_attn_res0/out:[B, 16, 64], b=node:n9/out:[B, 16, 64]                  out=[B, 16, 64]
+patch_attn_adaln1  adaln_zero     x=node:patch_ffn_res0/out:[B, 16, 64], cond=input:cond:[B, 64]                     out=[B, 16, 64], gate=[B, 16, 64]
+patch_attn1        attention      x=node:patch_attn_adaln1/out:[B, 16, 64]                                           out=[B, 16, 64]
+n13                mul            a=node:patch_attn1/out:[B, 16, 64], b=node:patch_attn_adaln1/gate:[B, 16, 64]      out=[B, 16, 64]
+patch_attn_res1    add            a=node:patch_ffn_res0/out:[B, 16, 64], b=node:n13/out:[B, 16, 64]                  out=[B, 16, 64]
+patch_ffn_adaln1   adaln_zero     x=node:patch_attn_res1/out:[B, 16, 64], cond=input:cond:[B, 64]                    out=[B, 16, 64], gate=[B, 16, 64]
+patch_ffn1         swiglu         x=node:patch_ffn_adaln1/out:[B, 16, 64]                                            out=[B, 16, 64]
+n17                mul            a=node:patch_ffn1/out:[B, 16, 64], b=node:patch_ffn_adaln1/gate:[B, 16, 64]        out=[B, 16, 64]
+patch_ffn_res1     add            a=node:patch_attn_res1/out:[B, 16, 64], b=node:n17/out:[B, 16, 64]                 out=[B, 16, 64]
+cond_expand        reshape        x=input:cond:[B, 64]                                                               out=[B, 1, 64]
+patch_cond_fuse    broadcast_add  a=node:patch_ffn_res1/out:[B, 16, 64], b=node:cond_expand/out:[B, 1, 64]           out=[B, 16, 64]
+pix_cond_expand    linear         x=node:patch_cond_fuse/out:[B, 16, 64]                                             out=[B, 16, 256]
+pix_cond_fold      patch_fold     x=node:pix_cond_expand/out:[B, 16, 256]                                            out=[B, 16, 16, 16]
+pix_cond_tokens    patch_unfold   x=node:pix_cond_fold/out:[B, 16, 16, 16]                                           out=[B, 256, 16]
+pix_unfold         patch_unfold   x=input:x:[B, 3, 16, 16]                                                           out=[B, 256, 3]
+pix_stem           linear         x=node:pix_unfold/out:[B, 256, 3]                                                  out=[B, 256, 16]
+pix_pos            pos_embed      x=node:pix_stem/out:[B, 256, 16]                                                   out=[B, 256, 16]
+pix_attn_adaln0    adaln_zero     x=node:pix_pos/out:[B, 256, 16], cond=node:pix_cond_tokens/out:[B, 256, 16]        out=[B, 256, 16], gate=[B, 256, 16]
+ptc_to_2d0         patch_fold     x=node:pix_attn_adaln0/out:[B, 256, 16]                                            out=[B, 16, 16, 16]
+ptc_pack0          patch_unfold   x=node:ptc_to_2d0/out:[B, 16, 16, 16]                                              out=[B, 16, 256]
+ptc_down0          linear         x=node:ptc_pack0/out:[B, 16, 256]                                                  out=[B, 16, 64]
+pix_attn0          attention      x=node:ptc_down0/out:[B, 16, 64]                                                   out=[B, 16, 64]
+ptc_up0            linear         x=node:pix_attn0/out:[B, 16, 64]                                                   out=[B, 16, 256]
+ptc_to_pix0        patch_fold     x=node:ptc_up0/out:[B, 16, 256]                                                    out=[B, 16, 16, 16]
+ptc_unpack0        patch_unfold   x=node:ptc_to_pix0/out:[B, 16, 16, 16]                                             out=[B, 256, 16]
+n35                mul            a=node:ptc_unpack0/out:[B, 256, 16], b=node:pix_attn_adaln0/gate:[B, 256, 16]      out=[B, 256, 16]
+pix_attn_res0      add            a=node:pix_pos/out:[B, 256, 16], b=node:n35/out:[B, 256, 16]                       out=[B, 256, 16]
+pix_ffn_adaln0     adaln_zero     x=node:pix_attn_res0/out:[B, 256, 16], cond=node:pix_cond_tokens/out:[B, 256, 16]  out=[B, 256, 16], gate=[B, 256, 16]
+pix_ffn0           swiglu         x=node:pix_ffn_adaln0/out:[B, 256, 16]                                             out=[B, 256, 16]
+n39                mul            a=node:pix_ffn0/out:[B, 256, 16], b=node:pix_ffn_adaln0/gate:[B, 256, 16]          out=[B, 256, 16]
+pix_ffn_res0       add            a=node:pix_attn_res0/out:[B, 256, 16], b=node:n39/out:[B, 256, 16]                 out=[B, 256, 16]
+pix_attn_adaln1    adaln_zero     x=node:pix_ffn_res0/out:[B, 256, 16], cond=node:pix_cond_tokens/out:[B, 256, 16]   out=[B, 256, 16], gate=[B, 256, 16]
+ptc_to_2d1         patch_fold     x=node:pix_attn_adaln1/out:[B, 256, 16]                                            out=[B, 16, 16, 16]
+ptc_pack1          patch_unfold   x=node:ptc_to_2d1/out:[B, 16, 16, 16]                                              out=[B, 16, 256]
+ptc_down1          linear         x=node:ptc_pack1/out:[B, 16, 256]                                                  out=[B, 16, 64]
+pix_attn1          attention      x=node:ptc_down1/out:[B, 16, 64]                                                   out=[B, 16, 64]
+ptc_up1            linear         x=node:pix_attn1/out:[B, 16, 64]                                                   out=[B, 16, 256]
+ptc_to_pix1        patch_fold     x=node:ptc_up1/out:[B, 16, 256]                                                    out=[B, 16, 16, 16]
+ptc_unpack1        patch_unfold   x=node:ptc_to_pix1/out:[B, 16, 16, 16]                                             out=[B, 256, 16]
+n49                mul            a=node:ptc_unpack1/out:[B, 256, 16], b=node:pix_attn_adaln1/gate:[B, 256, 16]      out=[B, 256, 16]
+pix_attn_res1      add            a=node:pix_ffn_res0/out:[B, 256, 16], b=node:n49/out:[B, 256, 16]                  out=[B, 256, 16]
+pix_ffn_adaln1     adaln_zero     x=node:pix_attn_res1/out:[B, 256, 16], cond=node:pix_cond_tokens/out:[B, 256, 16]  out=[B, 256, 16], gate=[B, 256, 16]
+pix_ffn1           swiglu         x=node:pix_ffn_adaln1/out:[B, 256, 16]                                             out=[B, 256, 16]
+n53                mul            a=node:pix_ffn1/out:[B, 256, 16], b=node:pix_ffn_adaln1/gate:[B, 256, 16]          out=[B, 256, 16]
+pix_ffn_res1       add            a=node:pix_attn_res1/out:[B, 256, 16], b=node:n53/out:[B, 256, 16]                 out=[B, 256, 16]
+pix_final_adaln    adaln_zero     x=node:pix_ffn_res1/out:[B, 256, 16], cond=node:pix_cond_tokens/out:[B, 256, 16]   out=[B, 256, 16]
+pix_head           linear         x=node:pix_final_adaln/out:[B, 256, 16]                                            out=[B, 256, 3]
+to_pixels          patch_fold     x=node:pix_head/out:[B, 256, 3]                                                    out=[B, 3, 16, 16]
+```
+
+Parameters: 288,403. Architecture follows Yu et al. 2025, "PixelDiT: Pixel Diffusion Transformers for Image Generation" (arXiv:2511.20645, CVPR 2026 Oral); parameter count checked against plain PyTorch: patch_stem 3,136, patch_pos 1,024, 2 patch blocks (2·78,496 = 156,992), pix_cond_expand 64·256+256 = 16,640, pix_stem 3·16+16 = 64, pix_pos 256·16 = 4,096, 2 pixel blocks each (2·816 + 16,448 + 16,672 + 16,640 + 1,536 = 52,928) = 105,856, pix_final_adaln 16·32+32 = 544, pix_head 16·3+3 = 51; total = 288,403.
 
 ## Tiny Qwen3 GQA QK-Norm Causal Decoder
 
@@ -1261,6 +3040,146 @@ index  name       operation        input shape        output shape
 
 Parameters: 11,689,512. He et al., "Deep Residual Learning for Image Recognition" (CVPR 2016), configuration ResNet-18; the count equals torchvision.models.resnet18(), sum(p.numel() for p in m.parameters()) == 11,689,512, because hndl's resblock is torchvision's BasicBlock — bias-free 3×3 convolutions with batch norm, and a 1×1 convolution plus norm on each downsampling shortcut.
 
+## Tiny RWKV-7 Goose Pure-RNN Language Model
+
+A 64-token 100% attention-free RWKV-7 "Goose" language model: learned token embeddings followed by 4 blocks composing causal 1-step token-shift mixing (shift + learned per-channel lerp), cross-layer v_first residual gating from layer 0, generalized diagonal-plus-low-rank (DPLR) state evolution via gated_delta_attention(..., rule="dplr"), and token-shifted Squared-ReLU channel-mixing blocks, followed by final RMSNorm and linear LM head. Supports constant-memory O(1) InferenceCache streaming.
+
+`examples/networks/rwkv7_tiny.hndl`
+
+```python
+# RWKV-7 "Goose" (arXiv:2503.14456) pure attention-free causal language model
+# composing causal token-shift mixing (shift + learned per-channel lerp),
+# cross-layer v_first residual gating from layer 0, generalized diagonal-plus-
+# low-rank (DPLR) time-mixing via gated_delta_attention(..., rule="dplr"),
+# and token-shifted Squared-ReLU channel-mixing blocks.
+
+def token_shift(x):
+    return add(x, learned_scale(sub(shift(x, steps=1, name="lag"), x), per_channel=True, init_value=0.5, name="mu"))
+
+def channel_mix(h):
+    x = rms_norm(h, name="cm_norm")
+    xm = token_shift(x, name="cm_shift")
+    k = relu(linear(xm, 192, bias=False, name="cm_key"))
+    return add(h, linear(mul(k, k), 64, bias=False, name="cm_val"))
+
+h = embedding(256, 64, name="tok_emb")
+
+# Layer 0 establishes the cross-layer v_first anchor
+x0 = rms_norm(h, name="l0_tm_norm")
+x0_mix = token_shift(x0, name="l0_tm_shift")
+v_first = linear(x0_mix, 64, bias=False, name="v_first_proj")
+h = add(h, gated_delta_attention(x0_mix, 4, decay_kind="channel", rule="dplr", conv_size=0, chunk_size=16, name="l0_tm"))
+h = channel_mix(h, name="l0_cm")
+
+# Layers 1..3 gate the cross-layer v_first residual into DPLR time-mixing
+for _ in range(3):
+    xl = rms_norm(h, name="tm_norm")
+    xl_mix = token_shift(xl, name="tm_shift")
+    v_gate = sigmoid(linear(xl_mix, 64, bias=False, name="v_first_gate"))
+    xl_in = add(xl_mix, mul(v_gate, sub(v_first, xl_mix)))
+    h = add(h, gated_delta_attention(xl_in, 4, decay_kind="channel", rule="dplr", conv_size=0, chunk_size=16, name="tm"))
+    h = channel_mix(h, name="cm")
+
+rms_norm(h, name="final_norm")
+linear(bias=False, name="lm_head")
+```
+
+Input `['B', 64]` (`input_dtype="int64"`) → output `['B', 64, 256]`.
+
+```text
+Network: [B, 64] -> [B, 64, 256]  dtype=float32  input_dtype=int64
+name                operation              input shapes                                                                     output shapes
+tok_emb             embedding              ids=input:x:[B, 64]                                                              out=[B, 64, 64]
+l0_tm_norm          rms_norm               x=node:tok_emb/out:[B, 64, 64]                                                   out=[B, 64, 64]
+l0_tm_shift_lag     shift                  x=node:l0_tm_norm/out:[B, 64, 64]                                                out=[B, 64, 64]
+l0_tm_shift_n3      sub                    a=node:l0_tm_shift_lag/out:[B, 64, 64], b=node:l0_tm_norm/out:[B, 64, 64]        out=[B, 64, 64]
+l0_tm_shift_mu      learned_scale          x=node:l0_tm_shift_n3/out:[B, 64, 64]                                            out=[B, 64, 64]
+l0_tm_shift_n5      add                    a=node:l0_tm_norm/out:[B, 64, 64], b=node:l0_tm_shift_mu/out:[B, 64, 64]         out=[B, 64, 64]
+v_first_proj        linear                 x=node:l0_tm_shift_n5/out:[B, 64, 64]                                            out=[B, 64, 64]
+l0_tm               gated_delta_attention  x=node:l0_tm_shift_n5/out:[B, 64, 64]                                            out=[B, 64, 64]
+n8                  add                    a=node:tok_emb/out:[B, 64, 64], b=node:l0_tm/out:[B, 64, 64]                     out=[B, 64, 64]
+l0_cm_cm_norm       rms_norm               x=node:n8/out:[B, 64, 64]                                                        out=[B, 64, 64]
+l0_cm_cm_shift_lag  shift                  x=node:l0_cm_cm_norm/out:[B, 64, 64]                                             out=[B, 64, 64]
+l0_cm_cm_shift_n11  sub                    a=node:l0_cm_cm_shift_lag/out:[B, 64, 64], b=node:l0_cm_cm_norm/out:[B, 64, 64]  out=[B, 64, 64]
+l0_cm_cm_shift_mu   learned_scale          x=node:l0_cm_cm_shift_n11/out:[B, 64, 64]                                        out=[B, 64, 64]
+l0_cm_cm_shift_n13  add                    a=node:l0_cm_cm_norm/out:[B, 64, 64], b=node:l0_cm_cm_shift_mu/out:[B, 64, 64]   out=[B, 64, 64]
+l0_cm_cm_key        linear                 x=node:l0_cm_cm_shift_n13/out:[B, 64, 64]                                        out=[B, 64, 192]
+l0_cm_n15           relu                   x=node:l0_cm_cm_key/out:[B, 64, 192]                                             out=[B, 64, 192]
+l0_cm_n16           mul                    a=node:l0_cm_n15/out:[B, 64, 192], b=node:l0_cm_n15/out:[B, 64, 192]             out=[B, 64, 192]
+l0_cm_cm_val        linear                 x=node:l0_cm_n16/out:[B, 64, 192]                                                out=[B, 64, 64]
+l0_cm_n18           add                    a=node:n8/out:[B, 64, 64], b=node:l0_cm_cm_val/out:[B, 64, 64]                   out=[B, 64, 64]
+tm_norm0            rms_norm               x=node:l0_cm_n18/out:[B, 64, 64]                                                 out=[B, 64, 64]
+tm_shift_0_lag      shift                  x=node:tm_norm0/out:[B, 64, 64]                                                  out=[B, 64, 64]
+tm_shift_0_n21      sub                    a=node:tm_shift_0_lag/out:[B, 64, 64], b=node:tm_norm0/out:[B, 64, 64]           out=[B, 64, 64]
+tm_shift_0_mu       learned_scale          x=node:tm_shift_0_n21/out:[B, 64, 64]                                            out=[B, 64, 64]
+tm_shift_0_n23      add                    a=node:tm_norm0/out:[B, 64, 64], b=node:tm_shift_0_mu/out:[B, 64, 64]            out=[B, 64, 64]
+v_first_gate0       linear                 x=node:tm_shift_0_n23/out:[B, 64, 64]                                            out=[B, 64, 64]
+n25                 sigmoid                x=node:v_first_gate0/out:[B, 64, 64]                                             out=[B, 64, 64]
+n26                 sub                    a=node:v_first_proj/out:[B, 64, 64], b=node:tm_shift_0_n23/out:[B, 64, 64]       out=[B, 64, 64]
+n27                 mul                    a=node:n25/out:[B, 64, 64], b=node:n26/out:[B, 64, 64]                           out=[B, 64, 64]
+n28                 add                    a=node:tm_shift_0_n23/out:[B, 64, 64], b=node:n27/out:[B, 64, 64]                out=[B, 64, 64]
+tm0                 gated_delta_attention  x=node:n28/out:[B, 64, 64]                                                       out=[B, 64, 64]
+n30                 add                    a=node:l0_cm_n18/out:[B, 64, 64], b=node:tm0/out:[B, 64, 64]                     out=[B, 64, 64]
+cm_0_cm_norm        rms_norm               x=node:n30/out:[B, 64, 64]                                                       out=[B, 64, 64]
+cm_0_cm_shift_lag   shift                  x=node:cm_0_cm_norm/out:[B, 64, 64]                                              out=[B, 64, 64]
+cm_0_cm_shift_n33   sub                    a=node:cm_0_cm_shift_lag/out:[B, 64, 64], b=node:cm_0_cm_norm/out:[B, 64, 64]    out=[B, 64, 64]
+cm_0_cm_shift_mu    learned_scale          x=node:cm_0_cm_shift_n33/out:[B, 64, 64]                                         out=[B, 64, 64]
+cm_0_cm_shift_n35   add                    a=node:cm_0_cm_norm/out:[B, 64, 64], b=node:cm_0_cm_shift_mu/out:[B, 64, 64]     out=[B, 64, 64]
+cm_0_cm_key         linear                 x=node:cm_0_cm_shift_n35/out:[B, 64, 64]                                         out=[B, 64, 192]
+cm_0_n37            relu                   x=node:cm_0_cm_key/out:[B, 64, 192]                                              out=[B, 64, 192]
+cm_0_n38            mul                    a=node:cm_0_n37/out:[B, 64, 192], b=node:cm_0_n37/out:[B, 64, 192]               out=[B, 64, 192]
+cm_0_cm_val         linear                 x=node:cm_0_n38/out:[B, 64, 192]                                                 out=[B, 64, 64]
+cm_0_n40            add                    a=node:n30/out:[B, 64, 64], b=node:cm_0_cm_val/out:[B, 64, 64]                   out=[B, 64, 64]
+tm_norm1            rms_norm               x=node:cm_0_n40/out:[B, 64, 64]                                                  out=[B, 64, 64]
+tm_shift_1_lag      shift                  x=node:tm_norm1/out:[B, 64, 64]                                                  out=[B, 64, 64]
+tm_shift_1_n43      sub                    a=node:tm_shift_1_lag/out:[B, 64, 64], b=node:tm_norm1/out:[B, 64, 64]           out=[B, 64, 64]
+tm_shift_1_mu       learned_scale          x=node:tm_shift_1_n43/out:[B, 64, 64]                                            out=[B, 64, 64]
+tm_shift_1_n45      add                    a=node:tm_norm1/out:[B, 64, 64], b=node:tm_shift_1_mu/out:[B, 64, 64]            out=[B, 64, 64]
+v_first_gate1       linear                 x=node:tm_shift_1_n45/out:[B, 64, 64]                                            out=[B, 64, 64]
+n47                 sigmoid                x=node:v_first_gate1/out:[B, 64, 64]                                             out=[B, 64, 64]
+n48                 sub                    a=node:v_first_proj/out:[B, 64, 64], b=node:tm_shift_1_n45/out:[B, 64, 64]       out=[B, 64, 64]
+n49                 mul                    a=node:n47/out:[B, 64, 64], b=node:n48/out:[B, 64, 64]                           out=[B, 64, 64]
+n50                 add                    a=node:tm_shift_1_n45/out:[B, 64, 64], b=node:n49/out:[B, 64, 64]                out=[B, 64, 64]
+tm1                 gated_delta_attention  x=node:n50/out:[B, 64, 64]                                                       out=[B, 64, 64]
+n52                 add                    a=node:cm_0_n40/out:[B, 64, 64], b=node:tm1/out:[B, 64, 64]                      out=[B, 64, 64]
+cm_1_cm_norm        rms_norm               x=node:n52/out:[B, 64, 64]                                                       out=[B, 64, 64]
+cm_1_cm_shift_lag   shift                  x=node:cm_1_cm_norm/out:[B, 64, 64]                                              out=[B, 64, 64]
+cm_1_cm_shift_n55   sub                    a=node:cm_1_cm_shift_lag/out:[B, 64, 64], b=node:cm_1_cm_norm/out:[B, 64, 64]    out=[B, 64, 64]
+cm_1_cm_shift_mu    learned_scale          x=node:cm_1_cm_shift_n55/out:[B, 64, 64]                                         out=[B, 64, 64]
+cm_1_cm_shift_n57   add                    a=node:cm_1_cm_norm/out:[B, 64, 64], b=node:cm_1_cm_shift_mu/out:[B, 64, 64]     out=[B, 64, 64]
+cm_1_cm_key         linear                 x=node:cm_1_cm_shift_n57/out:[B, 64, 64]                                         out=[B, 64, 192]
+cm_1_n59            relu                   x=node:cm_1_cm_key/out:[B, 64, 192]                                              out=[B, 64, 192]
+cm_1_n60            mul                    a=node:cm_1_n59/out:[B, 64, 192], b=node:cm_1_n59/out:[B, 64, 192]               out=[B, 64, 192]
+cm_1_cm_val         linear                 x=node:cm_1_n60/out:[B, 64, 192]                                                 out=[B, 64, 64]
+cm_1_n62            add                    a=node:n52/out:[B, 64, 64], b=node:cm_1_cm_val/out:[B, 64, 64]                   out=[B, 64, 64]
+tm_norm2            rms_norm               x=node:cm_1_n62/out:[B, 64, 64]                                                  out=[B, 64, 64]
+tm_shift_2_lag      shift                  x=node:tm_norm2/out:[B, 64, 64]                                                  out=[B, 64, 64]
+tm_shift_2_n65      sub                    a=node:tm_shift_2_lag/out:[B, 64, 64], b=node:tm_norm2/out:[B, 64, 64]           out=[B, 64, 64]
+tm_shift_2_mu       learned_scale          x=node:tm_shift_2_n65/out:[B, 64, 64]                                            out=[B, 64, 64]
+tm_shift_2_n67      add                    a=node:tm_norm2/out:[B, 64, 64], b=node:tm_shift_2_mu/out:[B, 64, 64]            out=[B, 64, 64]
+v_first_gate2       linear                 x=node:tm_shift_2_n67/out:[B, 64, 64]                                            out=[B, 64, 64]
+n69                 sigmoid                x=node:v_first_gate2/out:[B, 64, 64]                                             out=[B, 64, 64]
+n70                 sub                    a=node:v_first_proj/out:[B, 64, 64], b=node:tm_shift_2_n67/out:[B, 64, 64]       out=[B, 64, 64]
+n71                 mul                    a=node:n69/out:[B, 64, 64], b=node:n70/out:[B, 64, 64]                           out=[B, 64, 64]
+n72                 add                    a=node:tm_shift_2_n67/out:[B, 64, 64], b=node:n71/out:[B, 64, 64]                out=[B, 64, 64]
+tm2                 gated_delta_attention  x=node:n72/out:[B, 64, 64]                                                       out=[B, 64, 64]
+n74                 add                    a=node:cm_1_n62/out:[B, 64, 64], b=node:tm2/out:[B, 64, 64]                      out=[B, 64, 64]
+cm_2_cm_norm        rms_norm               x=node:n74/out:[B, 64, 64]                                                       out=[B, 64, 64]
+cm_2_cm_shift_lag   shift                  x=node:cm_2_cm_norm/out:[B, 64, 64]                                              out=[B, 64, 64]
+cm_2_cm_shift_n77   sub                    a=node:cm_2_cm_shift_lag/out:[B, 64, 64], b=node:cm_2_cm_norm/out:[B, 64, 64]    out=[B, 64, 64]
+cm_2_cm_shift_mu    learned_scale          x=node:cm_2_cm_shift_n77/out:[B, 64, 64]                                         out=[B, 64, 64]
+cm_2_cm_shift_n79   add                    a=node:cm_2_cm_norm/out:[B, 64, 64], b=node:cm_2_cm_shift_mu/out:[B, 64, 64]     out=[B, 64, 64]
+cm_2_cm_key         linear                 x=node:cm_2_cm_shift_n79/out:[B, 64, 64]                                         out=[B, 64, 192]
+cm_2_n81            relu                   x=node:cm_2_cm_key/out:[B, 64, 192]                                              out=[B, 64, 192]
+cm_2_n82            mul                    a=node:cm_2_n81/out:[B, 64, 192], b=node:cm_2_n81/out:[B, 64, 192]               out=[B, 64, 192]
+cm_2_cm_val         linear                 x=node:cm_2_n82/out:[B, 64, 192]                                                 out=[B, 64, 64]
+cm_2_n84            add                    a=node:n74/out:[B, 64, 64], b=node:cm_2_cm_val/out:[B, 64, 64]                   out=[B, 64, 64]
+final_norm          rms_norm               x=node:cm_2_n84/out:[B, 64, 64]                                                  out=[B, 64, 64]
+lm_head             linear                 x=node:final_norm/out:[B, 64, 64]                                                out=[B, 64, 256]
+```
+
+Parameters: 256,064. Architecture follows Peng, Zhang, Goldstein, Alcaide, Merrill et al. 2025, "RWKV-7 'Goose' with Expressive Dynamic State Evolution" (arXiv:2503.14456); parameter count checked against plain PyTorch: tok_emb 256·64 = 16,384, layer 0 (tm_norm 64 + shift_mu 64 + v_first_proj 4,096 + DPLR time-mix 26,880 + channel-mix 24,704 = 55,808), 3 subsequent layers each (tm_norm 64 + shift_mu 64 + v_first_gate 4,096 + DPLR time-mix 26,880 + channel-mix 24,704 = 55,808) = 167,424, final_norm 64, lm_head 64·256 = 16,384; total 16,384 + 55,808 + 167,424 + 64 + 16,384 = 256,064.
+
 ## SAGAN self-attention block
 
 The self-attention block of the Self-Attention GAN over a 64-channel 16×16 feature map, written as the single `spatial_attention` operator: three 1×1 projections, a 256×256 attention map, and a learned gate that starts at zero so the block begins as the identity. The default reduction of 8 gives the paper's C/8 query width, and the batch stays symbolic throughout.
@@ -1291,6 +3210,284 @@ index  name  operation          input shape      output shape
 ```
 
 Parameters: 5,201. Zhang, Goodfellow, Metaxas & Odena, "Self-Attention Generative Adversarial Networks" (ICML 2019, arXiv 2018), section 3: f and g project to C/8 = 8 channels, h keeps C = 64, the attention map is softmax(f(x)^T g(x)) over the key positions, and the output is y = gamma * o + x with gamma initialized to 0. The count matches the same block in plain torch — three Conv2d(1×1) layers with bias (64·8+8 twice and 64·64+64) plus the single gamma — which also gives 5,201.
+
+## Tiny SANA Linear Diffusion Transformer
+
+A 32×32 SANA Linear Diffusion Transformer without positional embeddings (NoPE): 4×4 patchify stem, 2 blocks combining O(N) ReLU linear self-attention with Mix-FFN (3×3 depthwise convolution inside a SiLU-gated FFN) modulated by AdaLN-Zero, followed by a final AdaLN-Zero modulation, linear unpatchify, and 4×4 patch_fold.
+
+`examples/networks/sana_dit_tiny.hndl`
+
+```python
+# SANA Linear Diffusion Transformer (arXiv:2410.10629) at 32x32 scale:
+# NoPE (no positional embeddings), 4x4 patchify stem, 2 SANA blocks combining
+# O(N) ReLU linear self-attention with Mix-FFN (3x3 depthwise conv inside GLU-FFN)
+# modulated by AdaLN-Zero, and a 4x4 patch_fold unpatchify head.
+
+x = patch_embed(x, 64, 4, name="patch_stem")
+
+for _ in range(2):
+    normed_attn, gate_attn = adaln_zero(x, cond, name="attn_adaln")
+    a = linear_attention(normed_attn, 4, feature_map="relu", qkv_bias=False, out_bias=True, name="lin_attn")
+    x = add(x, mul(a, gate_attn), name="attn_res")
+
+    normed_ffn, gate_ffn = adaln_zero(x, cond, name="ffn_adaln")
+    h = linear(normed_ffn, 256, name="mix_up")
+    h = transpose(h, 1, 2, name="mix_to_ch")
+    h = reshape(h, 256, 8, 8, name="mix_to_2d")
+    h = conv(h, 256, kernel_size=3, padding=1, groups="depthwise", name="mix_dwconv")
+    h = reshape(h, 256, 64, name="mix_flat")
+    h = transpose(h, 1, 2, name="mix_to_tok")
+    g, v = chunk(h, 2, dim=2, name="mix_split")
+    f = linear(mul(silu(g), v), 64, name="mix_down")
+    x = add(x, mul(f, gate_ffn), name="ffn_res")
+
+normed_out = adaln_zero(x, cond, gate=False, name="final_adaln")
+patches = linear(normed_out, 48, name="unpatchify")
+patch_fold(patches, 4, name="to_pixels")
+```
+
+Input `x=['B', 3, 32, 32]`, `cond=['B', 64]` → output `['B', 3, 32, 32]`.
+
+```text
+Network: x=[B, 3, 32, 32], cond=[B, 64] -> [B, 3, 32, 32]  dtype=float32
+name         operation         input shapes                                                           output shapes
+patch_stem   patch_embed       x=input:x:[B, 3, 32, 32]                                               out=[B, 64, 64]
+attn_adaln0  adaln_zero        x=node:patch_stem/out:[B, 64, 64], cond=input:cond:[B, 64]             out=[B, 64, 64], gate=[B, 64, 64]
+lin_attn0    linear_attention  x=node:attn_adaln0/out:[B, 64, 64]                                     out=[B, 64, 64]
+n3           mul               a=node:lin_attn0/out:[B, 64, 64], b=node:attn_adaln0/gate:[B, 64, 64]  out=[B, 64, 64]
+attn_res0    add               a=node:patch_stem/out:[B, 64, 64], b=node:n3/out:[B, 64, 64]           out=[B, 64, 64]
+ffn_adaln0   adaln_zero        x=node:attn_res0/out:[B, 64, 64], cond=input:cond:[B, 64]              out=[B, 64, 64], gate=[B, 64, 64]
+mix_up0      linear            x=node:ffn_adaln0/out:[B, 64, 64]                                      out=[B, 64, 256]
+mix_to_ch0   transpose         x=node:mix_up0/out:[B, 64, 256]                                        out=[B, 256, 64]
+mix_to_2d0   reshape           x=node:mix_to_ch0/out:[B, 256, 64]                                     out=[B, 256, 8, 8]
+mix_dwconv0  conv              x=node:mix_to_2d0/out:[B, 256, 8, 8]                                   out=[B, 256, 8, 8]
+mix_flat0    reshape           x=node:mix_dwconv0/out:[B, 256, 8, 8]                                  out=[B, 256, 64]
+mix_to_tok0  transpose         x=node:mix_flat0/out:[B, 256, 64]                                      out=[B, 64, 256]
+mix_split0   chunk             x=node:mix_to_tok0/out:[B, 64, 256]                                    out0=[B, 64, 128], out1=[B, 64, 128]
+n13          silu              x=node:mix_split0/out0:[B, 64, 128]                                    out=[B, 64, 128]
+n14          mul               a=node:n13/out:[B, 64, 128], b=node:mix_split0/out1:[B, 64, 128]       out=[B, 64, 128]
+mix_down0    linear            x=node:n14/out:[B, 64, 128]                                            out=[B, 64, 64]
+n16          mul               a=node:mix_down0/out:[B, 64, 64], b=node:ffn_adaln0/gate:[B, 64, 64]   out=[B, 64, 64]
+ffn_res0     add               a=node:attn_res0/out:[B, 64, 64], b=node:n16/out:[B, 64, 64]           out=[B, 64, 64]
+attn_adaln1  adaln_zero        x=node:ffn_res0/out:[B, 64, 64], cond=input:cond:[B, 64]               out=[B, 64, 64], gate=[B, 64, 64]
+lin_attn1    linear_attention  x=node:attn_adaln1/out:[B, 64, 64]                                     out=[B, 64, 64]
+n20          mul               a=node:lin_attn1/out:[B, 64, 64], b=node:attn_adaln1/gate:[B, 64, 64]  out=[B, 64, 64]
+attn_res1    add               a=node:ffn_res0/out:[B, 64, 64], b=node:n20/out:[B, 64, 64]            out=[B, 64, 64]
+ffn_adaln1   adaln_zero        x=node:attn_res1/out:[B, 64, 64], cond=input:cond:[B, 64]              out=[B, 64, 64], gate=[B, 64, 64]
+mix_up1      linear            x=node:ffn_adaln1/out:[B, 64, 64]                                      out=[B, 64, 256]
+mix_to_ch1   transpose         x=node:mix_up1/out:[B, 64, 256]                                        out=[B, 256, 64]
+mix_to_2d1   reshape           x=node:mix_to_ch1/out:[B, 256, 64]                                     out=[B, 256, 8, 8]
+mix_dwconv1  conv              x=node:mix_to_2d1/out:[B, 256, 8, 8]                                   out=[B, 256, 8, 8]
+mix_flat1    reshape           x=node:mix_dwconv1/out:[B, 256, 8, 8]                                  out=[B, 256, 64]
+mix_to_tok1  transpose         x=node:mix_flat1/out:[B, 256, 64]                                      out=[B, 64, 256]
+mix_split1   chunk             x=node:mix_to_tok1/out:[B, 64, 256]                                    out0=[B, 64, 128], out1=[B, 64, 128]
+n30          silu              x=node:mix_split1/out0:[B, 64, 128]                                    out=[B, 64, 128]
+n31          mul               a=node:n30/out:[B, 64, 128], b=node:mix_split1/out1:[B, 64, 128]       out=[B, 64, 128]
+mix_down1    linear            x=node:n31/out:[B, 64, 128]                                            out=[B, 64, 64]
+n33          mul               a=node:mix_down1/out:[B, 64, 64], b=node:ffn_adaln1/gate:[B, 64, 64]   out=[B, 64, 64]
+ffn_res1     add               a=node:attn_res1/out:[B, 64, 64], b=node:n33/out:[B, 64, 64]           out=[B, 64, 64]
+final_adaln  adaln_zero        x=node:ffn_res1/out:[B, 64, 64], cond=input:cond:[B, 64]               out=[B, 64, 64]
+unpatchify   linear            x=node:final_adaln/out:[B, 64, 64]                                     out=[B, 64, 48]
+to_pixels    patch_fold        x=node:unpatchify/out:[B, 64, 48]                                      out=[B, 3, 32, 32]
+```
+
+Parameters: 152,304. Architecture follows Xie et al. 2024, "SANA: Efficient High-Resolution Image Synthesis with Linear Diffusion Transformers" (arXiv:2410.10629); parameter count checked against plain PyTorch: patch_stem 64·3·4·4+64 = 3,136, 2 SANA blocks each (attn_adaln 64·192+192 = 12,480, lin_attn 4·64·64+64 = 16,448, ffn_adaln 12,480, mix_up 64·256+256 = 16,640, mix_dwconv 256·3·3+256 = 2,560, mix_down 128·64+64 = 8,256; block total 68,864) = 137,728, final_adaln 64·128+128 = 8,320, unpatchify 64·48+48 = 3,120, patch_fold 0; total 3,136 + 137,728 + 8,320 + 3,120 = 152,304.
+
+## Tiny TarFlow / STARFlow Autoregressive Normalizing Flow
+
+A 4-block alternating-direction autoregressive normalizing flow following Apple TarFlow and STARFlow's deep-shallow pattern: one deep 2-layer causal AdaLN-Zero Transformer flow block (width 64) followed by three lightweight 1-layer shallow causal Transformer flow blocks (width 48), conditioned on class/context embeddings via const ports and accumulating exact log-determinants across all four blocks.
+
+`examples/networks/tarflow_tiny.hndl`
+
+```python
+# Apple TarFlow / STARFlow (arXiv:2412.06329 / 2506.06276):
+# 4-block alternating-direction autoregressive normalizing flow using the STARFlow
+# deep-shallow pattern (1 deep causal AdaLN-Zero Transformer flow block followed
+# by 3 lightweight shallow causal Transformer flow blocks) with class/context
+# conditioning and exact accumulated log-determinant.
+
+def deep_cond(h, c):
+    h = linear(h, 64, name="in_proj")
+    h = pos_embed(h, 16, name="pos_emb")
+    for _ in range(2):
+        h_a, g_a = adaln_zero(h, c, name="attn_adaln")
+        a = attention(h_a, 4, causal=True, rope=True, qk_norm="rms_norm", name="attn")
+        h = add(h, mul(a, g_a), name="attn_res")
+        h_f, g_f = adaln_zero(h, c, name="ffn_adaln")
+        f = swiglu(h_f, 128, bias=False, name="ffn")
+        h = add(h, mul(f, g_f), name="ffn_res")
+    h = adaln_zero(h, c, gate=False, name="out_adaln")
+    return linear(h, 64, name="out_proj")
+
+def shallow_cond(h, c):
+    h = linear(h, 48, name="in_proj")
+    h = pos_embed(h, 16, name="pos_emb")
+    h_a, g_a = adaln_zero(h, c, name="attn_adaln")
+    a = attention(h_a, 4, causal=True, rope=True, qk_norm="rms_norm", name="attn")
+    h = add(h, mul(a, g_a), name="attn_res")
+    h_f, g_f = adaln_zero(h, c, name="ffn_adaln")
+    f = swiglu(h_f, 96, bias=False, name="ffn")
+    h = add(h, mul(f, g_f), name="ffn_res")
+    h = adaln_zero(h, c, gate=False, name="out_adaln")
+    return linear(h, 64, name="out_proj")
+
+c = silu(linear(cond, 64, name="cond_proj"), name="cond_act")
+z1, ld1 = affine_flow(deep_cond, x, const={"c": c}, reverse=False, scale_clamp=5.0, name="flow_0")
+z2, ld2 = affine_flow(shallow_cond, z1, const={"c": c}, reverse=True, scale_clamp=5.0, name="flow_1")
+z3, ld3 = affine_flow(shallow_cond, z2, const={"c": c}, reverse=False, scale_clamp=5.0, name="flow_2")
+z, ld4 = affine_flow(shallow_cond, z3, const={"c": c}, reverse=True, scale_clamp=5.0, name="flow_3")
+ld01 = add(ld1, ld2, name="ld_01")
+ld23 = add(ld3, ld4, name="ld_23")
+log_det = add(ld01, ld23, name="log_det_total")
+```
+
+Input `x=['B', 16, 32]`, `cond=['B', 64]` → output `z=['B', 16, 32]`, `log_det=['B', 1]`.
+
+```text
+Network: x=[B, 16, 32], cond=[B, 64] -> z=[B, 16, 32], log_det=[B, 1]  dtype=float32
+name           operation                  input shapes                                                output shapes
+cond_proj      linear                     x=input:cond:[B, 64]                                        out=[B, 64]
+cond_act       silu                       x=node:cond_proj/out:[B, 64]                                out=[B, 64]
+flow_0         flow_block(reverse=False)  x=input:x:[B, 16, 32], c=node:cond_act/out:[B, 64]          z=[B, 16, 32], log_det=[B, 1]
+flow_1         flow_block(reverse=True)   x=node:flow_0/z:[B, 16, 32], c=node:cond_act/out:[B, 64]    z=[B, 16, 32], log_det=[B, 1]
+flow_2         flow_block(reverse=False)  x=node:flow_1/z:[B, 16, 32], c=node:cond_act/out:[B, 64]    z=[B, 16, 32], log_det=[B, 1]
+flow_3         flow_block(reverse=True)   x=node:flow_2/z:[B, 16, 32], c=node:cond_act/out:[B, 64]    z=[B, 16, 32], log_det=[B, 1]
+ld_01          add                        a=node:flow_0/log_det:[B, 1], b=node:flow_1/log_det:[B, 1]  out=[B, 1]
+ld_23          add                        a=node:flow_2/log_det:[B, 1], b=node:flow_3/log_det:[B, 1]  out=[B, 1]
+log_det_total  add                        a=node:ld_01/out:[B, 1], b=node:ld_23/out:[B, 1]            out=[B, 1]
+```
+
+Parameters: 313,304. Architecture follows Zhai et al. 2024, "Normalizing Flows are Capable Generative Models" (TarFlow, arXiv:2412.06329) and Gu et al. 2025, "STARFlow: Scaling Latent Normalizing Flows for High-resolution Image Synthesis" (arXiv:2506.06276); parameter count checked against plain PyTorch: cond_proj 64·64+64 = 4,160; flow_0 deep block (in_proj 32·64+64 = 2,112, pos_emb 16·64 = 1,024, 2 causal DiT layers each [attn_adaln 64·192+192 = 12,480, attn 4·(64·64+64)+32 = 16,672, ffn_adaln 12,480, SwiGLU 3·64·128 = 24,576; layer 66,208] = 132,416, out_adaln 64·128+128 = 8,320, out_proj 64·64+64 = 4,160; block total 148,032); 3 shallow blocks flow_1..flow_3 each (in_proj 32·48+48 = 1,584, pos_emb 16·48 = 768, 1 causal DiT layer [attn_adaln 64·144+144 = 9,360, attn 4·(48·48+48)+24 = 9,432, ffn_adaln 9,360, SwiGLU 3·48·96 = 13,824; layer 41,976], out_adaln 64·96+96 = 6,240, out_proj 48·64+64 = 3,136; block total 53,704) = 161,112; total 4,160 + 148,032 + 161,112 = 313,304.
+
+## Tiny Google Titans-MAG Neural Memory Backbone
+
+A 2-layer Titans-MAG (Memory as a Gate) sequence model pairing short-term causal sliding-window SDPA (window_size=8) with a 2-layer SiLU residual MLP neural long-term memory trained at test time via higher-order ttt_memory(..., chunk_size=4) using data-dependent sigmoid gates for surprise learning rate, forgetting, and momentum, fused by a learned sigmoid gate.
+
+`examples/networks/titans_mag_tiny.hndl`
+
+```python
+# Tiny Google Titans-MAG (Memory as a Gate, arXiv:2501.00663) sequence model
+# combining short-term causal sliding-window SDPA with a 2-layer SiLU residual
+# MLP neural long-term memory trained at test time via higher-order `ttt_memory(...)`.
+# Per-token sigmoid gates control surprise learning rate (theta_t), forgetting
+# (alpha_t), and surprise momentum (eta_t), and a learned sigmoid gate fuses
+# the long-term neural memory branch with the short-term attention branch.
+
+D = 32
+HEADS = 4
+WINDOW = 8
+CHUNK = 4
+MEM_HIDDEN = 64
+FFN_HIDDEN = 96
+
+def neural_mem(z):
+    m = linear(z, MEM_HIDDEN, name="w1")
+    m = silu(m)
+    m = linear(m, D, name="w2")
+    return add(z, m)
+
+def titans_mag_block(h):
+    u = rms_norm(h, name="norm1")
+    q = linear(u, D, bias=False, name="q_proj")
+    k = linear(u, D, bias=False, name="k_proj")
+    v = linear(u, D, bias=False, name="v_proj")
+
+    # Short-term sliding-window causal attention branch
+    y_short = sdpa(q, k, v, HEADS, causal=True, window_size=WINDOW, name="sw_attn")
+
+    # Long-term neural memory branch trained at test time with surprise momentum & forgetting
+    q_mem = l2_norm(q, name="q_mem_norm")
+    k_mem = l2_norm(k, name="k_mem_norm")
+    lr_t = sigmoid(linear(u, 1, name="lr_proj"))
+    decay_t = sigmoid(linear(u, 1, name="decay_proj"))
+    mom_t = sigmoid(linear(u, 1, name="mom_proj"))
+    y_mem = ttt_memory(
+        neural_mem,
+        q_mem,
+        k_mem,
+        v,
+        lr=lr_t,
+        decay=decay_t,
+        momentum=mom_t,
+        chunk_size=CHUNK,
+        loss="l2",
+        name="ltm",
+    )
+    y_mem = rms_norm(y_mem, name="mem_norm")
+
+    # Memory-as-a-Gate (MAG) branch fusion
+    gate = sigmoid(linear(u, D, name="mag_gate"))
+    fused = add(y_short, mul(gate, y_mem))
+    h = add(h, linear(fused, D, bias=False, name="o_proj"))
+
+    # Feed-forward SwiGLU sublayer
+    ffn_in = rms_norm(h, name="norm2")
+    return add(h, swiglu(ffn_in, FFN_HIDDEN, bias=False, name="ffn"))
+
+h = x
+for _ in range(2):
+    h = titans_mag_block(h, name="block")
+
+out = rms_norm(h, name="final_norm")
+```
+
+Input `['B', 16, 32]` → output `['B', 16, 32]`.
+
+```text
+Network: [B, 16, 32] -> [B, 16, 32]  dtype=float32
+name                operation                    input shapes                                                                                                                                                                                                                                      output shapes
+block_0_norm1       rms_norm                     x=input:x:[B, 16, 32]                                                                                                                                                                                                                             out=[B, 16, 32]
+block_0_q_proj      linear                       x=node:block_0_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 32]
+block_0_k_proj      linear                       x=node:block_0_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 32]
+block_0_v_proj      linear                       x=node:block_0_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 32]
+block_0_sw_attn     sdpa                         q=node:block_0_q_proj/out:[B, 16, 32], k=node:block_0_k_proj/out:[B, 16, 32], v=node:block_0_v_proj/out:[B, 16, 32]                                                                                                                               out=[B, 16, 32]
+block_0_q_mem_norm  l2_norm                      x=node:block_0_q_proj/out:[B, 16, 32]                                                                                                                                                                                                             out=[B, 16, 32]
+block_0_k_mem_norm  l2_norm                      x=node:block_0_k_proj/out:[B, 16, 32]                                                                                                                                                                                                             out=[B, 16, 32]
+block_0_lr_proj     linear                       x=node:block_0_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 1]
+block_0_n8          sigmoid                      x=node:block_0_lr_proj/out:[B, 16, 1]                                                                                                                                                                                                             out=[B, 16, 1]
+block_0_decay_proj  linear                       x=node:block_0_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 1]
+block_0_n10         sigmoid                      x=node:block_0_decay_proj/out:[B, 16, 1]                                                                                                                                                                                                          out=[B, 16, 1]
+block_0_mom_proj    linear                       x=node:block_0_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 1]
+block_0_n12         sigmoid                      x=node:block_0_mom_proj/out:[B, 16, 1]                                                                                                                                                                                                            out=[B, 16, 1]
+block_0_ltm         ttt_block(chunk=4, loss=l2)  q=node:block_0_q_mem_norm/out:[B, 16, 32], k=node:block_0_k_mem_norm/out:[B, 16, 32], v=node:block_0_v_proj/out:[B, 16, 32], lr=node:block_0_n8/out:[B, 16, 1], decay=node:block_0_n10/out:[B, 16, 1], momentum=node:block_0_n12/out:[B, 16, 1]   out=[B, 16, 32]
+block_0_mem_norm    rms_norm                     x=node:block_0_ltm/out:[B, 16, 32]                                                                                                                                                                                                                out=[B, 16, 32]
+block_0_mag_gate    linear                       x=node:block_0_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 32]
+block_0_n16         sigmoid                      x=node:block_0_mag_gate/out:[B, 16, 32]                                                                                                                                                                                                           out=[B, 16, 32]
+block_0_n17         mul                          a=node:block_0_n16/out:[B, 16, 32], b=node:block_0_mem_norm/out:[B, 16, 32]                                                                                                                                                                       out=[B, 16, 32]
+block_0_n18         add                          a=node:block_0_sw_attn/out:[B, 16, 32], b=node:block_0_n17/out:[B, 16, 32]                                                                                                                                                                        out=[B, 16, 32]
+block_0_o_proj      linear                       x=node:block_0_n18/out:[B, 16, 32]                                                                                                                                                                                                                out=[B, 16, 32]
+block_0_n20         add                          a=input:x:[B, 16, 32], b=node:block_0_o_proj/out:[B, 16, 32]                                                                                                                                                                                      out=[B, 16, 32]
+block_0_norm2       rms_norm                     x=node:block_0_n20/out:[B, 16, 32]                                                                                                                                                                                                                out=[B, 16, 32]
+block_0_ffn         swiglu                       x=node:block_0_norm2/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 32]
+block_0_n23         add                          a=node:block_0_n20/out:[B, 16, 32], b=node:block_0_ffn/out:[B, 16, 32]                                                                                                                                                                            out=[B, 16, 32]
+block_1_norm1       rms_norm                     x=node:block_0_n23/out:[B, 16, 32]                                                                                                                                                                                                                out=[B, 16, 32]
+block_1_q_proj      linear                       x=node:block_1_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 32]
+block_1_k_proj      linear                       x=node:block_1_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 32]
+block_1_v_proj      linear                       x=node:block_1_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 32]
+block_1_sw_attn     sdpa                         q=node:block_1_q_proj/out:[B, 16, 32], k=node:block_1_k_proj/out:[B, 16, 32], v=node:block_1_v_proj/out:[B, 16, 32]                                                                                                                               out=[B, 16, 32]
+block_1_q_mem_norm  l2_norm                      x=node:block_1_q_proj/out:[B, 16, 32]                                                                                                                                                                                                             out=[B, 16, 32]
+block_1_k_mem_norm  l2_norm                      x=node:block_1_k_proj/out:[B, 16, 32]                                                                                                                                                                                                             out=[B, 16, 32]
+block_1_lr_proj     linear                       x=node:block_1_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 1]
+block_1_n32         sigmoid                      x=node:block_1_lr_proj/out:[B, 16, 1]                                                                                                                                                                                                             out=[B, 16, 1]
+block_1_decay_proj  linear                       x=node:block_1_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 1]
+block_1_n34         sigmoid                      x=node:block_1_decay_proj/out:[B, 16, 1]                                                                                                                                                                                                          out=[B, 16, 1]
+block_1_mom_proj    linear                       x=node:block_1_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 1]
+block_1_n36         sigmoid                      x=node:block_1_mom_proj/out:[B, 16, 1]                                                                                                                                                                                                            out=[B, 16, 1]
+block_1_ltm         ttt_block(chunk=4, loss=l2)  q=node:block_1_q_mem_norm/out:[B, 16, 32], k=node:block_1_k_mem_norm/out:[B, 16, 32], v=node:block_1_v_proj/out:[B, 16, 32], lr=node:block_1_n32/out:[B, 16, 1], decay=node:block_1_n34/out:[B, 16, 1], momentum=node:block_1_n36/out:[B, 16, 1]  out=[B, 16, 32]
+block_1_mem_norm    rms_norm                     x=node:block_1_ltm/out:[B, 16, 32]                                                                                                                                                                                                                out=[B, 16, 32]
+block_1_mag_gate    linear                       x=node:block_1_norm1/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 32]
+block_1_n40         sigmoid                      x=node:block_1_mag_gate/out:[B, 16, 32]                                                                                                                                                                                                           out=[B, 16, 32]
+block_1_n41         mul                          a=node:block_1_n40/out:[B, 16, 32], b=node:block_1_mem_norm/out:[B, 16, 32]                                                                                                                                                                       out=[B, 16, 32]
+block_1_n42         add                          a=node:block_1_sw_attn/out:[B, 16, 32], b=node:block_1_n41/out:[B, 16, 32]                                                                                                                                                                        out=[B, 16, 32]
+block_1_o_proj      linear                       x=node:block_1_n42/out:[B, 16, 32]                                                                                                                                                                                                                out=[B, 16, 32]
+block_1_n44         add                          a=node:block_0_n23/out:[B, 16, 32], b=node:block_1_o_proj/out:[B, 16, 32]                                                                                                                                                                         out=[B, 16, 32]
+block_1_norm2       rms_norm                     x=node:block_1_n44/out:[B, 16, 32]                                                                                                                                                                                                                out=[B, 16, 32]
+block_1_ffn         swiglu                       x=node:block_1_norm2/out:[B, 16, 32]                                                                                                                                                                                                              out=[B, 16, 32]
+block_1_n47         add                          a=node:block_1_n44/out:[B, 16, 32], b=node:block_1_ffn/out:[B, 16, 32]                                                                                                                                                                            out=[B, 16, 32]
+final_norm          rms_norm                     x=node:block_1_n47/out:[B, 16, 32]                                                                                                                                                                                                                out=[B, 16, 32]
+```
+
+Parameters: 37,542. Architecture follows Behrouz, Zhong, and Mirrokni 2025, "Titans: Learning to Memorize at Test Time" (arXiv:2501.00663, NeurIPS 2025, Section 4.2 Memory as a Gate); parameter count checked against plain PyTorch: 2 blocks x (norm1 [32] + q/k/v_proj [3x 1,024 = 3,072] + lr/decay/mom_proj [3x 33 = 99] + 2-layer neural_mem [w1 2,112 + w2 2,080 = 4,192] + mem_norm [32] + mag_gate [1,056] + o_proj [1,024] + norm2 [32] + SwiGLU-96 [9,216] = 18,755) = 37,510, plus final_norm (32); total 37,542.
 
 ## Small U-Net
 
@@ -1387,6 +3584,169 @@ logits   conv       x=node:n29/out:[B, 16, 32, 32]                              
 
 Parameters: 129,841. Ronneberger, Fischer & Brox, "U-Net: Convolutional Networks for Biomedical Image Segmentation" (MICCAI 2015), scaled down to 16/32/64 channels with padded 3×3 convolutions and nearest-neighbour up-convolutions; the count was checked against the same architecture written as a plain torch.nn.Module (448 + 2320 + 4640 + 9248 + 18496 + 36928 + 18464 + 18464 + 9248 + 4624 + 4624 + 2320 + 17 = 129,841 over its 13 convolutions).
 
+## Tiny VAR / Infinity Multi-Scale Bitwise Visual Autoregressive Transformer
+
+A 4-scale (1x1, 2x2, 3x3, 4x4 -> T=30 tokens) visual autoregressive transformer combining Binary Spherical Quantization (quantize with mode='bsq', zero parameters), multi-scale block-causal attention (block_sparse_attention with pattern='block_causal', block_sizes=(1, 4, 9, 16)), pre-RMSNorm SwiGLU blocks, and a Bitwise Infinite-Vocabulary Classifier (IVC) head predicting 16 parallel 2-way bit logits [B, 30, 16, 2].
+
+`examples/networks/var_infinity_tiny.hndl`
+
+```python
+# Tiny VAR / Infinity Multi-Scale Visual Autoregressive Transformer
+# (VAR arXiv:2404.02905, NeurIPS '24 Best Paper; Infinity arXiv:2412.04431, CVPR '25 Oral)
+# Composes:
+#   1. Binary Spherical Quantization: quantize("bsq") onto the unit hypersphere
+#   2. Multi-scale block-causal attention over scales 1x1, 2x2, 3x3, 4x4 (T = 30)
+#      via block_sparse_attention(pattern="block_causal", block_sizes=(1, 4, 9, 16))
+#   3. Bitwise Infinite-Vocabulary Classifier (IVC) head predicting 16 parallel
+#      binary bit logits [B, 30, 16, 2] (effective vocabulary 2^16 = 65,536).
+
+T = 30
+BITS = 16
+D = 64
+HEADS = 4
+FFN = 192
+
+def var_block(h):
+    u = rms_norm(h, name="attn_norm")
+    q = linear(u, D, bias=False, name="q_proj")
+    k = linear(u, D, bias=False, name="k_proj")
+    v = linear(u, D, bias=False, name="v_proj")
+    attn = block_sparse_attention(
+        q,
+        k,
+        v,
+        HEADS,
+        pattern="block_causal",
+        block_sizes=(1, 4, 9, 16),
+        causal=True,
+        name="scale_attn",
+    )
+    h = add(h, linear(attn, D, bias=False, name="o_proj"))
+    return add(h, swiglu(rms_norm(h, name="ffn_norm"), FFN, bias=False, name="ffn"))
+
+# Quantize multi-scale continuous latents [B, 30, 16] via Binary Spherical Quantization
+q_bits = quantize(x, "bsq", name="bsq")
+h = linear(q_bits, D, bias=True, name="in_proj")
+h = pos_embed(h, T, name="scale_pos")
+
+for _ in range(2):
+    h = var_block(h, name="block")
+
+h = rms_norm(h, name="final_norm")
+# Bitwise Infinite-Vocabulary Classifier (IVC): 16 independent 2-class bit logits per token
+logits = linear(h, 2 * BITS, bias=True, name="ivc_head")
+reshape(logits, T, BITS, 2)
+```
+
+Input `['B', 30, 16]` → output `['B', 30, 16, 2]`.
+
+```text
+Network: [B, 30, 16] -> [B, 30, 16, 2]  dtype=float32
+name                operation               input shapes                                                                                                         output shapes
+bsq                 quantize                x=input:x:[B, 30, 16]                                                                                                out=[B, 30, 16]
+in_proj             linear                  x=node:bsq/out:[B, 30, 16]                                                                                           out=[B, 30, 64]
+scale_pos           pos_embed               x=node:in_proj/out:[B, 30, 64]                                                                                       out=[B, 30, 64]
+block_0_attn_norm   rms_norm                x=node:scale_pos/out:[B, 30, 64]                                                                                     out=[B, 30, 64]
+block_0_q_proj      linear                  x=node:block_0_attn_norm/out:[B, 30, 64]                                                                             out=[B, 30, 64]
+block_0_k_proj      linear                  x=node:block_0_attn_norm/out:[B, 30, 64]                                                                             out=[B, 30, 64]
+block_0_v_proj      linear                  x=node:block_0_attn_norm/out:[B, 30, 64]                                                                             out=[B, 30, 64]
+block_0_scale_attn  block_sparse_attention  q=node:block_0_q_proj/out:[B, 30, 64], k=node:block_0_k_proj/out:[B, 30, 64], v=node:block_0_v_proj/out:[B, 30, 64]  out=[B, 30, 64]
+block_0_o_proj      linear                  x=node:block_0_scale_attn/out:[B, 30, 64]                                                                            out=[B, 30, 64]
+block_0_n9          add                     a=node:scale_pos/out:[B, 30, 64], b=node:block_0_o_proj/out:[B, 30, 64]                                              out=[B, 30, 64]
+block_0_ffn_norm    rms_norm                x=node:block_0_n9/out:[B, 30, 64]                                                                                    out=[B, 30, 64]
+block_0_ffn         swiglu                  x=node:block_0_ffn_norm/out:[B, 30, 64]                                                                              out=[B, 30, 64]
+block_0_n12         add                     a=node:block_0_n9/out:[B, 30, 64], b=node:block_0_ffn/out:[B, 30, 64]                                                out=[B, 30, 64]
+block_1_attn_norm   rms_norm                x=node:block_0_n12/out:[B, 30, 64]                                                                                   out=[B, 30, 64]
+block_1_q_proj      linear                  x=node:block_1_attn_norm/out:[B, 30, 64]                                                                             out=[B, 30, 64]
+block_1_k_proj      linear                  x=node:block_1_attn_norm/out:[B, 30, 64]                                                                             out=[B, 30, 64]
+block_1_v_proj      linear                  x=node:block_1_attn_norm/out:[B, 30, 64]                                                                             out=[B, 30, 64]
+block_1_scale_attn  block_sparse_attention  q=node:block_1_q_proj/out:[B, 30, 64], k=node:block_1_k_proj/out:[B, 30, 64], v=node:block_1_v_proj/out:[B, 30, 64]  out=[B, 30, 64]
+block_1_o_proj      linear                  x=node:block_1_scale_attn/out:[B, 30, 64]                                                                            out=[B, 30, 64]
+block_1_n19         add                     a=node:block_0_n12/out:[B, 30, 64], b=node:block_1_o_proj/out:[B, 30, 64]                                            out=[B, 30, 64]
+block_1_ffn_norm    rms_norm                x=node:block_1_n19/out:[B, 30, 64]                                                                                   out=[B, 30, 64]
+block_1_ffn         swiglu                  x=node:block_1_ffn_norm/out:[B, 30, 64]                                                                              out=[B, 30, 64]
+block_1_n22         add                     a=node:block_1_n19/out:[B, 30, 64], b=node:block_1_ffn/out:[B, 30, 64]                                               out=[B, 30, 64]
+final_norm          rms_norm                x=node:block_1_n22/out:[B, 30, 64]                                                                                   out=[B, 30, 64]
+ivc_head            linear                  x=node:final_norm/out:[B, 30, 64]                                                                                    out=[B, 30, 32]
+n25                 reshape                 x=node:ivc_head/out:[B, 30, 32]                                                                                      out=[B, 30, 16, 2]
+```
+
+Parameters: 111,904. Architecture combines Tian et al. 2024, "Visual Autoregressive Modeling: Scalable Image Generation via Next-Scale Prediction" (VAR, arXiv:2404.02905, NeurIPS 2024 Best Paper) and Han et al. 2024, "Infinity: Scaling Bitwise AutoRegressive Modeling for High-Resolution Image Synthesis" (ByteDance, arXiv:2412.04431, CVPR 2025 Oral); parameter count checked against plain PyTorch: bsq 0, in_proj 16·64+64 = 1,088, scale_pos 30·64 = 1,920, 2 blocks with (attn_norm 64 + q/k/v/o 4·4,096 = 16,384 + ffn_norm 64 + SwiGLU 3·64·192 = 36,864) = 2·53,376 = 106,752, final_norm 64, ivc_head 64·32+32 = 2,080; total 111,904.
+
+## Tiny VGGT Alternating-Attention Multi-View Geometry Transformer
+
+A 4-view, 16-token VGGT Alternating-Attention transformer interleaving Frame-wise self-attention (fold_batch(1) -> transformer_block -> unfold_batch(4, 1)) with Global cross-view self-attention (reshape -> transformer_block -> reshape), showing zero-overhead axis-factored sequence modeling over [B, S, M, D].
+
+`examples/networks/vggt_tiny.hndl`
+
+```python
+# VGGT (arXiv:2503.11651, CVPR 2025 Best Paper) Alternating-Attention multi-view
+# 3D geometry transformer over [B, S=4 views, M=16 tokens, D=32]:
+# 2 stages interleaving Frame-wise self-attention (fold_batch(1) -> transformer_block ->
+# unfold_batch(4, 1)) and Global cross-view self-attention (reshape -> transformer_block -> reshape).
+
+h = x
+
+for _ in range(2):
+    f_in = fold_batch(h, 1, name="frame_fold")
+    f_out = transformer_block(
+        f_in,
+        4,
+        mlp_ratio=2,
+        norm="rms_norm",
+        ffn_kind="swiglu",
+        rope=True,
+        qk_norm="rms_norm",
+        bias=False,
+        name="frame_block",
+    )
+    h = unfold_batch(f_out, 4, 1, name="frame_unfold")
+
+    g_in = reshape(h, 64, 32, name="global_flat")
+    g_out = transformer_block(
+        g_in,
+        4,
+        mlp_ratio=2,
+        norm="rms_norm",
+        ffn_kind="swiglu",
+        rope=True,
+        qk_norm="rms_norm",
+        bias=False,
+        name="global_block",
+    )
+    h = reshape(g_out, 4, 16, 32, name="global_unflat")
+
+h = fold_batch(h, 1, name="head_fold")
+h = rms_norm(h, name="final_norm")
+h = linear(h, 32, bias=False, name="head")
+unfold_batch(h, 4, 1, name="head_unfold")
+```
+
+Input `['B', 4, 16, 32]` → output `['B', 4, 16, 32]`.
+
+```text
+Network: [B, 4, 16, 32] -> [B, 4, 16, 32]  dtype=float32
+index  name            operation          input shape     output shape
+0      frame_fold0     fold_batch         [B, 4, 16, 32]  [4*B, 16, 32]
+1      frame_block0    transformer_block  [4*B, 16, 32]   [4*B, 16, 32]
+2      frame_unfold0   unfold_batch       [4*B, 16, 32]   [B, 4, 16, 32]
+3      global_flat0    reshape            [B, 4, 16, 32]  [B, 64, 32]
+4      global_block0   transformer_block  [B, 64, 32]     [B, 64, 32]
+5      global_unflat0  reshape            [B, 64, 32]     [B, 4, 16, 32]
+6      frame_fold1     fold_batch         [B, 4, 16, 32]  [4*B, 16, 32]
+7      frame_block1    transformer_block  [4*B, 16, 32]   [4*B, 16, 32]
+8      frame_unfold1   unfold_batch       [4*B, 16, 32]   [B, 4, 16, 32]
+9      global_flat1    reshape            [B, 4, 16, 32]  [B, 64, 32]
+10     global_block1   transformer_block  [B, 64, 32]     [B, 64, 32]
+11     global_unflat1  reshape            [B, 64, 32]     [B, 4, 16, 32]
+12     head_fold       fold_batch         [B, 4, 16, 32]  [4*B, 16, 32]
+13     final_norm      rms_norm           [4*B, 16, 32]   [4*B, 16, 32]
+14     head            linear             [4*B, 16, 32]   [4*B, 16, 32]
+15     head_unfold     unfold_batch       [4*B, 16, 32]   [B, 4, 16, 32]
+```
+
+Parameters: 42,336. Architecture follows Wang et al. 2025, "VGGT: Visual Geometry Grounded Transformer" (arXiv:2503.11651, CVPR 2025 Best Paper); parameter count checked against plain PyTorch: 4 transformer blocks (2 frame + 2 global) × (64 norms + 4,096 QKV/O + 16 QK-RMSNorm + 6,144 SwiGLU = 10,320) = 41,280, final_norm 32, head 32·32 = 1,024; total = 42,336.
+
 ## Tiny Vision Transformer
 
 A ViT-Tiny-shaped classifier for 32×32 RGB images: a 4×4 patch stem of width 192, a learned class token and position table, four pre-norm transformer blocks with 3 heads, then a final layer norm and a linear head read off the class position.
@@ -1432,6 +3792,122 @@ index  name        operation          input shape     output shape
 ```
 
 Parameters: 1,803,850. Dosovitskiy et al. 2020, "An Image Is Worth 16x16 Words" (ViT), in the ViT-Tiny configuration (width 192, 3 heads, mlp_ratio 4) at depth 4 with a 4×4 patch stem on 32×32 inputs; checked against an equivalent plain-PyTorch build: 9,408 stem + 192 class token + 12,480 positions + 4·444,864 blocks + 384 final norm + 1,930 head = 1,803,850.
+
+## Tiny VMamba / 2D-Mamba2 4-Way Cross-Scan Vision Backbone
+
+A 16×16 VMamba / 2D-Mamba2 visual state-space classifier composing flip, permute, reshape, concat(axis=0), shared mamba2 SSD, and chunk(dim=0) into a 4-way 2D Cross-Scan (row-fwd, row-bwd, col-fwd, col-bwd) with zero monolithic SS2D operator.
+
+`examples/networks/vmamba2_tiny.hndl`
+
+```python
+# VMamba / 2D-Mamba2 (arXiv:2401.10166, NeurIPS 2024; SSD from arXiv:2405.21060)
+# 4-way Cross-Scan visual state-space backbone over 16x16 images (4x4 patch stem -> 4x4 grid):
+# Composes flip + permute + concat(axis=0) + shared mamba2 + chunk(dim=0) with zero monolithic SS2D op.
+
+h = conv(x, 32, kernel_size=4, stride=4, name="stem")
+h = reshape(permute(h, 2, 3, 1, name="to_hwc"), 16, 32, name="to_tokens")
+
+for _ in range(2):
+    u = rms_norm(h, name="scan_norm")
+    s1 = u
+    s2 = flip(u, 1, name="scan_row_bwd")
+    u_2d = reshape(u, 4, 4, 32, name="scan_to_2d")
+    u_t = permute(u_2d, 2, 1, 3, name="scan_transpose")
+    s3 = reshape(u_t, 16, 32, name="scan_col_fwd")
+    s4 = flip(s3, 1, name="scan_col_bwd")
+
+    scans = concat(s1, s2, s3, s4, axis=0, name="scan_batch")
+    y_all = mamba2(
+        scans,
+        d_model=32,
+        d_state=8,
+        d_conv=4,
+        expand=2,
+        heads=4,
+        head_dim=16,
+        chunk_size=8,
+        name="ss2d",
+    )
+    y1, y2, y3, y4 = chunk(y_all, 4, dim=0, name="scan_unbatch")
+
+    m1 = y1
+    m2 = flip(y2, 1, name="unflip_row")
+    m3 = reshape(permute(reshape(y3, 4, 4, 32, name="col_fwd_2d"), 2, 1, 3, name="untranspose_col_fwd"), 16, 32, name="merge_col_fwd")
+    m4 = reshape(permute(reshape(flip(y4, 1, name="unflip_col"), 4, 4, 32, name="col_bwd_2d"), 2, 1, 3, name="untranspose_col_bwd"), 16, 32, name="merge_col_bwd")
+
+    y_merge = add(add(m1, m2, name="merge_rows"), add(m3, m4, name="merge_cols"), name="merge_all")
+    h = add(h, y_merge, name="scan_res")
+
+    f = swiglu(rms_norm(h, name="ffn_norm"), 64, bias=False, name="ffn")
+    h = add(h, f, name="ffn_res")
+
+h = rms_norm(h, name="final_norm")
+pooled = pool_tokens(h, "mean", name="pool")
+linear(pooled, 10, name="head")
+```
+
+Input `['B', 3, 16, 16]` → output `['B', 10]`.
+
+```text
+Network: [B, 3, 16, 16] -> [B, 10]  dtype=float32
+name                  operation    input shapes                                                                                                                                             output shapes
+stem                  conv         x=input:x:[B, 3, 16, 16]                                                                                                                                 out=[B, 32, 4, 4]
+to_hwc                permute      x=node:stem/out:[B, 32, 4, 4]                                                                                                                            out=[B, 4, 4, 32]
+to_tokens             reshape      x=node:to_hwc/out:[B, 4, 4, 32]                                                                                                                          out=[B, 16, 32]
+scan_norm0            rms_norm     x=node:to_tokens/out:[B, 16, 32]                                                                                                                         out=[B, 16, 32]
+scan_row_bwd0         flip         x=node:scan_norm0/out:[B, 16, 32]                                                                                                                        out=[B, 16, 32]
+scan_to_2d0           reshape      x=node:scan_norm0/out:[B, 16, 32]                                                                                                                        out=[B, 4, 4, 32]
+scan_transpose0       permute      x=node:scan_to_2d0/out:[B, 4, 4, 32]                                                                                                                     out=[B, 4, 4, 32]
+scan_col_fwd0         reshape      x=node:scan_transpose0/out:[B, 4, 4, 32]                                                                                                                 out=[B, 16, 32]
+scan_col_bwd0         flip         x=node:scan_col_fwd0/out:[B, 16, 32]                                                                                                                     out=[B, 16, 32]
+scan_batch0           concat       x0=node:scan_norm0/out:[B, 16, 32], x1=node:scan_row_bwd0/out:[B, 16, 32], x2=node:scan_col_fwd0/out:[B, 16, 32], x3=node:scan_col_bwd0/out:[B, 16, 32]  out=[4*B, 16, 32]
+ss2d0                 mamba2       x=node:scan_batch0/out:[4*B, 16, 32]                                                                                                                     out=[4*B, 16, 32]
+scan_unbatch0         chunk        x=node:ss2d0/out:[4*B, 16, 32]                                                                                                                           out0=[B, 16, 32], out1=[B, 16, 32], out2=[B, 16, 32], out3=[B, 16, 32]
+unflip_row0           flip         x=node:scan_unbatch0/out1:[B, 16, 32]                                                                                                                    out=[B, 16, 32]
+col_fwd_2d0           reshape      x=node:scan_unbatch0/out2:[B, 16, 32]                                                                                                                    out=[B, 4, 4, 32]
+untranspose_col_fwd0  permute      x=node:col_fwd_2d0/out:[B, 4, 4, 32]                                                                                                                     out=[B, 4, 4, 32]
+merge_col_fwd0        reshape      x=node:untranspose_col_fwd0/out:[B, 4, 4, 32]                                                                                                            out=[B, 16, 32]
+unflip_col0           flip         x=node:scan_unbatch0/out3:[B, 16, 32]                                                                                                                    out=[B, 16, 32]
+col_bwd_2d0           reshape      x=node:unflip_col0/out:[B, 16, 32]                                                                                                                       out=[B, 4, 4, 32]
+untranspose_col_bwd0  permute      x=node:col_bwd_2d0/out:[B, 4, 4, 32]                                                                                                                     out=[B, 4, 4, 32]
+merge_col_bwd0        reshape      x=node:untranspose_col_bwd0/out:[B, 4, 4, 32]                                                                                                            out=[B, 16, 32]
+merge_rows0           add          a=node:scan_unbatch0/out0:[B, 16, 32], b=node:unflip_row0/out:[B, 16, 32]                                                                                out=[B, 16, 32]
+merge_cols0           add          a=node:merge_col_fwd0/out:[B, 16, 32], b=node:merge_col_bwd0/out:[B, 16, 32]                                                                             out=[B, 16, 32]
+merge_all0            add          a=node:merge_rows0/out:[B, 16, 32], b=node:merge_cols0/out:[B, 16, 32]                                                                                   out=[B, 16, 32]
+scan_res0             add          a=node:to_tokens/out:[B, 16, 32], b=node:merge_all0/out:[B, 16, 32]                                                                                      out=[B, 16, 32]
+ffn_norm0             rms_norm     x=node:scan_res0/out:[B, 16, 32]                                                                                                                         out=[B, 16, 32]
+ffn0                  swiglu       x=node:ffn_norm0/out:[B, 16, 32]                                                                                                                         out=[B, 16, 32]
+ffn_res0              add          a=node:scan_res0/out:[B, 16, 32], b=node:ffn0/out:[B, 16, 32]                                                                                            out=[B, 16, 32]
+scan_norm1            rms_norm     x=node:ffn_res0/out:[B, 16, 32]                                                                                                                          out=[B, 16, 32]
+scan_row_bwd1         flip         x=node:scan_norm1/out:[B, 16, 32]                                                                                                                        out=[B, 16, 32]
+scan_to_2d1           reshape      x=node:scan_norm1/out:[B, 16, 32]                                                                                                                        out=[B, 4, 4, 32]
+scan_transpose1       permute      x=node:scan_to_2d1/out:[B, 4, 4, 32]                                                                                                                     out=[B, 4, 4, 32]
+scan_col_fwd1         reshape      x=node:scan_transpose1/out:[B, 4, 4, 32]                                                                                                                 out=[B, 16, 32]
+scan_col_bwd1         flip         x=node:scan_col_fwd1/out:[B, 16, 32]                                                                                                                     out=[B, 16, 32]
+scan_batch1           concat       x0=node:scan_norm1/out:[B, 16, 32], x1=node:scan_row_bwd1/out:[B, 16, 32], x2=node:scan_col_fwd1/out:[B, 16, 32], x3=node:scan_col_bwd1/out:[B, 16, 32]  out=[4*B, 16, 32]
+ss2d1                 mamba2       x=node:scan_batch1/out:[4*B, 16, 32]                                                                                                                     out=[4*B, 16, 32]
+scan_unbatch1         chunk        x=node:ss2d1/out:[4*B, 16, 32]                                                                                                                           out0=[B, 16, 32], out1=[B, 16, 32], out2=[B, 16, 32], out3=[B, 16, 32]
+unflip_row1           flip         x=node:scan_unbatch1/out1:[B, 16, 32]                                                                                                                    out=[B, 16, 32]
+col_fwd_2d1           reshape      x=node:scan_unbatch1/out2:[B, 16, 32]                                                                                                                    out=[B, 4, 4, 32]
+untranspose_col_fwd1  permute      x=node:col_fwd_2d1/out:[B, 4, 4, 32]                                                                                                                     out=[B, 4, 4, 32]
+merge_col_fwd1        reshape      x=node:untranspose_col_fwd1/out:[B, 4, 4, 32]                                                                                                            out=[B, 16, 32]
+unflip_col1           flip         x=node:scan_unbatch1/out3:[B, 16, 32]                                                                                                                    out=[B, 16, 32]
+col_bwd_2d1           reshape      x=node:unflip_col1/out:[B, 16, 32]                                                                                                                       out=[B, 4, 4, 32]
+untranspose_col_bwd1  permute      x=node:col_bwd_2d1/out:[B, 4, 4, 32]                                                                                                                     out=[B, 4, 4, 32]
+merge_col_bwd1        reshape      x=node:untranspose_col_bwd1/out:[B, 4, 4, 32]                                                                                                            out=[B, 16, 32]
+merge_rows1           add          a=node:scan_unbatch1/out0:[B, 16, 32], b=node:unflip_row1/out:[B, 16, 32]                                                                                out=[B, 16, 32]
+merge_cols1           add          a=node:merge_col_fwd1/out:[B, 16, 32], b=node:merge_col_bwd1/out:[B, 16, 32]                                                                             out=[B, 16, 32]
+merge_all1            add          a=node:merge_rows1/out:[B, 16, 32], b=node:merge_cols1/out:[B, 16, 32]                                                                                   out=[B, 16, 32]
+scan_res1             add          a=node:ffn_res0/out:[B, 16, 32], b=node:merge_all1/out:[B, 16, 32]                                                                                       out=[B, 16, 32]
+ffn_norm1             rms_norm     x=node:scan_res1/out:[B, 16, 32]                                                                                                                         out=[B, 16, 32]
+ffn1                  swiglu       x=node:ffn_norm1/out:[B, 16, 32]                                                                                                                         out=[B, 16, 32]
+ffn_res1              add          a=node:scan_res1/out:[B, 16, 32], b=node:ffn1/out:[B, 16, 32]                                                                                            out=[B, 16, 32]
+final_norm            rms_norm     x=node:ffn_res1/out:[B, 16, 32]                                                                                                                          out=[B, 16, 32]
+pool                  pool_tokens  x=node:final_norm/out:[B, 16, 32]                                                                                                                        out=[B, 32]
+head                  linear       x=node:pool/out:[B, 32]                                                                                                                                  out=[B, 10]
+```
+
+Parameters: 32,418. Architecture follows Liu et al. 2024, "VMamba: Visual State Space Model" (arXiv:2401.10166, NeurIPS 2024) with Mamba-2 SSD (Dao & Gu 2024, arXiv:2405.21060); parameter count checked against plain PyTorch: stem 3·32·4·4+32 = 1,568, 2 blocks × (32 scan_norm + 9,036 mamba2 + 32 ffn_norm + 6,144 SwiGLU = 15,244) = 30,488, final_norm 32, head 32·10+10 = 330; total = 32,418.
 
 ## Tiny Whisper Audio Seq2Seq Model
 

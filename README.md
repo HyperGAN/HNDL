@@ -4,7 +4,7 @@
 
 Write your network in Python syntax, as a declarative config or a Python function. Give HNDL its input and output shapes, and it works out the connecting dimensions. Inspect what it built, access individual layers, and use the model in your PyTorch training code.
 
-**Status: 0.19.2.** Config strings with bounded `for` loops, named inputs and outputs, native Python functions, bidirectional shape inference, branches, a catalog of 88 documented operators from `linear` to `transformer_block`, a generic `pretrained(...)` loader for Hugging Face and timm checkpoints, and a PyTorch backend with float32/float16/bfloat16 plans. See the [operator catalog](https://hypergan.github.io/HNDL/operators/), the [authored networks](https://hypergan.github.io/HNDL/networks/), and the [implementation notes](https://hypergan.github.io/HNDL/IMPLEMENTATION/). Diagnostics below are illustrative.
+**Status: 0.20.0.** Config strings with bounded `for` loops, named inputs and outputs, native Python functions, bidirectional shape inference, branches, a catalog of 109 documented operators from `linear` to `transformer_block`, a generic `pretrained(...)` loader for Hugging Face and timm checkpoints, and a PyTorch backend with float32/float16/bfloat16 plans. See the [operator catalog](https://hypergan.github.io/HNDL/operators/), the [authored networks](https://hypergan.github.io/HNDL/networks/), and the [implementation notes](https://hypergan.github.io/HNDL/IMPLEMENTATION/). Diagnostics below are illustrative.
 
 Install on Linux with Python 3.11–3.14:
 
@@ -469,6 +469,93 @@ model = network(
 ```
 
 Passing a declared `def` macro as the first argument to `moe(...)` (or a callable to `ops.moe(...)` / `ops.moe_block(...)`) instantiates `experts` independent copies of that subgraph with a learned linear router. Existing `moe(x, experts=..., hidden=...)` feed-forward MoE calls remain unchanged. `granularity="sample"` routes whole examples (`[B, D]`, `[B, T, D]`, or `[B, C, H, W]`), while `granularity="token"` routes individual `[B, T, D]` positions. Sparse routing (`top_k < experts`) skips unselected experts; dense routing (`top_k == experts`) uses smooth weights compatible with `torch.autograd.forward_ad`.
+
+### Heterogeneous deterministic routing (`route(...)`)
+
+For multimodal and conditional-compute backbones such as Mixture-of-Transformers (MoT) and BAGEL, `route((branch_0, branch_1, ...), x, route_ids, ...)` (or `ops.route(...)` in Python) dispatches tokens (`granularity="token"`, `route_ids[B, T]:int64|int32`) or whole examples (`granularity="sample"`, `route_ids[B, 1]:int64|int32`) to **heterogeneous** single- or multi-output branch subgraphs with independent layers, widths, and parameter counts:
+
+```python
+mot = network(
+    """
+    def text_qkv(h):
+        h = rms_norm(h)
+        return linear(h, 64, bias=False), linear(h, 32, bias=False), linear(h, 32, bias=False)
+
+    def image_qkv(h):
+        h = rms_norm(h)
+        return linear(h, 64, bias=False), linear(h, 32, bias=False), linear(h, 32, bias=False)
+
+    q, k, v = route((text_qkv, image_qkv), x, modality_ids, name="qkv")
+    out = sdpa(q, k, v, 4, kv_heads=2, causal=True)
+    """,
+    input_shape={"x": ("B", 32, 64), "modality_ids": ("B", 32)},
+    input_dtype={"modality_ids": "int64"},
+    output_shape=("B", 32, 64),
+    device="cpu",
+)
+```
+
+Empty branches are skipped with zero wasted FLOPs in eager mode; `prepare_for_export` and `torch.compile(fullgraph=True)` lower `RouteBlockModule` automatically to static dense-masked dispatch. See [examples/networks/mot_tiny.hndl](https://github.com/HyperGAN/HNDL/blob/master/examples/networks/mot_tiny.hndl) for a full 3-modality MoT recipe.
+
+### Fast-weight test-time training memory (`ttt_memory(...)`)
+
+For neural long-term memory architectures such as Google Titans, MIRAS/Yaad, ATLAS, LaCT, and TTT-Linear/MLP, `ttt_memory(mem_macro, q, k, v, ...)` (or `ops.ttt_memory(...)` in Python) turns **any** user-defined pure-functional rank-2 HNDL subgraph (linear, 2-layer MLP, residual MLP, SwiGLU) into per-example fast weights trained online across chunks via surprise-driven gradient descent, fully differentiable through outer BPTT:
+
+```python
+titans = network(
+    """
+    def neural_mem(z):
+        m = linear(z, 64)
+        m = silu(m)
+        return add(z, linear(m, 32))
+
+    q = l2_norm(linear(x, 32, bias=False))
+    k = l2_norm(linear(x, 32, bias=False))
+    v = linear(x, 32, bias=False)
+    lr = sigmoid(linear(x, 1))
+    decay = sigmoid(linear(x, 1))
+    mom = sigmoid(linear(x, 1))
+    out = ttt_memory(neural_mem, q, k, v, lr=lr, decay=decay, momentum=mom, chunk_size=4, loss="l2")
+    """,
+    input_shape=("B", 16, 32),
+    output_shape=("B", 16, 32),
+    device="cpu",
+)
+```
+
+`loss="huber"` (with `huber_delta`) and optional `grad_clip` enable MIRAS/Yaad robust attentional bias; `InferenceCache` streams both chunk-aligned and token-by-token identically to full-sequence execution, `plan.profile()` reports exact per-example fast-weight + momentum state bytes, and `plan.to_python_source()` emits standalone zero-dependency PyTorch code. See [examples/networks/titans_mag_tiny.hndl](https://github.com/HyperGAN/HNDL/blob/master/examples/networks/titans_mag_tiny.hndl) for a full Google Titans-MAG recipe.
+
+### Invertible autoregressive normalizing flows (`affine_flow(...)`)
+
+For exact-likelihood normalizing flows such as Apple TarFlow (`arXiv:2412.06329`), STARFlow (`arXiv:2506.06276`), and MAF, `affine_flow(cond_macro, x, reverse=False, scale_clamp=5.0, const=...)` (or `ops.affine_flow(...)` in Python) wraps any causal HNDL conditioner subgraph into a dual forward/inverse autoregressive affine block returning `(z[B, T, D], log_det[B, 1])`:
+
+```python
+from hndl import invert_flow
+from hndl.torch import network
+
+flow = network(
+    """
+    def cond_block(h, c):
+        h = linear(h, 64, name="in_proj")
+        h, g = adaln_zero(h, c, name="adaln")
+        h = add(h, mul(h, g))
+        h = transformer_block(h, 4, causal=True, norm="rms_norm", rope=True, name="tf")
+        return linear(h, 32, name="out_proj")
+
+    z1, ld1 = affine_flow(cond_block, x, const={"c": cond}, reverse=False, name="f0")
+    z, ld2 = affine_flow(cond_block, z1, const={"c": cond}, reverse=True, name="f1")
+    log_det = add(ld1, ld2)
+    """,
+    input_shape={"x": ("B", 16, 16), "cond": ("B", 32)},
+    output_shape={"z": ("B", 16, 16), "log_det": ("B", 1)},
+    device="cpu",
+).eval()
+
+out = flow(x=x, cond=cond)              # parallel O(1) forward -> {"z": ..., "log_det": ...}
+x_rec = invert_flow(flow, out["z"], cond=cond)  # exact KV-cached sequential inverse!
+```
+
+`FlowBlockModule.inverse(...)` and `invert_flow(model, z, ...)` automatically accelerate causal streamable conditioners (`transformer_block`, `attention`, `sdpa`, `pos_embed`, `mamba2`, `mamba3`, `gated_delta_attention`) with `InferenceCache` KV/state caching and fall back cleanly to exact prefix evaluation for non-streamable or differentiable paths. Standalone codegen (`plan.to_python_source()`) emits both `forward` and `.inverse()` with zero HNDL dependency. See [examples/networks/tarflow_tiny.hndl](https://github.com/HyperGAN/HNDL/blob/master/examples/networks/tarflow_tiny.hndl) for a 4-block alternating deep-shallow TarFlow/STARFlow recipe.
 
 ## Load a config file
 

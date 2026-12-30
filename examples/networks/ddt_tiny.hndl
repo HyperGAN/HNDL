@@ -1,0 +1,36 @@
+# Decoupled Diffusion Transformer (DDT, arXiv:2504.05741) / RAE DiT^DH (arXiv:2510.11690)
+# at 32x32 scale: a 3-block semantic encoder produces per-token representations z_t[B, 64, 64],
+# fused with global conditioning cond[B, 64] to modulate a wider 2-block velocity decoder
+# via rank-3 per-token AdaLN-Zero, then folded back to pixels with patch_fold.
+
+patches = patch_unfold(x, 4, name="patch_unfold")
+enc = linear(patches, 64, name="enc_stem")
+enc = pos_embed(enc, 64, name="enc_pos")
+
+for _ in range(3):
+    n_a, g_a = adaln_zero(enc, cond, name="enc_attn_adaln")
+    a = attention(n_a, 4, qk_norm="rms_norm", name="enc_attn")
+    enc = add(enc, mul(a, g_a), name="enc_attn_res")
+
+    n_f, g_f = adaln_zero(enc, cond, name="enc_ffn_adaln")
+    f = swiglu(n_f, 192, bias=False, name="enc_ffn")
+    enc = add(enc, mul(f, g_f), name="enc_ffn_res")
+
+cond_tok = reshape(cond, 1, 64, name="cond_expand")
+z_cond = broadcast_add(enc, cond_tok, name="fuse_cond")
+
+dec = linear(patches, 96, name="dec_stem")
+dec = pos_embed(dec, 64, name="dec_pos")
+
+for _ in range(2):
+    dn_a, dg_a = adaln_zero(dec, z_cond, name="dec_attn_adaln")
+    da = attention(dn_a, 4, qk_norm="rms_norm", name="dec_attn")
+    dec = add(dec, mul(da, dg_a), name="dec_attn_res")
+
+    dn_f, dg_f = adaln_zero(dec, z_cond, name="dec_ffn_adaln")
+    df = swiglu(dn_f, 256, bias=False, name="dec_ffn")
+    dec = add(dec, mul(df, dg_f), name="dec_ffn_res")
+
+dec_out = adaln_zero(dec, z_cond, gate=False, name="final_adaln")
+vel_patches = linear(dec_out, 48, name="vel_head")
+patch_fold(vel_patches, 4, name="to_pixels")

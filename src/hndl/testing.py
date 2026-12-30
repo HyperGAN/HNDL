@@ -56,7 +56,7 @@ from .config import capture_config, resolve
 from .capture import resolve_callable
 from .operator import Example, Operator
 from .registry import Registry
-from .types import ResolvedPlan
+from .types import ResolvedPlan, batch_extent
 
 __all__ = ["REDUCED_PRECISION", "available_devices", "check_build_and_run", "check_declaration",
            "check_operator", "check_reference", "check_round_trip", "example_cases", "example_contract",
@@ -171,9 +171,10 @@ def _port_input(spec, port, shape, compute, device):
     declared = spec.port_dtype(port, compute)
     # A port that accepts any dtype is fed the plan's compute dtype.
     dtype = _torch_dtype(compute if declared == "any" else declared)
+    batch = batch_extent(shape[0], 2)
     if not dtype.is_floating_point:
-        return torch.randint(0, 8, (2, *shape[1:]), device=device).to(dtype)
-    return torch.randn(2, *shape[1:], device=device, dtype=dtype, requires_grad=True)
+        return torch.randint(0, 8, (batch, *shape[1:]), device=device).to(dtype)
+    return torch.randn(batch, *shape[1:], device=device, dtype=dtype, requires_grad=True)
 
 
 def _replay(graph, registry):
@@ -182,10 +183,17 @@ def _replay(graph, registry):
         symbols = {"input:x": x}
         for node in graph.nodes:
             spec = registry.by_identity(node.op)
-            ports = spec.input_ports_for(node.args)
-            tensors = [symbols[node.inputs[port]] for port in ports]
+            if spec.optional_input_ports:
+                tensors = [symbols[node.inputs[port]] for port in spec.required_input_ports]
+            else:
+                ports = spec.input_ports_for(node.args)
+                tensors = [symbols[node.inputs[port]] for port in ports]
             origins = node.source["argument_origins"]
             kwargs = {key: value for key, value in node.args.items() if origins.get(key) == "explicit"}
+            if spec.optional_input_ports:
+                for port in spec.optional_input_ports:
+                    if port in node.inputs:
+                        kwargs[port] = symbols[node.inputs[port]]
             if spec.variadic is not None:
                 kwargs.pop("input_count", None)
             if node.source.get("policy"):
@@ -321,7 +329,7 @@ def check_reference(registry, operator, example, *, device="cpu", plan=None):
             continue
         module = model[node.id]
         reference = spec.reference(module)
-        ports = spec.input_ports_for(node.args)
+        ports = spec.input_ports_for(node.args, node.inputs)
         inputs = [_port_input(spec, port, node.input_shapes[port], plan.dtype, device) for port in ports]
         mirrors = [tensor.detach().clone().requires_grad_() if tensor.requires_grad else tensor.clone()
                    for tensor in inputs]
@@ -340,8 +348,10 @@ def check_reference(registry, operator, example, *, device="cpu", plan=None):
             continue
         if not any(tensor.requires_grad for tensor in expected):
             _fail(f"{node.id}: the module carries a gradient the reference does not")
-        sum(a.square().mean() for a in actual).backward()
-        sum(e.square().mean() for e in expected).backward()
+        if [tensor.requires_grad for tensor in actual] != [tensor.requires_grad for tensor in expected]:
+            _fail(f"{node.id}: output requires_grad flags differ between module and reference")
+        sum(a.square().mean() for a in actual if a.requires_grad).backward()
+        sum(e.square().mean() for e in expected if e.requires_grad).backward()
         for a, e in zip(inputs, mirrors):
             if a.grad is not None or e.grad is not None:
                 if a.grad is None or e.grad is None:

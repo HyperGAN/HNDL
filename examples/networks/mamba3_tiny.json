@@ -1,0 +1,9 @@
+{
+  "title": "Tiny Mamba-3 Rotational MIMO Language Model",
+  "description": "A 64-token attention-free Mamba-3 language model: learned token embeddings followed by 4 pre-RMSNorm Mamba-3 blocks with exponential-trapezoidal discretization, 2x2 rotational complex state transitions (absorbed cumulative phase), and rank-2 MIMO state updates paired with SwiGLU FFNs, final RMSNorm, and a linear LM head. Supports constant-memory O(1) InferenceCache streaming.",
+  "input_shape": ["B", 64],
+  "output_shape": ["B", 64, 256],
+  "input_dtype": "int64",
+  "parameters": 389376,
+  "reference": "Architecture follows Lahoti, Li, Chen, Wang, Bick, Kolter, Dao, and Gu 2026, \"Mamba-3: Improved Sequence Modeling using State Space Principles\" (arXiv:2603.15569); parameter count checked against plain PyTorch: tok_emb 256·64 = 16,384, 4 blocks each (ssm_norm 64 + mamba3 52,144 + ffn_norm 64 + SwiGLU 36,864 = 89,136) = 356,544, final_norm 64, lm_head 64·256 = 16,384; total 16,384 + 356,544 + 64 + 16,384 = 389,376."
+}

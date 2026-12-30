@@ -3,12 +3,11 @@
 import json
 
 import pytest
-import torch
 
 from hndl import ResolvedPlan, resolve
 from hndl.docs import contract_value
-from hndl.torch import DTYPES, build, parameter_counts
-from tests._network_examples import DEVICES, NETWORKS, load, names
+from hndl.torch import build, parameter_counts
+from tests._network_examples import DEVICES, NETWORKS, load, names, random_inputs
 
 
 def test_every_network_has_a_complete_sidecar():
@@ -30,7 +29,7 @@ def test_network_resolves_and_round_trips(name):
         assert tuple(plan.output_shape) == expected
     assert ResolvedPlan.from_json(plan.to_json()).semantic_digest == plan.semantic_digest
     if meta.get("parameters") is not None:
-        counts = parameter_counts(plan)
+        counts = parameter_counts(plan, unique=True)
         assert sum(counts.values()) == meta["parameters"], f"{name}: {sum(counts.values()):,} parameters"
 
 
@@ -40,15 +39,7 @@ def test_network_builds_and_runs(name, device):
     source, meta, kwargs = load(name)
     plan = resolve(source, **kwargs)
     model = build(plan, device=device, initialization_seed=1)
-    inputs = {}
-    for port_name, entry in plan.inputs.items():
-        shape = (2, *entry["shape"][1:])
-        if entry["dtype"] in ("int64", "int32"):
-            inputs[port_name] = torch.randint(0, 8, shape, device=device, dtype=getattr(torch, entry["dtype"]))
-        elif entry["dtype"] == "bool":
-            inputs[port_name] = torch.randint(0, 2, shape, device=device, dtype=torch.bool)
-        else:
-            inputs[port_name] = torch.randn(shape, device=device, dtype=DTYPES[plan.dtype], requires_grad=True)
+    inputs = random_inputs(plan, device=device, batch_size=2, requires_grad=True)
     outputs = model(**inputs)
     assert set(outputs) == set(plan.outputs)
     for port_name, entry in plan.outputs.items():

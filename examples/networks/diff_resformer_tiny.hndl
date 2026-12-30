@@ -1,0 +1,62 @@
+# Tiny Differential Transformer (arXiv:2410.05258) + Value Residual / ResFormer
+# (arXiv:2410.17897) causal decoder composed purely from standalone `sdpa` and
+# existing HNDL primitives.
+# Each differential head uses half-width Q1, Q2, K1, K2 (head_dim=16) over full-width
+# V (v_head_dim=32), subtracts lambda * SDPA(Q2, K2, V) from SDPA(Q1, K1, V), and
+# applies shared per-head RMSNorm (SubLN) scaled by (1 - lambda_init). Layers 1..3
+# blend their local value projection with layer 0's value tensor v0.
+
+D = 128
+HEADS = 4
+HALF_D = 64
+FFN = 384
+
+def diff_attn_core(q_raw, k_raw, v, lam_init):
+    q1, q2 = split(q_raw, HALF_D, dim=2)
+    k1, k2 = split(k_raw, HALF_D, dim=2)
+    q1 = rope(q1, heads=HEADS)
+    q2 = rope(q2, heads=HEADS)
+    k1 = rope(k1, heads=HEADS)
+    k2 = rope(k2, heads=HEADS)
+    a1 = sdpa(q1, k1, v, HEADS, causal=True, name="sdpa1")
+    a2 = sdpa(q2, k2, v, HEADS, causal=True, name="sdpa2")
+    diff = sub(a1, learned_scale(a2, init_value=lam_init, name="lambda"))
+    c0, c1, c2, c3 = chunk(diff, 4, dim=2)
+    n0 = rms_norm(c0, name="subln0")
+    n1 = rms_norm(c1, tie="subln0")
+    n2 = rms_norm(c2, tie="subln0")
+    n3 = rms_norm(c3, tie="subln0")
+    normed = scale(concat(n0, n1, n2, n3, axis=2), 1.0 - lam_init)
+    return linear(normed, D, bias=False, name="o_proj")
+
+def diff_first_block(x, lam_init):
+    h = rms_norm(x, name="attn_norm")
+    q_raw = linear(h, D, bias=False, name="q_proj")
+    k_raw = linear(h, D, bias=False, name="k_proj")
+    v0 = linear(h, D, bias=False, name="v_proj")
+    o = diff_attn_core(q_raw, k_raw, v0, lam_init, name="diff_attn")
+    x = add(x, o)
+    x = add(x, swiglu(rms_norm(x, name="ffn_norm"), FFN, bias=False, name="ffn"))
+    return x, v0
+
+def diff_resformer_block(x, v0, lam_init):
+    h = rms_norm(x, name="attn_norm")
+    q_raw = linear(h, D, bias=False, name="q_proj")
+    k_raw = linear(h, D, bias=False, name="k_proj")
+    v_cur = linear(h, D, bias=False, name="v_proj")
+    v_mix = add(
+        learned_scale(v_cur, init_value=0.5, name="v_cur_scale"),
+        learned_scale(v0, init_value=0.5, name="v0_scale"),
+    )
+    o = diff_attn_core(q_raw, k_raw, v_mix, lam_init, name="diff_attn")
+    x = add(x, o)
+    return add(x, swiglu(rms_norm(x, name="ffn_norm"), FFN, bias=False, name="ffn"))
+
+x = embedding(256, D, name="tok_emb")
+x, v0 = diff_first_block(x, 0.8, name="block0")
+
+for lam_init in (0.644, 0.529, 0.443):
+    x = diff_resformer_block(x, v0, lam_init, name="block")
+
+rms_norm(x, name="final_norm")
+linear(bias=False, name="lm_head")

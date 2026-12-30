@@ -1,0 +1,21 @@
+# Tiny DeepMind PEER (Mixture of A Million Experts, arXiv:2407.04153) causal
+# Transformer replacing dense FFN blocks with O(sqrt(N)) 2D product-key
+# singleton rank-1 expert memory layers (subkeys=32 -> 1,024 singleton experts
+# per layer, heads=4, top_k=8 -> 32 sparse active experts per token).
+
+def peer_block(x):
+    h = rms_norm(x, name="attn_norm")
+    a = attention(h, 4, causal=True, rope=True, bias=False, name="attn")
+    r = add(x, a, name="attn_res")
+    h2 = rms_norm(r, name="peer_norm")
+    p = product_key_experts(
+        h2, 32, heads=4, top_k=8, key_dim=32,
+        activation="gelu", query_norm="layer_norm", name="peer",
+    )
+    return add(r, p, name="peer_res")
+
+h = embedding(256, 64, name="tok_emb")
+for _ in range(2):
+    h = peer_block(h)
+rms_norm(h, name="final_norm")
+linear(bias=False, name="lm_head")

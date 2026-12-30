@@ -578,8 +578,141 @@ def test_logit_softcap_matches_reference(device, causal):
     ("attention(4, kv_heads=3)", "E_CONSTRAINT"),
     ("attention(4, rope_theta=50000.0)", "E_ARGUMENT"),
     ("attention(4, rope=True, head_dim=7)", "E_CONSTRAINT"),
+    ('attention(4, output_gate="invalid")', "E_ARGUMENT"),
 ])
 def test_invalid_sota_attention_arguments_raise_error(source, code):
     with pytest.raises(HNDLError, match=code):
         resolve(source, input_shape=("B", 8, 32), output_shape=("B", 8, 32))
+
+
+# --- Gated Attention (output_gate, arXiv:2505.06708 G1) ---------------------
+
+
+def test_output_gate_none_preserves_plan_bytes_and_digest():
+    default_plan = resolve("attention(4, causal=True)", input_shape=("B", 8, 32), output_shape=("B", 8, 32))
+    explicit_none = resolve(
+        'attention(4, causal=True, output_gate="none")',
+        input_shape=("B", 8, 32),
+        output_shape=("B", 8, 32),
+    )
+    assert "output_gate" not in default_plan.nodes[0].args
+    assert "output_gate" not in explicit_none.nodes[0].args
+    assert default_plan.semantic_digest == explicit_none.semantic_digest
+    assert default_plan.to_json() == explicit_none.to_json()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("output_gate", ["head", "elementwise"])
+@pytest.mark.parametrize("extra_kwargs", [
+    {"causal": True, "kv_heads": 2, "rope": True, "qk_norm": "rms_norm"},
+    {"causal": True, "window_size": 3, "logit_softcap": 15.0},
+    {"causal": False, "window_size": 2, "window_mode": "2d", "spatial_shape": (3, 3)},
+    {"causal": True, "equalized": True, "qkv_bias": False, "out_bias": True},
+])
+def test_output_gate_matches_reference_forward_and_backward(device, output_gate, extra_kwargs):
+    dtype, tolerance = precision(device)
+    positions = 9 if extra_kwargs.get("window_mode") == "2d" else 7
+    torch.manual_seed(77)
+    module = Attention(
+        heads=4,
+        causal=extra_kwargs.get("causal", False),
+        dropout=0.0,
+        bias=True,
+        rope=extra_kwargs.get("rope", False),
+        D=32,
+        kv_heads=extra_kwargs.get("kv_heads", 0),
+        qk_norm=extra_kwargs.get("qk_norm", "none"),
+        window_size=extra_kwargs.get("window_size", 0),
+        window_mode=extra_kwargs.get("window_mode", "1d"),
+        spatial_shape=extra_kwargs.get("spatial_shape", (0, 0)),
+        logit_softcap=extra_kwargs.get("logit_softcap", 0.0),
+        equalized=extra_kwargs.get("equalized", False),
+        qkv_bias=extra_kwargs.get("qkv_bias", True),
+        out_bias=extra_kwargs.get("out_bias", True),
+        output_gate=output_gate,
+    ).to(device=device, dtype=dtype).eval()
+
+    x = torch.randn(2, positions, 32, device=device, dtype=dtype)
+    xa = x.clone().requires_grad_()
+    xr = x.clone().requires_grad_()
+    ref_mod = copy.deepcopy(module)
+
+    actual = module(xa)
+    expected = _reference(ref_mod)(xr)
+    torch.testing.assert_close(actual, expected, **tolerance)
+
+    w = torch.randn_like(actual)
+    (actual * w).sum().backward()
+    (expected * w).sum().backward()
+    torch.testing.assert_close(xa.grad, xr.grad, **tolerance)
+    for (n_a, p_a), (n_r, p_r) in zip(module.named_parameters(), ref_mod.named_parameters()):
+        assert n_a == n_r
+        assert p_a.grad is not None and p_r.grad is not None
+        torch.testing.assert_close(p_a.grad, p_r.grad, **tolerance)
+
+    if extra_kwargs.get("window_mode") == "2d":
+        module.configure_window_2d("local")
+        with torch.no_grad():
+            torch.testing.assert_close(module(x), expected.detach(), **tolerance)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("output_gate", ["head", "elementwise"])
+@pytest.mark.parametrize("prepared", [False, True])
+def test_output_gate_inference_cache_and_prepared_parity(device, output_gate, prepared):
+    from hndl.torch import InferenceCache, network
+
+    model = network(
+        f'attention(4, kv_heads=2, causal=True, rope=True, window_size=4, logit_softcap=15.0, output_gate="{output_gate}")',
+        input_shape=("B", 9, 32),
+        output_shape=("B", 9, 32),
+        device=device,
+        initialization_seed=19,
+    ).eval()
+    executor = model.prepare(attention_backend="auto") if prepared else model
+    x = torch.randn(2, 9, 32, device=device)
+    with torch.no_grad():
+        expected = model(x)
+        cache = InferenceCache(max_seq_len=16)
+        actual = torch.cat([executor(part, cache=cache) for part in x.split((4, 1, 2, 2), dim=1)], dim=1)
+        torch.testing.assert_close(actual, expected, atol=2e-4, rtol=2e-4)
+
+
+def test_output_gate_profile_roles_alignment_export_and_standalone():
+    import hndl
+    from hndl import align_plans, prepare_for_export
+
+    p_none = resolve("attention(4, causal=True)", input_shape=("B", 8, 32), output_shape=("B", 8, 32))
+    p_head = resolve('attention(4, causal=True, output_gate="head")', input_shape=("B", 8, 32), output_shape=("B", 8, 32))
+    p_elem = resolve('attention(4, causal=True, output_gate="elementwise")', input_shape=("B", 8, 32), output_shape=("B", 8, 32))
+    p_eq = resolve('attention(4, causal=True, equalized=True, output_gate="elementwise")', input_shape=("B", 8, 32), output_shape=("B", 8, 32))
+
+    m_head = build(p_head, device="cpu", initialization_seed=5).eval()
+    m_elem = build(p_elem, device="cpu", initialization_seed=5).eval()
+    m_eq = build(p_eq, device="cpu", initialization_seed=5).eval()
+
+    assert p_head.profile(batch_size=2).total_parameters == sum(p.numel() for p in m_head.parameters())
+    assert p_elem.profile(batch_size=2).total_parameters == sum(p.numel() for p in m_elem.parameters())
+    assert p_none.profile().forward_flops < p_head.profile().forward_flops < p_elem.profile().forward_flops
+
+    roles = hndl.parameter_roles(m_head["n0"])
+    assert roles["gate_proj.weight"] == "projection_weight"
+    assert roles["gate_proj.bias"] == "bias"
+
+    assert align_plans(p_head, p_elem).matches == ()
+    assert len(align_plans(p_head, p_head).matches) == 1
+
+    # Export (including EqualLinear folding on gate_proj) and standalone codegen parity.
+    x = torch.randn(2, 8, 32)
+    for plan, mod in ((p_head, m_head), (p_elem, m_elem), (p_eq, m_eq)):
+        ns = {}
+        exec(plan.to_python_source(), ns)
+        gen = ns["Model"]().eval()
+        gen.load_state_dict(mod.state_dict())
+        exp = prepare_for_export(mod)
+        with torch.no_grad():
+            expected = mod(x=x)["output"]
+            torch.testing.assert_close(gen(x), expected)
+            torch.testing.assert_close(exp(x), expected)
+
 

@@ -1,0 +1,9 @@
+{
+  "title": "Tiny Forgetting Transformer (FoX) + Gated Attention Causal Decoder",
+  "description": "A 64-token NoPE causal decoder composing Forgetting Transformer (FoX) per-head forget gates (factorized causal log-decay D[i, j] = c[i] - c[j] via -softplus(-f_proj(h)) into standalone sdpa) with Qwen Gated Attention (G1 post-SDPA / pre-o_proj sigmoid gate), GQA (4 query heads, 2 KV heads), pre-RMSNorm, and bias-free SwiGLU blocks.",
+  "input_shape": ["B", 64],
+  "output_shape": ["B", 64, 256],
+  "input_dtype": "int64",
+  "parameters": 920720,
+  "reference": "Architecture combines Lin et al. 2025, \"Forgetting Transformer: Softmax Attention with a Forget Gate\" (FoX, arXiv:2503.02130) and Qiu et al. 2025, \"Gated Attention for Large Language Models: Non-linearity, Sparsity, and Attention-Sink-Free\" (arXiv:2505.06708); parameter count checked against plain PyTorch: embedding 256·128 = 32,768, 4 blocks with (attn_norm 128 + q_proj 16,384 + k_proj 8,192 + v_proj 8,192 + f_proj 128·4+4 = 516 + gate_proj 16,384 + o_proj 16,384 + ffn_norm 128 + SwiGLU 3·128·384 = 147,456) = 4·213,764 = 855,056, final RMSNorm 128, lm_head 32,768; total 920,720."
+}

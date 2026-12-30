@@ -1,0 +1,11 @@
+{
+  "title": "Tiny PixelDiT Dual-Level Diffusion Transformer",
+  "description": "A 16×16 VAE-free PixelDiT dual-level Diffusion Transformer: 2 patch-level semantic DiT blocks over 4×4 patches expand into per-pixel conditioning tokens modulating 2 pixel-level DiT blocks via rank-3 per-token AdaLN-Zero and Pixel Token Compaction (PTC), reconstructed with patch_fold.",
+  "input_shape": {
+    "x": ["B", 3, 16, 16],
+    "cond": ["B", 64]
+  },
+  "output_shape": ["B", 3, 16, 16],
+  "parameters": 288403,
+  "reference": "Architecture follows Yu et al. 2025, \"PixelDiT: Pixel Diffusion Transformers for Image Generation\" (arXiv:2511.20645, CVPR 2026 Oral); parameter count checked against plain PyTorch: patch_stem 3,136, patch_pos 1,024, 2 patch blocks (2·78,496 = 156,992), pix_cond_expand 64·256+256 = 16,640, pix_stem 3·16+16 = 64, pix_pos 256·16 = 4,096, 2 pixel blocks each (2·816 + 16,448 + 16,672 + 16,640 + 1,536 = 52,928) = 105,856, pix_final_adaln 16·32+32 = 544, pix_head 16·3+3 = 51; total = 288,403."
+}

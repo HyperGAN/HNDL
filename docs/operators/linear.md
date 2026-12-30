@@ -24,6 +24,7 @@ x[B, ..., D_in] -> out[B, ..., D_out]
 | `bias` | bool | `True` | — | Add a learned bias vector. |
 | `spectral_norm` | bool | `False` | — | Divide the weight by its largest singular value, estimated by power iteration. |
 | `equalized` | bool | `False` | — | Initialize raw weights N(0,1), zero bias, and scale weights by 1/sqrt(fan_in) at runtime. |
+| `weight_norm` | str | `"none"` | one of `none`, `l2_in`, `l2_out` | Forward-time L2 weight normalization: 'none', 'l2_in' (unit rows along input dim=1), or 'l2_out' (unit columns along output dim=0). |
 
 ## Description
 
@@ -39,7 +40,20 @@ Every forward uses ``weight / sqrt(in_features)``; bias remains unscaled.
 Gain and learning-rate multiplier are both one; activations remain separate.
 Parameter names and shapes are unchanged, but checkpoints and ``init=``
 contain raw weights. Loading ordinary linear weights directly therefore
-changes their effective scale. This option cannot combine with spectral norm.
+changes their effective scale. This option cannot combine with spectral norm
+or ``weight_norm``.
+
+## Hyperspherical weight normalization
+
+``weight_norm="l2_in"`` normalizes every row of ``weight[out, in]`` along
+``dim=1`` (unit vectors in input space), and ``weight_norm="l2_out"``
+normalizes every column along ``dim=0`` (unit vectors in output space), via
+``F.normalize(weight, p=2, dim=..., eps=1e-12)`` at forward time (accumulated
+in ``float32`` for ``float16``/``bfloat16`` stability). Parameter names and
+shapes remain unchanged (``weight`` and optional ``bias``), preserving weight
+tying, optimizer independence, ``torch.autograd.forward_ad``, and
+``torch.compile(fullgraph=True)``. Cannot combine with ``spectral_norm=True``
+or ``equalized=True``.
 
 ## Spectral normalization
 
@@ -119,6 +133,26 @@ Parameters: 544
 
 ### Example 4
 
+Hyperspherical unit-norm projections (nGPT / cosine classifiers) with unit rows or columns.
+
+```python
+linear(32, bias=False, weight_norm='l2_in')
+linear(16, bias=False, weight_norm='l2_out')
+```
+
+Input `['B', 8, 16]` → output `['B', 8, 16]`.
+
+```text
+Network: [B, 8, 16] -> [B, 8, 16]  dtype=float32
+index  name  operation  input shape  output shape
+0      n0    linear     [B, 8, 16]   [B, 8, 32]
+1      n1    linear     [B, 8, 32]   [B, 8, 16]
+```
+
+Parameters: 1,024
+
+### Example 5
+
 On a [B, T, D] sequence the map applies to every position.
 
 ```python
@@ -139,7 +173,7 @@ index  name  operation  input shape  output shape
 
 Parameters: 2,632
 
-### Example 5
+### Example 6
 
 A spectrally normalized GAN critic head: every layer is 1-Lipschitz by construction.
 

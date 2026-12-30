@@ -1,20 +1,21 @@
 # `rope`
 
-Standalone rotary position embedding over a [B, T, D] or [B, H, T, D_h] sequence.
+Standalone rotary position embedding supporting 1D, N-D axial, RoPE-ViT Mixed, and ComRoPE Lie-group modes.
 
 **Category:** sequence · **Identity:** `rope@1`
 
 ## Shape
 
 ```text
-x[B, ...] -> out[B, ...]
+x[B, ...], coords?:any -> out[B, ...]
 ```
 
-Relation: `D % heads == 0 and (D // heads) % 2 == 0; out matches x`
+Relation: `D % heads == 0 and head_dim even; optional coords[B, T, N] float/int; out matches x`
 
 | Port | Direction | Pattern | dtype |
 | --- | --- | --- | --- |
 | `x` | input | `x[B, ...]` | compute |
+| `coords` | input (optional) | `coords?` | any |
 | `out` | output | `out[B, ...]` | compute |
 
 ## Arguments
@@ -26,14 +27,42 @@ Relation: `D % heads == 0 and (D // heads) % 2 == 0; out matches x`
 | `rope_scaling` | str | `"none"` | one of `none`, `linear`, `ntk`, `yarn`, `llama3` | Frequency scaling algorithm for RoPE context extension. |
 | `rope_scale` | float | `1.0` | > 0.0 | Frequency scale factor for context extension. |
 | `spatial_shape` | pair | `(0, 0)` | >= 0 | Token grid (H, W) for 2D axial RoPE, row-major with H*W == T. |
+| `grid_shape` | ints | `()` | >= 1 | N-D static coordinate grid shape (e.g. (F, H, W) for 3D video/M-RoPE), row-major with prod(grid_shape) == T. |
+| `mode` | str | `"axial"` | one of `axial`, `mixed`, `commuting_ap`, `commuting_ld` | Rotary parameterization: 'axial' (N-D axial), 'mixed' (RoPE-ViT Mixed), 'commuting_ap' (ComRoPE-AP), or 'commuting_ld' (ComRoPE-LD). |
+| `block_size` | int | `2` | >= 2 | Even skew-symmetric block dimension b for commuting_ap/commuting_ld Lie-group RoPE (must divide head_dim). |
+
+## Parameter roles
+
+| Parameter | Role |
+| --- | --- |
+| `freqs` | `operator_state` |
+| `skew_bases` | `operator_state` |
+| `axis_scales` | `operator_state` |
 
 ## Description
 
-Standalone rotary position embedding (RoPE) for [B, T, D] or [B, H, T, D_h] sequences.
+Standalone rotary position embedding (RoPE) for ``[B, T, D]`` or
+``[B, H, T, D_h]`` sequences, supporting 1D, N-D static ``grid_shape``,
+dynamic N-D ``coords[B, T, N]``, and four rotary parameterizations:
 
-Applies rotary position embeddings independently to each head of dimension
-``head_dim = D // heads`` along the sequence length axis:
-``out = x * cos + rotate_half(x) * sin``.
+- ``mode="axial"`` (default): fixed 1D/2D/N-D axial rotary embeddings
+  splitting feature pairs evenly across the ``N`` coordinate axes (exact
+  generalization to 3D M-RoPE / Wan2.1 / arbitrary N-D).
+- ``mode="mixed"`` (RoPE-ViT Mixed, arXiv:2403.13298): learnable per-head
+  N-D frequency vectors ``freqs[H, D_h // 2, N]`` computing angle
+  ``sum_i x_i * theta_{h, k, i}`` for each 2D rotation plane.
+- ``mode="commuting_ap"`` (ComRoPE-AP, arXiv:2506.03737): trainable
+  commuting block-diagonal skew-symmetric Lie-algebra generators
+  ``R(x) = exp(sum_i x_i A_i)`` with ``B_{ij} = P_j - P_j^T`` for
+  ``j == i (mod N)`` and ``0`` otherwise, using ``b x b`` blocks
+  (``block_size`` even, dividing ``head_dim``).
+- ``mode="commuting_ld"`` (ComRoPE-LD, arXiv:2506.03737): trainable
+  linearly-dependent commuting generators ``B_{ij} = theta_{ij} (P_j - P_j^T)``
+  with shared skew base per block so ``[A_i, A_k] = 0`` and exact relative
+  invariance ``R(x)^T R(y) = R(y - x)`` hold identically.
+
+Matrix exponentials for commuting modes execute in float32 (float64 for
+float64 inputs) and cast back to the compute dtype.
 
 ## Examples
 
@@ -58,3 +87,77 @@ index  name  operation  input shape  output shape
 ```
 
 Parameters: 2,762
+
+### Example 2
+
+3D axial N-D RoPE (M-RoPE / video grid) splitting 12-dim heads across (F, H, W).
+
+```python
+rope(2, grid_shape=(2, 2, 2))
+```
+
+Input `['B', 8, 24]` → output `['B', 8, 24]`.
+
+```text
+Network: [B, 8, 24] -> [B, 8, 24]  dtype=float32
+index  name  operation  input shape  output shape
+0      n0    rope       [B, 8, 24]   [B, 8, 24]
+```
+
+Parameters: 0
+
+### Example 3
+
+ComRoPE-AP trainable commuting 4x4 Lie-group rotation driven by dynamic 3D coordinates.
+
+```python
+coords = linear(x, 3)
+rope(x, 2, coords=coords, mode="commuting_ap", block_size=4)
+```
+
+Input `['B', 6, 24]` → output `['B', 6, 24]`.
+
+```text
+Network: [B, 6, 24] -> [B, 6, 24]  dtype=float32
+name  operation  input shapes                                        output shapes
+n0    linear     x=input:x:[B, 6, 24]                                out=[B, 6, 3]
+n1    rope       x=input:x:[B, 6, 24], coords=node:n0/out:[B, 6, 3]  out=[B, 6, 24]
+```
+
+Parameters: 171
+
+### Example 4
+
+ComRoPE-LD linearly-dependent commuting Lie-group rotation over a 2D grid.
+
+```python
+rope(2, grid_shape=(2, 4), mode="commuting_ld", block_size=2)
+```
+
+Input `['B', 8, 16]` → output `['B', 8, 16]`.
+
+```text
+Network: [B, 8, 16] -> [B, 8, 16]  dtype=float32
+index  name  operation  input shape  output shape
+0      n0    rope       [B, 8, 16]   [B, 8, 16]
+```
+
+Parameters: 48
+
+### Example 5
+
+RoPE-ViT Mixed with learnable per-head 2D frequency vectors.
+
+```python
+rope(2, grid_shape=(2, 4), mode="mixed")
+```
+
+Input `['B', 8, 16]` → output `['B', 8, 16]`.
+
+```text
+Network: [B, 8, 16] -> [B, 8, 16]  dtype=float32
+index  name  operation  input shape  output shape
+0      n0    rope       [B, 8, 16]   [B, 8, 16]
+```
+
+Parameters: 16
