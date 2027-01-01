@@ -209,6 +209,221 @@ index  name            operation  input shape     output shape
 
 Parameters: 209,968. Classic MNIST autoencoder with a 784-128-32-128-784 stack; 784·128+128 + 128·32+32 + 32·128+128 + 128·784+784 = 209,968 parameters, cross-checked against the equivalent torch.nn.Sequential.
 
+## Tiny Block Diffusion LM (BD3-LM) 2T Staircase Transformer
+
+A 2-layer Block Diffusion Language Model (BD3-LM) operating on concatenated 2T=[x_noisy, x_clean] sequences (T=8, block_size=4) with repeated [0..T-1, 0..T-1] 1D RoPE, AdaLN-Zero noise conditioning, and block_sparse_attention(pattern='staircase') implementing the exact M_BD | M_OBC | M_BC staircase mask with strict zero leakage from clean block >= b to noisy block b.
+
+`examples/networks/bd3lm_tiny.hndl`
+
+```python
+# Tiny Block Diffusion Language Model (BD3-LM, arXiv:2503.09573, ICLR '25 Oral)
+# Vectorized 2T = [x_noisy || x_clean] training graph with repeated [0..T-1, 0..T-1] RoPE,
+# block_sparse_attention(pattern="staircase", block_size=4) enforcing zero clean->noisy
+# same/future block leakage, and AdaLN-Zero noise-level conditioning.
+
+T = 8
+BLK = 4
+D = 32
+HEADS = 4
+FFN = 96
+
+def bd3lm_block(h, cond):
+    h_attn, g_attn = adaln_zero(h, cond, name="attn_adaln")
+    q = linear(h_attn, D, bias=False, name="q_proj")
+    k = linear(h_attn, D, bias=False, name="k_proj")
+    v = linear(h_attn, D, bias=False, name="v_proj")
+    # Repeated [0..T-1, 0..T-1] RoPE across noisy and clean halves
+    qn, qc = split(q, T, dim=1)
+    q = concat(rope(qn, HEADS), rope(qc, HEADS), axis=1)
+    kn, kc = split(k, T, dim=1)
+    k = concat(rope(kn, HEADS), rope(kc, HEADS), axis=1)
+    a = block_sparse_attention(q, k, v, HEADS, pattern="staircase", block_size=BLK, name="stair_attn")
+    h = add(h, broadcast_mul(linear(a, D, bias=False, name="o_proj"), g_attn))
+
+    h_ffn, g_ffn = adaln_zero(h, cond, name="ffn_adaln")
+    f = swiglu(h_ffn, FFN, bias=False, name="ffn")
+    return add(h, broadcast_mul(f, g_ffn))
+
+cond = silu(linear(sinusoidal_embed(sigma, D), D, name="sigma_proj"))
+h = concat(x_noisy, x_clean, axis=1)
+
+for _ in range(2):
+    h = bd3lm_block(h, cond, name="block")
+
+linear(rms_norm(h, name="final_norm"), D, bias=False, name="out_proj")
+```
+
+Input `x_noisy=['B', 8, 32]`, `x_clean=['B', 8, 32]`, `sigma=['B', 1]` → output `['B', 16, 32]`.
+
+```text
+Network: x_noisy=[B, 8, 32], x_clean=[B, 8, 32], sigma=[B, 1] -> [B, 16, 32]  dtype=float32
+name                operation               input shapes                                                                                                   output shapes
+n0                  sinusoidal_embed        x=input:sigma:[B, 1]                                                                                           out=[B, 32]
+sigma_proj          linear                  x=node:n0/out:[B, 32]                                                                                          out=[B, 32]
+n2                  silu                    x=node:sigma_proj/out:[B, 32]                                                                                  out=[B, 32]
+n3                  concat                  x0=input:x_noisy:[B, 8, 32], x1=input:x_clean:[B, 8, 32]                                                       out=[B, 16, 32]
+block_0_attn_adaln  adaln_zero              x=node:n3/out:[B, 16, 32], cond=node:n2/out:[B, 32]                                                            out=[B, 16, 32], gate=[B, 16, 32]
+block_0_q_proj      linear                  x=node:block_0_attn_adaln/out:[B, 16, 32]                                                                      out=[B, 16, 32]
+block_0_k_proj      linear                  x=node:block_0_attn_adaln/out:[B, 16, 32]                                                                      out=[B, 16, 32]
+block_0_v_proj      linear                  x=node:block_0_attn_adaln/out:[B, 16, 32]                                                                      out=[B, 16, 32]
+block_0_n8          split                   x=node:block_0_q_proj/out:[B, 16, 32]                                                                          first=[B, 8, 32], rest=[B, 8, 32]
+block_0_n9          rope                    x=node:block_0_n8/first:[B, 8, 32]                                                                             out=[B, 8, 32]
+block_0_n10         rope                    x=node:block_0_n8/rest:[B, 8, 32]                                                                              out=[B, 8, 32]
+block_0_n11         concat                  x0=node:block_0_n9/out:[B, 8, 32], x1=node:block_0_n10/out:[B, 8, 32]                                          out=[B, 16, 32]
+block_0_n12         split                   x=node:block_0_k_proj/out:[B, 16, 32]                                                                          first=[B, 8, 32], rest=[B, 8, 32]
+block_0_n13         rope                    x=node:block_0_n12/first:[B, 8, 32]                                                                            out=[B, 8, 32]
+block_0_n14         rope                    x=node:block_0_n12/rest:[B, 8, 32]                                                                             out=[B, 8, 32]
+block_0_n15         concat                  x0=node:block_0_n13/out:[B, 8, 32], x1=node:block_0_n14/out:[B, 8, 32]                                         out=[B, 16, 32]
+block_0_stair_attn  block_sparse_attention  q=node:block_0_n11/out:[B, 16, 32], k=node:block_0_n15/out:[B, 16, 32], v=node:block_0_v_proj/out:[B, 16, 32]  out=[B, 16, 32]
+block_0_o_proj      linear                  x=node:block_0_stair_attn/out:[B, 16, 32]                                                                      out=[B, 16, 32]
+block_0_n18         broadcast_mul           a=node:block_0_o_proj/out:[B, 16, 32], b=node:block_0_attn_adaln/gate:[B, 16, 32]                              out=[B, 16, 32]
+block_0_n19         add                     a=node:n3/out:[B, 16, 32], b=node:block_0_n18/out:[B, 16, 32]                                                  out=[B, 16, 32]
+block_0_ffn_adaln   adaln_zero              x=node:block_0_n19/out:[B, 16, 32], cond=node:n2/out:[B, 32]                                                   out=[B, 16, 32], gate=[B, 16, 32]
+block_0_ffn         swiglu                  x=node:block_0_ffn_adaln/out:[B, 16, 32]                                                                       out=[B, 16, 32]
+block_0_n22         broadcast_mul           a=node:block_0_ffn/out:[B, 16, 32], b=node:block_0_ffn_adaln/gate:[B, 16, 32]                                  out=[B, 16, 32]
+block_0_n23         add                     a=node:block_0_n19/out:[B, 16, 32], b=node:block_0_n22/out:[B, 16, 32]                                         out=[B, 16, 32]
+block_1_attn_adaln  adaln_zero              x=node:block_0_n23/out:[B, 16, 32], cond=node:n2/out:[B, 32]                                                   out=[B, 16, 32], gate=[B, 16, 32]
+block_1_q_proj      linear                  x=node:block_1_attn_adaln/out:[B, 16, 32]                                                                      out=[B, 16, 32]
+block_1_k_proj      linear                  x=node:block_1_attn_adaln/out:[B, 16, 32]                                                                      out=[B, 16, 32]
+block_1_v_proj      linear                  x=node:block_1_attn_adaln/out:[B, 16, 32]                                                                      out=[B, 16, 32]
+block_1_n28         split                   x=node:block_1_q_proj/out:[B, 16, 32]                                                                          first=[B, 8, 32], rest=[B, 8, 32]
+block_1_n29         rope                    x=node:block_1_n28/first:[B, 8, 32]                                                                            out=[B, 8, 32]
+block_1_n30         rope                    x=node:block_1_n28/rest:[B, 8, 32]                                                                             out=[B, 8, 32]
+block_1_n31         concat                  x0=node:block_1_n29/out:[B, 8, 32], x1=node:block_1_n30/out:[B, 8, 32]                                         out=[B, 16, 32]
+block_1_n32         split                   x=node:block_1_k_proj/out:[B, 16, 32]                                                                          first=[B, 8, 32], rest=[B, 8, 32]
+block_1_n33         rope                    x=node:block_1_n32/first:[B, 8, 32]                                                                            out=[B, 8, 32]
+block_1_n34         rope                    x=node:block_1_n32/rest:[B, 8, 32]                                                                             out=[B, 8, 32]
+block_1_n35         concat                  x0=node:block_1_n33/out:[B, 8, 32], x1=node:block_1_n34/out:[B, 8, 32]                                         out=[B, 16, 32]
+block_1_stair_attn  block_sparse_attention  q=node:block_1_n31/out:[B, 16, 32], k=node:block_1_n35/out:[B, 16, 32], v=node:block_1_v_proj/out:[B, 16, 32]  out=[B, 16, 32]
+block_1_o_proj      linear                  x=node:block_1_stair_attn/out:[B, 16, 32]                                                                      out=[B, 16, 32]
+block_1_n38         broadcast_mul           a=node:block_1_o_proj/out:[B, 16, 32], b=node:block_1_attn_adaln/gate:[B, 16, 32]                              out=[B, 16, 32]
+block_1_n39         add                     a=node:block_0_n23/out:[B, 16, 32], b=node:block_1_n38/out:[B, 16, 32]                                         out=[B, 16, 32]
+block_1_ffn_adaln   adaln_zero              x=node:block_1_n39/out:[B, 16, 32], cond=node:n2/out:[B, 32]                                                   out=[B, 16, 32], gate=[B, 16, 32]
+block_1_ffn         swiglu                  x=node:block_1_ffn_adaln/out:[B, 16, 32]                                                                       out=[B, 16, 32]
+block_1_n42         broadcast_mul           a=node:block_1_ffn/out:[B, 16, 32], b=node:block_1_ffn_adaln/gate:[B, 16, 32]                                  out=[B, 16, 32]
+block_1_n43         add                     a=node:block_1_n39/out:[B, 16, 32], b=node:block_1_n42/out:[B, 16, 32]                                         out=[B, 16, 32]
+final_norm          rms_norm                x=node:block_1_n43/out:[B, 16, 32]                                                                             out=[B, 16, 32]
+out_proj            linear                  x=node:final_norm/out:[B, 16, 32]                                                                              out=[B, 16, 32]
+```
+
+Parameters: 41,408. Architecture follows Arriola et al. 2025, "Block Diffusion: Interpolating Between Autoregressive and Diffusion Language Models" (Cornell / Cohere / Stanford, arXiv:2503.09573, ICLR 2025 Oral); parameter count: sigma_proj 32*32+32=1,056 + 2*(attn_adaln 3,168 + q/k/v/o 4*1,024 + ffn_adaln 3,168 + SwiGLU 3*32*96 = 19,648) + final_norm 32 + out_proj 1,024 = 41,408.
+
+## Tiny BitNet b1.58 2B4T Ternary LLM (SubLN + ReLU^2)
+
+A 2-layer causal GQA transformer implementing BitNet b1.58 2B4T: every attention and FFN projection is a BitLinear composing per-token INT8 absmax STE activation quantization (quantize(mode='absmax', bits=8)) with absmean ternary STE weights (linear(weight_quant='ternary_absmean')), paired with SubLN RMSNorm before o_proj and down_proj, RoPE, and a ReLU^2-gated FFN.
+
+`examples/networks/bitnet_b158_tiny.hndl`
+
+```python
+# Tiny BitNet b1.58 2B4T causal transformer (arXiv:2504.12285, Microsoft Research)
+# Native 1.58-bit ternary BitLinear projections (per-token INT8 absmax activation STE
+# + absmean ternary weight STE), SubLN RMSNorm before o_proj and down_proj,
+# RoPE GQA attention, and squared-ReLU (ReLU^2) gated FFN.
+
+VOCAB = 128
+T = 16
+D = 64
+HEADS = 4
+KV_HEADS = 2
+HEAD_DIM = 16
+KV_DIM = 32
+FFN = 160
+
+def bitlinear(x, out_dim):
+    x_q = quantize(x, "absmax", bits=8, eps=1e-5, name="act_quant")
+    return linear(x_q, out_dim, bias=False, weight_quant="ternary_absmean", name="proj")
+
+def bitnet_block(x):
+    h = rms_norm(x, name="attn_norm")
+    q = rope(bitlinear(h, D, name="q_proj"), HEADS)
+    k = rope(bitlinear(h, KV_DIM, name="k_proj"), KV_HEADS)
+    v = bitlinear(h, KV_DIM, name="v_proj")
+    a = sdpa(q, k, v, HEADS, kv_heads=KV_HEADS, causal=True, name="attn")
+    # SubLN directly before o_proj
+    a = rms_norm(a, name="attn_sub_norm")
+    x = add(x, bitlinear(a, D, name="o_proj"))
+
+    h2 = rms_norm(x, name="ffn_norm")
+    g = relu(bitlinear(h2, FFN, name="gate_proj"))
+    g2 = mul(g, g)
+    u = bitlinear(h2, FFN, name="up_proj")
+    # SubLN directly before down_proj
+    m = rms_norm(mul(g2, u), name="ffn_sub_norm")
+    return add(x, bitlinear(m, D, name="down_proj"))
+
+x = embedding(VOCAB, D, name="tok_emb")
+
+for _ in range(2):
+    x = bitnet_block(x, name="block")
+
+rms_norm(x, name="final_norm")
+linear(bias=False, name="lm_head")
+```
+
+Input `['B', 16]` (`input_dtype="int64"`) → output `['B', 16, 128]`.
+
+```text
+Network: [B, 16] -> [B, 16, 128]  dtype=float32  input_dtype=int64
+name                         operation  input shapes                                                                                                        output shapes
+tok_emb                      embedding  ids=input:x:[B, 16]                                                                                                 out=[B, 16, 64]
+block_0_attn_norm            rms_norm   x=node:tok_emb/out:[B, 16, 64]                                                                                      out=[B, 16, 64]
+block_0_q_proj_act_quant     quantize   x=node:block_0_attn_norm/out:[B, 16, 64]                                                                            out=[B, 16, 64]
+block_0_q_proj_proj          linear     x=node:block_0_q_proj_act_quant/out:[B, 16, 64]                                                                     out=[B, 16, 64]
+block_0_n4                   rope       x=node:block_0_q_proj_proj/out:[B, 16, 64]                                                                          out=[B, 16, 64]
+block_0_k_proj_act_quant     quantize   x=node:block_0_attn_norm/out:[B, 16, 64]                                                                            out=[B, 16, 64]
+block_0_k_proj_proj          linear     x=node:block_0_k_proj_act_quant/out:[B, 16, 64]                                                                     out=[B, 16, 32]
+block_0_n7                   rope       x=node:block_0_k_proj_proj/out:[B, 16, 32]                                                                          out=[B, 16, 32]
+block_0_v_proj_act_quant     quantize   x=node:block_0_attn_norm/out:[B, 16, 64]                                                                            out=[B, 16, 64]
+block_0_v_proj_proj          linear     x=node:block_0_v_proj_act_quant/out:[B, 16, 64]                                                                     out=[B, 16, 32]
+block_0_attn                 sdpa       q=node:block_0_n4/out:[B, 16, 64], k=node:block_0_n7/out:[B, 16, 32], v=node:block_0_v_proj_proj/out:[B, 16, 32]    out=[B, 16, 64]
+block_0_attn_sub_norm        rms_norm   x=node:block_0_attn/out:[B, 16, 64]                                                                                 out=[B, 16, 64]
+block_0_o_proj_act_quant     quantize   x=node:block_0_attn_sub_norm/out:[B, 16, 64]                                                                        out=[B, 16, 64]
+block_0_o_proj_proj          linear     x=node:block_0_o_proj_act_quant/out:[B, 16, 64]                                                                     out=[B, 16, 64]
+block_0_n14                  add        a=node:tok_emb/out:[B, 16, 64], b=node:block_0_o_proj_proj/out:[B, 16, 64]                                          out=[B, 16, 64]
+block_0_ffn_norm             rms_norm   x=node:block_0_n14/out:[B, 16, 64]                                                                                  out=[B, 16, 64]
+block_0_gate_proj_act_quant  quantize   x=node:block_0_ffn_norm/out:[B, 16, 64]                                                                             out=[B, 16, 64]
+block_0_gate_proj_proj       linear     x=node:block_0_gate_proj_act_quant/out:[B, 16, 64]                                                                  out=[B, 16, 160]
+block_0_n18                  relu       x=node:block_0_gate_proj_proj/out:[B, 16, 160]                                                                      out=[B, 16, 160]
+block_0_n19                  mul        a=node:block_0_n18/out:[B, 16, 160], b=node:block_0_n18/out:[B, 16, 160]                                            out=[B, 16, 160]
+block_0_up_proj_act_quant    quantize   x=node:block_0_ffn_norm/out:[B, 16, 64]                                                                             out=[B, 16, 64]
+block_0_up_proj_proj         linear     x=node:block_0_up_proj_act_quant/out:[B, 16, 64]                                                                    out=[B, 16, 160]
+block_0_n22                  mul        a=node:block_0_n19/out:[B, 16, 160], b=node:block_0_up_proj_proj/out:[B, 16, 160]                                   out=[B, 16, 160]
+block_0_ffn_sub_norm         rms_norm   x=node:block_0_n22/out:[B, 16, 160]                                                                                 out=[B, 16, 160]
+block_0_down_proj_act_quant  quantize   x=node:block_0_ffn_sub_norm/out:[B, 16, 160]                                                                        out=[B, 16, 160]
+block_0_down_proj_proj       linear     x=node:block_0_down_proj_act_quant/out:[B, 16, 160]                                                                 out=[B, 16, 64]
+block_0_n26                  add        a=node:block_0_n14/out:[B, 16, 64], b=node:block_0_down_proj_proj/out:[B, 16, 64]                                   out=[B, 16, 64]
+block_1_attn_norm            rms_norm   x=node:block_0_n26/out:[B, 16, 64]                                                                                  out=[B, 16, 64]
+block_1_q_proj_act_quant     quantize   x=node:block_1_attn_norm/out:[B, 16, 64]                                                                            out=[B, 16, 64]
+block_1_q_proj_proj          linear     x=node:block_1_q_proj_act_quant/out:[B, 16, 64]                                                                     out=[B, 16, 64]
+block_1_n30                  rope       x=node:block_1_q_proj_proj/out:[B, 16, 64]                                                                          out=[B, 16, 64]
+block_1_k_proj_act_quant     quantize   x=node:block_1_attn_norm/out:[B, 16, 64]                                                                            out=[B, 16, 64]
+block_1_k_proj_proj          linear     x=node:block_1_k_proj_act_quant/out:[B, 16, 64]                                                                     out=[B, 16, 32]
+block_1_n33                  rope       x=node:block_1_k_proj_proj/out:[B, 16, 32]                                                                          out=[B, 16, 32]
+block_1_v_proj_act_quant     quantize   x=node:block_1_attn_norm/out:[B, 16, 64]                                                                            out=[B, 16, 64]
+block_1_v_proj_proj          linear     x=node:block_1_v_proj_act_quant/out:[B, 16, 64]                                                                     out=[B, 16, 32]
+block_1_attn                 sdpa       q=node:block_1_n30/out:[B, 16, 64], k=node:block_1_n33/out:[B, 16, 32], v=node:block_1_v_proj_proj/out:[B, 16, 32]  out=[B, 16, 64]
+block_1_attn_sub_norm        rms_norm   x=node:block_1_attn/out:[B, 16, 64]                                                                                 out=[B, 16, 64]
+block_1_o_proj_act_quant     quantize   x=node:block_1_attn_sub_norm/out:[B, 16, 64]                                                                        out=[B, 16, 64]
+block_1_o_proj_proj          linear     x=node:block_1_o_proj_act_quant/out:[B, 16, 64]                                                                     out=[B, 16, 64]
+block_1_n40                  add        a=node:block_0_n26/out:[B, 16, 64], b=node:block_1_o_proj_proj/out:[B, 16, 64]                                      out=[B, 16, 64]
+block_1_ffn_norm             rms_norm   x=node:block_1_n40/out:[B, 16, 64]                                                                                  out=[B, 16, 64]
+block_1_gate_proj_act_quant  quantize   x=node:block_1_ffn_norm/out:[B, 16, 64]                                                                             out=[B, 16, 64]
+block_1_gate_proj_proj       linear     x=node:block_1_gate_proj_act_quant/out:[B, 16, 64]                                                                  out=[B, 16, 160]
+block_1_n44                  relu       x=node:block_1_gate_proj_proj/out:[B, 16, 160]                                                                      out=[B, 16, 160]
+block_1_n45                  mul        a=node:block_1_n44/out:[B, 16, 160], b=node:block_1_n44/out:[B, 16, 160]                                            out=[B, 16, 160]
+block_1_up_proj_act_quant    quantize   x=node:block_1_ffn_norm/out:[B, 16, 64]                                                                             out=[B, 16, 64]
+block_1_up_proj_proj         linear     x=node:block_1_up_proj_act_quant/out:[B, 16, 64]                                                                    out=[B, 16, 160]
+block_1_n48                  mul        a=node:block_1_n45/out:[B, 16, 160], b=node:block_1_up_proj_proj/out:[B, 16, 160]                                   out=[B, 16, 160]
+block_1_ffn_sub_norm         rms_norm   x=node:block_1_n48/out:[B, 16, 160]                                                                                 out=[B, 16, 160]
+block_1_down_proj_act_quant  quantize   x=node:block_1_ffn_sub_norm/out:[B, 16, 160]                                                                        out=[B, 16, 160]
+block_1_down_proj_proj       linear     x=node:block_1_down_proj_act_quant/out:[B, 16, 160]                                                                 out=[B, 16, 64]
+block_1_n52                  add        a=node:block_1_n40/out:[B, 16, 64], b=node:block_1_down_proj_proj/out:[B, 16, 64]                                   out=[B, 16, 64]
+final_norm                   rms_norm   x=node:block_1_n52/out:[B, 16, 64]                                                                                  out=[B, 16, 64]
+lm_head                      linear     x=node:final_norm/out:[B, 16, 64]                                                                                   out=[B, 16, 128]
+```
+
+Parameters: 103,168. Architecture follows Ma et al. 2025, "BitNet b1.58 2B4T Technical Report" (Microsoft Research, arXiv:2504.12285); parameter count: tok_emb 128*64=8,192 + 2*(attn_norm 64 + q 4,096 + k 2,048 + v 2,048 + attn_sub_norm 64 + o 4,096 + ffn_norm 64 + gate 10,240 + up 10,240 + ffn_sub_norm 160 + down 10,240 = 43,360) + final_norm 64 + lm_head 8,192 = 103,168.
+
 ## Tiny CLIP Dual-Encoder Vision-Language Model
 
 A multimodal dual-encoder aligning vision and text representations: convolutional patch stem with cls_token and ViT block for images, learned embedding and causal transformer block with gather_token for text, QuickGELU projection heads, L2 normalization, and scaled dot-product similarity.
@@ -958,6 +1173,211 @@ lm_head          linear     x=node:final_norm/out:[B, 32, 128]                  
 ```
 
 Parameters: 1,181,312. Architecture follows Dai et al. 2024, "DeepSeekMoE: Towards Ultimate Expert Specialization in Mixture-of-Experts Language Models" (arXiv:2401.06066); parameter count checked against plain PyTorch: embedding 256·128 = 32,768, 2 layers with (RMSNorm 128 + 4·(128·128) attention + RMSNorm 128 + 3·(128·256) shared SwiGLU + router 128·4 + 4·3·(128·256) routed SwiGLU experts) = 2·557,824 = 1,115,648, final RMSNorm 128, head 128·256 = 32,768; total 32,768 + 1,115,648 + 128 + 32,768 = 1,181,312.
+
+## Tiny DeepSeek-V3.2 DeepSeek Sparse Attention (DSA) + Hadamard Lightning Indexer
+
+A 2-layer causal sparse MLA transformer implementing DeepSeek-V3.2 DSA: each block computes low-rank MLA latents (decoupled d_qk=20 != d_v=16), rotates partial-RoPE Lightning Indexer queries and shared key via orthogonal Walsh-Hadamard transforms (hadamard()), scores all token pairs with weighted ReLU(q_I @ k_I^T), and routes token-level top-4 causal attention via block_sparse_attention(pattern='topk', block_size=1, v_head_dim=16). Emits both LM logits and per-layer indexer_scores for KL alignment.
+
+`examples/networks/deepseek_v32_dsa_tiny.hndl`
+
+```python
+# Tiny DeepSeek-V3.2 DeepSeek Sparse Attention (DSA, arXiv:2512.02556)
+# Hadamard-rotated ReLU(q_I @ k_I^T) Lightning Indexer producing token-level
+# importance scores I[B, 1, T, T] -> block_sparse_attention(pattern="topk",
+# block_size=1, top_k=4, v_head_dim=16) sparse MLA with decoupled QK (20) / V (16) dims.
+
+VOCAB = 128
+T = 16
+D = 64
+HEADS = 4
+R_Q = 24
+R_KV = 16
+D_NOPE = 12
+D_ROPE = 8
+D_QK = 20
+D_V = 16
+H_I = 4
+D_I = 16
+D_I_ROPE = 8
+TOP_K = 4
+FFN = 160
+
+def dsa_block(x):
+    h = rms_norm(x, name="attn_norm")
+
+    # MLA low-rank query latent + decoupled NoPE/RoPE heads (head_dim = 12 + 8 = 20)
+    c_q = rms_norm(linear(h, R_Q, bias=False, name="q_a_proj"), name="q_a_norm")
+    q_nope = reshape(linear(c_q, HEADS * D_NOPE, bias=False, name="q_b_nope"), T, HEADS, D_NOPE)
+    q_rope = reshape(rope(linear(c_q, HEADS * D_ROPE, bias=False, name="q_b_rope"), HEADS), T, HEADS, D_ROPE)
+    q = reshape(concat(q_nope, q_rope, axis=3), T, HEADS * D_QK)
+
+    # MLA low-rank KV latent + shared RoPE key + decoupled V (v_head_dim = 16 != 20)
+    c_kv = rms_norm(linear(h, R_KV, bias=False, name="kv_a_proj"), name="kv_a_norm")
+    k_nope = reshape(linear(c_kv, HEADS * D_NOPE, bias=False, name="k_b_nope"), T, HEADS, D_NOPE)
+    k_rope_1 = reshape(rope(linear(h, D_ROPE, bias=False, name="k_rope_proj"), 1), T, 1, D_ROPE)
+    k_rope = concat(k_rope_1, k_rope_1, k_rope_1, k_rope_1, axis=2)
+    k = reshape(concat(k_nope, k_rope, axis=3), T, HEADS * D_QK)
+    v = linear(c_kv, HEADS * D_V, bias=False, name="v_b_proj")
+
+    # Hadamard-rotated Lightning Indexer: I_{t,s} = sum_j w_{t,j} ReLU(q_I_{t,j} . k_I_s)
+    q_i_4d = reshape(linear(c_q, H_I * D_I, bias=False, name="idx_q_proj"), T, H_I, D_I)
+    q_i_r, q_i_n = split(q_i_4d, D_I_ROPE, dim=3)
+    q_i_r_rot = rope(transpose(q_i_r, 1, 2), H_I)
+    q_i = hadamard(concat(q_i_r_rot, transpose(q_i_n, 1, 2), axis=3))
+
+    k_i_ln = layer_norm(linear(h, D_I, bias=False, name="idx_k_proj"), name="idx_k_norm")
+    k_i_r, k_i_n = split(k_i_ln, D_I_ROPE, dim=2)
+    k_i = hadamard(concat(rope(k_i_r, 1), k_i_n, axis=2))
+    k_i_t = transpose(reshape(k_i, 1, T, D_I), 2, 3)
+    k_i_exp = concat(k_i_t, k_i_t, k_i_t, k_i_t, axis=1)
+
+    idx_dots = relu(matmul(q_i, k_i_exp))
+    # H_I^(-1/2) * D_I^(-1/2) = 1 / sqrt(4 * 16) = 0.125
+    w_i = reshape(transpose(scale(linear(h, H_I, bias=False, name="idx_w_proj"), 0.125), 1, 2), H_I, T, 1)
+    idx_scores = sum(broadcast_mul(idx_dots, w_i), dim=1, keepdim=True)
+
+    # Token-level top-k sparse MLA (block_size=1, decoupled v_head_dim=16)
+    y = block_sparse_attention(
+        q,
+        k,
+        v,
+        HEADS,
+        pattern="topk",
+        block_size=1,
+        top_k=TOP_K,
+        causal=True,
+        v_head_dim=D_V,
+        block_scores=idx_scores,
+        name="dsa_attn",
+    )
+    x = add(x, linear(y, D, bias=False, name="o_proj"))
+    out = add(x, swiglu(rms_norm(x, name="ffn_norm"), FFN, bias=False, name="ffn"))
+    return out, idx_scores
+
+x = embedding(VOCAB, D, name="tok_emb")
+x, s0 = dsa_block(x, name="layer0")
+x, s1 = dsa_block(x, name="layer1")
+
+logits = linear(rms_norm(x, name="final_norm"), VOCAB, bias=False, name="lm_head")
+indexer_scores = concat(s0, s1, axis=1)
+```
+
+Input `['B', 16]` (`input_dtype="int64"`) → output `logits=['B', 16, 128]`, `indexer_scores=['B', 2, 16, 16]`.
+
+```text
+Network: [B, 16] -> logits=[B, 16, 128], indexer_scores=[B, 2, 16, 16]  dtype=float32  input_dtype=int64
+name                operation               input shapes                                                                                                                                                   output shapes
+tok_emb             embedding               ids=input:x:[B, 16]                                                                                                                                            out=[B, 16, 64]
+layer0_attn_norm    rms_norm                x=node:tok_emb/out:[B, 16, 64]                                                                                                                                 out=[B, 16, 64]
+layer0_q_a_proj     linear                  x=node:layer0_attn_norm/out:[B, 16, 64]                                                                                                                        out=[B, 16, 24]
+layer0_q_a_norm     rms_norm                x=node:layer0_q_a_proj/out:[B, 16, 24]                                                                                                                         out=[B, 16, 24]
+layer0_q_b_nope     linear                  x=node:layer0_q_a_norm/out:[B, 16, 24]                                                                                                                         out=[B, 16, 48]
+layer0_n5           reshape                 x=node:layer0_q_b_nope/out:[B, 16, 48]                                                                                                                         out=[B, 16, 4, 12]
+layer0_q_b_rope     linear                  x=node:layer0_q_a_norm/out:[B, 16, 24]                                                                                                                         out=[B, 16, 32]
+layer0_n7           rope                    x=node:layer0_q_b_rope/out:[B, 16, 32]                                                                                                                         out=[B, 16, 32]
+layer0_n8           reshape                 x=node:layer0_n7/out:[B, 16, 32]                                                                                                                               out=[B, 16, 4, 8]
+layer0_n9           concat                  x0=node:layer0_n5/out:[B, 16, 4, 12], x1=node:layer0_n8/out:[B, 16, 4, 8]                                                                                      out=[B, 16, 4, 20]
+layer0_n10          reshape                 x=node:layer0_n9/out:[B, 16, 4, 20]                                                                                                                            out=[B, 16, 80]
+layer0_kv_a_proj    linear                  x=node:layer0_attn_norm/out:[B, 16, 64]                                                                                                                        out=[B, 16, 16]
+layer0_kv_a_norm    rms_norm                x=node:layer0_kv_a_proj/out:[B, 16, 16]                                                                                                                        out=[B, 16, 16]
+layer0_k_b_nope     linear                  x=node:layer0_kv_a_norm/out:[B, 16, 16]                                                                                                                        out=[B, 16, 48]
+layer0_n14          reshape                 x=node:layer0_k_b_nope/out:[B, 16, 48]                                                                                                                         out=[B, 16, 4, 12]
+layer0_k_rope_proj  linear                  x=node:layer0_attn_norm/out:[B, 16, 64]                                                                                                                        out=[B, 16, 8]
+layer0_n16          rope                    x=node:layer0_k_rope_proj/out:[B, 16, 8]                                                                                                                       out=[B, 16, 8]
+layer0_n17          reshape                 x=node:layer0_n16/out:[B, 16, 8]                                                                                                                               out=[B, 16, 1, 8]
+layer0_n18          concat                  x0=node:layer0_n17/out:[B, 16, 1, 8], x1=node:layer0_n17/out:[B, 16, 1, 8], x2=node:layer0_n17/out:[B, 16, 1, 8], x3=node:layer0_n17/out:[B, 16, 1, 8]         out=[B, 16, 4, 8]
+layer0_n19          concat                  x0=node:layer0_n14/out:[B, 16, 4, 12], x1=node:layer0_n18/out:[B, 16, 4, 8]                                                                                    out=[B, 16, 4, 20]
+layer0_n20          reshape                 x=node:layer0_n19/out:[B, 16, 4, 20]                                                                                                                           out=[B, 16, 80]
+layer0_v_b_proj     linear                  x=node:layer0_kv_a_norm/out:[B, 16, 16]                                                                                                                        out=[B, 16, 64]
+layer0_idx_q_proj   linear                  x=node:layer0_q_a_norm/out:[B, 16, 24]                                                                                                                         out=[B, 16, 64]
+layer0_n23          reshape                 x=node:layer0_idx_q_proj/out:[B, 16, 64]                                                                                                                       out=[B, 16, 4, 16]
+layer0_n24          split                   x=node:layer0_n23/out:[B, 16, 4, 16]                                                                                                                           first=[B, 16, 4, 8], rest=[B, 16, 4, 8]
+layer0_n25          transpose               x=node:layer0_n24/first:[B, 16, 4, 8]                                                                                                                          out=[B, 4, 16, 8]
+layer0_n26          rope                    x=node:layer0_n25/out:[B, 4, 16, 8]                                                                                                                            out=[B, 4, 16, 8]
+layer0_n27          transpose               x=node:layer0_n24/rest:[B, 16, 4, 8]                                                                                                                           out=[B, 4, 16, 8]
+layer0_n28          concat                  x0=node:layer0_n26/out:[B, 4, 16, 8], x1=node:layer0_n27/out:[B, 4, 16, 8]                                                                                     out=[B, 4, 16, 16]
+layer0_n29          hadamard                x=node:layer0_n28/out:[B, 4, 16, 16]                                                                                                                           out=[B, 4, 16, 16]
+layer0_idx_k_proj   linear                  x=node:layer0_attn_norm/out:[B, 16, 64]                                                                                                                        out=[B, 16, 16]
+layer0_idx_k_norm   layer_norm              x=node:layer0_idx_k_proj/out:[B, 16, 16]                                                                                                                       out=[B, 16, 16]
+layer0_n32          split                   x=node:layer0_idx_k_norm/out:[B, 16, 16]                                                                                                                       first=[B, 16, 8], rest=[B, 16, 8]
+layer0_n33          rope                    x=node:layer0_n32/first:[B, 16, 8]                                                                                                                             out=[B, 16, 8]
+layer0_n34          concat                  x0=node:layer0_n33/out:[B, 16, 8], x1=node:layer0_n32/rest:[B, 16, 8]                                                                                          out=[B, 16, 16]
+layer0_n35          hadamard                x=node:layer0_n34/out:[B, 16, 16]                                                                                                                              out=[B, 16, 16]
+layer0_n36          reshape                 x=node:layer0_n35/out:[B, 16, 16]                                                                                                                              out=[B, 1, 16, 16]
+layer0_n37          transpose               x=node:layer0_n36/out:[B, 1, 16, 16]                                                                                                                           out=[B, 1, 16, 16]
+layer0_n38          concat                  x0=node:layer0_n37/out:[B, 1, 16, 16], x1=node:layer0_n37/out:[B, 1, 16, 16], x2=node:layer0_n37/out:[B, 1, 16, 16], x3=node:layer0_n37/out:[B, 1, 16, 16]     out=[B, 4, 16, 16]
+layer0_n39          matmul                  a=node:layer0_n29/out:[B, 4, 16, 16], b=node:layer0_n38/out:[B, 4, 16, 16]                                                                                     out=[B, 4, 16, 16]
+layer0_n40          relu                    x=node:layer0_n39/out:[B, 4, 16, 16]                                                                                                                           out=[B, 4, 16, 16]
+layer0_idx_w_proj   linear                  x=node:layer0_attn_norm/out:[B, 16, 64]                                                                                                                        out=[B, 16, 4]
+layer0_n42          scale                   x=node:layer0_idx_w_proj/out:[B, 16, 4]                                                                                                                        out=[B, 16, 4]
+layer0_n43          transpose               x=node:layer0_n42/out:[B, 16, 4]                                                                                                                               out=[B, 4, 16]
+layer0_n44          reshape                 x=node:layer0_n43/out:[B, 4, 16]                                                                                                                               out=[B, 4, 16, 1]
+layer0_n45          broadcast_mul           a=node:layer0_n40/out:[B, 4, 16, 16], b=node:layer0_n44/out:[B, 4, 16, 1]                                                                                      out=[B, 4, 16, 16]
+layer0_n46          sum                     x=node:layer0_n45/out:[B, 4, 16, 16]                                                                                                                           out=[B, 1, 16, 16]
+layer0_dsa_attn     block_sparse_attention  q=node:layer0_n10/out:[B, 16, 80], k=node:layer0_n20/out:[B, 16, 80], v=node:layer0_v_b_proj/out:[B, 16, 64], block_scores=node:layer0_n46/out:[B, 1, 16, 16]  out=[B, 16, 64]
+layer0_o_proj       linear                  x=node:layer0_dsa_attn/out:[B, 16, 64]                                                                                                                         out=[B, 16, 64]
+layer0_n49          add                     a=node:tok_emb/out:[B, 16, 64], b=node:layer0_o_proj/out:[B, 16, 64]                                                                                           out=[B, 16, 64]
+layer0_ffn_norm     rms_norm                x=node:layer0_n49/out:[B, 16, 64]                                                                                                                              out=[B, 16, 64]
+layer0_ffn          swiglu                  x=node:layer0_ffn_norm/out:[B, 16, 64]                                                                                                                         out=[B, 16, 64]
+layer0_n52          add                     a=node:layer0_n49/out:[B, 16, 64], b=node:layer0_ffn/out:[B, 16, 64]                                                                                           out=[B, 16, 64]
+layer1_attn_norm    rms_norm                x=node:layer0_n52/out:[B, 16, 64]                                                                                                                              out=[B, 16, 64]
+layer1_q_a_proj     linear                  x=node:layer1_attn_norm/out:[B, 16, 64]                                                                                                                        out=[B, 16, 24]
+layer1_q_a_norm     rms_norm                x=node:layer1_q_a_proj/out:[B, 16, 24]                                                                                                                         out=[B, 16, 24]
+layer1_q_b_nope     linear                  x=node:layer1_q_a_norm/out:[B, 16, 24]                                                                                                                         out=[B, 16, 48]
+layer1_n57          reshape                 x=node:layer1_q_b_nope/out:[B, 16, 48]                                                                                                                         out=[B, 16, 4, 12]
+layer1_q_b_rope     linear                  x=node:layer1_q_a_norm/out:[B, 16, 24]                                                                                                                         out=[B, 16, 32]
+layer1_n59          rope                    x=node:layer1_q_b_rope/out:[B, 16, 32]                                                                                                                         out=[B, 16, 32]
+layer1_n60          reshape                 x=node:layer1_n59/out:[B, 16, 32]                                                                                                                              out=[B, 16, 4, 8]
+layer1_n61          concat                  x0=node:layer1_n57/out:[B, 16, 4, 12], x1=node:layer1_n60/out:[B, 16, 4, 8]                                                                                    out=[B, 16, 4, 20]
+layer1_n62          reshape                 x=node:layer1_n61/out:[B, 16, 4, 20]                                                                                                                           out=[B, 16, 80]
+layer1_kv_a_proj    linear                  x=node:layer1_attn_norm/out:[B, 16, 64]                                                                                                                        out=[B, 16, 16]
+layer1_kv_a_norm    rms_norm                x=node:layer1_kv_a_proj/out:[B, 16, 16]                                                                                                                        out=[B, 16, 16]
+layer1_k_b_nope     linear                  x=node:layer1_kv_a_norm/out:[B, 16, 16]                                                                                                                        out=[B, 16, 48]
+layer1_n66          reshape                 x=node:layer1_k_b_nope/out:[B, 16, 48]                                                                                                                         out=[B, 16, 4, 12]
+layer1_k_rope_proj  linear                  x=node:layer1_attn_norm/out:[B, 16, 64]                                                                                                                        out=[B, 16, 8]
+layer1_n68          rope                    x=node:layer1_k_rope_proj/out:[B, 16, 8]                                                                                                                       out=[B, 16, 8]
+layer1_n69          reshape                 x=node:layer1_n68/out:[B, 16, 8]                                                                                                                               out=[B, 16, 1, 8]
+layer1_n70          concat                  x0=node:layer1_n69/out:[B, 16, 1, 8], x1=node:layer1_n69/out:[B, 16, 1, 8], x2=node:layer1_n69/out:[B, 16, 1, 8], x3=node:layer1_n69/out:[B, 16, 1, 8]         out=[B, 16, 4, 8]
+layer1_n71          concat                  x0=node:layer1_n66/out:[B, 16, 4, 12], x1=node:layer1_n70/out:[B, 16, 4, 8]                                                                                    out=[B, 16, 4, 20]
+layer1_n72          reshape                 x=node:layer1_n71/out:[B, 16, 4, 20]                                                                                                                           out=[B, 16, 80]
+layer1_v_b_proj     linear                  x=node:layer1_kv_a_norm/out:[B, 16, 16]                                                                                                                        out=[B, 16, 64]
+layer1_idx_q_proj   linear                  x=node:layer1_q_a_norm/out:[B, 16, 24]                                                                                                                         out=[B, 16, 64]
+layer1_n75          reshape                 x=node:layer1_idx_q_proj/out:[B, 16, 64]                                                                                                                       out=[B, 16, 4, 16]
+layer1_n76          split                   x=node:layer1_n75/out:[B, 16, 4, 16]                                                                                                                           first=[B, 16, 4, 8], rest=[B, 16, 4, 8]
+layer1_n77          transpose               x=node:layer1_n76/first:[B, 16, 4, 8]                                                                                                                          out=[B, 4, 16, 8]
+layer1_n78          rope                    x=node:layer1_n77/out:[B, 4, 16, 8]                                                                                                                            out=[B, 4, 16, 8]
+layer1_n79          transpose               x=node:layer1_n76/rest:[B, 16, 4, 8]                                                                                                                           out=[B, 4, 16, 8]
+layer1_n80          concat                  x0=node:layer1_n78/out:[B, 4, 16, 8], x1=node:layer1_n79/out:[B, 4, 16, 8]                                                                                     out=[B, 4, 16, 16]
+layer1_n81          hadamard                x=node:layer1_n80/out:[B, 4, 16, 16]                                                                                                                           out=[B, 4, 16, 16]
+layer1_idx_k_proj   linear                  x=node:layer1_attn_norm/out:[B, 16, 64]                                                                                                                        out=[B, 16, 16]
+layer1_idx_k_norm   layer_norm              x=node:layer1_idx_k_proj/out:[B, 16, 16]                                                                                                                       out=[B, 16, 16]
+layer1_n84          split                   x=node:layer1_idx_k_norm/out:[B, 16, 16]                                                                                                                       first=[B, 16, 8], rest=[B, 16, 8]
+layer1_n85          rope                    x=node:layer1_n84/first:[B, 16, 8]                                                                                                                             out=[B, 16, 8]
+layer1_n86          concat                  x0=node:layer1_n85/out:[B, 16, 8], x1=node:layer1_n84/rest:[B, 16, 8]                                                                                          out=[B, 16, 16]
+layer1_n87          hadamard                x=node:layer1_n86/out:[B, 16, 16]                                                                                                                              out=[B, 16, 16]
+layer1_n88          reshape                 x=node:layer1_n87/out:[B, 16, 16]                                                                                                                              out=[B, 1, 16, 16]
+layer1_n89          transpose               x=node:layer1_n88/out:[B, 1, 16, 16]                                                                                                                           out=[B, 1, 16, 16]
+layer1_n90          concat                  x0=node:layer1_n89/out:[B, 1, 16, 16], x1=node:layer1_n89/out:[B, 1, 16, 16], x2=node:layer1_n89/out:[B, 1, 16, 16], x3=node:layer1_n89/out:[B, 1, 16, 16]     out=[B, 4, 16, 16]
+layer1_n91          matmul                  a=node:layer1_n81/out:[B, 4, 16, 16], b=node:layer1_n90/out:[B, 4, 16, 16]                                                                                     out=[B, 4, 16, 16]
+layer1_n92          relu                    x=node:layer1_n91/out:[B, 4, 16, 16]                                                                                                                           out=[B, 4, 16, 16]
+layer1_idx_w_proj   linear                  x=node:layer1_attn_norm/out:[B, 16, 64]                                                                                                                        out=[B, 16, 4]
+layer1_n94          scale                   x=node:layer1_idx_w_proj/out:[B, 16, 4]                                                                                                                        out=[B, 16, 4]
+layer1_n95          transpose               x=node:layer1_n94/out:[B, 16, 4]                                                                                                                               out=[B, 4, 16]
+layer1_n96          reshape                 x=node:layer1_n95/out:[B, 4, 16]                                                                                                                               out=[B, 4, 16, 1]
+layer1_n97          broadcast_mul           a=node:layer1_n92/out:[B, 4, 16, 16], b=node:layer1_n96/out:[B, 4, 16, 1]                                                                                      out=[B, 4, 16, 16]
+layer1_n98          sum                     x=node:layer1_n97/out:[B, 4, 16, 16]                                                                                                                           out=[B, 1, 16, 16]
+layer1_dsa_attn     block_sparse_attention  q=node:layer1_n62/out:[B, 16, 80], k=node:layer1_n72/out:[B, 16, 80], v=node:layer1_v_b_proj/out:[B, 16, 64], block_scores=node:layer1_n98/out:[B, 1, 16, 16]  out=[B, 16, 64]
+layer1_o_proj       linear                  x=node:layer1_dsa_attn/out:[B, 16, 64]                                                                                                                         out=[B, 16, 64]
+layer1_n101         add                     a=node:layer0_n52/out:[B, 16, 64], b=node:layer1_o_proj/out:[B, 16, 64]                                                                                        out=[B, 16, 64]
+layer1_ffn_norm     rms_norm                x=node:layer1_n101/out:[B, 16, 64]                                                                                                                             out=[B, 16, 64]
+layer1_ffn          swiglu                  x=node:layer1_ffn_norm/out:[B, 16, 64]                                                                                                                         out=[B, 16, 64]
+layer1_n104         add                     a=node:layer1_n101/out:[B, 16, 64], b=node:layer1_ffn/out:[B, 16, 64]                                                                                          out=[B, 16, 64]
+final_norm          rms_norm                x=node:layer1_n104/out:[B, 16, 64]                                                                                                                             out=[B, 16, 64]
+lm_head             linear                  x=node:final_norm/out:[B, 16, 64]                                                                                                                              out=[B, 16, 128]
+n107                concat                  x0=node:layer0_n46/out:[B, 1, 16, 16], x1=node:layer1_n98/out:[B, 1, 16, 16]                                                                                   out=[B, 2, 16, 16]
+```
+
+Parameters: 105,680. Architecture follows DeepSeek-AI 2025, "DeepSeek-V3.2: Pushing the Frontier of Open Large Language Models" (arXiv:2512.02556); parameter count: tok_emb 8,192 + 2*(attn_norm 64 + q_a 1,536 + q_a_norm 24 + q_b_nope 1,152 + q_b_rope 768 + kv_a 1,024 + kv_a_norm 16 + k_b_nope 768 + k_rope 512 + v_b 1,024 + idx_q 1,536 + idx_k 1,024 + idx_k_norm 32 + idx_w 256 + o 4,096 + ffn_norm 64 + SwiGLU 30,720 = 44,616) + final_norm 64 + lm_head 8,192 = 105,680.
 
 ## Tiny DeltaProduct Multi-Step Householder Sequence Model
 
@@ -3314,6 +3734,260 @@ out_proj              linear         x=node:final_norm/out:[B, 8, 32]           
 
 Parameters: 47,376. Architecture follows Google DeepMind Gemma 3n (google/gemma-3n-E4B-it, transformers modeling_gemma3n.py, combining AltUp arXiv:2301.13310, LAuReL arXiv:2411.07501, and Gaussian top-k sparse GeGLU); parameter count checked against plain PyTorch: altup_in_{1..3} 3,072, 2 fresh-KV layers (2·11,328 = 22,656), 2 shared-KV layers (2·10,296 = 20,592), final_norm+out_proj 1,056; total = 47,376.
 
+## Tiny Generalized Neighborhood Attention (GNA / NATTEN) 2D & 3D Transformer
+
+A dual 2D (8x8 image grid) and 3D (3x4x4 video grid) transformer demonstrating Generalized Neighborhood Attention via block_sparse_attention(pattern='neighborhood') with N-D axial RoPE: covers strided 2D GNA (w=(3,3), s=(2,2)), dilated 2D GNA (w=(3,3), d=(2,2)), strided 3D GNA (w=(2,3,3), s=(1,2,2)), and blocked 3D GNA (w=(3,2,2), s=(3,2,2)).
+
+`examples/networks/gna_natten_tiny.hndl`
+
+```python
+# Tiny Generalized Neighborhood Attention (GNA / NATTEN, arXiv:2504.16922)
+# Dual 2D (8x8 image grid: strided + dilated) and 3D (3x4x4 video grid: strided + blocked)
+# sparse attention stacks using block_sparse_attention(pattern="neighborhood") + N-D axial RoPE.
+
+D = 48
+HEADS = 2
+FFN = 64
+
+def gna_2d_block(x, win, stride, dilation):
+    h = rms_norm(x, name="attn_norm")
+    q = rope(linear(h, D, bias=False, name="q_proj"), HEADS, grid_shape=(8, 8))
+    k = rope(linear(h, D, bias=False, name="k_proj"), HEADS, grid_shape=(8, 8))
+    v = linear(h, D, bias=False, name="v_proj")
+    a = block_sparse_attention(
+        q,
+        k,
+        v,
+        HEADS,
+        pattern="neighborhood",
+        grid_shape=(8, 8),
+        window_size=win,
+        stride=stride,
+        dilation=dilation,
+        causal=False,
+        name="gna_attn",
+    )
+    x = add(x, linear(a, D, bias=False, name="o_proj"))
+    return add(x, swiglu(rms_norm(x, name="ffn_norm"), FFN, bias=False, name="ffn"))
+
+def gna_3d_block(x, win, stride, dilation):
+    h = rms_norm(x, name="attn_norm")
+    q = rope(linear(h, D, bias=False, name="q_proj"), HEADS, grid_shape=(3, 4, 4))
+    k = rope(linear(h, D, bias=False, name="k_proj"), HEADS, grid_shape=(3, 4, 4))
+    v = linear(h, D, bias=False, name="v_proj")
+    a = block_sparse_attention(
+        q,
+        k,
+        v,
+        HEADS,
+        pattern="neighborhood",
+        grid_shape=(3, 4, 4),
+        window_size=win,
+        stride=stride,
+        dilation=dilation,
+        causal=False,
+        name="gna_attn",
+    )
+    x = add(x, linear(a, D, bias=False, name="o_proj"))
+    return add(x, swiglu(rms_norm(x, name="ffn_norm"), FFN, bias=False, name="ffn"))
+
+# 2D image stream (8x8 = 64 tokens): strided (w=3, s=2) then dilated (w=3, s=1, d=2)
+img_h = gna_2d_block(img, (3, 3), (2, 2), (1, 1), name="img_strided")
+img_h = gna_2d_block(img_h, (3, 3), (1, 1), (2, 2), name="img_dilated")
+img_out = rms_norm(img_h, name="img_final_norm")
+
+# 3D video stream (3x4x4 = 48 tokens): strided (w=(2,3,3), s=(1,2,2)) then blocked (w=(3,2,2), s=(3,2,2))
+vid_h = gna_3d_block(vid, (2, 3, 3), (1, 2, 2), (1, 1, 1), name="vid_strided")
+vid_h = gna_3d_block(vid_h, (3, 2, 2), (3, 2, 2), (1, 1, 1), name="vid_blocked")
+vid_out = rms_norm(vid_h, name="vid_final_norm")
+```
+
+Input `img=['B', 64, 48]`, `vid=['B', 48, 48]` → output `img_out=['B', 64, 48]`, `vid_out=['B', 48, 48]`.
+
+```text
+Network: img=[B, 64, 48], vid=[B, 48, 48] -> img_out=[B, 64, 48], vid_out=[B, 48, 48]  dtype=float32
+name                   operation               input shapes                                                                                                               output shapes
+img_strided_attn_norm  rms_norm                x=input:img:[B, 64, 48]                                                                                                    out=[B, 64, 48]
+img_strided_q_proj     linear                  x=node:img_strided_attn_norm/out:[B, 64, 48]                                                                               out=[B, 64, 48]
+img_strided_n2         rope                    x=node:img_strided_q_proj/out:[B, 64, 48]                                                                                  out=[B, 64, 48]
+img_strided_k_proj     linear                  x=node:img_strided_attn_norm/out:[B, 64, 48]                                                                               out=[B, 64, 48]
+img_strided_n4         rope                    x=node:img_strided_k_proj/out:[B, 64, 48]                                                                                  out=[B, 64, 48]
+img_strided_v_proj     linear                  x=node:img_strided_attn_norm/out:[B, 64, 48]                                                                               out=[B, 64, 48]
+img_strided_gna_attn   block_sparse_attention  q=node:img_strided_n2/out:[B, 64, 48], k=node:img_strided_n4/out:[B, 64, 48], v=node:img_strided_v_proj/out:[B, 64, 48]    out=[B, 64, 48]
+img_strided_o_proj     linear                  x=node:img_strided_gna_attn/out:[B, 64, 48]                                                                                out=[B, 64, 48]
+img_strided_n8         add                     a=input:img:[B, 64, 48], b=node:img_strided_o_proj/out:[B, 64, 48]                                                         out=[B, 64, 48]
+img_strided_ffn_norm   rms_norm                x=node:img_strided_n8/out:[B, 64, 48]                                                                                      out=[B, 64, 48]
+img_strided_ffn        swiglu                  x=node:img_strided_ffn_norm/out:[B, 64, 48]                                                                                out=[B, 64, 48]
+img_strided_n11        add                     a=node:img_strided_n8/out:[B, 64, 48], b=node:img_strided_ffn/out:[B, 64, 48]                                              out=[B, 64, 48]
+img_dilated_attn_norm  rms_norm                x=node:img_strided_n11/out:[B, 64, 48]                                                                                     out=[B, 64, 48]
+img_dilated_q_proj     linear                  x=node:img_dilated_attn_norm/out:[B, 64, 48]                                                                               out=[B, 64, 48]
+img_dilated_n14        rope                    x=node:img_dilated_q_proj/out:[B, 64, 48]                                                                                  out=[B, 64, 48]
+img_dilated_k_proj     linear                  x=node:img_dilated_attn_norm/out:[B, 64, 48]                                                                               out=[B, 64, 48]
+img_dilated_n16        rope                    x=node:img_dilated_k_proj/out:[B, 64, 48]                                                                                  out=[B, 64, 48]
+img_dilated_v_proj     linear                  x=node:img_dilated_attn_norm/out:[B, 64, 48]                                                                               out=[B, 64, 48]
+img_dilated_gna_attn   block_sparse_attention  q=node:img_dilated_n14/out:[B, 64, 48], k=node:img_dilated_n16/out:[B, 64, 48], v=node:img_dilated_v_proj/out:[B, 64, 48]  out=[B, 64, 48]
+img_dilated_o_proj     linear                  x=node:img_dilated_gna_attn/out:[B, 64, 48]                                                                                out=[B, 64, 48]
+img_dilated_n20        add                     a=node:img_strided_n11/out:[B, 64, 48], b=node:img_dilated_o_proj/out:[B, 64, 48]                                          out=[B, 64, 48]
+img_dilated_ffn_norm   rms_norm                x=node:img_dilated_n20/out:[B, 64, 48]                                                                                     out=[B, 64, 48]
+img_dilated_ffn        swiglu                  x=node:img_dilated_ffn_norm/out:[B, 64, 48]                                                                                out=[B, 64, 48]
+img_dilated_n23        add                     a=node:img_dilated_n20/out:[B, 64, 48], b=node:img_dilated_ffn/out:[B, 64, 48]                                             out=[B, 64, 48]
+img_final_norm         rms_norm                x=node:img_dilated_n23/out:[B, 64, 48]                                                                                     out=[B, 64, 48]
+vid_strided_attn_norm  rms_norm                x=input:vid:[B, 48, 48]                                                                                                    out=[B, 48, 48]
+vid_strided_q_proj     linear                  x=node:vid_strided_attn_norm/out:[B, 48, 48]                                                                               out=[B, 48, 48]
+vid_strided_n27        rope                    x=node:vid_strided_q_proj/out:[B, 48, 48]                                                                                  out=[B, 48, 48]
+vid_strided_k_proj     linear                  x=node:vid_strided_attn_norm/out:[B, 48, 48]                                                                               out=[B, 48, 48]
+vid_strided_n29        rope                    x=node:vid_strided_k_proj/out:[B, 48, 48]                                                                                  out=[B, 48, 48]
+vid_strided_v_proj     linear                  x=node:vid_strided_attn_norm/out:[B, 48, 48]                                                                               out=[B, 48, 48]
+vid_strided_gna_attn   block_sparse_attention  q=node:vid_strided_n27/out:[B, 48, 48], k=node:vid_strided_n29/out:[B, 48, 48], v=node:vid_strided_v_proj/out:[B, 48, 48]  out=[B, 48, 48]
+vid_strided_o_proj     linear                  x=node:vid_strided_gna_attn/out:[B, 48, 48]                                                                                out=[B, 48, 48]
+vid_strided_n33        add                     a=input:vid:[B, 48, 48], b=node:vid_strided_o_proj/out:[B, 48, 48]                                                         out=[B, 48, 48]
+vid_strided_ffn_norm   rms_norm                x=node:vid_strided_n33/out:[B, 48, 48]                                                                                     out=[B, 48, 48]
+vid_strided_ffn        swiglu                  x=node:vid_strided_ffn_norm/out:[B, 48, 48]                                                                                out=[B, 48, 48]
+vid_strided_n36        add                     a=node:vid_strided_n33/out:[B, 48, 48], b=node:vid_strided_ffn/out:[B, 48, 48]                                             out=[B, 48, 48]
+vid_blocked_attn_norm  rms_norm                x=node:vid_strided_n36/out:[B, 48, 48]                                                                                     out=[B, 48, 48]
+vid_blocked_q_proj     linear                  x=node:vid_blocked_attn_norm/out:[B, 48, 48]                                                                               out=[B, 48, 48]
+vid_blocked_n39        rope                    x=node:vid_blocked_q_proj/out:[B, 48, 48]                                                                                  out=[B, 48, 48]
+vid_blocked_k_proj     linear                  x=node:vid_blocked_attn_norm/out:[B, 48, 48]                                                                               out=[B, 48, 48]
+vid_blocked_n41        rope                    x=node:vid_blocked_k_proj/out:[B, 48, 48]                                                                                  out=[B, 48, 48]
+vid_blocked_v_proj     linear                  x=node:vid_blocked_attn_norm/out:[B, 48, 48]                                                                               out=[B, 48, 48]
+vid_blocked_gna_attn   block_sparse_attention  q=node:vid_blocked_n39/out:[B, 48, 48], k=node:vid_blocked_n41/out:[B, 48, 48], v=node:vid_blocked_v_proj/out:[B, 48, 48]  out=[B, 48, 48]
+vid_blocked_o_proj     linear                  x=node:vid_blocked_gna_attn/out:[B, 48, 48]                                                                                out=[B, 48, 48]
+vid_blocked_n45        add                     a=node:vid_strided_n36/out:[B, 48, 48], b=node:vid_blocked_o_proj/out:[B, 48, 48]                                          out=[B, 48, 48]
+vid_blocked_ffn_norm   rms_norm                x=node:vid_blocked_n45/out:[B, 48, 48]                                                                                     out=[B, 48, 48]
+vid_blocked_ffn        swiglu                  x=node:vid_blocked_ffn_norm/out:[B, 48, 48]                                                                                out=[B, 48, 48]
+vid_blocked_n48        add                     a=node:vid_blocked_n45/out:[B, 48, 48], b=node:vid_blocked_ffn/out:[B, 48, 48]                                             out=[B, 48, 48]
+vid_final_norm         rms_norm                x=node:vid_blocked_n48/out:[B, 48, 48]                                                                                     out=[B, 48, 48]
+```
+
+Parameters: 74,208. Architecture follows Hassani et al. 2025, "Generalized Neighborhood Attention: Multi-dimensional Sparse Attention at the Speed of Light" (NVIDIA / Georgia Tech, arXiv:2504.16922); parameter count: 4 blocks * (attn_norm 48 + q/k/v/o 4*2,304 + ffn_norm 48 + SwiGLU 3*48*64 = 18,528) + 2 final norms 96 = 74,208.
+
+## Tiny OpenAI gpt-oss Alternating-Window Attention-Sink MoE Transformer
+
+A 4-layer causal GQA MoE transformer following OpenAI gpt-oss: layers alternate sliding-window (window_size=4) and full causal attention with learnable per-head softmax attention sinks (sdpa(attention_sinks=True)), paired with top-2 token-routed biased MoE experts using clamped biased SwiGLU (min(g, 7.0) * sigmoid(1.702 * g) * (clamp(u, -7.0, 7.0) + 1.0)). Supports full InferenceCache streaming.
+
+`examples/networks/gpt_oss_tiny.hndl`
+
+```python
+# Tiny OpenAI gpt-oss causal MoE transformer (arXiv:2508.10925)
+# 4 layers alternating sliding-window (window_size=4) and full causal GQA,
+# each with learnable per-head softmax attention sinks (attention_sinks=True)
+# and top-2 routed clamped biased SwiGLU MoE experts.
+
+VOCAB = 128
+T = 16
+D = 64
+HEADS = 4
+KV_HEADS = 2
+KV_DIM = 32
+WIN = 4
+EXPERTS = 4
+TOP_K = 2
+FFN = 64
+
+def gpt_oss_expert(h):
+    # [g0, u0] = W_gu h + b_gu; g = min(g0, 7.0); u = clamp(u0, -7.0, 7.0)
+    # y = W_d((u + 1.0) * g * sigmoid(1.702 * g)) + b_d
+    gu = linear(h, 2 * FFN, bias=True, name="gu_proj")
+    g0, u0 = chunk(gu, 2, dim=1)
+    c7 = constant(g0, FFN, value=7.0)
+    g = sub(c7, relu(sub(c7, g0)))
+    u = clamp(u0, -7.0, 7.0)
+    c1 = constant(u, FFN, value=1.0)
+    u1 = add(u, c1)
+    act = mul(g, sigmoid(scale(g, 1.702)))
+    return linear(mul(u1, act), D, bias=True, name="down_proj")
+
+def gpt_oss_layer(x, window_size):
+    h = rms_norm(x, name="attn_norm")
+    q = rope(linear(h, D, bias=True, name="q_proj"), HEADS)
+    k = rope(linear(h, KV_DIM, bias=True, name="k_proj"), KV_HEADS)
+    v = linear(h, KV_DIM, bias=True, name="v_proj")
+    a = sdpa(q, k, v, HEADS, kv_heads=KV_HEADS, causal=True, window_size=window_size, attention_sinks=True, name="attn")
+    x = add(x, linear(a, D, bias=True, name="o_proj"))
+    h2 = rms_norm(x, name="ffn_norm")
+    m = moe(
+        gpt_oss_expert,
+        h2,
+        experts=EXPERTS,
+        top_k=TOP_K,
+        granularity="token",
+        scoring="softmax",
+        router_bias=True,
+        init={"router.weight": normal(std=0.02)},
+        name="moe",
+    )
+    return add(x, m)
+
+x = embedding(VOCAB, D, name="tok_emb")
+x = gpt_oss_layer(x, WIN, name="layer0")
+x = gpt_oss_layer(x, 0, name="layer1")
+x = gpt_oss_layer(x, WIN, name="layer2")
+x = gpt_oss_layer(x, 0, name="layer3")
+
+rms_norm(x, name="final_norm")
+linear(bias=False, name="lm_head")
+```
+
+Input `['B', 16]` (`input_dtype="int64"`) → output `['B', 16, 128]`.
+
+```text
+Network: [B, 16] -> [B, 16, 128]  dtype=float32  input_dtype=int64
+name              operation               input shapes                                                                                                output shapes
+tok_emb           embedding               ids=input:x:[B, 16]                                                                                         out=[B, 16, 64]
+layer0_attn_norm  rms_norm                x=node:tok_emb/out:[B, 16, 64]                                                                              out=[B, 16, 64]
+layer0_q_proj     linear                  x=node:layer0_attn_norm/out:[B, 16, 64]                                                                     out=[B, 16, 64]
+layer0_n3         rope                    x=node:layer0_q_proj/out:[B, 16, 64]                                                                        out=[B, 16, 64]
+layer0_k_proj     linear                  x=node:layer0_attn_norm/out:[B, 16, 64]                                                                     out=[B, 16, 32]
+layer0_n5         rope                    x=node:layer0_k_proj/out:[B, 16, 32]                                                                        out=[B, 16, 32]
+layer0_v_proj     linear                  x=node:layer0_attn_norm/out:[B, 16, 64]                                                                     out=[B, 16, 32]
+layer0_attn       sdpa                    q=node:layer0_n3/out:[B, 16, 64], k=node:layer0_n5/out:[B, 16, 32], v=node:layer0_v_proj/out:[B, 16, 32]    out=[B, 16, 64]
+layer0_o_proj     linear                  x=node:layer0_attn/out:[B, 16, 64]                                                                          out=[B, 16, 64]
+layer0_n9         add                     a=node:tok_emb/out:[B, 16, 64], b=node:layer0_o_proj/out:[B, 16, 64]                                        out=[B, 16, 64]
+layer0_ffn_norm   rms_norm                x=node:layer0_n9/out:[B, 16, 64]                                                                            out=[B, 16, 64]
+layer0_moe        moe_block(4x, top_k=2)  x=node:layer0_ffn_norm/out:[B, 16, 64]                                                                      out=[B, 16, 64]
+layer0_n12        add                     a=node:layer0_n9/out:[B, 16, 64], b=node:layer0_moe/out:[B, 16, 64]                                         out=[B, 16, 64]
+layer1_attn_norm  rms_norm                x=node:layer0_n12/out:[B, 16, 64]                                                                           out=[B, 16, 64]
+layer1_q_proj     linear                  x=node:layer1_attn_norm/out:[B, 16, 64]                                                                     out=[B, 16, 64]
+layer1_n15        rope                    x=node:layer1_q_proj/out:[B, 16, 64]                                                                        out=[B, 16, 64]
+layer1_k_proj     linear                  x=node:layer1_attn_norm/out:[B, 16, 64]                                                                     out=[B, 16, 32]
+layer1_n17        rope                    x=node:layer1_k_proj/out:[B, 16, 32]                                                                        out=[B, 16, 32]
+layer1_v_proj     linear                  x=node:layer1_attn_norm/out:[B, 16, 64]                                                                     out=[B, 16, 32]
+layer1_attn       sdpa                    q=node:layer1_n15/out:[B, 16, 64], k=node:layer1_n17/out:[B, 16, 32], v=node:layer1_v_proj/out:[B, 16, 32]  out=[B, 16, 64]
+layer1_o_proj     linear                  x=node:layer1_attn/out:[B, 16, 64]                                                                          out=[B, 16, 64]
+layer1_n21        add                     a=node:layer0_n12/out:[B, 16, 64], b=node:layer1_o_proj/out:[B, 16, 64]                                     out=[B, 16, 64]
+layer1_ffn_norm   rms_norm                x=node:layer1_n21/out:[B, 16, 64]                                                                           out=[B, 16, 64]
+layer1_moe        moe_block(4x, top_k=2)  x=node:layer1_ffn_norm/out:[B, 16, 64]                                                                      out=[B, 16, 64]
+layer1_n24        add                     a=node:layer1_n21/out:[B, 16, 64], b=node:layer1_moe/out:[B, 16, 64]                                        out=[B, 16, 64]
+layer2_attn_norm  rms_norm                x=node:layer1_n24/out:[B, 16, 64]                                                                           out=[B, 16, 64]
+layer2_q_proj     linear                  x=node:layer2_attn_norm/out:[B, 16, 64]                                                                     out=[B, 16, 64]
+layer2_n27        rope                    x=node:layer2_q_proj/out:[B, 16, 64]                                                                        out=[B, 16, 64]
+layer2_k_proj     linear                  x=node:layer2_attn_norm/out:[B, 16, 64]                                                                     out=[B, 16, 32]
+layer2_n29        rope                    x=node:layer2_k_proj/out:[B, 16, 32]                                                                        out=[B, 16, 32]
+layer2_v_proj     linear                  x=node:layer2_attn_norm/out:[B, 16, 64]                                                                     out=[B, 16, 32]
+layer2_attn       sdpa                    q=node:layer2_n27/out:[B, 16, 64], k=node:layer2_n29/out:[B, 16, 32], v=node:layer2_v_proj/out:[B, 16, 32]  out=[B, 16, 64]
+layer2_o_proj     linear                  x=node:layer2_attn/out:[B, 16, 64]                                                                          out=[B, 16, 64]
+layer2_n33        add                     a=node:layer1_n24/out:[B, 16, 64], b=node:layer2_o_proj/out:[B, 16, 64]                                     out=[B, 16, 64]
+layer2_ffn_norm   rms_norm                x=node:layer2_n33/out:[B, 16, 64]                                                                           out=[B, 16, 64]
+layer2_moe        moe_block(4x, top_k=2)  x=node:layer2_ffn_norm/out:[B, 16, 64]                                                                      out=[B, 16, 64]
+layer2_n36        add                     a=node:layer2_n33/out:[B, 16, 64], b=node:layer2_moe/out:[B, 16, 64]                                        out=[B, 16, 64]
+layer3_attn_norm  rms_norm                x=node:layer2_n36/out:[B, 16, 64]                                                                           out=[B, 16, 64]
+layer3_q_proj     linear                  x=node:layer3_attn_norm/out:[B, 16, 64]                                                                     out=[B, 16, 64]
+layer3_n39        rope                    x=node:layer3_q_proj/out:[B, 16, 64]                                                                        out=[B, 16, 64]
+layer3_k_proj     linear                  x=node:layer3_attn_norm/out:[B, 16, 64]                                                                     out=[B, 16, 32]
+layer3_n41        rope                    x=node:layer3_k_proj/out:[B, 16, 32]                                                                        out=[B, 16, 32]
+layer3_v_proj     linear                  x=node:layer3_attn_norm/out:[B, 16, 64]                                                                     out=[B, 16, 32]
+layer3_attn       sdpa                    q=node:layer3_n39/out:[B, 16, 64], k=node:layer3_n41/out:[B, 16, 32], v=node:layer3_v_proj/out:[B, 16, 32]  out=[B, 16, 64]
+layer3_o_proj     linear                  x=node:layer3_attn/out:[B, 16, 64]                                                                          out=[B, 16, 64]
+layer3_n45        add                     a=node:layer2_n36/out:[B, 16, 64], b=node:layer3_o_proj/out:[B, 16, 64]                                     out=[B, 16, 64]
+layer3_ffn_norm   rms_norm                x=node:layer3_n45/out:[B, 16, 64]                                                                           out=[B, 16, 64]
+layer3_moe        moe_block(4x, top_k=2)  x=node:layer3_ffn_norm/out:[B, 16, 64]                                                                      out=[B, 16, 64]
+layer3_n48        add                     a=node:layer3_n45/out:[B, 16, 64], b=node:layer3_moe/out:[B, 16, 64]                                        out=[B, 16, 64]
+final_norm        rms_norm                x=node:layer3_n48/out:[B, 16, 64]                                                                           out=[B, 16, 64]
+lm_head           linear                  x=node:final_norm/out:[B, 16, 64]                                                                           out=[B, 16, 128]
+```
+
+Parameters: 267,616. Architecture follows OpenAI 2025, "gpt-oss-120b & gpt-oss-20b Model Card" (arXiv:2508.10925, transformers modeling_gpt_oss.py); parameter count: tok_emb 8,192 + 4*(attn_norm 64 + q 4,160 + k 2,080 + v 2,080 + sinks 4 + o 4,160 + ffn_norm 64 + router 260 + 4*(gu 8,320 + down 4,160) = 62,792) + final_norm 64 + lm_head 8,192 = 267,616.
+
 ## Tiny GPT
 
 A 64-token GPT-2-style decoder: learned token and position embeddings, four causal pre-norm transformer blocks with a tanh-approximated GELU feed-forward, a final layer norm, and an untied language-model head whose width is inferred from the output contract.
@@ -3918,6 +4592,186 @@ lm_head               linear     x=node:final_norm/out:[B, 64, 128]             
 ```
 
 Parameters: 903,488. Architecture follows Liquid AI 2025, "LFM2 Technical Report" (arXiv:2511.23404, HF LiquidAI/LFM2-2.6B, transformers/models/lfm2/modeling_lfm2.py); parameter count checked against plain PyTorch: tok_emb 256·128 = 32,768, 3 conv blocks each (operator_norm 128 + in_proj 128·384 = 49,152 + depthwise conv 128·3 = 384 + out_proj 128·128 = 16,384 + ffn_norm 128 + SwiGLU 3·128·384 = 147,456 = 213,632 -> 640,896), 1 GQA block (operator_norm 128 + q/o 2·16,384 + k/v 2·8,192 + qk_norm 2·32 + ffn_norm 128 + SwiGLU 147,456 = 196,928), final RMSNorm 128, lm_head 32,768; total 903,488.
+
+## Tiny Llama 4 iRoPE (3:1 Chunked Local RoPE + Global NoPE) & Pre-Weighted MoE
+
+A 4-layer causal GQA transformer implementing Llama 4 Scout's 3:1 interleaved iRoPE schedule: 3 local non-overlapping chunked RoPE layers with post-RoPE unweighted RMS QK-Norm (sdpa(chunk_size=4)) followed by 1 global NoPE causal attention layer, each paired with a shared SwiGLU expert and a pre-weighted sigmoid-routed MoE (moe(weight_position='pre')). Supports exact chunk-reset InferenceCache streaming.
+
+`examples/networks/llama4_irope_tiny.hndl`
+
+```python
+# Tiny Llama 4 iRoPE + Pre-Weighted MoE causal transformer (meta-llama/Llama-4-Scout)
+# 3:1 interleaved attention: 3 local non-overlapping chunked RoPE layers with
+# post-RoPE unweighted RMS QK-Norm (sdpa(chunk_size=4)) followed by 1 global NoPE
+# causal GQA layer; every layer pairs a shared SwiGLU expert with a pre-weighted
+# sigmoid-routed MoE (moe(weight_position="pre")). Supports full InferenceCache streaming.
+
+VOCAB = 128
+T = 16
+D = 64
+HEADS = 4
+KV_HEADS = 2
+KV_DIM = 32
+CHUNK = 4
+EXPERTS = 4
+TOP_K = 2
+FFN = 64
+
+def local_irope_layer(x):
+    h = rms_norm(x, name="attn_norm")
+    q = rope(linear(h, D, bias=False, name="q_proj"), HEADS)
+    k = rope(linear(h, KV_DIM, bias=False, name="k_proj"), KV_HEADS)
+    v = linear(h, KV_DIM, bias=False, name="v_proj")
+    # Post-RoPE per-head unweighted RMS QK-Norm (Llama4TextL2Norm), stream-safe via chunk/concat
+    q0, q1, q2, q3 = chunk(q, 4, dim=2)
+    q = concat(
+        rms_norm(q0, affine=False),
+        rms_norm(q1, affine=False),
+        rms_norm(q2, affine=False),
+        rms_norm(q3, affine=False),
+        axis=2,
+    )
+    k0, k1 = chunk(k, 2, dim=2)
+    k = concat(rms_norm(k0, affine=False), rms_norm(k1, affine=False), axis=2)
+    a = sdpa(q, k, v, HEADS, kv_heads=KV_HEADS, causal=True, chunk_size=CHUNK, name="attn")
+    x = add(x, linear(a, D, bias=False, name="o_proj"))
+    n = rms_norm(x, name="ffn_norm")
+    shared = swiglu(n, FFN, bias=False, name="shared_expert")
+    routed = moe(
+        n,
+        EXPERTS,
+        FFN,
+        top_k=TOP_K,
+        expert_kind="swiglu",
+        bias=False,
+        scoring="sigmoid",
+        weight_position="pre",
+        init={"router.weight": normal(std=0.02)},
+        name="routed_experts",
+    )
+    return add(x, add(shared, routed))
+
+def global_nope_layer(x):
+    h = rms_norm(x, name="attn_norm")
+    a = attention(h, HEADS, kv_heads=KV_HEADS, causal=True, rope=False, bias=False, name="attn")
+    x = add(x, a)
+    n = rms_norm(x, name="ffn_norm")
+    shared = swiglu(n, FFN, bias=False, name="shared_expert")
+    routed = moe(
+        n,
+        EXPERTS,
+        FFN,
+        top_k=TOP_K,
+        expert_kind="swiglu",
+        bias=False,
+        scoring="sigmoid",
+        weight_position="pre",
+        init={"router.weight": normal(std=0.02)},
+        name="routed_experts",
+    )
+    return add(x, add(shared, routed))
+
+x = embedding(VOCAB, D, name="tok_emb")
+x = local_irope_layer(x, name="layer0")
+x = local_irope_layer(x, name="layer1")
+x = local_irope_layer(x, name="layer2")
+x = global_nope_layer(x, name="layer3")
+
+rms_norm(x, name="final_norm")
+linear(bias=False, name="lm_head")
+```
+
+Input `['B', 16]` (`input_dtype="int64"`) → output `['B', 16, 128]`.
+
+```text
+Network: [B, 16] -> [B, 16, 128]  dtype=float32  input_dtype=int64
+name                   operation  input shapes                                                                                                                                    output shapes
+tok_emb                embedding  ids=input:x:[B, 16]                                                                                                                             out=[B, 16, 64]
+layer0_attn_norm       rms_norm   x=node:tok_emb/out:[B, 16, 64]                                                                                                                  out=[B, 16, 64]
+layer0_q_proj          linear     x=node:layer0_attn_norm/out:[B, 16, 64]                                                                                                         out=[B, 16, 64]
+layer0_n3              rope       x=node:layer0_q_proj/out:[B, 16, 64]                                                                                                            out=[B, 16, 64]
+layer0_k_proj          linear     x=node:layer0_attn_norm/out:[B, 16, 64]                                                                                                         out=[B, 16, 32]
+layer0_n5              rope       x=node:layer0_k_proj/out:[B, 16, 32]                                                                                                            out=[B, 16, 32]
+layer0_v_proj          linear     x=node:layer0_attn_norm/out:[B, 16, 64]                                                                                                         out=[B, 16, 32]
+layer0_n7              chunk      x=node:layer0_n3/out:[B, 16, 64]                                                                                                                out0=[B, 16, 16], out1=[B, 16, 16], out2=[B, 16, 16], out3=[B, 16, 16]
+layer0_n8              rms_norm   x=node:layer0_n7/out0:[B, 16, 16]                                                                                                               out=[B, 16, 16]
+layer0_n9              rms_norm   x=node:layer0_n7/out1:[B, 16, 16]                                                                                                               out=[B, 16, 16]
+layer0_n10             rms_norm   x=node:layer0_n7/out2:[B, 16, 16]                                                                                                               out=[B, 16, 16]
+layer0_n11             rms_norm   x=node:layer0_n7/out3:[B, 16, 16]                                                                                                               out=[B, 16, 16]
+layer0_n12             concat     x0=node:layer0_n8/out:[B, 16, 16], x1=node:layer0_n9/out:[B, 16, 16], x2=node:layer0_n10/out:[B, 16, 16], x3=node:layer0_n11/out:[B, 16, 16]    out=[B, 16, 64]
+layer0_n13             chunk      x=node:layer0_n5/out:[B, 16, 32]                                                                                                                out0=[B, 16, 16], out1=[B, 16, 16]
+layer0_n14             rms_norm   x=node:layer0_n13/out0:[B, 16, 16]                                                                                                              out=[B, 16, 16]
+layer0_n15             rms_norm   x=node:layer0_n13/out1:[B, 16, 16]                                                                                                              out=[B, 16, 16]
+layer0_n16             concat     x0=node:layer0_n14/out:[B, 16, 16], x1=node:layer0_n15/out:[B, 16, 16]                                                                          out=[B, 16, 32]
+layer0_attn            sdpa       q=node:layer0_n12/out:[B, 16, 64], k=node:layer0_n16/out:[B, 16, 32], v=node:layer0_v_proj/out:[B, 16, 32]                                      out=[B, 16, 64]
+layer0_o_proj          linear     x=node:layer0_attn/out:[B, 16, 64]                                                                                                              out=[B, 16, 64]
+layer0_n19             add        a=node:tok_emb/out:[B, 16, 64], b=node:layer0_o_proj/out:[B, 16, 64]                                                                            out=[B, 16, 64]
+layer0_ffn_norm        rms_norm   x=node:layer0_n19/out:[B, 16, 64]                                                                                                               out=[B, 16, 64]
+layer0_shared_expert   swiglu     x=node:layer0_ffn_norm/out:[B, 16, 64]                                                                                                          out=[B, 16, 64]
+layer0_routed_experts  moe        x=node:layer0_ffn_norm/out:[B, 16, 64]                                                                                                          out=[B, 16, 64]
+layer0_n23             add        a=node:layer0_shared_expert/out:[B, 16, 64], b=node:layer0_routed_experts/out:[B, 16, 64]                                                       out=[B, 16, 64]
+layer0_n24             add        a=node:layer0_n19/out:[B, 16, 64], b=node:layer0_n23/out:[B, 16, 64]                                                                            out=[B, 16, 64]
+layer1_attn_norm       rms_norm   x=node:layer0_n24/out:[B, 16, 64]                                                                                                               out=[B, 16, 64]
+layer1_q_proj          linear     x=node:layer1_attn_norm/out:[B, 16, 64]                                                                                                         out=[B, 16, 64]
+layer1_n27             rope       x=node:layer1_q_proj/out:[B, 16, 64]                                                                                                            out=[B, 16, 64]
+layer1_k_proj          linear     x=node:layer1_attn_norm/out:[B, 16, 64]                                                                                                         out=[B, 16, 32]
+layer1_n29             rope       x=node:layer1_k_proj/out:[B, 16, 32]                                                                                                            out=[B, 16, 32]
+layer1_v_proj          linear     x=node:layer1_attn_norm/out:[B, 16, 64]                                                                                                         out=[B, 16, 32]
+layer1_n31             chunk      x=node:layer1_n27/out:[B, 16, 64]                                                                                                               out0=[B, 16, 16], out1=[B, 16, 16], out2=[B, 16, 16], out3=[B, 16, 16]
+layer1_n32             rms_norm   x=node:layer1_n31/out0:[B, 16, 16]                                                                                                              out=[B, 16, 16]
+layer1_n33             rms_norm   x=node:layer1_n31/out1:[B, 16, 16]                                                                                                              out=[B, 16, 16]
+layer1_n34             rms_norm   x=node:layer1_n31/out2:[B, 16, 16]                                                                                                              out=[B, 16, 16]
+layer1_n35             rms_norm   x=node:layer1_n31/out3:[B, 16, 16]                                                                                                              out=[B, 16, 16]
+layer1_n36             concat     x0=node:layer1_n32/out:[B, 16, 16], x1=node:layer1_n33/out:[B, 16, 16], x2=node:layer1_n34/out:[B, 16, 16], x3=node:layer1_n35/out:[B, 16, 16]  out=[B, 16, 64]
+layer1_n37             chunk      x=node:layer1_n29/out:[B, 16, 32]                                                                                                               out0=[B, 16, 16], out1=[B, 16, 16]
+layer1_n38             rms_norm   x=node:layer1_n37/out0:[B, 16, 16]                                                                                                              out=[B, 16, 16]
+layer1_n39             rms_norm   x=node:layer1_n37/out1:[B, 16, 16]                                                                                                              out=[B, 16, 16]
+layer1_n40             concat     x0=node:layer1_n38/out:[B, 16, 16], x1=node:layer1_n39/out:[B, 16, 16]                                                                          out=[B, 16, 32]
+layer1_attn            sdpa       q=node:layer1_n36/out:[B, 16, 64], k=node:layer1_n40/out:[B, 16, 32], v=node:layer1_v_proj/out:[B, 16, 32]                                      out=[B, 16, 64]
+layer1_o_proj          linear     x=node:layer1_attn/out:[B, 16, 64]                                                                                                              out=[B, 16, 64]
+layer1_n43             add        a=node:layer0_n24/out:[B, 16, 64], b=node:layer1_o_proj/out:[B, 16, 64]                                                                         out=[B, 16, 64]
+layer1_ffn_norm        rms_norm   x=node:layer1_n43/out:[B, 16, 64]                                                                                                               out=[B, 16, 64]
+layer1_shared_expert   swiglu     x=node:layer1_ffn_norm/out:[B, 16, 64]                                                                                                          out=[B, 16, 64]
+layer1_routed_experts  moe        x=node:layer1_ffn_norm/out:[B, 16, 64]                                                                                                          out=[B, 16, 64]
+layer1_n47             add        a=node:layer1_shared_expert/out:[B, 16, 64], b=node:layer1_routed_experts/out:[B, 16, 64]                                                       out=[B, 16, 64]
+layer1_n48             add        a=node:layer1_n43/out:[B, 16, 64], b=node:layer1_n47/out:[B, 16, 64]                                                                            out=[B, 16, 64]
+layer2_attn_norm       rms_norm   x=node:layer1_n48/out:[B, 16, 64]                                                                                                               out=[B, 16, 64]
+layer2_q_proj          linear     x=node:layer2_attn_norm/out:[B, 16, 64]                                                                                                         out=[B, 16, 64]
+layer2_n51             rope       x=node:layer2_q_proj/out:[B, 16, 64]                                                                                                            out=[B, 16, 64]
+layer2_k_proj          linear     x=node:layer2_attn_norm/out:[B, 16, 64]                                                                                                         out=[B, 16, 32]
+layer2_n53             rope       x=node:layer2_k_proj/out:[B, 16, 32]                                                                                                            out=[B, 16, 32]
+layer2_v_proj          linear     x=node:layer2_attn_norm/out:[B, 16, 64]                                                                                                         out=[B, 16, 32]
+layer2_n55             chunk      x=node:layer2_n51/out:[B, 16, 64]                                                                                                               out0=[B, 16, 16], out1=[B, 16, 16], out2=[B, 16, 16], out3=[B, 16, 16]
+layer2_n56             rms_norm   x=node:layer2_n55/out0:[B, 16, 16]                                                                                                              out=[B, 16, 16]
+layer2_n57             rms_norm   x=node:layer2_n55/out1:[B, 16, 16]                                                                                                              out=[B, 16, 16]
+layer2_n58             rms_norm   x=node:layer2_n55/out2:[B, 16, 16]                                                                                                              out=[B, 16, 16]
+layer2_n59             rms_norm   x=node:layer2_n55/out3:[B, 16, 16]                                                                                                              out=[B, 16, 16]
+layer2_n60             concat     x0=node:layer2_n56/out:[B, 16, 16], x1=node:layer2_n57/out:[B, 16, 16], x2=node:layer2_n58/out:[B, 16, 16], x3=node:layer2_n59/out:[B, 16, 16]  out=[B, 16, 64]
+layer2_n61             chunk      x=node:layer2_n53/out:[B, 16, 32]                                                                                                               out0=[B, 16, 16], out1=[B, 16, 16]
+layer2_n62             rms_norm   x=node:layer2_n61/out0:[B, 16, 16]                                                                                                              out=[B, 16, 16]
+layer2_n63             rms_norm   x=node:layer2_n61/out1:[B, 16, 16]                                                                                                              out=[B, 16, 16]
+layer2_n64             concat     x0=node:layer2_n62/out:[B, 16, 16], x1=node:layer2_n63/out:[B, 16, 16]                                                                          out=[B, 16, 32]
+layer2_attn            sdpa       q=node:layer2_n60/out:[B, 16, 64], k=node:layer2_n64/out:[B, 16, 32], v=node:layer2_v_proj/out:[B, 16, 32]                                      out=[B, 16, 64]
+layer2_o_proj          linear     x=node:layer2_attn/out:[B, 16, 64]                                                                                                              out=[B, 16, 64]
+layer2_n67             add        a=node:layer1_n48/out:[B, 16, 64], b=node:layer2_o_proj/out:[B, 16, 64]                                                                         out=[B, 16, 64]
+layer2_ffn_norm        rms_norm   x=node:layer2_n67/out:[B, 16, 64]                                                                                                               out=[B, 16, 64]
+layer2_shared_expert   swiglu     x=node:layer2_ffn_norm/out:[B, 16, 64]                                                                                                          out=[B, 16, 64]
+layer2_routed_experts  moe        x=node:layer2_ffn_norm/out:[B, 16, 64]                                                                                                          out=[B, 16, 64]
+layer2_n71             add        a=node:layer2_shared_expert/out:[B, 16, 64], b=node:layer2_routed_experts/out:[B, 16, 64]                                                       out=[B, 16, 64]
+layer2_n72             add        a=node:layer2_n67/out:[B, 16, 64], b=node:layer2_n71/out:[B, 16, 64]                                                                            out=[B, 16, 64]
+layer3_attn_norm       rms_norm   x=node:layer2_n72/out:[B, 16, 64]                                                                                                               out=[B, 16, 64]
+layer3_attn            attention  x=node:layer3_attn_norm/out:[B, 16, 64]                                                                                                         out=[B, 16, 64]
+layer3_n75             add        a=node:layer2_n72/out:[B, 16, 64], b=node:layer3_attn/out:[B, 16, 64]                                                                           out=[B, 16, 64]
+layer3_ffn_norm        rms_norm   x=node:layer3_n75/out:[B, 16, 64]                                                                                                               out=[B, 16, 64]
+layer3_shared_expert   swiglu     x=node:layer3_ffn_norm/out:[B, 16, 64]                                                                                                          out=[B, 16, 64]
+layer3_routed_experts  moe        x=node:layer3_ffn_norm/out:[B, 16, 64]                                                                                                          out=[B, 16, 64]
+layer3_n79             add        a=node:layer3_shared_expert/out:[B, 16, 64], b=node:layer3_routed_experts/out:[B, 16, 64]                                                       out=[B, 16, 64]
+layer3_n80             add        a=node:layer3_n75/out:[B, 16, 64], b=node:layer3_n79/out:[B, 16, 64]                                                                            out=[B, 16, 64]
+final_norm             rms_norm   x=node:layer3_n80/out:[B, 16, 64]                                                                                                               out=[B, 16, 64]
+lm_head                linear     x=node:final_norm/out:[B, 16, 64]                                                                                                               out=[B, 16, 128]
+```
+
+Parameters: 312,896. Architecture follows Meta AI 2025, "The Llama 4 Herd" (meta-llama/Llama-4-Scout-17B-16E-Instruct, transformers modeling_llama4.py); parameter count: tok_emb 8,192 + 4*(attn_norm 64 + q 4,096 + k 2,048 + v 2,048 + o 4,096 + ffn_norm 64 + shared 12,288 + routed router 256 + 4*12,288 = 74,112) + final_norm 64 + lm_head 8,192 = 312,896.
 
 ## Tiny LLaMA Causal Decoder
 
