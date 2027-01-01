@@ -442,6 +442,124 @@ head        linear           x=node:head_norm/out:[B, 64]                       
 
 Parameters: 77,900. Architecture follows Woo et al. 2023, "ConvNeXt V2: Co-designing and Scaling ConvNets with Masked Autoencoders" (arXiv:2301.00808); parameter count checked against plain PyTorch: patch_stem 64·3·4·4+64 = 3,136, stem_norm 64·2 = 128, 2 blocks each (dwconv 64·1·7·7+64 = 3,200, norm 64·2 = 128, pwconv1 256·64·1·1+256 = 16,640, grn 256·2 = 512, pwconv2 64·256·1·1+64 = 16,448, gamma 1; block total 36,929) = 73,858, head_norm 64·2 = 128, head 64·10+10 = 650; total 3,136 + 128 + 73,858 + 128 + 650 = 77,900.
 
+## Tiny NVIDIA Cosmos Causal Wavelet Video Tokenizer
+
+A 5D causal discrete video tokenizer combining an orthonormal 3D Haar wavelet front-end (haar_dwt), temporally causal Conv3d encoder, Finite Scalar Quantization (FSQ) latent bottleneck, causal Deconv3d/Conv3d decoder, and inverse 3D Haar wavelet synthesis (haar_idwt).
+
+`examples/networks/cosmos_tokenizer_tiny.hndl`
+
+```python
+# NVIDIA Cosmos Causal Discrete Video Tokenizer (arXiv:2501.03575).
+# Front-end 3D orthonormal Haar DWT -> causal 3D convolutional encoder ->
+# Finite Scalar Quantization (FSQ) bottleneck -> causal 3D transposed &
+# convolutional decoder -> inverse 3D orthonormal Haar IDWT reconstruction.
+
+def causal_resblock(h, ch):
+    u = conv3d(
+        silu(rms_norm(h, channel_first=True, name="norm1")),
+        ch,
+        kernel_size=(3, 3, 3),
+        padding=(0, 1, 1),
+        causal_temporal=True,
+        name="conv1",
+    )
+    u = conv3d(
+        silu(rms_norm(u, channel_first=True, name="norm2")),
+        ch,
+        kernel_size=(3, 3, 3),
+        padding=(0, 1, 1),
+        causal_temporal=True,
+        name="conv2",
+    )
+    return add(h, u, name="res")
+
+
+# 3D Haar wavelet front-end: [B, 3, 4, 16, 16] -> [B, 24, 2, 8, 8]
+w = haar_dwt(x, dims=3, name="dwt3d")
+
+# Causal 3D encoder: [B, 24, 2, 8, 8] -> [B, 4, 2, 4, 4]
+h = conv3d(w, 16, kernel_size=(3, 3, 3), padding=(0, 1, 1), causal_temporal=True, name="enc_in")
+h = causal_resblock(h, 16, name="enc_b1")
+h = conv3d(h, 24, kernel_size=(3, 3, 3), stride=(1, 2, 2), padding=(0, 1, 1), causal_temporal=True, name="enc_down")
+z = conv3d(
+    silu(rms_norm(h, channel_first=True, name="enc_out_norm")),
+    4,
+    kernel_size=(3, 3, 3),
+    padding=(0, 1, 1),
+    causal_temporal=True,
+    name="enc_to_fsq",
+)
+
+# Finite Scalar Quantization (FSQ) on channel axis: levels=(5, 5, 5, 5)
+z_last = permute(z, 2, 3, 4, 1, name="to_fsq_last")
+zq_last = quantize(z_last, mode="fsq", levels=(5, 5, 5, 5), name="fsq")
+zq = permute(zq_last, 4, 1, 2, 3, name="from_fsq_last")
+
+# Causal 3D decoder: [B, 4, 2, 4, 4] -> [B, 24, 2, 8, 8]
+d = conv3d(zq, 24, kernel_size=(3, 3, 3), padding=(0, 1, 1), causal_temporal=True, name="dec_in")
+d = deconv3d(
+    silu(rms_norm(d, channel_first=True, name="dec_up_norm")),
+    16,
+    kernel_size=(3, 4, 4),
+    stride=(1, 2, 2),
+    padding=(0, 1, 1),
+    causal_temporal=True,
+    name="dec_up",
+)
+d = causal_resblock(d, 16, name="dec_b1")
+w_hat = conv3d(
+    silu(rms_norm(d, channel_first=True, name="dec_out_norm")),
+    24,
+    kernel_size=(3, 3, 3),
+    padding=(0, 1, 1),
+    causal_temporal=True,
+    name="dec_out",
+)
+
+# 3D inverse Haar wavelet synthesis: [B, 24, 2, 8, 8] -> [B, 3, 4, 16, 16]
+haar_idwt(w_hat, dims=3, name="idwt3d")
+```
+
+Input `['B', 3, 4, 16, 16]` → output `['B', 3, 4, 16, 16]`.
+
+```text
+Network: [B, 3, 4, 16, 16] -> [B, 3, 4, 16, 16]  dtype=float32
+name           operation  input shapes                                                                  output shapes
+dwt3d          haar_dwt   x=input:x:[B, 3, 4, 16, 16]                                                   out=[B, 24, 2, 8, 8]
+enc_in         conv3d     x=node:dwt3d/out:[B, 24, 2, 8, 8]                                             out=[B, 16, 2, 8, 8]
+enc_b1_norm1   rms_norm   x=node:enc_in/out:[B, 16, 2, 8, 8]                                            out=[B, 16, 2, 8, 8]
+enc_b1_n3      silu       x=node:enc_b1_norm1/out:[B, 16, 2, 8, 8]                                      out=[B, 16, 2, 8, 8]
+enc_b1_conv1   conv3d     x=node:enc_b1_n3/out:[B, 16, 2, 8, 8]                                         out=[B, 16, 2, 8, 8]
+enc_b1_norm2   rms_norm   x=node:enc_b1_conv1/out:[B, 16, 2, 8, 8]                                      out=[B, 16, 2, 8, 8]
+enc_b1_n6      silu       x=node:enc_b1_norm2/out:[B, 16, 2, 8, 8]                                      out=[B, 16, 2, 8, 8]
+enc_b1_conv2   conv3d     x=node:enc_b1_n6/out:[B, 16, 2, 8, 8]                                         out=[B, 16, 2, 8, 8]
+enc_b1_res     add        a=node:enc_in/out:[B, 16, 2, 8, 8], b=node:enc_b1_conv2/out:[B, 16, 2, 8, 8]  out=[B, 16, 2, 8, 8]
+enc_down       conv3d     x=node:enc_b1_res/out:[B, 16, 2, 8, 8]                                        out=[B, 24, 2, 4, 4]
+enc_out_norm   rms_norm   x=node:enc_down/out:[B, 24, 2, 4, 4]                                          out=[B, 24, 2, 4, 4]
+n11            silu       x=node:enc_out_norm/out:[B, 24, 2, 4, 4]                                      out=[B, 24, 2, 4, 4]
+enc_to_fsq     conv3d     x=node:n11/out:[B, 24, 2, 4, 4]                                               out=[B, 4, 2, 4, 4]
+to_fsq_last    permute    x=node:enc_to_fsq/out:[B, 4, 2, 4, 4]                                         out=[B, 2, 4, 4, 4]
+fsq            quantize   x=node:to_fsq_last/out:[B, 2, 4, 4, 4]                                        out=[B, 2, 4, 4, 4]
+from_fsq_last  permute    x=node:fsq/out:[B, 2, 4, 4, 4]                                                out=[B, 4, 2, 4, 4]
+dec_in         conv3d     x=node:from_fsq_last/out:[B, 4, 2, 4, 4]                                      out=[B, 24, 2, 4, 4]
+dec_up_norm    rms_norm   x=node:dec_in/out:[B, 24, 2, 4, 4]                                            out=[B, 24, 2, 4, 4]
+n18            silu       x=node:dec_up_norm/out:[B, 24, 2, 4, 4]                                       out=[B, 24, 2, 4, 4]
+dec_up         deconv3d   x=node:n18/out:[B, 24, 2, 4, 4]                                               out=[B, 16, 2, 8, 8]
+dec_b1_norm1   rms_norm   x=node:dec_up/out:[B, 16, 2, 8, 8]                                            out=[B, 16, 2, 8, 8]
+dec_b1_n21     silu       x=node:dec_b1_norm1/out:[B, 16, 2, 8, 8]                                      out=[B, 16, 2, 8, 8]
+dec_b1_conv1   conv3d     x=node:dec_b1_n21/out:[B, 16, 2, 8, 8]                                        out=[B, 16, 2, 8, 8]
+dec_b1_norm2   rms_norm   x=node:dec_b1_conv1/out:[B, 16, 2, 8, 8]                                      out=[B, 16, 2, 8, 8]
+dec_b1_n24     silu       x=node:dec_b1_norm2/out:[B, 16, 2, 8, 8]                                      out=[B, 16, 2, 8, 8]
+dec_b1_conv2   conv3d     x=node:dec_b1_n24/out:[B, 16, 2, 8, 8]                                        out=[B, 16, 2, 8, 8]
+dec_b1_res     add        a=node:dec_up/out:[B, 16, 2, 8, 8], b=node:dec_b1_conv2/out:[B, 16, 2, 8, 8]  out=[B, 16, 2, 8, 8]
+dec_out_norm   rms_norm   x=node:dec_b1_res/out:[B, 16, 2, 8, 8]                                        out=[B, 16, 2, 8, 8]
+n28            silu       x=node:dec_out_norm/out:[B, 16, 2, 8, 8]                                      out=[B, 16, 2, 8, 8]
+dec_out        conv3d     x=node:n28/out:[B, 16, 2, 8, 8]                                               out=[B, 24, 2, 8, 8]
+idwt3d         haar_idwt  x=node:dec_out/out:[B, 24, 2, 8, 8]                                           out=[B, 3, 4, 16, 16]
+```
+
+Parameters: 82,668. Architecture follows Agarwal et al. 2025, "Cosmos World Foundation Model Platform for Physical AI" (Cosmos Tokenizer, arXiv:2501.03575); parameter count checked against plain PyTorch: encoder (enc_in 16·24·27+16 = 10,384, enc_b1 2·(16 + 16·16·27+16) = 13,888, enc_down 24·16·27+24 = 10,392, enc_out_norm 24, enc_to_fsq 4·24·27+4 = 2,596) + decoder (dec_in 24·4·27+24 = 2,616, dec_up_norm 24, dec_up 24·16·48+16 = 18,448, dec_b1 13,888, dec_out_norm 16, dec_out 24·16·27+24 = 10,392); total = 82,668.
+
 ## DCGAN discriminator
 
 The DCGAN discriminator for 64×64 RGB images: four "down2" convolutions with leaky ReLU, batch-normalized after the first stage, reduce the image to a 512×4×4 map that is flattened and projected to a single logit. The output is a raw score — apply a sigmoid, or use BCEWithLogitsLoss, in the loss rather than in the network.
@@ -5486,6 +5604,107 @@ index  name        operation          input shape     output shape
 
 Parameters: 1,803,850. Dosovitskiy et al. 2020, "An Image Is Worth 16x16 Words" (ViT), in the ViT-Tiny configuration (width 192, 3 heads, mlp_ratio 4) at depth 4 with a 4×4 patch stem on 32×32 inputs; checked against an equivalent plain-PyTorch build: 9,408 stem + 192 class token + 12,480 positions + 4·444,864 blocks + 384 final norm + 1,930 head = 1,803,850.
 
+## Tiny V-JEPA 2 Spatiotemporal Video Encoder with Attentive Pooler
+
+A 5D video representation encoder with a 3D tubelet Conv3d patchification stem, 2-layer Vision Transformer using 3D Axial RoPE over grid_shape=(2, 4, 4), and a learned-query cross-attention attentive pooler with classification head.
+
+`examples/networks/vjepa2_tiny.hndl`
+
+```python
+# V-JEPA 2 tiny video encoder + attentive pooler (arXiv:2506.09985).
+# 3D tubelet Conv3d stem (2x4x4) -> flatten to 32 spacetime tokens ->
+# 2-layer Vision Transformer with 3D Axial RoPE over grid_shape=(2, 4, 4) ->
+# learned-query Cross-Attention attentive pooler + classification head.
+
+def rope3d_vit_block(h):
+    n1 = layer_norm(h, name="norm1")
+    q = rope(linear(n1, 48, name="q_proj"), 4, grid_shape=(2, 4, 4), name="rope_q")
+    k = rope(linear(n1, 48, name="k_proj"), 4, grid_shape=(2, 4, 4), name="rope_k")
+    v = linear(n1, 48, name="v_proj")
+    a = linear(sdpa(q, k, v, 4, name="sdpa"), 48, name="o_proj")
+    h = add(h, a, name="res1")
+    f = feed_forward(layer_norm(h, name="norm2"), 192, activation="gelu", name="ffn")
+    return add(h, f, name="res2")
+
+
+# 3D tubelet patchification: [B, 3, 4, 16, 16] -> [B, 48, 2, 4, 4] -> [B, 32, 48]
+tubes = conv3d(x, 48, kernel_size=(2, 4, 4), stride=(2, 4, 4), name="tubelet_embed")
+tokens = transpose(reshape(tubes, 48, 32, name="flatten_grid"), 1, 2, name="to_tokens")
+
+# 3D Axial RoPE ViT encoder
+h = rope3d_vit_block(tokens, name="block0")
+h = rope3d_vit_block(h, name="block1")
+enc = layer_norm(h, name="enc_norm")
+
+# Attentive pooler: learned query token cross-attends to encoded spacetime tokens
+q_tok = reshape(pool_tokens(cls_token(enc, name="probe_query"), "first", name="take_q"), 1, 48, name="q_seq")
+p = add(
+    q_tok,
+    cross_attention(
+        layer_norm(q_tok, name="pool_q_norm"),
+        layer_norm(enc, name="pool_kv_norm"),
+        4,
+        name="pool_xattn",
+    ),
+    name="pool_res1",
+)
+p = add(
+    p,
+    feed_forward(layer_norm(p, name="pool_norm2"), 192, activation="gelu", name="pool_ffn"),
+    name="pool_res2",
+)
+linear(pool_tokens(p, "first", name="pool_squeeze"), 10, name="head")
+```
+
+Input `['B', 3, 4, 16, 16]` → output `['B', 10]`.
+
+```text
+Network: [B, 3, 4, 16, 16] -> [B, 10]  dtype=float32
+name           operation        input shapes                                                                                                      output shapes
+tubelet_embed  conv3d           x=input:x:[B, 3, 4, 16, 16]                                                                                       out=[B, 48, 2, 4, 4]
+flatten_grid   reshape          x=node:tubelet_embed/out:[B, 48, 2, 4, 4]                                                                         out=[B, 48, 32]
+to_tokens      transpose        x=node:flatten_grid/out:[B, 48, 32]                                                                               out=[B, 32, 48]
+block0_norm1   layer_norm       x=node:to_tokens/out:[B, 32, 48]                                                                                  out=[B, 32, 48]
+block0_q_proj  linear           x=node:block0_norm1/out:[B, 32, 48]                                                                               out=[B, 32, 48]
+block0_rope_q  rope             x=node:block0_q_proj/out:[B, 32, 48]                                                                              out=[B, 32, 48]
+block0_k_proj  linear           x=node:block0_norm1/out:[B, 32, 48]                                                                               out=[B, 32, 48]
+block0_rope_k  rope             x=node:block0_k_proj/out:[B, 32, 48]                                                                              out=[B, 32, 48]
+block0_v_proj  linear           x=node:block0_norm1/out:[B, 32, 48]                                                                               out=[B, 32, 48]
+block0_sdpa    sdpa             q=node:block0_rope_q/out:[B, 32, 48], k=node:block0_rope_k/out:[B, 32, 48], v=node:block0_v_proj/out:[B, 32, 48]  out=[B, 32, 48]
+block0_o_proj  linear           x=node:block0_sdpa/out:[B, 32, 48]                                                                                out=[B, 32, 48]
+block0_res1    add              a=node:to_tokens/out:[B, 32, 48], b=node:block0_o_proj/out:[B, 32, 48]                                            out=[B, 32, 48]
+block0_norm2   layer_norm       x=node:block0_res1/out:[B, 32, 48]                                                                                out=[B, 32, 48]
+block0_ffn     feed_forward     x=node:block0_norm2/out:[B, 32, 48]                                                                               out=[B, 32, 48]
+block0_res2    add              a=node:block0_res1/out:[B, 32, 48], b=node:block0_ffn/out:[B, 32, 48]                                             out=[B, 32, 48]
+block1_norm1   layer_norm       x=node:block0_res2/out:[B, 32, 48]                                                                                out=[B, 32, 48]
+block1_q_proj  linear           x=node:block1_norm1/out:[B, 32, 48]                                                                               out=[B, 32, 48]
+block1_rope_q  rope             x=node:block1_q_proj/out:[B, 32, 48]                                                                              out=[B, 32, 48]
+block1_k_proj  linear           x=node:block1_norm1/out:[B, 32, 48]                                                                               out=[B, 32, 48]
+block1_rope_k  rope             x=node:block1_k_proj/out:[B, 32, 48]                                                                              out=[B, 32, 48]
+block1_v_proj  linear           x=node:block1_norm1/out:[B, 32, 48]                                                                               out=[B, 32, 48]
+block1_sdpa    sdpa             q=node:block1_rope_q/out:[B, 32, 48], k=node:block1_rope_k/out:[B, 32, 48], v=node:block1_v_proj/out:[B, 32, 48]  out=[B, 32, 48]
+block1_o_proj  linear           x=node:block1_sdpa/out:[B, 32, 48]                                                                                out=[B, 32, 48]
+block1_res1    add              a=node:block0_res2/out:[B, 32, 48], b=node:block1_o_proj/out:[B, 32, 48]                                          out=[B, 32, 48]
+block1_norm2   layer_norm       x=node:block1_res1/out:[B, 32, 48]                                                                                out=[B, 32, 48]
+block1_ffn     feed_forward     x=node:block1_norm2/out:[B, 32, 48]                                                                               out=[B, 32, 48]
+block1_res2    add              a=node:block1_res1/out:[B, 32, 48], b=node:block1_ffn/out:[B, 32, 48]                                             out=[B, 32, 48]
+enc_norm       layer_norm       x=node:block1_res2/out:[B, 32, 48]                                                                                out=[B, 32, 48]
+probe_query    cls_token        x=node:enc_norm/out:[B, 32, 48]                                                                                   out=[B, 33, 48]
+take_q         pool_tokens      x=node:probe_query/out:[B, 33, 48]                                                                                out=[B, 48]
+q_seq          reshape          x=node:take_q/out:[B, 48]                                                                                         out=[B, 1, 48]
+pool_q_norm    layer_norm       x=node:q_seq/out:[B, 1, 48]                                                                                       out=[B, 1, 48]
+pool_kv_norm   layer_norm       x=node:enc_norm/out:[B, 32, 48]                                                                                   out=[B, 32, 48]
+pool_xattn     cross_attention  x=node:pool_q_norm/out:[B, 1, 48], context=node:pool_kv_norm/out:[B, 32, 48]                                      out=[B, 1, 48]
+pool_res1      add              a=node:q_seq/out:[B, 1, 48], b=node:pool_xattn/out:[B, 1, 48]                                                     out=[B, 1, 48]
+pool_norm2     layer_norm       x=node:pool_res1/out:[B, 1, 48]                                                                                   out=[B, 1, 48]
+pool_ffn       feed_forward     x=node:pool_norm2/out:[B, 1, 48]                                                                                  out=[B, 1, 48]
+pool_res2      add              a=node:pool_res1/out:[B, 1, 48], b=node:pool_ffn/out:[B, 1, 48]                                                   out=[B, 1, 48]
+pool_squeeze   pool_tokens      x=node:pool_res2/out:[B, 1, 48]                                                                                   out=[B, 48]
+head           linear           x=node:pool_squeeze/out:[B, 48]                                                                                   out=[B, 10]
+```
+
+Parameters: 90,202. Architecture follows Assran et al. 2025, "V-JEPA 2: Self-Supervised Video Models Enable Understanding, Prediction and Planning" (arXiv:2506.09985); parameter count checked against plain PyTorch: tubelet_embed 48·3·32+48 = 4,656, 2 ViT blocks each (norm1 96, q/k/v/o 4·2,352 = 9,408, norm2 96, ffn 48·192+192 + 192·48+48 = 18,672 -> 28,272 each = 56,544), enc_norm 96, attentive pooler (probe_query 48, pool_q_norm 96, pool_kv_norm 96, pool_xattn 9,408, pool_norm2 96, pool_ffn 18,672) = 28,416, head 48·10+10 = 490; total = 90,202.
+
 ## Tiny VMamba / 2D-Mamba2 4-Way Cross-Scan Vision Backbone
 
 A 16×16 VMamba / 2D-Mamba2 visual state-space classifier composing flip, permute, reshape, concat(axis=0), shared mamba2 SSD, and chunk(dim=0) into a 4-way 2D Cross-Scan (row-fwd, row-bwd, col-fwd, col-bwd) with zero monolithic SS2D operator.
@@ -5601,6 +5820,116 @@ head                  linear       x=node:pool/out:[B, 32]                      
 ```
 
 Parameters: 32,418. Architecture follows Liu et al. 2024, "VMamba: Visual State Space Model" (arXiv:2401.10166, NeurIPS 2024) with Mamba-2 SSD (Dao & Gu 2024, arXiv:2405.21060); parameter count checked against plain PyTorch: stem 3·32·4·4+32 = 1,568, 2 blocks × (32 scan_norm + 9,036 mamba2 + 32 ffn_norm + 6,144 SwiGLU = 15,244) = 30,488, final_norm 32, head 32·10+10 = 330; total = 32,418.
+
+## Tiny Wan2.1 / Wan-VAE Causal 3D Video Autoencoder
+
+A streaming-capable 5D causal video autoencoder combining temporally causal Conv3d layers (with bounded (k_t - 1)-frame feat_cache streaming), channel-first 5D RMSNorm (eliminating GroupNorm temporal smearing), SiLU activations, and spatial nearest upsampling.
+
+`examples/networks/wan_vae_tiny.hndl`
+
+```python
+# Wan2.1 / Wan-VAE tiny causal 3D video autoencoder (arXiv:2503.20314).
+# Uses temporally causal 3D convolutions (supporting bounded feat_cache
+# frame-by-frame streaming), volumetric channel-first RMSNorm (avoiding
+# GroupNorm temporal smearing), SiLU activations, and spatial nearest upsampling.
+
+def causal_resblock(h, ch):
+    u = conv3d(
+        silu(rms_norm(h, channel_first=True, name="norm1")),
+        ch,
+        kernel_size=(3, 3, 3),
+        padding=(0, 1, 1),
+        causal_temporal=True,
+        name="conv1",
+    )
+    u = conv3d(
+        silu(rms_norm(u, channel_first=True, name="norm2")),
+        ch,
+        kernel_size=(3, 3, 3),
+        padding=(0, 1, 1),
+        causal_temporal=True,
+        name="conv2",
+    )
+    return add(h, u, name="res")
+
+
+# Encoder: [B, 3, 5, 16, 16] -> [B, 4, 5, 8, 8]
+h = conv3d(x, 8, kernel_size=(3, 3, 3), padding=(0, 1, 1), causal_temporal=True, name="enc_in")
+h = causal_resblock(h, 8, name="enc_b1")
+h = conv3d(h, 16, kernel_size=(3, 3, 3), stride=(1, 2, 2), padding=(0, 1, 1), causal_temporal=True, name="enc_down")
+h = causal_resblock(h, 16, name="enc_b2")
+z = conv3d(
+    silu(rms_norm(h, channel_first=True, name="enc_out_norm")),
+    4,
+    kernel_size=(3, 3, 3),
+    padding=(0, 1, 1),
+    causal_temporal=True,
+    name="to_latent",
+)
+
+# Decoder: [B, 4, 5, 8, 8] -> [B, 3, 5, 16, 16]
+d = conv3d(z, 16, kernel_size=(3, 3, 3), padding=(0, 1, 1), causal_temporal=True, name="dec_in")
+d = causal_resblock(d, 16, name="dec_b1")
+d = upsample(d, scale_factors=(1, 2, 2), mode="nearest", name="dec_up")
+d = conv3d(d, 8, kernel_size=(3, 3, 3), padding=(0, 1, 1), causal_temporal=True, name="dec_up_conv")
+d = causal_resblock(d, 8, name="dec_b2")
+conv3d(
+    silu(rms_norm(d, channel_first=True, name="dec_out_norm")),
+    3,
+    kernel_size=(3, 3, 3),
+    padding=(0, 1, 1),
+    causal_temporal=True,
+    name="dec_out",
+)
+```
+
+Input `['B', 3, 5, 16, 16]` → output `['B', 3, 5, 16, 16]`.
+
+```text
+Network: [B, 3, 5, 16, 16] -> [B, 3, 5, 16, 16]  dtype=float32
+name          operation  input shapes                                                                         output shapes
+enc_in        conv3d     x=input:x:[B, 3, 5, 16, 16]                                                          out=[B, 8, 5, 16, 16]
+enc_b1_norm1  rms_norm   x=node:enc_in/out:[B, 8, 5, 16, 16]                                                  out=[B, 8, 5, 16, 16]
+enc_b1_n2     silu       x=node:enc_b1_norm1/out:[B, 8, 5, 16, 16]                                            out=[B, 8, 5, 16, 16]
+enc_b1_conv1  conv3d     x=node:enc_b1_n2/out:[B, 8, 5, 16, 16]                                               out=[B, 8, 5, 16, 16]
+enc_b1_norm2  rms_norm   x=node:enc_b1_conv1/out:[B, 8, 5, 16, 16]                                            out=[B, 8, 5, 16, 16]
+enc_b1_n5     silu       x=node:enc_b1_norm2/out:[B, 8, 5, 16, 16]                                            out=[B, 8, 5, 16, 16]
+enc_b1_conv2  conv3d     x=node:enc_b1_n5/out:[B, 8, 5, 16, 16]                                               out=[B, 8, 5, 16, 16]
+enc_b1_res    add        a=node:enc_in/out:[B, 8, 5, 16, 16], b=node:enc_b1_conv2/out:[B, 8, 5, 16, 16]       out=[B, 8, 5, 16, 16]
+enc_down      conv3d     x=node:enc_b1_res/out:[B, 8, 5, 16, 16]                                              out=[B, 16, 5, 8, 8]
+enc_b2_norm1  rms_norm   x=node:enc_down/out:[B, 16, 5, 8, 8]                                                 out=[B, 16, 5, 8, 8]
+enc_b2_n10    silu       x=node:enc_b2_norm1/out:[B, 16, 5, 8, 8]                                             out=[B, 16, 5, 8, 8]
+enc_b2_conv1  conv3d     x=node:enc_b2_n10/out:[B, 16, 5, 8, 8]                                               out=[B, 16, 5, 8, 8]
+enc_b2_norm2  rms_norm   x=node:enc_b2_conv1/out:[B, 16, 5, 8, 8]                                             out=[B, 16, 5, 8, 8]
+enc_b2_n13    silu       x=node:enc_b2_norm2/out:[B, 16, 5, 8, 8]                                             out=[B, 16, 5, 8, 8]
+enc_b2_conv2  conv3d     x=node:enc_b2_n13/out:[B, 16, 5, 8, 8]                                               out=[B, 16, 5, 8, 8]
+enc_b2_res    add        a=node:enc_down/out:[B, 16, 5, 8, 8], b=node:enc_b2_conv2/out:[B, 16, 5, 8, 8]       out=[B, 16, 5, 8, 8]
+enc_out_norm  rms_norm   x=node:enc_b2_res/out:[B, 16, 5, 8, 8]                                               out=[B, 16, 5, 8, 8]
+n17           silu       x=node:enc_out_norm/out:[B, 16, 5, 8, 8]                                             out=[B, 16, 5, 8, 8]
+to_latent     conv3d     x=node:n17/out:[B, 16, 5, 8, 8]                                                      out=[B, 4, 5, 8, 8]
+dec_in        conv3d     x=node:to_latent/out:[B, 4, 5, 8, 8]                                                 out=[B, 16, 5, 8, 8]
+dec_b1_norm1  rms_norm   x=node:dec_in/out:[B, 16, 5, 8, 8]                                                   out=[B, 16, 5, 8, 8]
+dec_b1_n21    silu       x=node:dec_b1_norm1/out:[B, 16, 5, 8, 8]                                             out=[B, 16, 5, 8, 8]
+dec_b1_conv1  conv3d     x=node:dec_b1_n21/out:[B, 16, 5, 8, 8]                                               out=[B, 16, 5, 8, 8]
+dec_b1_norm2  rms_norm   x=node:dec_b1_conv1/out:[B, 16, 5, 8, 8]                                             out=[B, 16, 5, 8, 8]
+dec_b1_n24    silu       x=node:dec_b1_norm2/out:[B, 16, 5, 8, 8]                                             out=[B, 16, 5, 8, 8]
+dec_b1_conv2  conv3d     x=node:dec_b1_n24/out:[B, 16, 5, 8, 8]                                               out=[B, 16, 5, 8, 8]
+dec_b1_res    add        a=node:dec_in/out:[B, 16, 5, 8, 8], b=node:dec_b1_conv2/out:[B, 16, 5, 8, 8]         out=[B, 16, 5, 8, 8]
+dec_up        upsample   x=node:dec_b1_res/out:[B, 16, 5, 8, 8]                                               out=[B, 16, 5, 16, 16]
+dec_up_conv   conv3d     x=node:dec_up/out:[B, 16, 5, 16, 16]                                                 out=[B, 8, 5, 16, 16]
+dec_b2_norm1  rms_norm   x=node:dec_up_conv/out:[B, 8, 5, 16, 16]                                             out=[B, 8, 5, 16, 16]
+dec_b2_n30    silu       x=node:dec_b2_norm1/out:[B, 8, 5, 16, 16]                                            out=[B, 8, 5, 16, 16]
+dec_b2_conv1  conv3d     x=node:dec_b2_n30/out:[B, 8, 5, 16, 16]                                              out=[B, 8, 5, 16, 16]
+dec_b2_norm2  rms_norm   x=node:dec_b2_conv1/out:[B, 8, 5, 16, 16]                                            out=[B, 8, 5, 16, 16]
+dec_b2_n33    silu       x=node:dec_b2_norm2/out:[B, 8, 5, 16, 16]                                            out=[B, 8, 5, 16, 16]
+dec_b2_conv2  conv3d     x=node:dec_b2_n33/out:[B, 8, 5, 16, 16]                                              out=[B, 8, 5, 16, 16]
+dec_b2_res    add        a=node:dec_up_conv/out:[B, 8, 5, 16, 16], b=node:dec_b2_conv2/out:[B, 8, 5, 16, 16]  out=[B, 8, 5, 16, 16]
+dec_out_norm  rms_norm   x=node:dec_b2_res/out:[B, 8, 5, 16, 16]                                              out=[B, 8, 5, 16, 16]
+n37           silu       x=node:dec_out_norm/out:[B, 8, 5, 16, 16]                                            out=[B, 8, 5, 16, 16]
+dec_out       conv3d     x=node:n37/out:[B, 8, 5, 16, 16]                                                     out=[B, 3, 5, 16, 16]
+```
+
+Parameters: 46,495. Architecture follows Wang et al. 2025, "Wan: Open and Advanced Large-Scale Video Generative Models" (Wan2.1 / Wan-VAE, arXiv:2503.20314); parameter count checked against plain PyTorch: encoder (enc_in 8·3·27+8 = 656, enc_b1 2·(8 + 8·8·27+8) = 3,488, enc_down 16·8·27+16 = 3,472, enc_b2 2·(16 + 16·16·27+16) = 13,888, enc_out_norm 16, to_latent 4·16·27+4 = 1,732) + decoder (dec_in 16·4·27+16 = 1,744, dec_b1 13,888, dec_up_conv 8·16·27+8 = 3,464, dec_b2 3,488, dec_out_norm 8, dec_out 3·8·27+3 = 651); total = 46,495.
 
 ## Tiny Whisper Audio Seq2Seq Model
 

@@ -165,6 +165,21 @@ def _compute_node_parameters(
         params = cout * (cin // groups) * kh * kw + (cout if bias else 0)
         return params, params
 
+    if alias == "conv3d":
+        cin = in_shapes["x"][1]
+        cout = args.get("out_channels", out_shapes["out"][1])
+        k = args.get("kernel_size", (1, 1, 1))
+        if isinstance(k, int):
+            kt = kh = kw = k
+        elif len(k) == 1:
+            kt = kh = kw = int(k[0])
+        else:
+            kt, kh, kw = int(k[0]), int(k[1]), int(k[2])
+        groups = args.get("groups", 1)
+        bias = args.get("bias", True)
+        params = cout * (cin // groups) * kt * kh * kw + (cout if bias else 0)
+        return params, params
+
     if alias == "conv1d":
         channels_last = args.get("channels_last", False)
         cin = in_shapes["x"][-1] if channels_last else in_shapes["x"][1]
@@ -193,6 +208,21 @@ def _compute_node_parameters(
         groups = args.get("groups", 1)
         bias = args.get("bias", True)
         params = cin * (cout // groups) * k + (cout if bias else 0)
+        return params, params
+
+    if alias in ("deconv3d", "conv_transpose3d"):
+        cin = in_shapes["x"][1]
+        cout = args.get("out_channels", out_shapes["out"][1])
+        k = args.get("kernel_size", (1, 1, 1))
+        if isinstance(k, int):
+            kt = kh = kw = k
+        elif len(k) == 1:
+            kt = kh = kw = int(k[0])
+        else:
+            kt, kh, kw = int(k[0]), int(k[1]), int(k[2])
+        groups = args.get("groups", 1)
+        bias = args.get("bias", True)
+        params = cin * (cout // groups) * kt * kh * kw + (cout if bias else 0)
         return params, params
 
     if alias == "embedding":
@@ -238,7 +268,7 @@ def _compute_node_parameters(
         return params, params
 
     if alias == "rms_norm":
-        dim = in_shapes["x"][-1]
+        dim = in_shapes["x"][1] if args.get("channel_first", False) else in_shapes["x"][-1]
         affine = args.get("affine", True)
         params = dim if affine else 0
         return params, params
@@ -796,6 +826,36 @@ def _compute_node_flops(
         groups = args.get("groups", 1)
         return 2 * b * lin * cin * (cout // groups) * k
 
+    if alias == "conv3d":
+        b = in_shapes["x"][0]
+        cin = in_shapes["x"][1]
+        cout = out_s[1]
+        tout, hout, wout = out_s[2], out_s[3], out_s[4]
+        k = args.get("kernel_size", (1, 1, 1))
+        if isinstance(k, int):
+            kt = kh = kw = k
+        elif len(k) == 1:
+            kt = kh = kw = int(k[0])
+        else:
+            kt, kh, kw = int(k[0]), int(k[1]), int(k[2])
+        groups = args.get("groups", 1)
+        return 2 * b * tout * hout * wout * cout * (cin // groups) * kt * kh * kw
+
+    if alias in ("deconv3d", "conv_transpose3d"):
+        b = in_shapes["x"][0]
+        cin = in_shapes["x"][1]
+        tin, hin, win = in_shapes["x"][2], in_shapes["x"][3], in_shapes["x"][4]
+        cout = out_s[1]
+        k = args.get("kernel_size", (1, 1, 1))
+        if isinstance(k, int):
+            kt = kh = kw = k
+        elif len(k) == 1:
+            kt = kh = kw = int(k[0])
+        else:
+            kt, kh, kw = int(k[0]), int(k[1]), int(k[2])
+        groups = args.get("groups", 1)
+        return 2 * b * tin * hin * win * cin * (cout // groups) * kt * kh * kw
+
     if alias == "matmul":
         sa = in_shapes["a"]
         m = sa[-2] if not args.get("transpose_a") else sa[-1]
@@ -1299,6 +1359,9 @@ def _compute_node_flops(
     if alias == "pixel_shuffle" and args.get("blur", False):
         return 4 * out_elements
 
+    if alias in ("haar_dwt", "haar_idwt"):
+        return 2 * int(args.get("dims", 3)) * out_elements
+
     if alias == "rope":
         mode = str(args.get("mode", "axial"))
         if mode == "axial":
@@ -1514,6 +1577,20 @@ def _compute_kv_cache_bytes(
             return batch * in_ch * left_pad * dtype_size
         return 0
 
+    if alias == "conv3d":
+        if args.get("causal_temporal"):
+            st = args.get("stride", (1, 1, 1))
+            st_t = int(st) if isinstance(st, int) else int(st[0])
+            if st_t == 1:
+                k = args.get("kernel_size", (1, 1, 1))
+                kt = int(k) if isinstance(k, int) else int(k[0])
+                dil = args.get("dilation", (1, 1, 1))
+                d_t = int(dil) if isinstance(dil, int) else int(dil[0])
+                left_pad = d_t * (kt - 1)
+                batch, in_ch, _, h_in, w_in = in_shapes["x"]
+                return batch * in_ch * left_pad * h_in * w_in * dtype_size
+        return 0
+
     return 0
 
 
@@ -1615,9 +1692,46 @@ def _static_node_state(
             params["bias"] = (cout,)
         return params, buffers
 
+    if alias == "conv3d":
+        if args.get("spectral_norm", False):
+            return None
+        cin = in_shapes["x"][1]
+        cout = int(args.get("out_channels") or out_shapes["out"][1])
+        k = args.get("kernel_size", (1, 1, 1))
+        if isinstance(k, int):
+            kt = kh = kw = k
+        elif len(k) == 1:
+            kt = kh = kw = int(k[0])
+        else:
+            kt, kh, kw = int(k[0]), int(k[1]), int(k[2])
+        groups = int(args.get("groups", 1))
+        params["weight"] = (cout, cin // groups, kt, kh, kw)
+        if args.get("bias", True):
+            params["bias"] = (cout,)
+        return params, buffers
+
+    if alias in ("deconv3d", "conv_transpose3d"):
+        if args.get("spectral_norm", False):
+            return None
+        cin = in_shapes["x"][1]
+        cout = int(args.get("out_channels") or out_shapes["out"][1])
+        k = args.get("kernel_size", (1, 1, 1))
+        if isinstance(k, int):
+            kt = kh = kw = k
+        elif len(k) == 1:
+            kt = kh = kw = int(k[0])
+        else:
+            kt, kh, kw = int(k[0]), int(k[1]), int(k[2])
+        groups = int(args.get("groups", 1))
+        params["weight"] = (cin, cout // groups, kt, kh, kw)
+        if args.get("bias", True):
+            params["bias"] = (cout,)
+        return params, buffers
+
     if alias == "rms_norm":
         if args.get("affine", True):
-            params["weight"] = (in_shapes["x"][-1],)
+            dim = in_shapes["x"][1] if args.get("channel_first", False) else in_shapes["x"][-1]
+            params["weight"] = (dim,)
         return params, buffers
 
     if alias == "layer_norm":

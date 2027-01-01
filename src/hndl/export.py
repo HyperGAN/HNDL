@@ -456,6 +456,8 @@ def _can_fold_bn_into_producer(producer: nn.Module, bn: nn.Module, producer_out_
         return False
     if isinstance(producer, nn.Conv2d):
         return getattr(producer, "padding_mode", "zeros") == "zeros" and producer.out_channels == bn.num_features
+    if isinstance(producer, nn.Conv3d):
+        return getattr(producer, "padding_mode", "zeros") == "zeros" and producer.out_channels == bn.num_features
     if isinstance(producer, nn.Conv1d):
         return (
             not getattr(producer, "channels_last", False)
@@ -463,6 +465,8 @@ def _can_fold_bn_into_producer(producer: nn.Module, bn: nn.Module, producer_out_
             and producer.out_channels == bn.num_features
         )
     if isinstance(producer, nn.ConvTranspose2d):
+        return getattr(producer, "padding_mode", "zeros") == "zeros" and producer.out_channels == bn.num_features
+    if isinstance(producer, nn.ConvTranspose3d):
         return getattr(producer, "padding_mode", "zeros") == "zeros" and producer.out_channels == bn.num_features
     if isinstance(producer, nn.ConvTranspose1d):
         return (
@@ -486,6 +490,8 @@ def _fold_bn_into_producer(producer: nn.Module, bn: nn.modules.batchnorm._BatchN
 
         if isinstance(producer, nn.Conv2d):
             new_w = (w_f64 * scale.view(-1, 1, 1, 1)).to(w_dtype)
+        elif isinstance(producer, nn.Conv3d):
+            new_w = (w_f64 * scale.view(-1, 1, 1, 1, 1)).to(w_dtype)
         elif isinstance(producer, nn.Conv1d):
             new_w = (w_f64 * scale.view(-1, 1, 1)).to(w_dtype)
         elif isinstance(producer, nn.ConvTranspose2d):
@@ -495,6 +501,14 @@ def _fold_bn_into_producer(producer: nn.Module, bn: nn.modules.batchnorm._BatchN
             new_w = (
                 w_f64.view(groups, in_per_g, out_per_g, *w.shape[2:])
                 * scale.view(groups, 1, out_per_g, 1, 1)
+            ).reshape(w.shape).to(w_dtype)
+        elif isinstance(producer, nn.ConvTranspose3d):
+            groups = producer.groups
+            in_per_g = producer.in_channels // groups
+            out_per_g = producer.out_channels // groups
+            new_w = (
+                w_f64.view(groups, in_per_g, out_per_g, *w.shape[2:])
+                * scale.view(groups, 1, out_per_g, 1, 1, 1)
             ).reshape(w.shape).to(w_dtype)
         elif isinstance(producer, nn.ConvTranspose1d):
             groups = producer.groups

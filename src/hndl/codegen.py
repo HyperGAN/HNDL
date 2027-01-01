@@ -63,7 +63,7 @@ def _constructor(spec, node, kwargs, bundle, submodels) -> str:
         bias = kwargs.get("bias", True)
         return f"nn.LayerNorm({norm_shape}, eps={eps}, elementwise_affine={elementwise_affine}, bias={bias})"
 
-    if alias == "rms_norm" and not kwargs.get("zero_centered"):
+    if alias == "rms_norm" and not kwargs.get("zero_centered") and not kwargs.get("channel_first"):
         norm_shape = kwargs.get("D") or kwargs.get("normalized_shape") or node.input_shapes.get("x", [None])[-1]
         eps = kwargs.get("eps", 1e-6)
         elementwise_affine = kwargs.get("affine", kwargs.get("elementwise_affine", True))

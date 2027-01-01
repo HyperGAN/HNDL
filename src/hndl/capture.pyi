@@ -1355,6 +1355,50 @@ When `causal=True` and `stride=1`, `L_out == L_in` forms a bijective relation.
         """
         ...
     @overload
+    def conv3d(self, x: Symbol, out_channels: int | None = None, *, in_channels: int | None = None, kernel_size: int | Sequence[int] = ..., stride: int | Sequence[int] = (1, 1, 1), padding: int | Sequence[int] = (0, 0, 0), dilation: int | Sequence[int] = (1, 1, 1), groups: int = 1, bias: bool = True, padding_mode: str = "zeros", causal_temporal: bool = False, spectral_norm: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Three-dimensional volumetric convolution over [B, C, T, H, W] video tensors with optional causal temporal padding.
+
+        Three-dimensional cross-correlation over ``[B, C, T, H, W]`` volumetric
+tensors with learned kernels of shape ``[out_channels, in_channels / groups,
+kT, kH, kW]`` and optional per-channel ``bias`` of shape ``[out_channels]``.
+
+With ``causal_temporal=True``, the temporal axis ``T`` receives left-only
+zero padding of ``dilation_T * (kernel_T - 1)`` frames and zero right
+padding, matching Wan-VAE, Cosmos Tokenizer, HunyuanVideo, and MAGVIT-v2 so
+output frame ``t`` depends only on input frames ``<= t * stride_T``.
+
+## Incremental Video Streaming (``feat_cache``)
+
+When ``causal_temporal=True`` and ``stride_T == 1``, ``Conv3d`` supports
+bounded-memory chunked/frame-by-frame streaming via :class:`InferenceCache`,
+retaining only the trailing ``dilation_T * (kernel_T - 1)`` input frames in
+``state.tensors["feat_cache"]`` along axis 2 so chunked execution reproduces
+full-clip execution exactly.
+        """
+        ...
+    @overload
+    def conv3d(self, out_channels: int | None = None, *, in_channels: int | None = None, kernel_size: int | Sequence[int] = ..., stride: int | Sequence[int] = (1, 1, 1), padding: int | Sequence[int] = (0, 0, 0), dilation: int | Sequence[int] = (1, 1, 1), groups: int = 1, bias: bool = True, padding_mode: str = "zeros", causal_temporal: bool = False, spectral_norm: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Three-dimensional volumetric convolution over [B, C, T, H, W] video tensors with optional causal temporal padding.
+
+        Three-dimensional cross-correlation over ``[B, C, T, H, W]`` volumetric
+tensors with learned kernels of shape ``[out_channels, in_channels / groups,
+kT, kH, kW]`` and optional per-channel ``bias`` of shape ``[out_channels]``.
+
+With ``causal_temporal=True``, the temporal axis ``T`` receives left-only
+zero padding of ``dilation_T * (kernel_T - 1)`` frames and zero right
+padding, matching Wan-VAE, Cosmos Tokenizer, HunyuanVideo, and MAGVIT-v2 so
+output frame ``t`` depends only on input frames ``<= t * stride_T``.
+
+## Incremental Video Streaming (``feat_cache``)
+
+When ``causal_temporal=True`` and ``stride_T == 1``, ``Conv3d`` supports
+bounded-memory chunked/frame-by-frame streaming via :class:`InferenceCache`,
+retaining only the trailing ``dilation_T * (kernel_T - 1)`` input frames in
+``state.tensors["feat_cache"]`` along axis 2 so chunked execution reproduces
+full-clip execution exactly.
+        """
+        ...
+    @overload
     def coordinate_grid(self, x: Symbol, height: int, width: int, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Emit a normalized 2D coordinate grid in (x, y) order.
 
@@ -1546,6 +1590,40 @@ upsampling layer along the length axis of ``[B, C, L]`` signals.
 Select ``policy="up2"`` to guarantee that length doubles exactly.
 Parameters are ``weight`` of shape ``[in_channels, out_channels / groups, kernel_size]``
 and, when ``bias=True``, ``bias`` of shape ``[out_channels]``.
+        """
+        ...
+    @overload
+    def deconv3d(self, x: Symbol, out_channels: int | None = None, *, in_channels: int | None = None, kernel_size: int | Sequence[int] = ..., stride: int | Sequence[int] = (1, 1, 1), padding: int | Sequence[int] = (0, 0, 0), dilation: int | Sequence[int] = (1, 1, 1), output_padding: int | Sequence[int] = (0, 0, 0), groups: int = 1, bias: bool = True, causal_temporal: bool = False, spectral_norm: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Transposed three-dimensional convolution for volumetric upsampling with optional causal temporal cropping.
+
+        Transposed three-dimensional convolution over ``[B, C, T, H, W]``
+volumetric tensors with parameters ``weight`` of shape
+``[in_channels, out_channels / groups, kT, kH, kW]`` and optional ``bias``
+of shape ``[out_channels]``.
+
+With ``causal_temporal=True``, ``padding_T`` must be ``0`` and
+``dilation_T * (kernel_T - 1) + output_padding_T + 1 >= stride_T``. Because
+every input frame ``t`` in a transposed convolution only scatters to output
+indices ``>= t * stride_T``, cropping the trailing temporal excess to
+``out[:, :, :T_in * stride_T, :, :]`` is strictly temporally causal and
+establishes the exact bidirectional relation ``T_out == T_in * stride_T``.
+        """
+        ...
+    @overload
+    def deconv3d(self, out_channels: int | None = None, *, in_channels: int | None = None, kernel_size: int | Sequence[int] = ..., stride: int | Sequence[int] = (1, 1, 1), padding: int | Sequence[int] = (0, 0, 0), dilation: int | Sequence[int] = (1, 1, 1), output_padding: int | Sequence[int] = (0, 0, 0), groups: int = 1, bias: bool = True, causal_temporal: bool = False, spectral_norm: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Transposed three-dimensional convolution for volumetric upsampling with optional causal temporal cropping.
+
+        Transposed three-dimensional convolution over ``[B, C, T, H, W]``
+volumetric tensors with parameters ``weight`` of shape
+``[in_channels, out_channels / groups, kT, kH, kW]`` and optional ``bias``
+of shape ``[out_channels]``.
+
+With ``causal_temporal=True``, ``padding_T`` must be ``0`` and
+``dilation_T * (kernel_T - 1) + output_padding_T + 1 >= stride_T``. Because
+every input frame ``t`` in a transposed convolution only scatters to output
+indices ``>= t * stride_T``, cropping the trailing temporal excess to
+``out[:, :, :T_in * stride_T, :, :]`` is strictly temporally causal and
+establishes the exact bidirectional relation ``T_out == T_in * stride_T``.
         """
         ...
     @overload
@@ -2242,6 +2320,88 @@ statistics. Behavior is identical in train and eval mode. Parameters are
 group over its channels and spatial positions using population
 statistics. Behavior is identical in train and eval mode. Parameters are
 ``weight`` and ``bias`` when ``affine`` is true.
+        """
+        ...
+    @overload
+    def haar_dwt(self, x: Symbol, dims: int = 3, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Orthonormal invertible 2D or 3D Haar discrete wavelet transform.
+
+        Parameter-free orthonormal 2D (``dims=2``) or 3D (``dims=3``) Haar
+Discrete Wavelet Transform (DWT).
+
+Applies the orthonormal 1D Haar filter bank ``L = (x_even + x_odd) / sqrt(2)``,
+``H = (x_even - x_odd) / sqrt(2)`` separably across ``(H, W)`` for
+``dims=2`` or ``(T, H, W)`` for ``dims=3``. Subbands are packed along the
+channel axis in lexicographic low/high order:
+
+- ``dims=2``: ``[LL, LH, HL, HH]`` of shape ``[B, 4*C, H, W]``.
+- ``dims=3``: ``[LLL, LLH, LHL, LHH, HLL, HLH, HHL, HHH]`` of shape
+  ``[B, 8*C, T, H, W]``.
+
+The transform is strictly orthogonal (Parseval energy preservation
+``||haar_dwt(x)||_2^2 == ||x||_2^2``) and exactly inverted by
+:class:`HaarIDWT` (``haar_idwt(haar_dwt(x)) == x``). It has no trainable
+parameters, identical train and eval behavior, and supports ``fwAD`` and
+``torch.compile(fullgraph=True)``.
+        """
+        ...
+    @overload
+    def haar_dwt(self, dims: int = 3, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Orthonormal invertible 2D or 3D Haar discrete wavelet transform.
+
+        Parameter-free orthonormal 2D (``dims=2``) or 3D (``dims=3``) Haar
+Discrete Wavelet Transform (DWT).
+
+Applies the orthonormal 1D Haar filter bank ``L = (x_even + x_odd) / sqrt(2)``,
+``H = (x_even - x_odd) / sqrt(2)`` separably across ``(H, W)`` for
+``dims=2`` or ``(T, H, W)`` for ``dims=3``. Subbands are packed along the
+channel axis in lexicographic low/high order:
+
+- ``dims=2``: ``[LL, LH, HL, HH]`` of shape ``[B, 4*C, H, W]``.
+- ``dims=3``: ``[LLL, LLH, LHL, LHH, HLL, HLH, HHL, HHH]`` of shape
+  ``[B, 8*C, T, H, W]``.
+
+The transform is strictly orthogonal (Parseval energy preservation
+``||haar_dwt(x)||_2^2 == ||x||_2^2``) and exactly inverted by
+:class:`HaarIDWT` (``haar_idwt(haar_dwt(x)) == x``). It has no trainable
+parameters, identical train and eval behavior, and supports ``fwAD`` and
+``torch.compile(fullgraph=True)``.
+        """
+        ...
+    @overload
+    def haar_idwt(self, x: Symbol, dims: int = 3, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Orthonormal inverse 2D or 3D Haar discrete wavelet transform.
+
+        Parameter-free orthonormal 2D (``dims=2``) or 3D (``dims=3``) Inverse
+Haar Discrete Wavelet Transform (IDWT).
+
+Reconstructs ``[B, C, 2H, 2W]`` from ``[B, 4*C, H, W]`` (``dims=2``) or
+``[B, C, 2T, 2H, 2W]`` from ``[B, 8*C, T, H, W]`` (``dims=3``) by applying
+the separable 1D inverse Haar transform ``x_even = (L + H) / sqrt(2)``,
+``x_odd = (L - H) / sqrt(2)`` in reverse axis order.
+
+Exact inverse of :class:`HaarDWT` satisfying ``haar_idwt(haar_dwt(x)) == x``
+and Parseval energy preservation ``||haar_idwt(y)||_2^2 == ||y||_2^2``.
+Implemented purely out-of-place for full compatibility with autograd,
+``fwAD``, ``torch.compile(fullgraph=True)``, and static export.
+        """
+        ...
+    @overload
+    def haar_idwt(self, dims: int = 3, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Orthonormal inverse 2D or 3D Haar discrete wavelet transform.
+
+        Parameter-free orthonormal 2D (``dims=2``) or 3D (``dims=3``) Inverse
+Haar Discrete Wavelet Transform (IDWT).
+
+Reconstructs ``[B, C, 2H, 2W]`` from ``[B, 4*C, H, W]`` (``dims=2``) or
+``[B, C, 2T, 2H, 2W]`` from ``[B, 8*C, T, H, W]`` (``dims=3``) by applying
+the separable 1D inverse Haar transform ``x_even = (L + H) / sqrt(2)``,
+``x_odd = (L - H) / sqrt(2)`` in reverse axis order.
+
+Exact inverse of :class:`HaarDWT` satisfying ``haar_idwt(haar_dwt(x)) == x``
+and Parseval energy preservation ``||haar_idwt(y)||_2^2 == ||y||_2^2``.
+Implemented purely out-of-place for full compatibility with autograd,
+``fwAD``, ``torch.compile(fullgraph=True)``, and static export.
         """
         ...
     @overload
@@ -4298,22 +4458,26 @@ plan records the full resolved shape.
         """
         ...
     @overload
-    def rms_norm(self, x: Symbol, *, eps: float = 1e-06, affine: bool = True, zero_centered: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
-        """Scale the last axis by its root-mean-square, with a learned per-feature gain.
+    def rms_norm(self, x: Symbol, *, eps: float = 1e-06, affine: bool = True, zero_centered: bool = False, channel_first: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Scale the last axis (or channel axis 1 when channel_first=True) by its root-mean-square, with a learned per-feature gain.
 
-        Root-mean-square normalization of the last axis ``D``: the cheaper
-half of `layer_norm` that rescales without re-centering.
+        Root-mean-square normalization of the last axis ``D`` (default) or the
+channel axis ``C`` (axis 1) when ``channel_first=True``: the cheaper half
+of `layer_norm` that rescales without re-centering.
 
 ```text
-out = x / sqrt(mean(x^2, dim=-1) + eps) * weight
+out = x / sqrt(mean(x^2, dim=-1) + eps) * weight      # channel_first=False
+out = x / sqrt(mean(x^2, dim=1)  + eps) * weight      # channel_first=True (4D/5D)
 ```
 
-The statistics are taken over the last axis only, so a ``[B, D]`` input
-normalizes each example and a ``[B, T, D]`` sequence normalizes each
-position independently. Rank-4 ``[B, C, H, W]`` tensors satisfy the shape
-relation but would be normalized over ``W`` alone, which is almost never
-what is wanted; reach for `group_norm` on images. The examples below
-therefore cover only ranks 2 and 3.
+With ``channel_first=False`` (default), statistics are taken over the last
+axis only, so a ``[B, D]`` input normalizes each example and a
+``[B, T, D]`` sequence normalizes each position independently.
+
+With ``channel_first=True``, statistics are taken over channel axis 1 for
+rank-4 ``[B, C, H, W]`` images and rank-5 ``[B, C, T, H, W]`` videos so
+each spatial or spatiotemporal voxel is normalized independently with zero
+temporal smearing — matching Wan-VAE's replacement for GroupNorm.
 
 The mean square and its reciprocal square root are accumulated in
 ``float32`` even when the plan's compute dtype is ``float16`` or
@@ -4322,28 +4486,33 @@ around 256; the normalized tensor is cast back to the input dtype before
 the gain is applied, so the layer's inputs, outputs and parameters stay
 in the plan dtype.
 
-The single parameter is ``weight`` of shape ``[D]``, initialized to ones
-(or zeros when ``zero_centered=True``) and present only when ``affine`` is
-true. There are no running statistics, so train and eval behave identically.
+The single parameter is ``weight`` of shape ``[D]`` (or ``[C]`` when
+``channel_first=True``), initialized to ones (or zeros when
+``zero_centered=True``) and present only when ``affine`` is true. There
+are no running statistics, so train and eval behave identically.
         """
         ...
     @overload
-    def rms_norm(self, *, eps: float = 1e-06, affine: bool = True, zero_centered: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
-        """Scale the last axis by its root-mean-square, with a learned per-feature gain.
+    def rms_norm(self, *, eps: float = 1e-06, affine: bool = True, zero_centered: bool = False, channel_first: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Scale the last axis (or channel axis 1 when channel_first=True) by its root-mean-square, with a learned per-feature gain.
 
-        Root-mean-square normalization of the last axis ``D``: the cheaper
-half of `layer_norm` that rescales without re-centering.
+        Root-mean-square normalization of the last axis ``D`` (default) or the
+channel axis ``C`` (axis 1) when ``channel_first=True``: the cheaper half
+of `layer_norm` that rescales without re-centering.
 
 ```text
-out = x / sqrt(mean(x^2, dim=-1) + eps) * weight
+out = x / sqrt(mean(x^2, dim=-1) + eps) * weight      # channel_first=False
+out = x / sqrt(mean(x^2, dim=1)  + eps) * weight      # channel_first=True (4D/5D)
 ```
 
-The statistics are taken over the last axis only, so a ``[B, D]`` input
-normalizes each example and a ``[B, T, D]`` sequence normalizes each
-position independently. Rank-4 ``[B, C, H, W]`` tensors satisfy the shape
-relation but would be normalized over ``W`` alone, which is almost never
-what is wanted; reach for `group_norm` on images. The examples below
-therefore cover only ranks 2 and 3.
+With ``channel_first=False`` (default), statistics are taken over the last
+axis only, so a ``[B, D]`` input normalizes each example and a
+``[B, T, D]`` sequence normalizes each position independently.
+
+With ``channel_first=True``, statistics are taken over channel axis 1 for
+rank-4 ``[B, C, H, W]`` images and rank-5 ``[B, C, T, H, W]`` videos so
+each spatial or spatiotemporal voxel is normalized independently with zero
+temporal smearing — matching Wan-VAE's replacement for GroupNorm.
 
 The mean square and its reciprocal square root are accumulated in
 ``float32`` even when the plan's compute dtype is ``float16`` or
@@ -4352,9 +4521,10 @@ around 256; the normalized tensor is cast back to the input dtype before
 the gain is applied, so the layer's inputs, outputs and parameters stay
 in the plan dtype.
 
-The single parameter is ``weight`` of shape ``[D]``, initialized to ones
-(or zeros when ``zero_centered=True``) and present only when ``affine`` is
-true. There are no running statistics, so train and eval behave identically.
+The single parameter is ``weight`` of shape ``[D]`` (or ``[C]`` when
+``channel_first=True``), initialized to ones (or zeros when
+``zero_centered=True``) and present only when ``affine`` is true. There
+are no running statistics, so train and eval behave identically.
         """
         ...
     @overload
@@ -5468,62 +5638,52 @@ fully bidirectional: a known output shape ``[B, S, M, D]`` propagates
         """
         ...
     @overload
-    def upsample(self, x: Symbol, scale_factor: int = 2, *, mode: str = "nearest", align_corners: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
-        """Enlarge height and width by an integer factor with a fixed interpolation kernel.
+    def upsample(self, x: Symbol, scale_factor: int = 2, *, mode: str = "nearest", align_corners: bool = False, scale_factors: int | Sequence[int] = (), name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Enlarge spatial or volumetric axes by integer factors with a fixed interpolation kernel.
 
-        Resamples the spatial axes of a ``[B, C, H, W]`` image by an exact
-integer factor: ``H_out = H * scale_factor`` and
-``W_out = W * scale_factor``. The channel axis is untouched and there are
-no parameters, so train and eval behave identically and the layer is a
-pure function of its input.
+        Resamples the spatial axes of a ``[B, C, H, W]`` image or the volumetric
+axes of a ``[B, C, T, H, W]`` video by exact integer factors. The channel
+axis is untouched and there are no parameters, so train and eval behave
+identically and the layer is a pure function of its input.
 
-Modes:
+Supply uniform ``scale_factor`` or per-axis ``scale_factors`` (``(sH, sW)``
+for rank-4, ``(sT, sH, sW)`` for rank-5). Modes:
 
-- ``nearest`` repeats each input pixel in a ``scale_factor`` x
-  ``scale_factor`` block. It is the cheapest choice and is exactly
-  equivalent to ``x.repeat_interleave(scale_factor, 2).repeat_interleave(scale_factor, 3)``.
-- ``bilinear`` and ``bicubic`` interpolate between neighbouring pixels.
-  ``align_corners`` selects the sampling grid convention: ``False`` (the
-  default) treats pixels as areas, ``True`` pins the corner pixel centers
-  of input and output together.
+- ``nearest`` repeats each input pixel or voxel along each scaled axis.
+- ``bilinear`` and ``bicubic`` interpolate rank-4 ``[B, C, H, W]`` images.
+- ``trilinear`` interpolates rank-5 ``[B, C, T, H, W]`` volumes.
 
-``align_corners`` is meaningful only for ``bilinear`` and ``bicubic``;
-with ``nearest`` it must stay ``False``, and the underlying PyTorch call
-receives ``None`` so no warning is emitted. Note that ``bicubic`` can
-overshoot the input range; clamp afterwards if bounded output matters.
+``align_corners`` is meaningful only for ``bilinear``, ``bicubic``, and
+``trilinear``; with ``nearest`` it must stay ``False``, and the underlying
+PyTorch call receives ``None`` so no warning is emitted.
 
 Resolution is bidirectional: a known input extent fixes the output, and a
-known output extent fixes the input when it divides by ``scale_factor``,
+known output extent fixes the input when it divides by the scale factor,
 otherwise ``E_CONSTRAINT`` is reported.
         """
         ...
     @overload
-    def upsample(self, scale_factor: int = 2, *, mode: str = "nearest", align_corners: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
-        """Enlarge height and width by an integer factor with a fixed interpolation kernel.
+    def upsample(self, scale_factor: int = 2, *, mode: str = "nearest", align_corners: bool = False, scale_factors: int | Sequence[int] = (), name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Enlarge spatial or volumetric axes by integer factors with a fixed interpolation kernel.
 
-        Resamples the spatial axes of a ``[B, C, H, W]`` image by an exact
-integer factor: ``H_out = H * scale_factor`` and
-``W_out = W * scale_factor``. The channel axis is untouched and there are
-no parameters, so train and eval behave identically and the layer is a
-pure function of its input.
+        Resamples the spatial axes of a ``[B, C, H, W]`` image or the volumetric
+axes of a ``[B, C, T, H, W]`` video by exact integer factors. The channel
+axis is untouched and there are no parameters, so train and eval behave
+identically and the layer is a pure function of its input.
 
-Modes:
+Supply uniform ``scale_factor`` or per-axis ``scale_factors`` (``(sH, sW)``
+for rank-4, ``(sT, sH, sW)`` for rank-5). Modes:
 
-- ``nearest`` repeats each input pixel in a ``scale_factor`` x
-  ``scale_factor`` block. It is the cheapest choice and is exactly
-  equivalent to ``x.repeat_interleave(scale_factor, 2).repeat_interleave(scale_factor, 3)``.
-- ``bilinear`` and ``bicubic`` interpolate between neighbouring pixels.
-  ``align_corners`` selects the sampling grid convention: ``False`` (the
-  default) treats pixels as areas, ``True`` pins the corner pixel centers
-  of input and output together.
+- ``nearest`` repeats each input pixel or voxel along each scaled axis.
+- ``bilinear`` and ``bicubic`` interpolate rank-4 ``[B, C, H, W]`` images.
+- ``trilinear`` interpolates rank-5 ``[B, C, T, H, W]`` volumes.
 
-``align_corners`` is meaningful only for ``bilinear`` and ``bicubic``;
-with ``nearest`` it must stay ``False``, and the underlying PyTorch call
-receives ``None`` so no warning is emitted. Note that ``bicubic`` can
-overshoot the input range; clamp afterwards if bounded output matters.
+``align_corners`` is meaningful only for ``bilinear``, ``bicubic``, and
+``trilinear``; with ``nearest`` it must stay ``False``, and the underlying
+PyTorch call receives ``None`` so no warning is emitted.
 
 Resolution is bidirectional: a known input extent fixes the output, and a
-known output extent fixes the input when it divides by ``scale_factor``,
+known output extent fixes the input when it divides by the scale factor,
 otherwise ``E_CONSTRAINT`` is reported.
         """
         ...
