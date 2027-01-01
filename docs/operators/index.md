@@ -113,8 +113,11 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`ark_attention`](ark_attention.md) | Attention Routing Kernel (Ark) hybrid softmax-and-linear attention with learned per-KV-head token routing. |
 | [`attention`](attention.md) | Multi-head self-attention over a [B, T, D] sequence. |
 | [`block_sparse_attention`](block_sparse_attention.md) | Unified composable block-sparse attention on pre-projected Q, K, V supporting MoBA/NSA top-k, VAR/Infinity block-causal, and MIT Radial 3D patterns. |
+| [`boundary_pack`](boundary_pack.md) | Pack tokens selected by a boolean boundary threshold into static capacity K with causal segment IDs and validity mask. |
 | [`cls_token`](cls_token.md) | Prepend one learned classification token to a sequence. |
 | [`cross_attention`](cross_attention.md) | Multi-head attention with queries from one sequence and keys and values from another. |
+| [`delta_scan`](delta_scan.md) | Composable pre-projected gated delta / Householder recurrence with chunkwise parallel WY evaluation and O(1) state. |
+| [`ema_scan`](ema_scan.md) | Causal first-order data-dependent diagonal EMA scan with parallel prefix evaluation and O(1) streaming state. |
 | [`embedding`](embedding.md) | Look up a learned vector for every integer token id. |
 | [`feed_forward`](feed_forward.md) | Transformer feed-forward block: widen, activate, project back. |
 | [`fourier_features`](fourier_features.md) | Encode coordinates with random Fourier features or separable N-D DCT cosine harmonics. |
@@ -149,6 +152,7 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`flatten`](flatten.md) | Collapse every non-batch axis into one feature axis. |
 | [`flip`](flip.md) | Reverse the order of elements along one non-batch axis. |
 | [`fold_batch`](fold_batch.md) | Fold one static non-batch axis into the batch axis (axis 0). |
+| [`gather_axis`](gather_axis.md) | Gather slices or elements from x along a non-batch axis using int64 indices. |
 | [`mean`](mean.md) | Average one non-batch axis away. |
 | [`pad`](pad.md) | Enlarge trailing axes with constant, reflected, or replicated borders. |
 | [`permute`](permute.md) | Reorder the non-batch axes, keeping the batch axis first. |
