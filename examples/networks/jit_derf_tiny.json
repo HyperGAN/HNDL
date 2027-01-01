@@ -1,0 +1,11 @@
+{
+  "title": "Tiny JiT-Derf Pixel Diffusion Transformer",
+  "description": "A 32×32 VAE-free Just Image Transformer (JiT) paired with Dynamic Erf (Derf) normalization: raw-pixel patch_unfold(8) into a low-rank bottleneck patch embedding (192→16→64), 4 learnable in-context class tokens prepended via parameter()+concat() and removed via slice(), 2 blocks using Derf dy_tanh(fn=\"erf\", learn_shift=True), AdaLN modulation via scale(bias=1.0), QK-RMSNorm, 2D Axial RoPE with skip_prefix=4, and SwiGLU, predicting clean pixels directly via patch_fold(8).",
+  "input_shape": {
+    "x": ["B", 3, 32, 32],
+    "cond": ["B", 64]
+  },
+  "output_shape": ["B", 3, 32, 32],
+  "parameters": 162442,
+  "reference": "Architecture combines Li & He 2025, \"Back to Basics: Let Denoising Generative Models Denoise\" (JiT, arXiv:2511.13720) and Chen et al. 2025, \"Stronger Normalization-Free Transformers\" (Derf, arXiv:2512.10938); parameter count checked against plain PyTorch: bottleneck_down 192·16 = 3,072, bottleneck_up 16·64+64 = 1,088, ic_tokens 4·64 = 256, ic_cond_proj 4,160, 2 JiT-Derf blocks each (mod_proj 24,960, 2·Derf 260, q/k/v/o 16,640, qk_norm 32, SwiGLU 24,576; block total 66,468) = 132,936, final_mod_proj 8,320, final_derf 130, head 12,480; total = 162,442."
+}

@@ -73,6 +73,10 @@ def _constructor(spec, node, kwargs, bundle, submodels) -> str:
         upscale_factor = kwargs["upscale_factor"]
         return f"nn.PixelShuffle({upscale_factor})"
 
+    if alias == "pixel_unshuffle" and kwargs.get("temporal_factor", 1) == 1 and len(node.input_shapes["x"]) == 4:
+        downscale_factor = kwargs["downscale_factor"]
+        return f"nn.PixelUnshuffle({downscale_factor})"
+
     inner_plan = getattr(spec.module, "_subgraph_plan", None)
     if inner_plan is not None:
         sub_cls_name = _submodel(inner_plan, spec.alias, bundle, submodels)

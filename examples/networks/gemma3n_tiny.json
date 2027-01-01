@@ -1,0 +1,11 @@
+{
+  "title": "Tiny Gemma 3n Multi-Stream AltUp + LAuReL + PLE Transformer",
+  "description": "A 4-layer tiny Gemma 3n decoder combining K=4 AltUp predict/correct multi-stream state routing (slice + scale(bias=1.0)), LAuReL low-rank residual augmentation, Per-Layer Embeddings (PLE), alternating sliding-window (window=4) and full causal GQA with QK-RMSNorm, unweighted V-norm, and cross-layer KV sharing via sdpa (layers 2–3 reuse KV from layers 0–1), plus Gaussian top-k sparse GeGLU on early layers.",
+  "input_shape": {
+    "x": ["B", 8, 32],
+    "ple": ["B", 8, 64]
+  },
+  "output_shape": ["B", 8, 32],
+  "parameters": 47376,
+  "reference": "Architecture follows Google DeepMind Gemma 3n (google/gemma-3n-E4B-it, transformers modeling_gemma3n.py, combining AltUp arXiv:2301.13310, LAuReL arXiv:2411.07501, and Gaussian top-k sparse GeGLU); parameter count checked against plain PyTorch: altup_in_{1..3} 3,072, 2 fresh-KV layers (2·11,328 = 22,656), 2 shared-KV layers (2·10,296 = 20,592), final_norm+out_proj 1,056; total = 47,376."
+}

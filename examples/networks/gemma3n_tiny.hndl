@@ -1,0 +1,112 @@
+# Gemma 3n (google/gemma-3n-E4B-it / modeling_gemma3n.py) at tiny 4-layer scale:
+# AltUp K=4 multi-stream predict/correct (slice + scale(bias=1.0)), LAuReL
+# low-rank residual, Per-Layer Embeddings (PLE), alternating sliding-window /
+# full causal GQA with QK-RMSNorm + unweighted V-norm + cross-layer KV sharing
+# via sdpa (layers 2-3 reuse KV from layers 0-1), and Gaussian top-k sparse
+# GeGLU on early layers (mean + broadcast_add(u, scale(mu, -1.0)) + sqrt + relu).
+
+def altup_predict(H):
+    h_act = sum(slice(H, 2, 0, 1), 2)
+    m_in = scale(rms_norm(h_act, affine=False, eps=1e-6), 0.03125)
+    m = tanh(linear(m_in, 4, bias=False, name="router"))
+    c_p = reshape(linear(m, 16, bias=False, name="pred_coefs"), 8, 4, 4)
+    mixed = transpose(matmul(transpose(H, 2, 3), c_p), 2, 3)
+    H_hat = add(H, mixed)
+    h_hat_act = sum(slice(H_hat, 2, 0, 1), 2)
+    return H_hat, h_hat_act
+
+
+def laurel(u):
+    low = linear(u, 8, bias=False, name="w_l")
+    up = linear(low, 32, bias=False, name="w_r")
+    return add(u, rms_norm(up, zero_centered=True, eps=1e-6, name="norm"))
+
+
+def sparse_geglu(u):
+    x_n = rms_norm(u, zero_centered=True, eps=1e-6, name="ffn_norm")
+    gate = linear(x_n, 64, bias=False, name="gate_proj")
+    up = linear(x_n, 64, bias=False, name="up_proj")
+    # Gaussian top-k sparsity (p=0.75 -> z_p = sqrt(2) * erfinv(0.5) = 0.6744897501960817)
+    mu = mean(gate, 2, keepdim=True)
+    diff = broadcast_add(gate, scale(mu, -1.0))
+    var = mean(mul(diff, diff), 2, keepdim=True)
+    sigma = sqrt(var, eps=1e-6)
+    thresh = add(mu, scale(sigma, 0.6744897501960817))
+    g_sparse = relu(broadcast_add(gate, scale(thresh, -1.0)))
+    ffn_out = linear(mul(gelu(g_sparse, approximate="tanh"), up), 32, bias=False, name="down_proj")
+    return add(u, rms_norm(ffn_out, zero_centered=True, eps=1e-6, name="post_ffn_norm"))
+
+
+def dense_geglu(u):
+    x_n = rms_norm(u, zero_centered=True, eps=1e-6, name="ffn_norm")
+    gate = linear(x_n, 64, bias=False, name="gate_proj")
+    up = linear(x_n, 64, bias=False, name="up_proj")
+    ffn_out = linear(mul(gelu(gate, approximate="tanh"), up), 32, bias=False, name="down_proj")
+    return add(u, rms_norm(ffn_out, zero_centered=True, eps=1e-6, name="post_ffn_norm"))
+
+
+def altup_correct_and_ple(H_hat, h_hat_act, y_act, e_l):
+    delta = sub(y_act, h_hat_act)
+    m_in = scale(rms_norm(y_act, affine=False, eps=1e-6), 0.03125)
+    m_corr = tanh(linear(m_in, 4, bias=False, name="corr_router"))
+    coefs = scale(linear(m_corr, 4, bias=False, name="corr_coefs"), 1.0, bias=1.0)
+    H_upd = add(H_hat, broadcast_mul(reshape(coefs, 8, 4, 1), reshape(delta, 8, 1, 32)))
+    h0 = learned_scale(sum(slice(H_upd, 2, 0, 1), 2), per_channel=True, init_value=1.0, name="corr_scale")
+    ple_gate = gelu(linear(h0, 16, bias=False, name="ple_gate"), approximate="tanh")
+    ple_upd = rms_norm(linear(mul(ple_gate, e_l), 32, bias=False, name="ple_out"), zero_centered=True, eps=1e-6, name="ple_norm")
+    h0 = add(h0, ple_upd)
+    return concat(reshape(h0, 8, 1, 32), slice(H_upd, 2, 1, 0), axis=2)
+
+
+# Project single input stream into K=4 AltUp streams [B, T=8, K=4, D=32]
+s1 = linear(x, 32, bias=False, name="altup_in_1")
+s2 = linear(x, 32, bias=False, name="altup_in_2")
+s3 = linear(x, 32, bias=False, name="altup_in_3")
+H = stack(x, s1, s2, s3, axis=2, name="altup_init")
+
+# Layer 0: local sliding-window (window=4), fresh KV, sparse GeGLU
+H_hat0, x0 = altup_predict(H, name="l0_pred")
+hl0 = laurel(x0, name="l0_laurel")
+xn0 = rms_norm(x0, zero_centered=True, eps=1e-6, name="l0_attn_norm")
+q0 = rope(reshape(rms_norm(reshape(linear(xn0, 32, bias=False, name="l0_q"), 8, 4, 8), zero_centered=True, eps=1e-6, name="l0_q_norm"), 8, 32), 4, name="l0_rope_q")
+k_local = rope(reshape(rms_norm(reshape(linear(xn0, 16, bias=False, name="l0_k"), 8, 2, 8), zero_centered=True, eps=1e-6, name="l0_k_norm"), 8, 16), 2, name="l0_rope_k")
+v_local = reshape(rms_norm(reshape(linear(xn0, 16, bias=False, name="l0_v"), 8, 2, 8), affine=False, eps=1e-6, name="l0_v_norm"), 8, 16)
+a0 = linear(sdpa(q0, k_local, v_local, 4, kv_heads=2, causal=True, window_size=4, name="l0_sdpa"), 32, bias=False, name="l0_o")
+u0 = add(hl0, rms_norm(a0, zero_centered=True, eps=1e-6, name="l0_post_attn_norm"))
+y0 = sparse_geglu(u0, name="l0_ffn")
+H = altup_correct_and_ple(H_hat0, x0, y0, slice(ple, 2, 0, 16), name="l0_corr")
+
+# Layer 1: global full causal, fresh KV, sparse GeGLU
+H_hat1, x1 = altup_predict(H, name="l1_pred")
+hl1 = laurel(x1, name="l1_laurel")
+xn1 = rms_norm(x1, zero_centered=True, eps=1e-6, name="l1_attn_norm")
+q1 = rope(reshape(rms_norm(reshape(linear(xn1, 32, bias=False, name="l1_q"), 8, 4, 8), zero_centered=True, eps=1e-6, name="l1_q_norm"), 8, 32), 4, name="l1_rope_q")
+k_global = rope(reshape(rms_norm(reshape(linear(xn1, 16, bias=False, name="l1_k"), 8, 2, 8), zero_centered=True, eps=1e-6, name="l1_k_norm"), 8, 16), 2, name="l1_rope_k")
+v_global = reshape(rms_norm(reshape(linear(xn1, 16, bias=False, name="l1_v"), 8, 2, 8), affine=False, eps=1e-6, name="l1_v_norm"), 8, 16)
+a1 = linear(sdpa(q1, k_global, v_global, 4, kv_heads=2, causal=True, name="l1_sdpa"), 32, bias=False, name="l1_o")
+u1 = add(hl1, rms_norm(a1, zero_centered=True, eps=1e-6, name="l1_post_attn_norm"))
+y1 = sparse_geglu(u1, name="l1_ffn")
+H = altup_correct_and_ple(H_hat1, x1, y1, slice(ple, 2, 16, 32), name="l1_corr")
+
+# Layer 2: local sliding-window (window=4), shares (k_local, v_local) from layer 0, dense GeGLU
+H_hat2, x2 = altup_predict(H, name="l2_pred")
+hl2 = laurel(x2, name="l2_laurel")
+xn2 = rms_norm(x2, zero_centered=True, eps=1e-6, name="l2_attn_norm")
+q2 = rope(reshape(rms_norm(reshape(linear(xn2, 32, bias=False, name="l2_q"), 8, 4, 8), zero_centered=True, eps=1e-6, name="l2_q_norm"), 8, 32), 4, name="l2_rope_q")
+a2 = linear(sdpa(q2, k_local, v_local, 4, kv_heads=2, causal=True, window_size=4, name="l2_sdpa"), 32, bias=False, name="l2_o")
+u2 = add(hl2, rms_norm(a2, zero_centered=True, eps=1e-6, name="l2_post_attn_norm"))
+y2 = dense_geglu(u2, name="l2_ffn")
+H = altup_correct_and_ple(H_hat2, x2, y2, slice(ple, 2, 32, 48), name="l2_corr")
+
+# Layer 3: global full causal, shares (k_global, v_global) from layer 1, dense GeGLU
+H_hat3, x3 = altup_predict(H, name="l3_pred")
+hl3 = laurel(x3, name="l3_laurel")
+xn3 = rms_norm(x3, zero_centered=True, eps=1e-6, name="l3_attn_norm")
+q3 = rope(reshape(rms_norm(reshape(linear(xn3, 32, bias=False, name="l3_q"), 8, 4, 8), zero_centered=True, eps=1e-6, name="l3_q_norm"), 8, 32), 4, name="l3_rope_q")
+a3 = linear(sdpa(q3, k_global, v_global, 4, kv_heads=2, causal=True, name="l3_sdpa"), 32, bias=False, name="l3_o")
+u3 = add(hl3, rms_norm(a3, zero_centered=True, eps=1e-6, name="l3_post_attn_norm"))
+y3 = dense_geglu(u3, name="l3_ffn")
+H = altup_correct_and_ple(H_hat3, x3, y3, slice(ple, 2, 48, 64), name="l3_corr")
+
+pooled = mean(H, 2, name="altup_pool")
+linear(rms_norm(pooled, zero_centered=True, eps=1e-6, name="final_norm"), 32, bias=False, name="out_proj")

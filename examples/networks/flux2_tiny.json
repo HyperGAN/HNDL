@@ -1,0 +1,13 @@
+{
+  "title": "Tiny FLUX.2 Multimodal Diffusion Transformer",
+  "description": "A tiny FLUX.2 transformer combining shared global Flux2Modulation (AdaLN-Single) computed once from conditioning, 2 double-stream MMDiT blocks, and 2 fused parallel single-stream blocks ([Q, K, V, g, u] parallel SDPA + SwiGLU), with non-uniform 4D [T, H, W, L] RoPE via rope(coords=coords, axes_dims=(2, 6, 6, 2)).",
+  "input_shape": {
+    "img": ["B", 16, 64],
+    "txt": ["B", 8, 64],
+    "cond": ["B", 64],
+    "coords": ["B", 24, 4]
+  },
+  "output_shape": ["B", 16, 64],
+  "parameters": 319680,
+  "reference": "Architecture follows Black Forest Labs FLUX.2 (black-forest-labs/FLUX.2-dev, diffusers Flux2Transformer2DModel / Flux2Modulation / Flux2SingleTransformerBlock); parameter count checked against plain PyTorch: shared global modulations 69,632, 2 double-stream blocks (2·81,984 = 163,968), 2 parallel single-stream blocks (2·40,992 = 81,984), proj_out 4,096; total = 319,680."
+}
