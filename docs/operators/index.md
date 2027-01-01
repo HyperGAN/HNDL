@@ -166,10 +166,12 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`grid_sample`](grid_sample.md) | Sample an image using a per-example normalized coordinate grid. |
 | [`haar_dwt`](haar_dwt.md) | Orthonormal invertible 2D or 3D Haar discrete wavelet transform. |
 | [`haar_idwt`](haar_idwt.md) | Orthonormal inverse 2D or 3D Haar discrete wavelet transform. |
+| [`irfft`](irfft.md) | Inverse real-valued N-D Fast Fourier Transform from split (real, imag) tensors with automatic low-mode zero-padding. |
 | [`max_pool`](max_pool.md) | Two-dimensional max pooling over [B, C, H, W] images. |
 | [`patch_fold`](patch_fold.md) | Fold [B, T, C*p_h*p_w] patch tokens back into a [B, C, H, W] image. |
 | [`patch_unfold`](patch_unfold.md) | Unfold a [B, C, H, W] image into non-overlapping [B, T, C*p_h*p_w] patch tokens. |
 | [`pixel_shuffle`](pixel_shuffle.md) | Trade channels for resolution: rearrange C*r^2 channels into an r-times larger image. |
+| [`rfft`](rfft.md) | Real-valued N-D Fast Fourier Transform returning split (real, imag) tensors with optional low-frequency mode truncation. |
 | [`spatial_attention`](spatial_attention.md) | SAGAN self-attention over every position of a [B, C, H, W] feature map. |
 | [`upsample`](upsample.md) | Enlarge spatial or volumetric axes by integer factors with a fixed interpolation kernel. |
 

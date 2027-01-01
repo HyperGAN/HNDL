@@ -2680,6 +2680,36 @@ parameters, behaves identically in train and eval mode, and is tokenwise
 streaming-safe under ``InferenceCache``.
         """
         ...
+    def irfft(self, real: Symbol, imag: Symbol, sizes: int | Sequence[int], dims: int | Sequence[int] = (-1,), *, norm: str = "ortho", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Inverse real-valued N-D Fast Fourier Transform from split (real, imag) tensors with automatic low-mode zero-padding.
+
+        Inverse real-valued N-dimensional Fast Fourier Transform (`torch.fft.irfftn`)
+operating on split real-valued ``(real, imag)`` tensors, exact spectral
+inverse/adjoint of ``rfft``.
+
+Supports ranks 2 through 5 and arbitrary non-batch axes ``dims``. Before
+invoking ``torch.fft.irfftn(torch.complex(real, imag), s=sizes, dim=dims, norm=norm)``,
+any axis whose input extent ``m`` is smaller than the full ``rfftn``
+spectrum size (``sizes[j]`` for ``j < K - 1`` or ``sizes[-1] // 2 + 1`` for
+``j == K - 1``) is zero-padded cleanly back to the full spectrum using the
+exact inverse of ``rfft``'s truncation layout:
+
+- Final axis ``dims[-1]``: appends ``(sizes[-1] // 2 + 1) - m`` zeros on the
+  right.
+- Preceding axes ``dims[j]`` (``j < K - 1``): splits ``m`` into
+  ``pos = (m + 1) // 2`` positive modes ``[:pos]`` and ``neg = m // 2``
+  negative modes ``[pos:]``, inserting ``sizes[j] - m`` zeros in between so
+  negative frequencies land at ``[-neg:]``.
+
+When paired with untruncated ``rfft(..., dims=dims, norm=norm)`` and
+matching ``sizes``, ``irfft(rfft(x)) == x`` to floating-point precision.
+Reduced-precision inputs (``float16`` / ``bfloat16``) are promoted internally
+to ``float32`` before ``torch.fft.irfftn`` and cast back to ``real.dtype``.
+Zero parameters, stateless, and compatible with reverse-mode autograd,
+forward-mode AD (``fwAD``), ``torch.compile``, ``prepare_for_export``, and
+standalone PyTorch export.
+        """
+        ...
     def joint_attention(self, x: Symbol, context: Symbol, heads: int, *, head_dim: int = 0, qk_norm: str = "none", bias: bool = True, dropout: float = 0.0, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
         """Dual-stream MMDiT joint self-attention across image and context streams.
 
@@ -4455,6 +4485,80 @@ Give the leading dimensions positionally, ``reshape(512, 4, 4)``, or as
 element count. Three leading dimensions fix an image ``[B, C, H, W]``;
 shorter prefixes take their rank from the neighbouring operations. The
 plan records the full resolved shape.
+        """
+        ...
+    @overload
+    def rfft(self, x: Symbol, dims: int | Sequence[int] = (-1,), *, modes: int | Sequence[int] = (), norm: str = "ortho", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
+        """Real-valued N-D Fast Fourier Transform returning split (real, imag) tensors with optional low-frequency mode truncation.
+
+        Real-valued N-dimensional Fast Fourier Transform (`torch.fft.rfftn`) returning
+a pair of real tensors ``(real, imag)`` so HNDL graphs never introduce complex
+IR dtypes.
+
+Supports ranks 2 through 5 and arbitrary non-batch subsets ``dims`` (1D, 2D,
+3D, or 4D transforms). Along ``dims = (d_0, ..., d_{K-1})``:
+
+- **Untruncated (``modes=()``)**: keeps the full ``rfftn`` spectrum with
+  extent ``x.shape[d_j]`` on preceding axes ``j < K - 1`` and
+  ``x.shape[d_{K-1}] // 2 + 1`` on the final real-FFT axis ``d_{K-1}``.
+- **Truncated (``modes=(m_0, ..., m_{K-1})``)**: keeps the lowest ``m_j``
+  frequency modes on each axis using the exact FNO two-sided convention:
+  - Final axis ``d_{K-1}`` (non-negative half-spectrum): keeps ``[:m]``
+    (frequencies ``0, +1, ..., m - 1``), requiring ``1 <= m <= N // 2 + 1``.
+  - Preceding full-FFT axes ``d_j`` (``j < K - 1``): keeps
+    ``pos = (m + 1) // 2`` non-negative modes ``[:pos]`` concatenated with
+    ``neg = m // 2`` negative modes ``[-neg:]`` (frequencies
+    ``0..+(pos-1)`` followed by ``-neg..-1``), requiring ``1 <= m <= N``.
+    When ``m == N`` this is the exact identity; when ``m == 2 * modes1`` in
+    2D FNO, ``[:modes1]`` and ``[-modes1:]`` are packed contiguously into
+    one axis of length ``2 * modes1``.
+
+``irfft`` inverts this layout exactly by zero-padding between ``[:pos]`` and
+``[pos:]`` on preceding axes and on the right of the final axis.
+
+Reduced-precision inputs (``float16`` / ``bfloat16``) are promoted internally
+to ``float32`` before ``torch.fft.rfftn`` and cast back to ``x.dtype`` on
+exit, avoiding CUDA cuFFT's power-of-2 half-precision restriction while
+preserving exact dtype contracts. Stateless, zero parameters, compatible with
+reverse-mode autograd, forward-mode AD (``fwAD``), ``torch.compile``,
+``prepare_for_export``, and standalone PyTorch export.
+        """
+        ...
+    @overload
+    def rfft(self, dims: int | Sequence[int] = (-1,), *, modes: int | Sequence[int] = (), norm: str = "ortho", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
+        """Real-valued N-D Fast Fourier Transform returning split (real, imag) tensors with optional low-frequency mode truncation.
+
+        Real-valued N-dimensional Fast Fourier Transform (`torch.fft.rfftn`) returning
+a pair of real tensors ``(real, imag)`` so HNDL graphs never introduce complex
+IR dtypes.
+
+Supports ranks 2 through 5 and arbitrary non-batch subsets ``dims`` (1D, 2D,
+3D, or 4D transforms). Along ``dims = (d_0, ..., d_{K-1})``:
+
+- **Untruncated (``modes=()``)**: keeps the full ``rfftn`` spectrum with
+  extent ``x.shape[d_j]`` on preceding axes ``j < K - 1`` and
+  ``x.shape[d_{K-1}] // 2 + 1`` on the final real-FFT axis ``d_{K-1}``.
+- **Truncated (``modes=(m_0, ..., m_{K-1})``)**: keeps the lowest ``m_j``
+  frequency modes on each axis using the exact FNO two-sided convention:
+  - Final axis ``d_{K-1}`` (non-negative half-spectrum): keeps ``[:m]``
+    (frequencies ``0, +1, ..., m - 1``), requiring ``1 <= m <= N // 2 + 1``.
+  - Preceding full-FFT axes ``d_j`` (``j < K - 1``): keeps
+    ``pos = (m + 1) // 2`` non-negative modes ``[:pos]`` concatenated with
+    ``neg = m // 2`` negative modes ``[-neg:]`` (frequencies
+    ``0..+(pos-1)`` followed by ``-neg..-1``), requiring ``1 <= m <= N``.
+    When ``m == N`` this is the exact identity; when ``m == 2 * modes1`` in
+    2D FNO, ``[:modes1]`` and ``[-modes1:]`` are packed contiguously into
+    one axis of length ``2 * modes1``.
+
+``irfft`` inverts this layout exactly by zero-padding between ``[:pos]`` and
+``[pos:]`` on preceding axes and on the right of the final axis.
+
+Reduced-precision inputs (``float16`` / ``bfloat16``) are promoted internally
+to ``float32`` before ``torch.fft.rfftn`` and cast back to ``x.dtype`` on
+exit, avoiding CUDA cuFFT's power-of-2 half-precision restriction while
+preserving exact dtype contracts. Stateless, zero parameters, compatible with
+reverse-mode autograd, forward-mode AD (``fwAD``), ``torch.compile``,
+``prepare_for_export``, and standalone PyTorch export.
         """
         ...
     @overload
