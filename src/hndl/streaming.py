@@ -17,7 +17,7 @@ _TOKENWISE = frozenset({
     "scale", "cast", "add", "sub", "mul", "broadcast_mul", "broadcast_add", "broadcast_sub", "broadcast_div", "where",
     "zeros_like", "stop_grad", "birkhoff_mix", "matmul", "einsum", "transpose", "repeat", "sum", "mean",
     "swiglu", "feed_forward", "moe", "product_key_experts", "adaptive_norm", "adaln_zero", "split",
-    "chunk", "concat", "stack", "flip", "query_merge", "quantize", "sinusoidal_embed", "cumsum", "shift",
+    "chunk", "concat", "stack", "flip", "rfft", "irfft", "query_merge", "quantize", "sinusoidal_embed", "cumsum", "shift",
     "upsample",
 })
 
@@ -220,6 +220,12 @@ def _axes_info(model, *, input_axes=None):
                         "E_UNSUPPORTED",
                         f"incremental {alias} non-streaming operand must have extent 1 along the sequence axis",
                     )
+        elif alias in {"rfft", "irfft"}:
+            rank = len(input_shape)
+            if any((d % rank) in {0, stream_axis} for d in layer.dims):
+                raise HNDLError("E_UNSUPPORTED", f"incremental {alias} cannot mix the batch or sequence axis")
+            if alias == "irfft" and len(streaming) != len(node.inputs):
+                raise HNDLError("E_UNSUPPORTED", "incremental irfft requires both real and imag to carry the sequence axis")
         elif alias == "rope":
             if (
                 stream_axis != 1
