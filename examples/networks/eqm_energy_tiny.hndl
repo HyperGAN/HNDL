@@ -1,0 +1,39 @@
+# Equilibrium Matching Explicit Energy (EqM-E, Wang & Du, 2025, arXiv:2510.02300)
+# Time-free explicit scalar energy g_theta(z; cond) over latent tokens z[B, T=8, D=32]
+# and class/conditioning vector cond[B, D=32], differentiated via input_grad(...) and
+# refined via K=3 Nesterov Accelerated Gradient Descent (NAGD) steps with adaptive halt_port inside loop().
+
+def eqm_energy(z_in, c):
+    h, gate = adaln_zero(z_in, c, name="adaln")
+    h = transformer_block(
+        h, 4, norm="rms_norm", ffn_kind="swiglu", mlp_ratio=2, bias=False, rope=True, name="tf0"
+    )
+    h = add(h, mul(z_in, gate, name="gate_skip"), name="mod_out")
+    h = rms_norm(h, name="final_norm")
+    phi = linear(h, 32, bias=False, name="energy_proj")
+    dot = mul(z_in, phi, name="energy_dot")
+    tok_e = mean(dot, 2, name="energy_dim_mean")
+    return mean(tok_e, 1, keepdim=True, name="energy_scalar")
+
+
+def eqm_nagd_step(z, v, c):
+    z_look = add(z, scale(v, 0.35, name="nagd_mom"), name="z_look")
+    _, g = input_grad(eqm_energy, z_look, const={"c": c}, name="energy_grad")
+    v_next = sub(scale(v, 0.35, name="v_decay"), scale(g, 0.1, name="step_grad"), name="v_update")
+    z_next = add(z, v_next, name="z_update")
+    g_sq = mean(mean(mul(g, g, name="g_sq"), 2), 1, keepdim=True, name="g_norm_sq")
+    halt = sigmoid(scale(g_sq, -5.0, bias=0.0, name="halt_logit"), name="halt_prob")
+    return {"z": z_next, "v": v_next, "halt": halt}
+
+
+v0 = zeros_like(z, name="v_init")
+out, _ = loop(
+    eqm_nagd_step,
+    {"z": z, "v": v0},
+    const={"c": cond},
+    steps=3,
+    halt_port="halt",
+    halt_mode="early_exit",
+    halt_threshold=0.95,
+    name="eqm_loop",
+)

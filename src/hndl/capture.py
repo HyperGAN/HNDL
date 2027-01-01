@@ -16,7 +16,7 @@ from .operator import MAX_DIMENSION_LITERAL, MAX_INTEGER_ARGUMENT
 from .registry import Registry, normalize_arguments
 from .resolver import _limits, _validate_port_reservations
 from .settings import normalize_settings
-from .types import (EXTERNAL_INPUT, EXTERNAL_OUTPUT, FLOW_BLOCK_OP, LOOP_OP, MAX_EXTERNAL_PORTS,
+from .types import (EXTERNAL_INPUT, EXTERNAL_OUTPUT, FLOW_BLOCK_OP, GRAD_BLOCK_OP, LOOP_OP, MAX_EXTERNAL_PORTS,
                     MOE_BLOCK_OP, ROUTE_BLOCK_OP, TTT_BLOCK_OP, Graph, Node,
                     _validate_port_name, named_contracts, named_dtypes)
 
@@ -1696,6 +1696,252 @@ class Capture:
         self.current = None
         return z_sym, ld_sym
 
+    @staticmethod
+    def _invoke_grad_callable(fn, body_capture, const_ports, single_const, source, node_name):
+        x_sym = body_capture.inputs[EXTERNAL_INPUT]
+        if single_const:
+            const_sym = body_capture.inputs[const_ports[0]]
+            try:
+                return fn(x_sym, const_sym)
+            except TypeError as exc:
+                raise _error("E_ARGUMENT", f"Failed to invoke input_grad callable: {exc}", source, node=node_name) from None
+        const_kwargs = {c: body_capture.inputs[c] for c in const_ports}
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            sig = None
+        if not const_ports:
+            if sig is not None:
+                params = list(sig.parameters.values())
+                positional = [
+                    p for p in params
+                    if p.kind in (
+                        inspect.Parameter.POSITIONAL_ONLY,
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        inspect.Parameter.VAR_POSITIONAL,
+                    )
+                ]
+                if not positional:
+                    return fn()
+            try:
+                return fn(x_sym)
+            except TypeError as exc:
+                raise _error("E_ARGUMENT", f"Failed to invoke input_grad callable: {exc}", source, node=node_name) from None
+        if sig is not None:
+            params = list(sig.parameters.values())
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+            kw_names = {
+                p.name for p in params
+                if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            }
+            if has_varkw or set(body_capture.inputs) <= kw_names:
+                return fn(**body_capture.inputs)
+            pos_params = [
+                p for p in params
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            if pos_params and pos_params[0].name in const_kwargs:
+                non_const = [p.name for p in params if p.name not in const_kwargs and p.name in kw_names]
+                if non_const:
+                    return fn(**{non_const[0]: x_sym, **const_kwargs})
+            try:
+                return fn(x_sym, **const_kwargs)
+            except TypeError as exc:
+                raise _error("E_ARGUMENT", f"Failed to invoke input_grad callable: {exc}", source, node=node_name) from None
+        try:
+            return fn(x_sym, **const_kwargs)
+        except TypeError as exc:
+            raise _error("E_ARGUMENT", f"Failed to invoke input_grad callable: {exc}", source, node=node_name) from None
+
+    def emit_input_grad(
+        self,
+        fn: Callable[..., Any] | None,
+        x: Any = _DEFAULT,
+        const: Symbol | Mapping[str, Symbol] | None = None,
+        *,
+        create_graph: Any = "auto",
+        name: Any = _DEFAULT,
+        init: Any = _DEFAULT,
+        trainable: Any = _DEFAULT,
+        tie: Any = _DEFAULT,
+        source: Mapping[str, Any] | None = None,
+        _body_builder: Callable[..., Any] | None = None,
+    ) -> tuple[Symbol, Symbol]:
+        curr_scope = _SCOPE_PREFIX.get()
+        raw_name = _DEFAULT if name is None else name
+        node_context = (
+            f"{curr_scope}_{raw_name}" if curr_scope else raw_name
+        ) if (raw_name is not _DEFAULT and isinstance(raw_name, str) and _NODE_ID.fullmatch(raw_name)) else None
+
+        if _body_builder is None and not callable(fn):
+            raise _error("E_ARGUMENT", "input_grad() body must be a callable", source, node=node_context)
+        normalized_tie = _normalize_tie(tie, source=source, node=node_context) if tie is not _DEFAULT else None
+        construction = {}
+        if init is not _DEFAULT:
+            construction["init"] = init
+        if trainable is not _DEFAULT:
+            construction["trainable"] = trainable
+        try:
+            initialization, trainability = normalize_settings(**construction)
+        except HNDLError as exc:
+            _rethrow_with_source(exc, source, node_context)
+
+        if x is _DEFAULT or x is None:
+            if self.current is None:
+                raise _error(
+                    "E_CURRENT",
+                    "No current tensor; supply an explicit input after a multi-output operation",
+                    source,
+                    node=node_context,
+                )
+            x_sym = self.current
+        else:
+            x_sym = self._symbol(x, source, node=node_context)
+
+        if type(create_graph) is not str or create_graph not in ("auto", "always", "never"):
+            raise _error(
+                "E_ARGUMENT",
+                f"input_grad() create_graph must be 'auto', 'always', or 'never', got {create_graph!r}",
+                source,
+                node=node_context,
+            )
+
+        const_map: dict[str, Symbol] = {}
+        single_const = False
+        if const is not None:
+            if isinstance(const, Symbol):
+                single_const = True
+                const_map["const"] = self._symbol(const, source, node=node_context)
+            elif isinstance(const, Mapping):
+                for key, val in const.items():
+                    try:
+                        _validate_port_name(key, "const port")
+                    except HNDLError as exc:
+                        _rethrow_with_source(exc, source, node_context)
+                    if key == EXTERNAL_INPUT:
+                        raise _error("E_BINDING", "input_grad() const port cannot be named 'x'", source, node=node_context)
+                    const_map[key] = self._symbol(val, source, node=node_context)
+            else:
+                raise _error(
+                    "E_ARGUMENT",
+                    "input_grad() const must be a symbolic tensor, a mapping of port names to symbolic tensors, or None",
+                    source,
+                    node=node_context,
+                )
+        const_ports = tuple(const_map.keys())
+        if const_ports:
+            try:
+                _validate_port_reservations(set(const_ports), self.registry)
+            except HNDLError as exc:
+                _rethrow_with_source(exc, source, node=node_context)
+
+        if raw_name is _DEFAULT:
+            node_name = f"{curr_scope}_n{len(self.nodes)}" if curr_scope else f"n{len(self.nodes)}"
+        else:
+            if type(raw_name) is not str or _NODE_ID.fullmatch(raw_name) is None:
+                raise _error("E_NAME", "Node names must match [a-z][a-z0-9_]*", source)
+            node_name = f"{curr_scope}_{raw_name}" if curr_scope else raw_name
+        if node_name in self._ids:
+            raise _error("E_NAME", f"Duplicate node name {node_name!r}", source, node=node_name)
+        if len(self.nodes) >= self.max_nodes:
+            raise _error("E_RESOURCE", "Graph exceeds max_nodes", source, node=node_name)
+
+        body_in_ports = (EXTERNAL_INPUT, *const_ports)
+        body_input_shapes: tuple[Any, ...] | dict[str, tuple[Any, ...]] = (
+            {p: () for p in body_in_ports} if const_ports else ()
+        )
+        body_input_dtypes: str | dict[str, str] = (
+            {p: self.dtype for p in body_in_ports} if const_ports else self.dtype
+        )
+        body_capture = Capture(
+            input_shape=body_input_shapes,
+            output_shape=(),
+            dtype=self.dtype,
+            registry=self.registry,
+            frontend=self.frontend,
+            limits={"max_nodes": self.max_nodes},
+            input_dtype=body_input_dtypes,
+        )
+        scope_token = _SCOPE_PREFIX.set("")
+        try:
+            with body_capture:
+                if _body_builder is not None:
+                    raw_out = _body_builder(body_capture, const_ports, single_const=single_const)
+                else:
+                    raw_out = self._invoke_grad_callable(
+                        fn, body_capture, const_ports, single_const, source, node_name
+                    )
+                if not body_capture.nodes:
+                    raise _error(
+                        "E_SCHEMA",
+                        "input_grad() body must contain at least one operation",
+                        source,
+                        node=node_name,
+                    )
+                if raw_out is None:
+                    if body_capture.current is None:
+                        raise _error(
+                            "E_OUTPUT",
+                            "input_grad() body must return a single symbolic tensor",
+                            source,
+                            node=node_name,
+                        )
+                    body_graph = body_capture.finish(body_capture._symbol(body_capture.current, source, node=node_name))
+                elif isinstance(raw_out, Symbol):
+                    body_graph = body_capture.finish(body_capture._symbol(raw_out, source, node=node_name))
+                else:
+                    raise _error(
+                        "E_OUTPUT",
+                        "input_grad() body must return a single symbolic tensor",
+                        source,
+                        node=node_name,
+                    )
+        finally:
+            _SCOPE_PREFIX.reset(scope_token)
+
+        grad_args = {
+            "create_graph": create_graph,
+            "const_ports": const_ports,
+        }
+        metadata = dict(source or {})
+        metadata["argument_origins"] = {
+            "create_graph": "explicit" if create_graph != "auto" else "operator default",
+            "const_ports": "explicit" if const_ports else "operator default",
+        }
+        if normalized_tie is not None:
+            metadata["tie"] = normalized_tie
+            if curr_scope:
+                metadata["tie_scope"] = curr_scope
+        if "explicit_name" not in metadata:
+            if curr_scope:
+                metadata["explicit_name"] = raw_name is not _DEFAULT
+                metadata["local_name"] = raw_name if isinstance(raw_name, str) else None
+            elif isinstance(raw_name, str) and (
+                _AUTO_NODE_ID.fullmatch(raw_name) is not None
+                or _SCOPED_AUTO_ID.fullmatch(raw_name) is not None
+            ):
+                metadata["explicit_name"] = True
+                metadata["local_name"] = raw_name
+
+        outer_inputs = {EXTERNAL_INPUT: x_sym.ref, **{port: sym.ref for port, sym in const_map.items()}}
+        node = Node(
+            id=node_name,
+            op=GRAD_BLOCK_OP,
+            args=grad_args,
+            inputs=outer_inputs,
+            outputs=("out", "grad_x"),
+            source=metadata,
+            initialization=initialization,
+            trainability=trainability,
+            body=body_graph,
+        )
+        self.nodes.append(node)
+        self._ids.add(node_name)
+        out_sym = Symbol(self, f"node:{node_name}/out")
+        grad_x_sym = Symbol(self, f"node:{node_name}/grad_x")
+        self.current = None
+        return out_sym, grad_x_sym
+
     def finish(self, selected: Any = _DEFAULT) -> Graph:
         if self.named_outputs:
             if not isinstance(selected, Mapping):
@@ -2017,6 +2263,34 @@ class OperatorNamespace:
             reverse=reverse,
             scale_clamp=scale_clamp,
             const=const,
+            name=_DEFAULT if name is None else name,
+            init=init,
+            trainable=trainable,
+            tie=tie,
+            source={"line": lineno},
+        )
+
+    @staticmethod
+    def input_grad(
+        fn: Callable[..., Any],
+        x: Symbol | None = None,
+        const: Symbol | Mapping[str, Symbol] | None = None,
+        *,
+        create_graph: str = "auto",
+        name: str | None = None,
+        init: Any = _DEFAULT,
+        trainable: Any = _DEFAULT,
+        tie: Any = _DEFAULT,
+    ) -> tuple[Symbol, Symbol]:
+        capture = _ACTIVE.get()
+        if capture is None:
+            raise HNDLError("E_CAPTURE", "Symbolic operations require an active authoring capture")
+        lineno = sys._getframe(1).f_lineno
+        return capture.emit_input_grad(
+            fn,
+            _DEFAULT if x is None else x,
+            const=const,
+            create_graph=create_graph,
             name=_DEFAULT if name is None else name,
             init=init,
             trainable=trainable,

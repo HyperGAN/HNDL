@@ -24,8 +24,8 @@ _TOKENWISE = frozenset({
 
 
 def _axes_info(model, *, input_axes=None):
-    from .torch import FlowBlockModule, LoopModule, MoEBlockModule, RouteBlockModule, TTTBlockModule
-    from .types import FLOW_BLOCK_OP, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, TTT_BLOCK_OP
+    from .torch import FlowBlockModule, GradBlockModule, LoopModule, MoEBlockModule, RouteBlockModule, TTTBlockModule
+    from .types import FLOW_BLOCK_OP, GRAD_BLOCK_OP, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, TTT_BLOCK_OP
 
     if input_axes is None:
         axes = {}
@@ -75,7 +75,7 @@ def _axes_info(model, *, input_axes=None):
             # Tokenwise moe_block flattens [B, T, D] -> [B*T, D] so experts must be stateless tokenwise ops.
             for sub in layer.experts[0].plan.nodes:
                 sub_layer = layer.experts[0].nodes["n_" + sub.id]
-                if getattr(sub_layer, "_supports_inference_cache", False) or sub.op == LOOP_OP:
+                if getattr(sub_layer, "_supports_inference_cache", False) or sub.op in (LOOP_OP, GRAD_BLOCK_OP):
                     raise HNDLError(
                         "E_UNSUPPORTED",
                         f"moe_block {node.id!r} containing stateful or looped expert ops has no incremental sequence contract",
@@ -135,6 +135,11 @@ def _axes_info(model, *, input_axes=None):
                             "E_UNSUPPORTED",
                             f"route_block {node.id!r} containing flow_block {sub.id!r} has no incremental sequence contract",
                         )
+                    elif sub.op == GRAD_BLOCK_OP and isinstance(sub_layer, GradBlockModule):
+                        raise HNDLError(
+                            "E_UNSUPPORTED",
+                            f"route_block {node.id!r} containing grad_block {sub.id!r} has no incremental sequence contract",
+                        )
 
             for branch in layer.branches:
                 _check_stateless_branch(branch)
@@ -164,6 +169,11 @@ def _axes_info(model, *, input_axes=None):
             raise HNDLError(
                 "E_UNSUPPORTED",
                 f"flow_block {node.id!r} has no incremental forward sequence contract; use block.inverse() or invert_flow() for KV-cached sampling",
+            )
+        if node.op == GRAD_BLOCK_OP and isinstance(layer, GradBlockModule):
+            raise HNDLError(
+                "E_UNSUPPORTED",
+                f"grad_block {node.id!r} has no incremental sequence contract under InferenceCache",
             )
         if getattr(layer, "_subgraph_plan", None) is not None and hasattr(layer, "submodel"):
             streaming = [port for port, ref in node.inputs.items() if ref in axes]

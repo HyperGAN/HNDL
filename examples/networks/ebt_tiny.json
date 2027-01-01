@@ -1,0 +1,11 @@
+{
+  "title": "Tiny Energy-Based Transformer (EBT)",
+  "description": "Bi-level Energy-Based Transformer over context tokens x[B, 8, 32] and candidate tokens z[B, 8, 32]: wraps a 2-layer Pre-RMSNorm SwiGLU RoPE Transformer scalar compatibility energy inside input_grad() and iterates K=3 gradient-descent refinement steps inside loop() with full 2nd-order outer BPTT and runtime loop_steps test-time compute scaling.",
+  "input_shape": {
+    "x": ["B", 8, 32],
+    "z": ["B", 8, 32]
+  },
+  "output_shape": ["B", 8, 32],
+  "parameters": 20672,
+  "reference": "Architecture follows Gladstone et al. 2025, \"Energy-Based Transformers are Scalable Learners and Thinkers\" (arXiv:2507.02092); parameter count checked against plain PyTorch: 2 Transformer blocks each (norm1 32 + norm2 32 + q/k/v/o 4*32*32=4,096 + SwiGLU gate/up/down 3*32*64=6,144 = 10,304) + final_norm 32 + energy_head 32 = 20,672."
+}

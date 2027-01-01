@@ -1,0 +1,11 @@
+{
+  "title": "Tiny Equilibrium Matching Explicit Energy (EqM-E)",
+  "description": "Time-free Equilibrium Matching explicit energy model over latent tokens z[B, 8, 32] and conditioning vector cond[B, 32]: computes dot-product explicit energy g_theta(z; cond) through an AdaLN-Zero modulated Transformer wrapped in input_grad(), iterated over K=3 Nesterov Accelerated Gradient Descent (NAGD) steps with gradient-norm adaptive halting inside loop().",
+  "input_shape": {
+    "z": ["B", 8, 32],
+    "cond": ["B", 32]
+  },
+  "output_shape": ["B", 8, 32],
+  "parameters": 14528,
+  "reference": "Architecture follows Wang & Du 2025, \"Equilibrium Matching: Generative Modeling with Implicit Energy-Based Models\" (arXiv:2510.02300); parameter count checked against plain PyTorch: adaln_zero modulation (32*96+96=3,168) + Transformer block (norm1/2 64 + q/k/v/o 4,096 + SwiGLU 6,144 = 10,304) + final_norm 32 + energy_proj 32*32=1,024 = 14,528."
+}

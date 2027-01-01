@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING
 
 from .errors import HNDLError
 from ._source_bundle import SourceBundle
-from .types import (EXTERNAL_OUTPUT, FLOW_BLOCK_OP, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, STRUCTURED_OPS,
-                    TTT_BLOCK_OP, _collect_loop_defaults, _has_loop, _resolve_loop_steps,
+from .types import (EXTERNAL_OUTPUT, FLOW_BLOCK_OP, GRAD_BLOCK_OP, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP,
+                    STRUCTURED_OPS, TTT_BLOCK_OP, _collect_loop_defaults, _has_loop, _resolve_loop_steps,
                     moe_block_router_dim, plain)
 from ._version import __version__
 
@@ -685,6 +685,83 @@ def _flow_block_source(bundle) -> str:
     ])
 
 
+def _grad_block_source() -> str:
+    return "\n".join([
+        "from contextlib import nullcontext as _grad_nullcontext",
+        "from torch.nn.attention import SDPBackend as _GradSDPBackend, sdpa_kernel as _grad_sdpa_kernel",
+        "",
+        "",
+        "class _GradBlock(torch.nn.Module):",
+        "    def __init__(self, fn_cls, create_graph: str, has_loop: bool, out_tail_shape: tuple[int, ...]):",
+        "        super().__init__()",
+        "        self.create_graph = str(create_graph)",
+        "        self._has_loop = bool(has_loop)",
+        "        self._out_tail_shape = tuple(out_tail_shape)",
+        "        self.fn = fn_cls()",
+        "",
+        "    def _run_fn(self, x_req, const_vals, loop_steps):",
+        "        if self._has_loop:",
+        "            return self.fn(x_req, *const_vals, loop_steps=loop_steps)",
+        "        return self.fn(x_req, *const_vals)",
+        "",
+        "    def forward(self, x, *const_vals, loop_steps=None):",
+        "        if x.shape[0] == 0:",
+        "            out_empty = x.new_zeros((0, *self._out_tail_shape))",
+        "            grad_empty = (x * 0) if (torch.is_grad_enabled() and x.requires_grad) else torch.zeros_like(x)",
+        "            return out_empty, grad_empty",
+        "        outer_grad = torch.is_grad_enabled()",
+        "        if self.create_graph == 'auto':",
+        "            cg = outer_grad",
+        "        elif self.create_graph == 'always':",
+        "            cg = True",
+        "        else:",
+        "            cg = False",
+        "        retain = cg or outer_grad",
+        "        if torch.is_inference_mode_enabled():",
+        "            with torch.inference_mode(False), torch.enable_grad():",
+        "                x_req = x.detach().clone().requires_grad_(True)",
+        "                c_in = tuple(c.detach().clone() for c in const_vals)",
+        "                cm = _grad_sdpa_kernel(_GradSDPBackend.MATH) if cg else _grad_nullcontext()",
+        "                with cm:",
+        "                    out = self._run_fn(x_req, c_in, loop_steps)",
+        "                    if not out.requires_grad:",
+        "                        grad_x = torch.zeros_like(x_req)",
+        "                    else:",
+        "                        grad_x = torch.autograd.grad(",
+        "                            out.sum(), x_req, create_graph=cg, retain_graph=cg, allow_unused=True",
+        "                        )[0]",
+        "                        if grad_x is None:",
+        "                            grad_x = torch.zeros_like(x_req)",
+        "                if not cg:",
+        "                    out = out.detach()",
+        "                    grad_x = grad_x.detach()",
+        "            return out, grad_x",
+        "        with torch.enable_grad():",
+        "            if not outer_grad and not cg:",
+        "                x_req = x.detach().requires_grad_(True)",
+        "                c_in = tuple(c.detach() for c in const_vals)",
+        "            else:",
+        "                x_req = x if x.requires_grad else x.detach().requires_grad_(True)",
+        "                c_in = const_vals",
+        "            cm = _grad_sdpa_kernel(_GradSDPBackend.MATH) if cg else _grad_nullcontext()",
+        "            with cm:",
+        "                out = self._run_fn(x_req, c_in, loop_steps)",
+        "                if not out.requires_grad:",
+        "                    grad_x = torch.zeros_like(x_req)",
+        "                else:",
+        "                    grad_x = torch.autograd.grad(",
+        "                        out.sum(), x_req, create_graph=cg, retain_graph=retain, allow_unused=True",
+        "                    )[0]",
+        "                    if grad_x is None:",
+        "                        grad_x = torch.zeros_like(x_req)",
+        "            if not outer_grad and not cg:",
+        "                out = out.detach()",
+        "                grad_x = grad_x.detach()",
+        "        return out, grad_x",
+        "",
+    ])
+
+
 def _emit_loop_forward(node, output_lines, path, bundle, ref_expr):
     nid = node.id
     state_ports = tuple(node.args["state_ports"])
@@ -923,6 +1000,16 @@ def _model_source(plan, class_name, bundle, submodels, is_submodule, prefix=""):
                 f"{node.args['scale_clamp']!r}, {const_ports!r}, {single_cond_out!r}, {nested_loop!r})"
             )
             continue
+        if node.op == GRAD_BLOCK_OP:
+            if "_GradBlock" not in submodels:
+                submodels["_GradBlock"] = _grad_block_source()
+            sub_cls_name = _submodel(node.body, node.id, bundle, submodels, prefix + node.id + "/")
+            nested_loop = _has_loop(node.body.nodes)
+            out_tail_shape = tuple(node.output_shapes["out"][1:])
+            node_calls[node.id] = (
+                f"_GradBlock({sub_cls_name}, {str(node.args['create_graph'])!r}, {nested_loop!r}, {out_tail_shape!r})"
+            )
+            continue
         spec = specs[node.id]
         kwargs = {name: arg.default for name, arg in spec.args.items() if arg.since is not None}
         kwargs.update(node.args)
@@ -1088,6 +1175,18 @@ def _model_source(plan, class_name, bundle, submodels, is_submodule, prefix=""):
             out_vars = ", ".join(ref_expr(f"node:{node.id}/{port}") for port in node.outputs)
             output_lines.append(f"        {out_vars} = self.nodes['n_{node.id}']({', '.join(call_parts)})")
             continue
+        if node.op == GRAD_BLOCK_OP:
+            const_ports = tuple(node.args["const_ports"])
+            call_parts = [ref_expr(node.inputs["x"]), *(ref_expr(node.inputs[c]) for c in const_ports)]
+            if _has_loop(node.body.nodes):
+                call_parts.append("loop_steps=loop_steps")
+            out_shapes = [str(list(s)) for s in node.output_shapes.values()]
+            output_lines.append(
+                f"        # [{node.id}] grad_block(create_graph={node.args['create_graph']}) -> shape {', '.join(out_shapes)}"
+            )
+            out_vars = ", ".join(ref_expr(f"node:{node.id}/{port}") for port in node.outputs)
+            output_lines.append(f"        {out_vars} = self.nodes['n_{node.id}']({', '.join(call_parts)})")
+            continue
         spec = specs[node.id]
         port_order = spec.input_ports_for(node.args, node.inputs)
         call_args = ", ".join(ref_expr(node.inputs[port]) for port in port_order)
@@ -1170,6 +1269,14 @@ def _model_source(plan, class_name, bundle, submodels, is_submodule, prefix=""):
                     output_lines.append(f"        {inv_ref_expr(f'node:{cnode.id}/out')} = self.nodes['n_{cnode.id}']({', '.join(c_parts)})")
                     continue
                 if cnode.op == FLOW_BLOCK_OP:
+                    c_consts = tuple(cnode.args["const_ports"])
+                    c_parts = [inv_ref_expr(cnode.inputs["x"]), *(inv_ref_expr(cnode.inputs[c]) for c in c_consts)]
+                    if _has_loop(cnode.body.nodes):
+                        c_parts.append("loop_steps=loop_steps")
+                    c_outs = ", ".join(inv_ref_expr(f"node:{cnode.id}/{port}") for port in cnode.outputs)
+                    output_lines.append(f"        {c_outs} = self.nodes['n_{cnode.id}']({', '.join(c_parts)})")
+                    continue
+                if cnode.op == GRAD_BLOCK_OP:
                     c_consts = tuple(cnode.args["const_ports"])
                     c_parts = [inv_ref_expr(cnode.inputs["x"]), *(inv_ref_expr(cnode.inputs[c]) for c in c_consts)]
                     if _has_loop(cnode.body.nodes):

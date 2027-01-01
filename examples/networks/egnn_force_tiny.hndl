@@ -1,0 +1,39 @@
+# Conservative E(3)-Equivariant Molecular Force Field (EGNN + input_grad)
+# Wraps a 2-layer strictly E(3)-invariant EGNN potential energy subgraph E_theta(h, coords)
+# inside input_grad(egnn_energy, coords, const={"h": h}) to guarantee exact conservative
+# forces F = -grad_coords E_theta(h, coords), exact SO(3)+translation equivariance,
+# Newton's 3rd law (sum_i F_i = 0), zero net torque, and 2nd-order force-matching BPTT.
+
+N = 12
+D = 32
+
+
+def lin4(t, out_dim, n0, bias=True):
+    f = fold_batch(t, 1)
+    f = linear(f, out_dim, bias=bias, name="proj")
+    return unfold_batch(f, n0, 1)
+
+
+def inv_egnn_layer(h_in, d2):
+    h_i = repeat(reshape(h_in, N, 1, D), N, dim=2, name="rep_hi")
+    h_j = repeat(reshape(h_in, 1, N, D), N, dim=1, name="rep_hj")
+    edge_in = concat(h_i, h_j, d2, axis=3)
+    m = silu(lin4(edge_in, D, N, bias=True, name="edge_fc1"))
+    m = silu(lin4(m, D, N, bias=True, name="edge_fc2"))
+    m_agg = sum(m, 2, name="node_agg")
+    node_in = concat(h_in, m_agg, axis=2)
+    h_delta = linear(silu(linear(node_in, D, bias=True, name="node_fc1")), D, bias=True, name="node_fc2")
+    return add(h_in, h_delta, name="node_update")
+
+
+def egnn_energy(x_in, h):
+    dx = broadcast_sub(reshape(x_in, N, 1, 3), reshape(x_in, 1, N, 3), name="coord_diff")
+    d2 = sum(mul(dx, dx), 3, keepdim=True, name="dist_sq")
+    h1 = inv_egnn_layer(h, d2, name="layer0")
+    h2 = inv_egnn_layer(h1, d2, name="layer1")
+    node_e = linear(silu(linear(h2, D, bias=True, name="readout_fc1")), 1, bias=True, name="readout_fc2")
+    return sum(node_e, 1, name="total_energy")
+
+
+energy, neg_force = input_grad(egnn_energy, coords, const={"h": h}, name="conservative_force")
+force = scale(neg_force, -1.0, name="force_neg")

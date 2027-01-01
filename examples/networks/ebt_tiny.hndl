@@ -1,0 +1,24 @@
+# Energy-Based Transformer (EBT, Gladstone et al., 2025, arXiv:2507.02092)
+# Context sequence x[B, T=8, D=32] + candidate sequence z[B, T=8, D=32].
+# A 2-layer Pre-RMSNorm SwiGLU RoPE Transformer scores joint compatibility energy E_theta(x, z),
+# differentiated w.r.t. z via input_grad(...) and minimized over K=3 GD steps inside loop().
+
+def ebt_energy(z_cand, ctx):
+    h = concat(ctx, z_cand, axis=1, name="joint_seq")
+    h = transformer_block(
+        h, 4, norm="rms_norm", ffn_kind="swiglu", mlp_ratio=2, bias=False, rope=True, name="tf0"
+    )
+    h = transformer_block(
+        h, 4, norm="rms_norm", ffn_kind="swiglu", mlp_ratio=2, bias=False, rope=True, name="tf1"
+    )
+    h = rms_norm(h, name="final_norm")
+    pooled = mean(h, 1, name="pool")
+    return linear(pooled, 1, bias=False, name="energy_head")
+
+
+def ebt_step(z_cur, ctx):
+    _, g = input_grad(ebt_energy, z_cur, const={"ctx": ctx}, name="energy_grad")
+    return sub(z_cur, scale(g, 0.1, name="step_grad"), name="gd_update")
+
+
+out = loop(ebt_step, z, const={"ctx": x}, steps=3, name="ebt_loop")

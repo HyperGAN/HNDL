@@ -129,6 +129,18 @@ class OperatorNamespace:
         trainable: Mapping[str, bool] | bool | None = None,
         tie: Mapping[str, str] | str | None = None,
     ) -> tuple[Symbol, Symbol]: ...
+    def input_grad(
+        self,
+        fn: Callable[..., Any],
+        x: Symbol | None = None,
+        const: Symbol | Mapping[str, Symbol] | None = None,
+        *,
+        create_graph: str = 'auto',
+        name: str | None = None,
+        init: Mapping[str, Any] | None = None,
+        trainable: Mapping[str, bool] | bool | None = None,
+        tie: Mapping[str, str] | str | None = None,
+    ) -> tuple[Symbol, Symbol]: ...
     def adaln_zero(self, x: Symbol, cond: Symbol, *, eps: float = 1e-06, gate: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
         """Rank-3 adaptive LayerNorm-Zero conditioning modulation for Diffusion Transformers.
 

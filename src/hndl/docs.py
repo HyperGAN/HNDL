@@ -332,6 +332,18 @@ def generate_pyi(registry=None):
         "        trainable: Mapping[str, bool] | bool | None = None,",
         "        tie: Mapping[str, str] | str | None = None,",
         "    ) -> tuple[Symbol, Symbol]: ...",
+        "    def input_grad(",
+        "        self,",
+        "        fn: Callable[..., Any],",
+        "        x: Symbol | None = None,",
+        "        const: Symbol | Mapping[str, Symbol] | None = None,",
+        "        *,",
+        "        create_graph: str = 'auto',",
+        "        name: str | None = None,",
+        "        init: Mapping[str, Any] | None = None,",
+        "        trainable: Mapping[str, bool] | bool | None = None,",
+        "        tie: Mapping[str, str] | str | None = None,",
+        "    ) -> tuple[Symbol, Symbol]: ...",
     ]
 
     for alias, op in sorted(registry._aliases.items()):

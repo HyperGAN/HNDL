@@ -7,9 +7,10 @@ from dataclasses import dataclass, field
 import math
 from typing import TYPE_CHECKING, Any
 
+from .matching import _ALWAYS_STATELESS_OPS
 from .registry import Registry
 from .resolver import _propagate_dtypes
-from .types import (FLOW_BLOCK_OP, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, STRUCTURED_OPS, TTT_BLOCK_OP,
+from .types import (FLOW_BLOCK_OP, GRAD_BLOCK_OP, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, STRUCTURED_OPS, TTT_BLOCK_OP,
                     _collect_loop_defaults, _has_loop, _resolve_loop_steps, batch_multiple,
                     moe_block_router_dim)
 
@@ -2290,12 +2291,184 @@ def _submodule_prefixes(
     return prefixes
 
 
-def _try_static_tied_parameter_counts(
-    plan, specs, involved: set[str], seq_lens: Mapping[str, int]
-) -> tuple[dict[str, int], int, int] | None:
-    """Resolve ties analytically for built-in flat ops without importing ``torch``.
+def _apply_static_ties(
+    node,
+    cur_params: dict[str, tuple[tuple[str, str], tuple[int, ...], str]],
+    cur_bufs: dict[str, tuple[tuple[str, str], tuple[int, ...], str]],
+    cur_submods: set[str],
+    node_params: Mapping[str, dict[str, tuple[tuple[str, str], tuple[int, ...], str]]],
+    node_bufs: Mapping[str, dict[str, tuple[tuple[str, str], tuple[int, ...], str]]],
+    node_submods: Mapping[str, set[str]],
+) -> bool:
+    for target_p, source_ref in node.parameter_ties.items():
+        if "." not in source_ref:
+            return False
+        source_node_id, source_p = source_ref.split(".", 1)
+        if source_node_id not in node_params:
+            return False
+        src_params = node_params[source_node_id]
+        src_bufs = node_bufs[source_node_id]
+        src_submods = node_submods[source_node_id]
 
-    Returns ``None`` on any custom op, structured op, unsupported op, or invalid tie so the
+        if target_p == "*" or target_p.endswith(".*"):
+            if source_p != "*" and not source_p.endswith(".*"):
+                return False
+            target_prefix = "" if target_p == "*" else target_p[:-1]
+            source_prefix = "" if source_p == "*" else source_p[:-1]
+            if target_prefix and target_prefix[:-1] not in cur_submods:
+                return False
+            if source_prefix and source_prefix[:-1] not in src_submods:
+                return False
+            t_params = {
+                name[len(target_prefix):]: (name, entry)
+                for name, entry in cur_params.items()
+                if target_prefix == "" or name.startswith(target_prefix)
+            }
+            s_params = {
+                name[len(source_prefix):]: (name, entry)
+                for name, entry in src_params.items()
+                if source_prefix == "" or name.startswith(source_prefix)
+            }
+            t_bufs = {
+                name[len(target_prefix):]: (name, entry)
+                for name, entry in cur_bufs.items()
+                if target_prefix == "" or name.startswith(target_prefix)
+            }
+            s_bufs = {
+                name[len(source_prefix):]: (name, entry)
+                for name, entry in src_bufs.items()
+                if source_prefix == "" or name.startswith(source_prefix)
+            }
+            if set(t_params) != set(s_params) or set(t_bufs) != set(s_bufs):
+                return False
+            for t_map, s_map, dst in ((t_params, s_params, cur_params), (t_bufs, s_bufs, cur_bufs)):
+                for rel, (t_full, (_, t_shape, t_dtype)) in t_map.items():
+                    _, s_entry = s_map[rel]
+                    _, s_shape, s_dtype = s_entry
+                    if s_shape != t_shape or s_dtype != t_dtype:
+                        return False
+                    dst[t_full] = s_entry
+            continue
+
+        if target_p in cur_params and source_p in src_params:
+            _, t_shape, t_dtype = cur_params[target_p]
+            s_entry = src_params[source_p]
+            _, s_shape, s_dtype = s_entry
+            if s_shape != t_shape or s_dtype != t_dtype:
+                return False
+            cur_params[target_p] = s_entry
+        elif target_p in cur_bufs and source_p in src_bufs:
+            _, t_shape, t_dtype = cur_bufs[target_p]
+            s_entry = src_bufs[source_p]
+            _, s_shape, s_dtype = s_entry
+            if s_shape != t_shape or s_dtype != t_dtype:
+                return False
+            cur_bufs[target_p] = s_entry
+        else:
+            return False
+    return True
+
+
+def _static_plan_state(
+    sub_plan: ResolvedPlan,
+    registry: Registry,
+    seq_lens: Mapping[str, int],
+    *,
+    scope_prefix: str = "",
+) -> tuple[
+    dict[str, tuple[tuple[str, str], tuple[int, ...], str]],
+    dict[str, tuple[tuple[str, str], tuple[int, ...], str]],
+] | None:
+    """Resolve static parameter/buffer maps for a body plan with GraphModule key layout."""
+    sub_specs = {n.id: (None if n.op in STRUCTURED_OPS else registry.by_identity(n.op)) for n in sub_plan.nodes}
+    node_params: dict[str, dict[str, tuple[tuple[str, str], tuple[int, ...], str]]] = {}
+    node_bufs: dict[str, dict[str, tuple[tuple[str, str], tuple[int, ...], str]]] = {}
+    node_submods: dict[str, set[str]] = {}
+    all_params: dict[str, tuple[tuple[str, str], tuple[int, ...], str]] = {}
+    all_bufs: dict[str, tuple[tuple[str, str], tuple[int, ...], str]] = {}
+
+    for sub in sub_plan.nodes:
+        sub_scope = f"{scope_prefix}{sub.id}/"
+        if sub.op == GRAD_BLOCK_OP:
+            inner = _static_plan_state(sub.body, registry, seq_lens, scope_prefix=f"{sub_scope}fn/")
+            if inner is None:
+                return None
+            inner_p, inner_b = inner
+            cur_params = {f"fn.{k}": v for k, v in inner_p.items()}
+            cur_bufs = {f"fn.{k}": v for k, v in inner_b.items()}
+        elif sub.op in STRUCTURED_OPS:
+            return None
+        else:
+            spec = sub_specs[sub.id]
+            if not _is_builtin_spec(spec):
+                return None
+            if sub.op in _ALWAYS_STATELESS_OPS:
+                raw_params, raw_bufs = {}, {}
+            else:
+                ins = {p: _resolve_shape(s, 1, seq_lens) for p, s in sub.input_shapes.items()}
+                outs = {p: _resolve_shape(s, 1, seq_lens) for p, s in sub.output_shapes.items()}
+                state = _static_node_state(spec.alias, sub.args, ins, outs)
+                if state is None:
+                    return None
+                raw_params, raw_bufs = state
+            cur_params = {name: ((sub_scope, name), shape, "float") for name, shape in raw_params.items()}
+            cur_bufs = {name: ((sub_scope, f"buf:{name}"), shape, dt) for name, (shape, dt) in raw_bufs.items()}
+        cur_submods = _submodule_prefixes(cur_params, cur_bufs)
+        if sub.parameter_ties:
+            if not _apply_static_ties(sub, cur_params, cur_bufs, cur_submods, node_params, node_bufs, node_submods):
+                return None
+        node_params[sub.id] = cur_params
+        node_bufs[sub.id] = cur_bufs
+        node_submods[sub.id] = cur_submods
+        for k, v in cur_params.items():
+            all_params[f"nodes.n_{sub.id}.{k}"] = v
+        for k, v in cur_bufs.items():
+            all_bufs[f"nodes.n_{sub.id}.{k}"] = v
+    return all_params, all_bufs
+
+
+def _conditional_param_prefixes(
+    sub_plan: ResolvedPlan,
+    registry: Registry,
+    *,
+    prefix: str = "",
+) -> tuple[str, ...]:
+    """Return parameter-name prefixes inside ``sub_plan`` whose weights are conditionally routed."""
+    prefixes: list[str] = []
+    for sub in sub_plan.nodes:
+        node_pfx = f"{prefix}nodes.n_{sub.id}."
+        if sub.op == MOE_BLOCK_OP:
+            if int(sub.args["top_k"]) < int(sub.args["experts"]):
+                prefixes.append(f"{node_pfx}experts.")
+            elif sub.body is not None:
+                for idx in range(int(sub.args["experts"])):
+                    prefixes.extend(_conditional_param_prefixes(sub.body, registry, prefix=f"{node_pfx}experts.{idx}."))
+        elif sub.op == ROUTE_BLOCK_OP:
+            if sub.branches and len(sub.branches) > 1:
+                prefixes.append(f"{node_pfx}branches.")
+            elif sub.branches:
+                prefixes.extend(_conditional_param_prefixes(sub.branches[0], registry, prefix=f"{node_pfx}branches.0."))
+        elif sub.op == GRAD_BLOCK_OP and sub.body is not None:
+            prefixes.extend(_conditional_param_prefixes(sub.body, registry, prefix=f"{node_pfx}fn."))
+        elif sub.op == LOOP_OP and sub.body is not None:
+            prefixes.extend(_conditional_param_prefixes(sub.body, registry, prefix=f"{node_pfx}body."))
+        elif sub.op == TTT_BLOCK_OP and sub.body is not None:
+            prefixes.extend(_conditional_param_prefixes(sub.body, registry, prefix=f"{node_pfx}memory."))
+        elif sub.op == FLOW_BLOCK_OP and sub.body is not None:
+            prefixes.extend(_conditional_param_prefixes(sub.body, registry, prefix=f"{node_pfx}conditioner."))
+        elif sub.op not in STRUCTURED_OPS:
+            spec = registry.by_identity(sub.op)
+            if spec.alias == "moe" and int(sub.args["top_k"]) < int(sub.args["experts"]):
+                prefixes.append(f"{node_pfx}experts.")
+    return tuple(prefixes)
+
+
+def _try_static_tied_parameter_counts(
+    plan, registry, specs, involved: set[str], seq_lens: Mapping[str, int]
+) -> tuple[dict[str, int], int, int] | None:
+    """Resolve ties analytically for built-in flat ops and grad_block without importing ``torch``.
+
+    Returns ``None`` on any custom op, unsupported structured op, or invalid tie so the
     caller can fall back to the authoritative meta-device ``hndl.torch`` probe.
     """
     node_params: dict[str, dict[str, tuple[tuple[str, str], tuple[int, ...], str]]] = {}
@@ -2310,97 +2483,46 @@ def _try_static_tied_parameter_counts(
     for node in plan.nodes:
         if node.id not in involved or node.op == LOOP_OP:
             continue
-        if node.op in STRUCTURED_OPS:
-            return None
         spec = specs[node.id]
-        if not _is_builtin_spec(spec):
+        if node.op == GRAD_BLOCK_OP:
+            inner = _static_plan_state(node.body, registry, seq_lens, scope_prefix=f"{node.id}/fn/")
+            if inner is None:
+                return None
+            inner_p, inner_b = inner
+            cur_params = {f"fn.{k}": v for k, v in inner_p.items()}
+            cur_bufs = {f"fn.{k}": v for k, v in inner_b.items()}
+        elif node.op in STRUCTURED_OPS:
             return None
-        ins = {p: _resolve_shape(s, 1, seq_lens) for p, s in node.input_shapes.items()}
-        outs = {p: _resolve_shape(s, 1, seq_lens) for p, s in node.output_shapes.items()}
-        state = _static_node_state(spec.alias, node.args, ins, outs)
-        if state is None:
-            return None
-        raw_params, raw_bufs = state
-        cur_params: dict[str, tuple[tuple[str, str], tuple[int, ...], str]] = {
-            name: ((node.id, name), shape, "float") for name, shape in raw_params.items()
-        }
-        cur_bufs: dict[str, tuple[tuple[str, str], tuple[int, ...], str]] = {
-            name: ((node.id, f"buf:{name}"), shape, dtype_tag) for name, (shape, dtype_tag) in raw_bufs.items()
-        }
+        else:
+            if not _is_builtin_spec(spec):
+                return None
+            ins = {p: _resolve_shape(s, 1, seq_lens) for p, s in node.input_shapes.items()}
+            outs = {p: _resolve_shape(s, 1, seq_lens) for p, s in node.output_shapes.items()}
+            state = _static_node_state(spec.alias, node.args, ins, outs)
+            if state is None:
+                return None
+            raw_params, raw_bufs = state
+            cur_params = {
+                name: ((node.id, name), shape, "float") for name, shape in raw_params.items()
+            }
+            cur_bufs = {
+                name: ((node.id, f"buf:{name}"), shape, dtype_tag) for name, (shape, dtype_tag) in raw_bufs.items()
+            }
         cur_submods = _submodule_prefixes(cur_params, cur_bufs)
 
-        for target_p, source_ref in node.parameter_ties.items():
-            if "." not in source_ref:
-                return None
-            source_node_id, source_p = source_ref.split(".", 1)
-            if source_node_id not in node_params:
-                return None
-            src_params = node_params[source_node_id]
-            src_bufs = node_bufs[source_node_id]
-            src_submods = node_submods[source_node_id]
-
-            if target_p == "*" or target_p.endswith(".*"):
-                if source_p != "*" and not source_p.endswith(".*"):
-                    return None
-                target_prefix = "" if target_p == "*" else target_p[:-1]
-                source_prefix = "" if source_p == "*" else source_p[:-1]
-                if target_prefix and target_prefix[:-1] not in cur_submods:
-                    return None
-                if source_prefix and source_prefix[:-1] not in src_submods:
-                    return None
-                t_params = {
-                    name[len(target_prefix):]: (name, entry)
-                    for name, entry in cur_params.items()
-                    if target_prefix == "" or name.startswith(target_prefix)
-                }
-                s_params = {
-                    name[len(source_prefix):]: (name, entry)
-                    for name, entry in src_params.items()
-                    if source_prefix == "" or name.startswith(source_prefix)
-                }
-                t_bufs = {
-                    name[len(target_prefix):]: (name, entry)
-                    for name, entry in cur_bufs.items()
-                    if target_prefix == "" or name.startswith(target_prefix)
-                }
-                s_bufs = {
-                    name[len(source_prefix):]: (name, entry)
-                    for name, entry in src_bufs.items()
-                    if source_prefix == "" or name.startswith(source_prefix)
-                }
-                if set(t_params) != set(s_params) or set(t_bufs) != set(s_bufs):
-                    return None
-                for t_map, s_map, dst in ((t_params, s_params, cur_params), (t_bufs, s_bufs, cur_bufs)):
-                    for rel, (t_full, (_, t_shape, t_dtype)) in t_map.items():
-                        _, s_entry = s_map[rel]
-                        _, s_shape, s_dtype = s_entry
-                        if s_shape != t_shape or s_dtype != t_dtype:
-                            return None
-                        dst[t_full] = s_entry
-                continue
-
-            if target_p in cur_params and source_p in src_params:
-                _, t_shape, t_dtype = cur_params[target_p]
-                s_entry = src_params[source_p]
-                _, s_shape, s_dtype = s_entry
-                if s_shape != t_shape or s_dtype != t_dtype:
-                    return None
-                cur_params[target_p] = s_entry
-            elif target_p in cur_bufs and source_p in src_bufs:
-                _, t_shape, t_dtype = cur_bufs[target_p]
-                s_entry = src_bufs[source_p]
-                _, s_shape, s_dtype = s_entry
-                if s_shape != t_shape or s_dtype != t_dtype:
-                    return None
-                cur_bufs[target_p] = s_entry
-            else:
-                return None
+        if not _apply_static_ties(node, cur_params, cur_bufs, cur_submods, node_params, node_bufs, node_submods):
+            return None
 
         node_params[node.id] = cur_params
         node_bufs[node.id] = cur_bufs
         node_submods[node.id] = cur_submods
 
         # Mirror nn.Module.named_parameters(remove_duplicate=True) semantics within each node.
+        cond_prefixes = (
+            _conditional_param_prefixes(node.body, registry, prefix="fn.")
+            if node.op == GRAD_BLOCK_OP and node.body is not None
+            else ()
+        )
         local_seen: set[tuple[str, str]] = set()
         node_total = 0
         for name, (pid, shape, _) in cur_params.items():
@@ -2412,7 +2534,9 @@ def _try_static_tied_parameter_counts(
             if pid in seen:
                 shared += numel
             seen.add(pid)
-            if spec.alias == "moe" and name.startswith("experts.") and node.args["top_k"] < node.args["experts"]:
+            if spec is not None and spec.alias == "moe" and name.startswith("experts.") and node.args["top_k"] < node.args["experts"]:
+                continue
+            if cond_prefixes and name.startswith(cond_prefixes):
                 continue
             if pid in always_active:
                 shared_active += numel
@@ -2432,11 +2556,12 @@ def _tied_parameter_counts(plan, registry, specs, seq_lens: Mapping[str, int] | 
     if not involved:
         return {}, 0, 0
 
-    static = _try_static_tied_parameter_counts(plan, specs, involved, seq_lens or {})
+    static = _try_static_tied_parameter_counts(plan, registry, specs, involved, seq_lens or {})
     if static is not None:
         return static
 
-    from .torch import DTYPES, FlowBlockModule, MoEBlockModule, RouteBlockModule, TTTBlockModule, construct, _tie_parameters
+    from .torch import (DTYPES, FlowBlockModule, GradBlockModule, MoEBlockModule, RouteBlockModule,
+                        TTTBlockModule, construct, _tie_parameters)
 
     counts = {}
     layers = {}
@@ -2455,12 +2580,19 @@ def _tied_parameter_counts(plan, registry, specs, seq_lens: Mapping[str, int] | 
                 layer = TTTBlockModule(node, device="meta", registry=registry, _allow_meta=True)
             elif node.op == FLOW_BLOCK_OP:
                 layer = FlowBlockModule(node, device="meta", registry=registry, _allow_meta=True)
+            elif node.op == GRAD_BLOCK_OP:
+                layer = GradBlockModule(node, device="meta", registry=registry, _allow_meta=True)
             else:
                 layer = construct(spec, node, "meta", DTYPES[plan.dtype])
             _tie_parameters(layer, node, layers, compute_dtype=DTYPES[plan.dtype])
             layers["n_" + node.id] = layer
             parameters = dict(layer.named_parameters())
             counts[node.id] = sum(p.numel() for p in parameters.values())
+            cond_prefixes = (
+                _conditional_param_prefixes(node.body, registry, prefix="fn.")
+                if node.op == GRAD_BLOCK_OP and node.body is not None
+                else ()
+            )
             for name, p in parameters.items():
                 if p in seen:
                     shared += p.numel()
@@ -2478,6 +2610,8 @@ def _tied_parameter_counts(plan, registry, specs, seq_lens: Mapping[str, int] | 
                     and name.startswith("branches.")
                     and len(node.branches) > 1
                 ):
+                    continue
+                if cond_prefixes and name.startswith(cond_prefixes):
                     continue
                 if p in always_active:
                     shared_active += p.numel()
@@ -2677,6 +2811,29 @@ def profile_plan(
             affine_flops_per_elem = 8 if node.args.get("scale_clamp") is not None else 5
             flops = body_prof.forward_flops + affine_flops_per_elem * active_elems
             state = body_prof.kv_cache_bytes
+            peak = max(peak, live + body_prof.peak_activation_bytes)
+        elif node.op == GRAD_BLOCK_OP:
+            alias = "grad_block"
+            x_shape = ins["x"]
+            body_prof = profile_plan(
+                node.body,
+                batch_size=x_shape[0],
+                sequence_lengths=seq_lens,
+                cache_capacity=cache_capacity,
+                absorbed_mla=absorbed_mla if isinstance(absorbed_mla, bool) else False,
+                _resolved_loop_steps=loop_step_map,
+                _prefix=_prefix + node.id + "/",
+            )
+            total = body_prof.total_parameters
+            active = body_prof.active_parameters
+            if node.id in counts:
+                inactive = total - active
+                total = counts[node.id]
+                active = max(0, total - inactive)
+            body_applied = body_prof.applied_parameters if body_prof.applied_parameters is not None else body_prof.active_parameters
+            applied_total += body_applied
+            flops = 3 * body_prof.forward_flops
+            state = 0
             peak = max(peak, live + body_prof.peak_activation_bytes)
         else:
             spec = specs[node.id]

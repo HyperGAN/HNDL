@@ -557,6 +557,34 @@ x_rec = invert_flow(flow, out["z"], cond=cond)  # exact KV-cached sequential inv
 
 `FlowBlockModule.inverse(...)` and `invert_flow(model, z, ...)` automatically accelerate causal streamable conditioners (`transformer_block`, `attention`, `sdpa`, `pos_embed`, `mamba2`, `mamba3`, `gated_delta_attention`) with `InferenceCache` KV/state caching and fall back cleanly to exact prefix evaluation for non-streamable or differentiable paths. Standalone codegen (`plan.to_python_source()`) emits both `forward` and `.inverse()` with zero HNDL dependency. See [examples/networks/tarflow_tiny.hndl](https://github.com/HyperGAN/HNDL/blob/master/examples/networks/tarflow_tiny.hndl) for a 4-block alternating deep-shallow TarFlow/STARFlow recipe.
 
+### Explicit input-gradient / energy-based blocks (`input_grad(...)`)
+
+For Energy-Based Transformers (EBT, `arXiv:2507.02092`), Equilibrium Matching (EqM-E, `arXiv:2510.02300`), and conservative $E(3)$-equivariant force fields ($F = -\nabla_x E_\theta(x)$), `input_grad(fn_macro, x, const=..., create_graph="auto")` (or `ops.input_grad(...)` in Python) wraps an arbitrary HNDL subgraph into a Schema-2 higher-order block returning `(out, grad_x)` where `grad_x = d(out.sum()) / dx`:
+
+```python
+from hndl.torch import network
+
+ebt = network(
+    """
+    def energy_fn(cand, ctx):
+        h = concat(ctx, cand, dim=1)
+        h = transformer_block(h, 4, causal=False, norm="rms_norm", rope=True, name="tf")
+        return linear(mean(h, 1), 1, bias=False, name="e_head")
+
+    def refine_step(cand, ctx):
+        _, g = input_grad(energy_fn, cand, const={"ctx": ctx}, name="ebm")
+        return sub(cand, scale(g, 0.1))
+
+    out = loop(refine_step, z, const={"ctx": x}, steps=3, name="gd")
+    """,
+    input_shape={"x": ("B", 8, 32), "z": ("B", 4, 32)},
+    output_shape=("B", 4, 32),
+    device="cpu",
+)
+```
+
+When `create_graph` resolves to `True`, inner attention runs safely under `SDPBackend.MATH` (including under `build(plan, checkpoint=True)`) so bi-level 2nd-order outer BPTT gradients work identically on CPU and CUDA, and `plan.to_python_source()` emits a self-contained zero-HNDL `_GradBlock`. See [examples/networks/ebt_tiny.hndl](https://github.com/HyperGAN/HNDL/blob/master/examples/networks/ebt_tiny.hndl), [examples/networks/eqm_energy_tiny.hndl](https://github.com/HyperGAN/HNDL/blob/master/examples/networks/eqm_energy_tiny.hndl), and [examples/networks/egnn_force_tiny.hndl](https://github.com/HyperGAN/HNDL/blob/master/examples/networks/egnn_force_tiny.hndl).
+
 ## Load a config file
 
 Save declarative operation calls and optional assignments in a file such as `generator.hndl`, using the same syntax as `generator_config` above. Load it with constraints from your application:
