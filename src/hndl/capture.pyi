@@ -3266,6 +3266,37 @@ and eval behavior. Supports ranks 2 through 5, ``fwAD``, and tokenwise
 incremental streaming.
         """
         ...
+    def log_linear_scan(self, q: Symbol, k: Symbol, v: Symbol, lam: Symbol, heads: int, *, log_decay: Symbol | None = None, head_dim: int = 0, v_head_dim: int = 0, max_levels: int = 0, normalize: bool = False, eps: float = 1e-06, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Log-Linear Attention (arXiv:2506.04761) causal Fenwick-tree multi-scale linear scan.
+
+        Composable Log-Linear Attention scan (arXiv:2506.04761) on pre-projected
+``q[B, T, H*D_k]``, ``k[B, T, H*D_k]``, ``v[B, T, H*D_v]``, per-level scale
+weights ``lam[B, T, H*L]``, and optional causal log-decay
+``log_decay[B, T, H]``.
+
+Decomposes the causal prefix ``[0..t]`` into disjoint power-of-two Fenwick
+tree dyadic buckets at hierarchical scales ``ell = 0 .. L-1``:
+
+```text
+ell(t, t) = 0
+ell(t, s) = min(msb(t ^ s), L - 1)   for 0 <= s < t
+o_{t, h}  = sum_{s <= t} lam_{t, h, ell(t, s)} * exp(sum_{tau = s+1}^{t} g_{tau, h}) * (q_{t, h}^T k_{s, h}) v_{s, h}
+```
+
+- **Training / parallel forward**: evaluates the hierarchical HODLR / Fenwick
+  decomposition in exact ``O(B H T min(L, ceil(log2 T)) D_k D_v)`` batched
+  matrix multiplications with zero ``O(T^2)`` attention materialization and
+  subtraction-free cumulative log-decay (clamped to ``<= 0`` so causal
+  decay weights stay in ``(0, 1]``; exact identity on non-positive log-decay
+  gates) for overflow-free gradients even under extreme negative decay rates.
+- **Incremental decoding (`InferenceCache`)**: maintains at most ``L`` active
+  Fenwick summary buckets ``S[B, H, L, D_k, D_v]`` (plus ``Z[B, H, L, D_k]``
+  when ``normalize=True``) in float32/float64, updating via binary-counter
+  carry merges in ``O(L D_k D_v) = O(D_k D_v log T)`` time and memory per step
+  while matching full-sequence execution bit-for-bit across arbitrary chunk
+  splits and sequence lengths (including extrapolation past ``2^L``).
+        """
+        ...
     @overload
     def mamba2(self, x: Symbol, d_model: int | None = None, *, d_state: int = 64, d_conv: int = 4, expand: int = 2, heads: int = 8, head_dim: int = 64, chunk_size: int = 64, bias: bool = False, conv_bias: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """State Space Duality (SSD) block from Mamba-2.
@@ -3503,6 +3534,39 @@ axis accumulates rounding error, which ``sum`` shares.
 Shape inference is bidirectional: a known output fixes every non-reduced
 input axis, but the extent of the reduced axis itself carries no
 information backward and must come from the input side.
+        """
+        ...
+    def mesa_scan(self, q: Symbol, k: Symbol, v: Symbol, forget: Symbol, beta: Symbol, heads: int, *, cg_steps: int = 4, init_lambda: float = 0.0, eps: float = 1e-06, head_dim: int = 0, v_head_dim: int = 0, chunk_size: int = 64, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """MesaNet (arXiv:2506.05233) causal exponentially-weighted ridge regression scan solved via Conjugate Gradient.
+
+        Composable MesaNet scan (arXiv:2506.05233) solving causal
+exponentially-weighted ridge regression at every position via ``K``
+Conjugate Gradient (CG) iterations:
+
+```text
+H_t = gamma_t * H_{t-1} + beta_t * k_t k_t^T          in R^{D_k x D_k}
+G_t = gamma_t * G_{t-1} + beta_t * v_t k_t^T          in R^{D_v x D_k}
+x_t = CG_K(H_t + diag(softplus(lambda_raw)), q_t)
+o_t = G_t x_t                                          in R^{D_v}
+```
+
+- **Chunked parallel training forward**: avoids materializing ``O(T D_k^2)``
+  per-token Hessian states by keeping only chunk-boundary states
+  ``H_prev[B, H, N_c, D_k, D_k]`` and evaluating ``(H_t + Lambda) p_t`` via
+  gated causal linear attention inside each of the ``K`` CG iterations.
+  Intra-chunk decay factors are computed branchlessly in ``O(log C)``
+  parallel multiplications (exact even at ``forget = 0``). Gates ``forget``
+  and ``beta`` are clamped to ``[0, 1]`` and ``[0, +inf)`` respectively
+  (exact identity on ``sigmoid`` / ``softplus`` gates) so ``H_t + Lambda``
+  is always strictly symmetric positive definite.
+- **Runtime-tunable test-time compute**: call ``configure_cg_steps(K)`` (or
+  pass ``cg_steps=K`` to ``forward``) to scale CG iterations smoothly at
+  inference time; as ``K -> D_k``, ``x_t`` converges to the exact ridge
+  solution ``torch.linalg.solve(H_t + diag(softplus(lambda_raw)), q_t)``.
+- **Constant-memory ``InferenceCache`` streaming**: stores exact ``O(1)``
+  recurrent state ``H[B, H, D_k, D_k]`` and ``G[B, H, D_v, D_k]`` in
+  float32/float64, matching full-sequence evaluation across arbitrary chunk
+  splits.
         """
         ...
     @overload
