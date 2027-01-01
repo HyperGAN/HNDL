@@ -1,0 +1,9 @@
+{
+  "title": "Tiny MesaNet Locally Optimal Test-Time Training Language Model",
+  "description": "A 16-token causal MesaNet language model: token embeddings followed by 2 pre-RMSNorm Mesa blocks (short causal depthwise conv1d + SiLU + L2-norm on Q/K, 4-head exponentially-weighted ridge regression solved via 4-step chunked Conjugate Gradient with learned per-head diagonal regularization, SiLU-gated RMSNorm output, and SwiGLU FFNs), final RMSNorm, and a linear LM head. Supports O(1) recurrent InferenceCache streaming and runtime-tunable cg_steps.",
+  "input_shape": ["B", 16],
+  "output_shape": ["B", 16, 128],
+  "input_dtype": "int64",
+  "parameters": 38320,
+  "reference": "Architecture follows von Oswald, Scherrer, Kobayashi, Versari, Yang, Mittal, Pascanu, Agüera y Arcas, and Sacramento 2025/2026, \"MesaNet: Sequence Modeling by Locally Optimal Test-Time Training\" (arXiv:2506.05233); parameter count checked against plain PyTorch: tok_emb 128·32 = 4,096, 2 blocks each (mesa_norm 32 + q/k/v/gate/o_proj 5·1,024 + depthwise conv_q/conv_k 2·160 + forget/beta_proj 2·132 + mesa lambda_raw 32 + out_norm 32 + ffn_norm 32 + SwiGLU 9,216 = 15,048) = 30,096, final_norm 32, lm_head 32·128 = 4,096; total 4,096 + 30,096 + 32 + 4,096 = 38,320."
+}

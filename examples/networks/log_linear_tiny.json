@@ -1,0 +1,9 @@
+{
+  "title": "Tiny Log-Linear Attention Language Model",
+  "description": "A 16-token causal Log-Linear Attention language model: token embeddings followed by 2 pre-RMSNorm Fenwick-tree multi-scale linear-attention blocks (4 heads, 4 dyadic levels, per-level sigmoid scale weights, causal log-decay, SiLU-gated RMSNorm output, and SwiGLU FFNs), final RMSNorm, and a linear LM head. Supports O(log T) Fenwick-bucket InferenceCache streaming.",
+  "input_shape": ["B", 16],
+  "output_shape": ["B", 16, 128],
+  "input_dtype": "int64",
+  "parameters": 134120,
+  "reference": "Architecture follows Guo, Yang, Goel, Xing, Dao, and Kim 2025, \"Log-Linear Attention\" (arXiv:2506.04761); parameter count checked against plain PyTorch: tok_emb 128·64 = 8,192, 2 blocks each (attn_norm 64 + q/k/v/gate/o_proj 5·4,096 + lam_proj 1,040 + decay_proj 260 + out_norm 64 + ffn_norm 64 + SwiGLU 36,864 = 58,836) = 117,672, final_norm 64, lm_head 64·128 = 8,192; total 8,192 + 117,672 + 64 + 8,192 = 134,120."
+}

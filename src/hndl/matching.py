@@ -63,6 +63,7 @@ _ALWAYS_STATELESS_OPS: frozenset[str] = frozenset({
     "l2_norm@1",
     "leaky_relu@1",
     "log@1",
+    "log_linear_scan@1",
     "matmul@1",
     "max_pool2d@1",
     "mean@1",
@@ -357,6 +358,11 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
         head_dim = int(args.get("head_dim", 0) or (d // heads))
         kv_heads = int(args.get("kv_heads", 0) or heads)
         return (op, d, heads, head_dim, kv_heads)
+
+    if op == "mesa_scan@1":
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (int(in_s["q"][2]) // heads))
+        return (op, heads, head_dim)
 
     if op == "ark_attention@1":
         d = int(in_s["x"][-1])
