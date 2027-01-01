@@ -479,7 +479,15 @@ class PreparedNetwork(nn.Module):
         return entry
 
     def _capture_supported(self, inputs):
-        from .types import FLOW_BLOCK_OP, GRAD_BLOCK_OP, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, TTT_BLOCK_OP
+        from .types import (
+            FLOW_BLOCK_OP,
+            GRAD_BLOCK_OP,
+            JVP_BLOCK_OP,
+            LOOP_OP,
+            MOE_BLOCK_OP,
+            ROUTE_BLOCK_OP,
+            TTT_BLOCK_OP,
+        )
 
         def _check_graph(graph_mod):
             for node in graph_mod.plan.nodes:
@@ -519,6 +527,11 @@ class PreparedNetwork(nn.Module):
                     raise HNDLError(
                         "E_UNSUPPORTED",
                         f"CUDA capture does not support grad_block {node.id!r}",
+                    )
+                if node.op == JVP_BLOCK_OP:
+                    raise HNDLError(
+                        "E_UNSUPPORTED",
+                        f"CUDA capture does not support jvp_block {node.id!r}",
                     )
                 builtin = type(layer).__module__.startswith(("hndl.operators.", "torch.nn."))
                 pretrained = graph_mod.plan.registry.by_identity(node.op).alias == "pretrained"

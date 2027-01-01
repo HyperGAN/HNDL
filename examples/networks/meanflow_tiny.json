@@ -1,0 +1,19 @@
+{
+  "title": "Tiny MeanFlow DiT (Forward-Mode JVP One-Step Generative Model)",
+  "description": "MeanFlow Diffusion Transformer over 4x4 latent tokens z[B, 16, 32], dual timesteps r, t[B, 1], tangents (v_z, v_t), and conditioning vector c[B, 32]: embeds t and (t - r) via sinusoidal embeddings into a 2-block AdaLN-Zero / 2D-RoPE / QK-RMSNorm / SwiGLU DiT wrapped in jvp(..., stop_tangent_grad=True) to emit average velocity u, detached JVP total derivative du_dt, and the MeanFlow regression target u_tgt = v_z - (t - r) * sg(du_dt).",
+  "input_shape": {
+    "z": ["B", 16, 32],
+    "t": ["B", 1],
+    "r": ["B", 1],
+    "v_z": ["B", 16, 32],
+    "v_t": ["B", 1],
+    "c": ["B", 32]
+  },
+  "output_shape": {
+    "u": ["B", 16, 32],
+    "du_dt": ["B", 16, 32],
+    "u_tgt": ["B", 16, 32]
+  },
+  "parameters": 42944,
+  "reference": "Architecture follows Geng et al. 2025, \"Mean Flows for One-step Generative Modeling\" (NeurIPS 2025, arXiv:2505.13447; also underpins Improved Mean Flows / iMF, arXiv:2512.02012); parameter count checked against plain PyTorch: 3 conditioning MLPs (t, t-r, c) each 2*(32*32+32)=2,112 -> 6,336 + 2 DiT blocks each (attn_adaln 32*96+96=3,168 + attention q/k/v/o 4*(32*32+32)+q_norm 8+k_norm 8=4,240 + ffn_adaln 3,168 + SwiGLU 3*32*64=6,144 -> 16,720) + final_adaln 32*64+64=2,112 + out_proj 1,056 = 42,944."
+}

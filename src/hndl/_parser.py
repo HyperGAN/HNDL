@@ -59,6 +59,7 @@ ROUTE_CONSTRUCT = "route"
 TTT_CONSTRUCT = "ttt_memory"
 AFFINE_FLOW_CONSTRUCT = "affine_flow"
 INPUT_GRAD_CONSTRUCT = "input_grad"
+JVP_CONSTRUCT = "jvp"
 _LOOP_KWARGS = frozenset({
     "state", "const", "steps", "step_input", "step_dtype",
     "backprop_steps", "halt_port", "halt_mode", "halt_threshold",
@@ -82,6 +83,9 @@ _FLOW_BLOCK_KWARGS = frozenset({
 })
 _GRAD_BLOCK_KWARGS = frozenset({
     "x", "const", "create_graph", "name", "init", "trainable", "tie",
+})
+_JVP_BLOCK_KWARGS = frozenset({
+    "primals", "tangents", "const", "stop_tangent_grad", "name", "init", "trainable", "tie",
 })
 _LOOP_FORM = "`for _ in range(N):`"
 _ESCAPE_HATCH = "use network_from_callable (native Python) for index-dependent logic"
@@ -328,6 +332,8 @@ class Validator:
             self.reject("affine_flow cannot be rebound; it is reserved for structured invertible normalizing flows", node)
         if INPUT_GRAD_CONSTRUCT in names:
             self.reject("input_grad cannot be rebound; it is reserved for structured input-gradient blocks", node)
+        if JVP_CONSTRUCT in names:
+            self.reject("jvp cannot be rebound; it is reserved for structured forward-mode JVP blocks", node)
         matching_constants = [name for name in non_discard if name in self.constants]
         if matching_constants:
             self.reject(f"Constant '{matching_constants[0]}' cannot be rebound", node, code="E_BINDING")
@@ -370,6 +376,8 @@ class Validator:
             self.reject("affine_flow cannot be rebound; it is reserved for structured invertible normalizing flows", node)
         if name == INPUT_GRAD_CONSTRUCT:
             self.reject("input_grad cannot be rebound; it is reserved for structured input-gradient blocks", node)
+        if name == JVP_CONSTRUCT:
+            self.reject("jvp cannot be rebound; it is reserved for structured forward-mode JVP blocks", node)
         if name == LOOP_TARGET:
             self.reject("_ cannot be used as a macro name", node)
         if name in self.constants:
@@ -384,7 +392,7 @@ class Validator:
                 self.reject("Macro parameter must be a valid identifier", node)
             if p in self.aliases:
                 self.reject("Registered operator aliases cannot be used as parameters", node, code="E_NAME")
-            if p in (LOOP_ITERATOR, LOOP_CONSTRUCT, ROUTE_CONSTRUCT, TTT_CONSTRUCT, AFFINE_FLOW_CONSTRUCT, INPUT_GRAD_CONSTRUCT, LOOP_TARGET, "name"):
+            if p in (LOOP_ITERATOR, LOOP_CONSTRUCT, ROUTE_CONSTRUCT, TTT_CONSTRUCT, AFFINE_FLOW_CONSTRUCT, INPUT_GRAD_CONSTRUCT, JVP_CONSTRUCT, LOOP_TARGET, "name"):
                 self.reject(f"{p} cannot be used as a macro parameter", node)
             if p in self.constants:
                 self.reject(f"Macro parameter {p!r} collides with defined constant", node, code="E_BINDING")
@@ -414,6 +422,9 @@ class Validator:
                 if (n.func.id == INPUT_GRAD_CONSTRUCT and n.args
                         and isinstance(n.args[0], ast.Name) and n.args[0].id == name):
                     self.reject(f"Recursion is forbidden; macro {name!r} cannot differentiate itself via input_grad", node)
+                if (n.func.id == JVP_CONSTRUCT and n.args
+                        and isinstance(n.args[0], ast.Name) and n.args[0].id == name):
+                    self.reject(f"Recursion is forbidden; macro {name!r} cannot differentiate itself via jvp", node)
 
         defaults = {}
         for param, value in zip(reversed(params), reversed(node.args.defaults)):
@@ -502,6 +513,8 @@ class Validator:
                     self.reject("affine_flow cannot be rebound", target)
                 if name == INPUT_GRAD_CONSTRUCT:
                     self.reject("input_grad cannot be rebound", target)
+                if name == JVP_CONSTRUCT:
+                    self.reject("jvp cannot be rebound", target)
                 if name in self.constants:
                     self.reject(f"Constant '{name}' cannot be rebound", target, code="E_BINDING")
                 if name != LOOP_TARGET and name in targets:
@@ -582,6 +595,8 @@ class Validator:
             self.reject("affine_flow is reserved for structured flow calls affine_flow(cond_macro, x, ...)", node)
         if isinstance(node, ast.Name) and node.id == INPUT_GRAD_CONSTRUCT:
             self.reject("input_grad is reserved for structured input-gradient calls input_grad(fn_macro, x, ...)", node)
+        if isinstance(node, ast.Name) and node.id == JVP_CONSTRUCT:
+            self.reject("jvp is reserved for structured forward-mode JVP calls jvp(fn_macro, primals, tangents, ...)", node)
         comprehension = self.COMPREHENSIONS.get(type(node))
         if comprehension is not None:
             self.reject(f"{comprehension} are not permitted; use {_LOOP_FORM} to repeat statements", node)
@@ -887,6 +902,72 @@ class Validator:
             "source": self.location(node),
         }
 
+    def _parse_jvp_tensors(self, arg, *, depth=1):
+        if isinstance(arg, (ast.Tuple, ast.List)):
+            if not arg.elts:
+                self.reject("jvp() primals and tangents tuples must contain at least one tensor", arg, code="E_ARGUMENT")
+            return {
+                "kind": "tensor_tuple",
+                "items": [self.expression(elt, assignment=True, depth=depth + 1) for elt in arg.elts],
+                "source": self.location(arg),
+            }
+        return self.expression(arg, assignment=True, depth=depth + 1)
+
+    def _jvp_block_call(self, node, depth=1):
+        self._check_depth(node, depth)
+        if any(isinstance(arg, ast.Starred) for arg in node.args):
+            self.reject("Star argument expansion is not permitted", node)
+        kw_names = self.keywords(node)
+        unknown = sorted(set(kw_names) - _JVP_BLOCK_KWARGS)
+        if unknown:
+            self.reject(f"Unknown jvp() argument(s): {', '.join(unknown)}", node, code="E_ARGUMENT")
+        if len(node.args) < 1:
+            self.reject("jvp() requires a defined macro name as its first argument", node, code="E_ARGUMENT")
+        if len(node.args) > 4:
+            self.reject(
+                "jvp() accepts at most 4 positional arguments (fn_macro, primals, tangents, const)",
+                node,
+                code="E_ARGUMENT",
+            )
+        body_arg = node.args[0]
+        if not isinstance(body_arg, ast.Name):
+            self.reject("jvp() first argument must be a defined def macro name", body_arg, code="E_SYNTAX")
+        if body_arg.id not in self.macros or body_arg.id in self.bound_values:
+            self.reject(f"jvp() target macro {body_arg.id!r} is not defined", body_arg, code="E_NAME")
+        parsed_args = []
+        for idx, arg in enumerate(node.args[1:]):
+            if idx == 2:
+                if isinstance(arg, ast.Constant) and arg.value is None:
+                    parsed_args.append({"kind": "literal", "value": None})
+                elif isinstance(arg, ast.Dict):
+                    parsed_args.append(self._tensor_dict(arg, depth=depth + 1))
+                else:
+                    parsed_args.append(self.expression(arg, assignment=True, depth=depth + 1))
+            else:
+                parsed_args.append(self._parse_jvp_tensors(arg, depth=depth + 1))
+        parsed_kwargs = []
+        for kw in node.keywords:
+            if kw.arg == "const":
+                if isinstance(kw.value, ast.Constant) and kw.value.value is None:
+                    parsed_kwargs.append(["const", {"kind": "literal", "value": None}])
+                elif isinstance(kw.value, ast.Dict):
+                    parsed_kwargs.append(["const", self._tensor_dict(kw.value, depth=depth + 1)])
+                else:
+                    parsed_kwargs.append(["const", self.expression(kw.value, assignment=True, depth=depth + 1)])
+            elif kw.arg in ("primals", "tangents"):
+                parsed_kwargs.append([kw.arg, self._parse_jvp_tensors(kw.value, depth=depth + 1)])
+            elif kw.arg == "init":
+                parsed_kwargs.append(["init", self.literal(kw.value, initializers=True, depth=depth + 1)])
+            else:
+                parsed_kwargs.append([kw.arg, self.literal(kw.value, depth=depth + 1)])
+        return {
+            "kind": "jvp_block_call",
+            "macro": body_arg.id,
+            "args": parsed_args,
+            "kwargs": parsed_kwargs,
+            "source": self.location(node),
+        }
+
     def expression(self, node, *, assignment=False, initializers=False, depth=1):
         self._check_depth(node, depth)
         self.reserved(node)
@@ -914,6 +995,8 @@ class Validator:
                 return self._flow_block_call(node, depth=depth + 1)
             if alias == INPUT_GRAD_CONSTRUCT:
                 return self._grad_block_call(node, depth=depth + 1)
+            if alias == JVP_CONSTRUCT:
+                return self._jvp_block_call(node, depth=depth + 1)
             if (alias == MOE_CONSTRUCT and node.args
                     and isinstance(node.args[0], ast.Name)
                     and node.args[0].id in self.macros
@@ -1025,7 +1108,7 @@ def _node_count(record):
         return 1 + sum(map(_node_count, record["args"])) + sum(_node_count(value) for _, value in record["kwargs"])
     if kind == "route_block_call":
         return 1 + sum(map(_node_count, record["args"])) + sum(_node_count(value) for _, value in record["kwargs"])
-    if kind in ("ttt_block_call", "flow_block_call", "grad_block_call"):
+    if kind in ("ttt_block_call", "flow_block_call", "grad_block_call", "jvp_block_call"):
         return 1 + sum(map(_node_count, record["args"])) + sum(_node_count(value) for _, value in record["kwargs"])
     if kind == "tensor_dict":
         return sum(_node_count(value) for _, value in record["items"])
@@ -1040,10 +1123,10 @@ def parse(source, aliases):
     aliases = tuple(aliases)
     if ("x" in aliases or "out" in aliases or LOOP_ITERATOR in aliases or LOOP_CONSTRUCT in aliases
             or ROUTE_CONSTRUCT in aliases or TTT_CONSTRUCT in aliases or AFFINE_FLOW_CONSTRUCT in aliases
-            or INPUT_GRAD_CONSTRUCT in aliases):
+            or INPUT_GRAD_CONSTRUCT in aliases or JVP_CONSTRUCT in aliases):
         raise HNDLError(
             "E_NAME",
-            "Operator aliases x, out, range, loop, route, ttt_memory, affine_flow and input_grad are reserved by the declarative frontend",
+            "Operator aliases x, out, range, loop, route, ttt_memory, affine_flow, input_grad and jvp are reserved by the declarative frontend",
         )
     shadowed = sorted(SCHEME_NAMES.intersection(aliases))
     if shadowed:

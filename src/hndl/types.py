@@ -30,7 +30,11 @@ ROUTE_BLOCK_OP = "route_block@1"
 TTT_BLOCK_OP = "ttt_block@1"
 FLOW_BLOCK_OP = "flow_block@1"
 GRAD_BLOCK_OP = "grad_block@1"
-STRUCTURED_OPS = frozenset({LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, TTT_BLOCK_OP, FLOW_BLOCK_OP, GRAD_BLOCK_OP})
+JVP_BLOCK_OP = "jvp_block@1"
+STRUCTURED_OPS = frozenset({
+    LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, TTT_BLOCK_OP, FLOW_BLOCK_OP, GRAD_BLOCK_OP, JVP_BLOCK_OP,
+})
+MAX_JVP_PRIMALS = 8
 MAX_EXTERNAL_PORTS = 32
 BATCH = "B"
 MAX_BATCH_MULTIPLE = 1024
@@ -261,6 +265,16 @@ def moe_block_router_dim(x_shape: tuple[Any, ...], granularity: str) -> int:
     if len(x_shape) >= 4:
         return int(x_shape[1])
     return int(x_shape[-1])
+
+
+def jvp_primal_ports(num_primals: int) -> tuple[str, ...]:
+    """Canonical primal input port names for a ``jvp_block@1`` node."""
+    return (EXTERNAL_INPUT,) if num_primals == 1 else tuple(f"x{i}" for i in range(num_primals))
+
+
+def jvp_tangent_ports(num_primals: int) -> tuple[str, ...]:
+    """Canonical tangent input port names for a ``jvp_block@1`` node."""
+    return ("v",) if num_primals == 1 else tuple(f"v{i}" for i in range(num_primals))
 
 
 def _collect_loop_defaults(plan: ResolvedPlan) -> dict[str, int]:
@@ -596,7 +610,7 @@ class ResolvedPlan(Immutable):
                 raise HNDLError("E_STATE_VERSION", "Expected plan schema 1 and resolution version 1")
             raise HNDLError(
                 "E_STATE_VERSION",
-                "Expected plan schema 2 for plans containing structured (loop/moe_block/route_block/ttt_block/flow_block/grad_block) nodes and resolution version 1",
+                "Expected plan schema 2 for plans containing structured (loop/moe_block/route_block/ttt_block/flow_block/grad_block/jvp_block) nodes and resolution version 1",
             )
         data = dict(data)
         serialized_nodes = data.pop("nodes")
@@ -670,7 +684,7 @@ class ResolvedPlan(Immutable):
                     raise HNDLError("E_STATE_VERSION", "Expected plan schema 1 and resolution version 1")
                 raise HNDLError(
                     "E_STATE_VERSION",
-                    "Expected plan schema 2 for plans containing structured (loop/moe_block/route_block/ttt_block/flow_block/grad_block) nodes and resolution version 1",
+                    "Expected plan schema 2 for plans containing structured (loop/moe_block/route_block/ttt_block/flow_block/grad_block/jvp_block) nodes and resolution version 1",
                 )
             # The digests detect corruption and hand edits; they are not a
             # signature. Consistency with the operators is checked below.
@@ -711,6 +725,8 @@ class ResolvedPlan(Immutable):
             return "flow_block"
         if op == GRAD_BLOCK_OP:
             return "grad_block"
+        if op == JVP_BLOCK_OP:
+            return "jvp_block"
         if self.registry is not None:
             try:
                 return self.registry.by_identity(op).alias
@@ -751,6 +767,11 @@ class ResolvedPlan(Immutable):
                 elif node.op == GRAD_BLOCK_OP:
                     lines.append(
                         f"  grad_block body (create_graph={node.args.get('create_graph')!r}):"
+                    )
+                elif node.op == JVP_BLOCK_OP:
+                    lines.append(
+                        f"  jvp_block body (num_primals={node.args.get('num_primals', 1)}, "
+                        f"stop_tangent_grad={bool(node.args.get('stop_tangent_grad', False))!r}):"
                     )
                 else:
                     lines.append(f"  loop body (steps={node.args.get('steps')}):")
@@ -810,6 +831,11 @@ class ResolvedPlan(Immutable):
                 op_name = f"flow_block(reverse={bool(node.args.get('reverse', False))})"
             elif node.op == GRAD_BLOCK_OP:
                 op_name = f"grad_block(create_graph={node.args.get('create_graph', 'auto')})"
+            elif node.op == JVP_BLOCK_OP:
+                op_name = (
+                    f"jvp_block(primals={node.args.get('num_primals', 1)}, "
+                    f"stop_tangent_grad={bool(node.args.get('stop_tangent_grad', False))})"
+                )
             sanitized = node.id.replace("-", "_").replace(".", "_")
             in_s = ", ".join(f"{p}:{format_shape(s)}" for p, s in node.input_shapes.items()) if len(node.input_shapes) > 1 else (format_shape(next(iter(node.input_shapes.values()))) if node.input_shapes else "")
             out_s = ", ".join(f"{p}:{format_shape(s)}" for p, s in node.output_shapes.items()) if len(node.output_shapes) > 1 else (format_shape(next(iter(node.output_shapes.values()))) if node.output_shapes else "")
@@ -999,6 +1025,10 @@ def diff_plans(plan1: ResolvedPlan, plan2: ResolvedPlan) -> PlanDiff:
                     bp, bf = _safe_profile(node.body)
                     params += bp
                     flops += 3 * bf
+                elif node.op == JVP_BLOCK_OP and node.body is not None:
+                    bp, bf = _safe_profile(node.body)
+                    params += bp
+                    flops += 3 * bf
             return params, flops
 
     p1, f1 = _safe_profile(plan1)
@@ -1038,6 +1068,11 @@ def format_plan_table(plan: ResolvedPlan, label: str) -> str:
             op_name = f"flow_block(reverse={bool(node.args.get('reverse', False))})"
         elif node.op == GRAD_BLOCK_OP:
             op_name = f"grad_block(create_graph={node.args.get('create_graph', 'auto')})"
+        elif node.op == JVP_BLOCK_OP:
+            op_name = (
+                f"jvp_block(primals={node.args.get('num_primals', 1)}, "
+                f"stop_tangent_grad={bool(node.args.get('stop_tangent_grad', False))})"
+            )
         if chain:
             rows.append((str(index), node.id, op_name,
                          format_shape(next(iter(node.input_shapes.values()))),

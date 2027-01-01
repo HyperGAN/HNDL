@@ -1,0 +1,40 @@
+# MeanFlow (Geng et al., NeurIPS 2025, arXiv:2505.13447)
+# DiT backbone u_theta(z, r, t, c) over 4x4 latent tokens z[B, 16, 32] with dual-time
+# sinusoidal embeddings for t and (t - r), AdaLN-Zero conditioning, 2D axial RoPE,
+# QK-RMSNorm self-attention, and SwiGLU FFNs, wrapped in forward-mode jvp(..., stop_tangent_grad=True)
+# to compute the MeanFlow identity target u_tgt = v_z - (t - r) * sg(du/dt) in one pass.
+
+def meanflow_dit(z_in, t_in, r, c):
+    t_emb = sinusoidal_embed(t_in, 32, name="t_sin")
+    h_emb = sinusoidal_embed(sub(t_in, r, name="t_minus_r"), 32, name="h_sin")
+    t_feat = linear(silu(linear(t_emb, 32, name="t_fc1"), name="t_act"), 32, name="t_fc2")
+    h_feat = linear(silu(linear(h_emb, 32, name="h_fc1"), name="h_act"), 32, name="h_fc2")
+    c_feat = linear(silu(linear(c, 32, name="c_fc1"), name="c_act"), 32, name="c_fc2")
+    cond = add(add(t_feat, h_feat, name="th_sum"), c_feat, name="cond")
+
+    h = z_in
+    for _ in range(2):
+        normed_attn, gate_attn = adaln_zero(h, cond, name="attn_adaln")
+        a = attention(
+            normed_attn, 4, rope=True, spatial_shape=(4, 4), qk_norm="rms_norm", name="attn"
+        )
+        h = add(h, broadcast_mul(a, gate_attn, name="attn_gate"), name="attn_res")
+
+        normed_ffn, gate_ffn = adaln_zero(h, cond, name="ffn_adaln")
+        f = swiglu(normed_ffn, 64, bias=False, name="ffn")
+        h = add(h, broadcast_mul(f, gate_ffn, name="ffn_gate"), name="ffn_res")
+
+    h_out = adaln_zero(h, cond, gate=False, name="final_adaln")
+    return linear(h_out, 32, name="out_proj")
+
+
+u, du_dt = jvp(
+    meanflow_dit,
+    (z, t),
+    (v_z, v_t),
+    const={"r": r, "c": c},
+    stop_tangent_grad=True,
+    name="meanflow_jvp",
+)
+dt = reshape(sub(t, r, name="tr_diff"), 1, 1, name="tr_bc")
+u_tgt = sub(v_z, broadcast_mul(dt, du_dt, name="scaled_du_dt"), name="u_tgt")

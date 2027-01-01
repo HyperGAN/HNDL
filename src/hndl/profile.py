@@ -10,9 +10,9 @@ from typing import TYPE_CHECKING, Any
 from .matching import _ALWAYS_STATELESS_OPS
 from .registry import Registry
 from .resolver import _propagate_dtypes
-from .types import (FLOW_BLOCK_OP, GRAD_BLOCK_OP, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, STRUCTURED_OPS, TTT_BLOCK_OP,
-                    _collect_loop_defaults, _has_loop, _resolve_loop_steps, batch_multiple,
-                    moe_block_router_dim)
+from .types import (FLOW_BLOCK_OP, GRAD_BLOCK_OP, JVP_BLOCK_OP, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP,
+                    STRUCTURED_OPS, TTT_BLOCK_OP, _collect_loop_defaults, _has_loop, _resolve_loop_steps,
+                    batch_multiple, jvp_primal_ports, moe_block_router_dim)
 
 if TYPE_CHECKING:
     from .types import ResolvedPlan
@@ -2402,7 +2402,7 @@ def _static_plan_state(
 
     for sub in sub_plan.nodes:
         sub_scope = f"{scope_prefix}{sub.id}/"
-        if sub.op == GRAD_BLOCK_OP:
+        if sub.op in (GRAD_BLOCK_OP, JVP_BLOCK_OP):
             inner = _static_plan_state(sub.body, registry, seq_lens, scope_prefix=f"{sub_scope}fn/")
             if inner is None:
                 return None
@@ -2461,7 +2461,7 @@ def _conditional_param_prefixes(
                 prefixes.append(f"{node_pfx}branches.")
             elif sub.branches:
                 prefixes.extend(_conditional_param_prefixes(sub.branches[0], registry, prefix=f"{node_pfx}branches.0."))
-        elif sub.op == GRAD_BLOCK_OP and sub.body is not None:
+        elif sub.op in (GRAD_BLOCK_OP, JVP_BLOCK_OP) and sub.body is not None:
             prefixes.extend(_conditional_param_prefixes(sub.body, registry, prefix=f"{node_pfx}fn."))
         elif sub.op == LOOP_OP and sub.body is not None:
             prefixes.extend(_conditional_param_prefixes(sub.body, registry, prefix=f"{node_pfx}body."))
@@ -2497,7 +2497,7 @@ def _try_static_tied_parameter_counts(
         if node.id not in involved or node.op == LOOP_OP:
             continue
         spec = specs[node.id]
-        if node.op == GRAD_BLOCK_OP:
+        if node.op in (GRAD_BLOCK_OP, JVP_BLOCK_OP):
             inner = _static_plan_state(node.body, registry, seq_lens, scope_prefix=f"{node.id}/fn/")
             if inner is None:
                 return None
@@ -2533,7 +2533,7 @@ def _try_static_tied_parameter_counts(
         # Mirror nn.Module.named_parameters(remove_duplicate=True) semantics within each node.
         cond_prefixes = (
             _conditional_param_prefixes(node.body, registry, prefix="fn.")
-            if node.op == GRAD_BLOCK_OP and node.body is not None
+            if node.op in (GRAD_BLOCK_OP, JVP_BLOCK_OP) and node.body is not None
             else ()
         )
         local_seen: set[tuple[str, str]] = set()
@@ -2573,7 +2573,7 @@ def _tied_parameter_counts(plan, registry, specs, seq_lens: Mapping[str, int] | 
     if static is not None:
         return static
 
-    from .torch import (DTYPES, FlowBlockModule, GradBlockModule, MoEBlockModule, RouteBlockModule,
+    from .torch import (DTYPES, FlowBlockModule, GradBlockModule, JVPBlockModule, MoEBlockModule, RouteBlockModule,
                         TTTBlockModule, construct, _tie_parameters)
 
     counts = {}
@@ -2595,6 +2595,8 @@ def _tied_parameter_counts(plan, registry, specs, seq_lens: Mapping[str, int] | 
                 layer = FlowBlockModule(node, device="meta", registry=registry, _allow_meta=True)
             elif node.op == GRAD_BLOCK_OP:
                 layer = GradBlockModule(node, device="meta", registry=registry, _allow_meta=True)
+            elif node.op == JVP_BLOCK_OP:
+                layer = JVPBlockModule(node, device="meta", registry=registry, _allow_meta=True)
             else:
                 layer = construct(spec, node, "meta", DTYPES[plan.dtype])
             _tie_parameters(layer, node, layers, compute_dtype=DTYPES[plan.dtype])
@@ -2603,7 +2605,7 @@ def _tied_parameter_counts(plan, registry, specs, seq_lens: Mapping[str, int] | 
             counts[node.id] = sum(p.numel() for p in parameters.values())
             cond_prefixes = (
                 _conditional_param_prefixes(node.body, registry, prefix="fn.")
-                if node.op == GRAD_BLOCK_OP and node.body is not None
+                if node.op in (GRAD_BLOCK_OP, JVP_BLOCK_OP) and node.body is not None
                 else ()
             )
             for name, p in parameters.items():
@@ -2828,6 +2830,30 @@ def profile_plan(
         elif node.op == GRAD_BLOCK_OP:
             alias = "grad_block"
             x_shape = ins["x"]
+            body_prof = profile_plan(
+                node.body,
+                batch_size=x_shape[0],
+                sequence_lengths=seq_lens,
+                cache_capacity=cache_capacity,
+                absorbed_mla=absorbed_mla if isinstance(absorbed_mla, bool) else False,
+                _resolved_loop_steps=loop_step_map,
+                _prefix=_prefix + node.id + "/",
+            )
+            total = body_prof.total_parameters
+            active = body_prof.active_parameters
+            if node.id in counts:
+                inactive = total - active
+                total = counts[node.id]
+                active = max(0, total - inactive)
+            body_applied = body_prof.applied_parameters if body_prof.applied_parameters is not None else body_prof.active_parameters
+            applied_total += body_applied
+            flops = 3 * body_prof.forward_flops
+            state = 0
+            peak = max(peak, live + body_prof.peak_activation_bytes)
+        elif node.op == JVP_BLOCK_OP:
+            alias = "jvp_block"
+            first_primal = jvp_primal_ports(int(node.args.get("num_primals", 1)))[0]
+            x_shape = ins[first_primal]
             body_prof = profile_plan(
                 node.body,
                 batch_size=x_shape[0],
