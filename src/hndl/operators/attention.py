@@ -20,6 +20,9 @@ def _validate(args):
     height, width = args["spatial_shape"]
     window_mode = args.get("window_mode", "1d")
     window_size = args.get("window_size", 0)
+    chunk_size = args.get("chunk_size", 0)
+    if window_size > 0 and chunk_size > 0:
+        raise HNDLError("E_ARGUMENT", "attention chunk_size cannot be combined with window_size")
     if window_mode == "2d":
         if args.get("causal"):
             raise HNDLError("E_ARGUMENT", "window_mode='2d' cannot be combined with causal=True")
@@ -176,6 +179,75 @@ def _causal_bias(positions, device, dtype):
     return torch.full((positions, positions), float("-inf"), device=device, dtype=dtype).triu(1)
 
 
+def _chunk_blocked(positions, device, chunk_size, causal):
+    indices = torch.arange(positions, device=device)
+    same_chunk = (indices[:, None] // chunk_size) == (indices[None, :] // chunk_size)
+    if causal:
+        return (~same_chunk) | (indices[None, :] > indices[:, None])
+    return ~same_chunk
+
+
+def _chunk_bias(positions, device, dtype, chunk_size, causal):
+    blocked = _chunk_blocked(positions, device, chunk_size, causal)
+    return torch.zeros((positions, positions), device=device, dtype=dtype).masked_fill_(blocked, float("-inf"))
+
+
+def _is_forward_ad_active(*tensors):
+    if torch.compiler.is_compiling():
+        return False
+    for tensor in tensors:
+        if tensor is not None and torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None:
+            return True
+    return False
+
+
+def _softmax_with_optional_sinks(scores, sinks):
+    if sinks is not None:
+        if scores.ndim == 5:
+            batch, kv_heads, repeats, t_q, _ = scores.shape
+            sink_logits = sinks.to(dtype=scores.dtype).view(1, kv_heads, repeats, 1, 1).expand(
+                batch, kv_heads, repeats, t_q, 1
+            )
+        else:
+            batch, heads, t_q, _ = scores.shape
+            sink_logits = sinks.to(dtype=scores.dtype).view(1, heads, 1, 1).expand(batch, heads, t_q, 1)
+        combined = torch.cat((scores, sink_logits), dim=-1)
+        if combined.dtype in (torch.float16, torch.bfloat16):
+            return combined.softmax(dim=-1, dtype=torch.float32)[..., :-1].to(scores.dtype)
+        return combined.softmax(dim=-1)[..., :-1]
+    if scores.dtype in (torch.float16, torch.bfloat16):
+        return scores.softmax(dim=-1, dtype=torch.float32).to(scores.dtype)
+    return scores.softmax(dim=-1)
+
+
+def _kv_append_chunk(cache, state, key, value, chunk_size):
+    capacity = min(cache.max_seq_len, chunk_size)
+    if "key" not in state.tensors:
+        state.tensors["key"] = key.new_empty(*key.shape[:-2], capacity, key.shape[-1])
+        state.tensors["value"] = value.new_empty(*value.shape[:-2], capacity, value.shape[-1])
+    offset = state.position
+    count = key.shape[-2]
+    end = offset + count
+    chunk_start = (offset // chunk_size) * chunk_size
+    hist_len = offset - chunk_start
+    if hist_len + count <= chunk_size:
+        state.tensors["key"][..., hist_len : hist_len + count, :].copy_(key)
+        state.tensors["value"][..., hist_len : hist_len + count, :].copy_(value)
+        vis_k = state.tensors["key"][..., : hist_len + count, :]
+        vis_v = state.tensors["value"][..., : hist_len + count, :]
+    else:
+        if hist_len > 0:
+            vis_k = torch.cat((state.tensors["key"][..., :hist_len, :], key), dim=-2)
+            vis_v = torch.cat((state.tensors["value"][..., :hist_len, :], value), dim=-2)
+        else:
+            vis_k, vis_v = key, value
+        next_hist = end % chunk_size
+        if next_hist > 0:
+            state.tensors["key"][..., :next_hist, :].copy_(vis_k[..., -next_hist:, :])
+            state.tensors["value"][..., :next_hist, :].copy_(vis_v[..., -next_hist:, :])
+    return vis_k, vis_v, chunk_start
+
+
 def _reference(module):
     """Explicit ``softmax(QK^T / sqrt(head_dim) + bias + mask) V`` without a fused kernel."""
     def run(x):
@@ -214,8 +286,11 @@ def _reference(module):
             scores = scores + module.position_bias()
         window_size = getattr(module, "window_size", 0)
         window_mode = getattr(module, "window_mode", "1d")
-        if module.causal or window_size > 0:
-            if window_size > 0 and window_mode == "2d":
+        chunk_size = getattr(module, "chunk_size", 0)
+        if module.causal or window_size > 0 or chunk_size > 0:
+            if chunk_size > 0:
+                blocked = _chunk_blocked(positions, x.device, chunk_size, module.causal)
+            elif window_size > 0 and window_mode == "2d":
                 _, grid_width = module.spatial_shape
                 tokens = torch.arange(positions, device=x.device)
                 rows = tokens // grid_width
@@ -233,7 +308,8 @@ def _reference(module):
                 if window_size > 0:
                     blocked = blocked | (diff >= window_size if module.causal else diff.abs() >= window_size)
             scores = scores.masked_fill(blocked, float("-inf"))
-        weights = scores.softmax(dim=-1)
+        sinks = module.sinks if getattr(module, "attention_sinks", False) else None
+        weights = _softmax_with_optional_sinks(scores, sinks)
         out = (weights @ v).transpose(1, 2)
         output_gate = getattr(module, "output_gate", "none")
         if output_gate == "head":
@@ -247,7 +323,7 @@ def _reference(module):
 
 @operator(
     "attention",
-    param_roles={"relative_position_bias_table": "embedding"},
+    param_roles={"relative_position_bias_table": "embedding", "sinks": "operator_state"},
     summary="Multi-head self-attention over a [B, T, D] sequence.",
     shape="x[B, T, D] -> out[B, T, D]",
     relation=_relation,
@@ -325,6 +401,21 @@ def _reference(module):
             help="Post-SDPA, pre-o_proj input-dependent sigmoid gate (arXiv:2505.06708 G1): "
                  "'none' disables gating, 'head' learns one gate per head, 'elementwise' learns one gate per output channel.",
         ),
+        "attention_sinks": Arg(
+            bool,
+            False,
+            positional=False,
+            since="0.21.0",
+            help="Learn a per-head sink logit sinks[heads] concatenated onto the softmax denominator with zero value (OpenAI gpt-oss).",
+        ),
+        "chunk_size": Arg(
+            int,
+            0,
+            min=0,
+            positional=False,
+            since="0.21.0",
+            help="Non-overlapping local attention chunk length (Llama 4 iRoPE); 0 disables chunking. Cannot combine with window_size.",
+        ),
     },
     reference=_reference,
     examples=[
@@ -336,6 +427,10 @@ def _reference(module):
                 "Causal masking makes the layer autoregressive."),
         Example('attention(4, causal=True, output_gate="head")', ("B", 8, 32), ("B", 8, 32),
                 "Gated Attention (arXiv:2505.06708): per-head sigmoid gate applied before o_proj."),
+        Example("attention(4, causal=True, attention_sinks=True)", ("B", 8, 32), ("B", 8, 32),
+                "OpenAI gpt-oss learnable softmax attention sinks on causal self-attention."),
+        Example("attention(4, causal=True, rope=True, chunk_size=4)", ("B", 8, 32), ("B", 8, 32),
+                "Llama 4 non-overlapping chunked local causal RoPE attention."),
         Example("linear(16)\nattention(4, rope=True)\nlinear()", ("B", 10, 8), ("B", 10, 8),
                 "The model width 16 is set by the projection; rotary embeddings need an even head dimension."),
         Example("attention(2, spatial_shape=(4, 4), relative_position_bias=True)", ("B", 16, 16), ("B", 16, 16),
@@ -467,6 +562,15 @@ class Attention(nn.Module):
     same ``equalized`` and ``bias and qkv_bias`` settings as the Q/K/V
     projections.
 
+    **Attention sinks & chunked local attention.** Setting
+    ``attention_sinks=True`` (OpenAI ``gpt-oss``, arXiv:2508.10925) adds a
+    learnable per-head sink logit parameter ``sinks[heads]`` (parameter role
+    ``operator_state``) to the softmax denominator with a zero value term.
+    Setting ``chunk_size > 0`` (Llama 4 iRoPE, mutually exclusive with
+    ``window_size > 0``) restricts attention to non-overlapping blocks of length
+    ``chunk_size`` (causal within each chunk when ``causal=True``) and uses an
+    ``O(chunk_size)`` chunk-reset ``InferenceCache``.
+
     Everything else stays in the plan compute dtype.
     """
 
@@ -475,7 +579,7 @@ class Attention(nn.Module):
                  equalized=False, kv_heads=0, head_dim=0, qk_norm="none",
                  rope_theta=10000.0, rope_scaling="none", rope_scale=1.0,
                  window_size=0, window_mode="1d", logit_softcap=0.0, eps=1e-6,
-                 output_gate="none"):
+                 output_gate="none", attention_sinks=False, chunk_size=0):
         super().__init__()
         self.heads = heads
         self.kv_heads = kv_heads if kv_heads > 0 else heads
@@ -505,6 +609,9 @@ class Attention(nn.Module):
         self.equalized = bool(equalized)
         self.qk_norm = qk_norm
         self.window_size = int(window_size)
+        self.chunk_size = int(chunk_size)
+        if self.window_size > 0 and self.chunk_size > 0:
+            raise HNDLError("E_ARGUMENT", "attention chunk_size cannot be combined with window_size")
         if window_mode not in ("1d", "2d"):
             raise HNDLError("E_ARGUMENT", f"window_mode must be '1d' or '2d', got {window_mode!r}")
         self.window_mode = str(window_mode)
@@ -513,6 +620,9 @@ class Attention(nn.Module):
         if output_gate not in ("none", "head", "elementwise"):
             raise HNDLError("E_ARGUMENT", f"output_gate must be 'none', 'head', or 'elementwise', got {output_gate!r}")
         self.output_gate = str(output_gate)
+        self.attention_sinks = bool(attention_sinks)
+        if self.attention_sinks:
+            self.sinks = nn.Parameter(torch.zeros(self.heads))
 
         height, width = (spatial_shape, spatial_shape) if type(spatial_shape) is int else tuple(spatial_shape)
         self.spatial_shape = (int(height), int(width))
@@ -706,7 +816,8 @@ class Attention(nn.Module):
 
         valid = (row_valid[:, None, None, :] & col_valid[None, :, :, None]).reshape(1, 1, positions, k2)
         scores = scores.masked_fill(~valid, float("-inf"))
-        weights = scores.softmax(dim=-1)
+        sinks = self.sinks if self.attention_sinks else None
+        weights = _softmax_with_optional_sinks(scores, sinks)
         if self.dropout > 0.0 and self.training:
             weights = F.dropout(weights, p=self.dropout)
 
@@ -744,11 +855,16 @@ class Attention(nn.Module):
             raise HNDLError("E_UNSUPPORTED", "incremental YaRN requires a fixed frequency context; use a length-independent RoPE scaling")
         reuse_ctx = _get_kv_reuse()
         batch, count, _ = x.shape
+        chunk_start = 0
         if reuse_ctx is not None and reuse_ctx[0] == "reuse_cached":
             _, store, call_counts = reuse_ctx
             cidx = call_counts.get(id(self), 0)
             call_counts[id(self)] = cidx + 1
-            k, v, offset, end = store[(id(self), cidx)]
+            rec = store[(id(self), cidx)]
+            if len(rec) == 5:
+                k, v, offset, end, chunk_start = rec
+            else:
+                k, v, offset, end = rec
             q = _split_heads(self.q_proj(x), self.heads, self.head_dim)
             if self.qk_norm == "rms_norm":
                 q = self.q_norm(q)
@@ -759,7 +875,12 @@ class Attention(nn.Module):
                 q = _apply_rope(q, cos, sin)
             state = None
         else:
-            state = cache._node(self, node_id, x, f"attention:{self.window_size}")
+            state = cache._node(
+                self,
+                node_id,
+                x,
+                f"attention:{self.window_size}:{self.chunk_size}:{self.attention_sinks}",
+            )
             offset, end = state.position, state.position + count
             if getattr(self, "_hndl_packing", False):
                 qp, kp, vp = project(self, x, ("q_proj", "k_proj", "v_proj"))
@@ -778,15 +899,26 @@ class Attention(nn.Module):
             if self.rope:
                 cos, sin = self._get_rope_tables(end, x.device, q.dtype, start=offset, capacity=cache.max_seq_len)
                 q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
-            k, v = _kv_append(cache, state, k, v, self.window_size)
+            if self.chunk_size > 0:
+                k, v, chunk_start = _kv_append_chunk(cache, state, k, v, self.chunk_size)
+            else:
+                k, v = _kv_append(cache, state, k, v, self.window_size)
             if reuse_ctx is not None and reuse_ctx[0] == "record_cached":
                 _, store, call_counts = reuse_ctx
                 cidx = call_counts.get(id(self), 0)
                 call_counts[id(self)] = cidx + 1
-                store[(id(self), cidx)] = (k, v, offset, end)
+                store[(id(self), cidx)] = (k, v, offset, end, chunk_start)
         key_count = k.shape[-2]
         query_offset = key_count - count
-        if getattr(self, "_hndl_flex_attention", False) and (count > 1 or self.logit_softcap > 0.0):
+        sinks = self.sinks if self.attention_sinks else None
+        fwad_active = _is_forward_ad_active(q, k, v, sinks)
+        if (
+            not self.attention_sinks
+            and self.chunk_size == 0
+            and not fwad_active
+            and getattr(self, "_hndl_flex_attention", False)
+            and (count > 1 or self.logit_softcap > 0.0)
+        ):
             fused = specialized_attention(
                 q, k, v,
                 causal=(count > 1),
@@ -802,21 +934,32 @@ class Attention(nn.Module):
                 return result
         # SDPA's rectangular is_causal mask is top-left aligned. A decoding
         # chunk needs absolute, bottom-right alignment instead.
-        mask = None
-        is_causal = query_offset == 0 and count > 1
-        if count > 1 and (self.window_size > 0 or query_offset > 0):
-            mask = _decode_mask(query_offset, count, key_count, x.device, self.window_size)
+        if self.chunk_size > 0:
+            if count > 1:
+                q_pos = torch.arange(offset, end, device=x.device)[:, None]
+                k_pos = torch.arange(chunk_start, end, device=x.device)[None, :]
+                mask = (k_pos <= q_pos) & ((k_pos // self.chunk_size) == (q_pos // self.chunk_size))
+            else:
+                mask = None
             is_causal = False
-        if self.logit_softcap > 0:
+        else:
+            mask = None
+            is_causal = query_offset == 0 and count > 1
+            if count > 1 and (self.window_size > 0 or query_offset > 0):
+                mask = _decode_mask(query_offset, count, key_count, x.device, self.window_size)
+                is_causal = False
+        if self.logit_softcap > 0 or self.attention_sinks or fwad_active:
             repeats = self.heads // self.kv_heads
             qg = q.reshape(batch, self.kv_heads, repeats, count, self.head_dim)
             scores = qg @ k.unsqueeze(2).transpose(-2, -1) / math.sqrt(self.head_dim)
-            scores = self.logit_softcap * torch.tanh(scores / self.logit_softcap)
-            if mask is None and count > 1:
+            if self.logit_softcap > 0:
+                scores = self.logit_softcap * torch.tanh(scores / self.logit_softcap)
+            if mask is None and is_causal:
                 mask = _decode_mask(query_offset, count, key_count, x.device)
             if mask is not None:
                 scores = scores.masked_fill(~mask, float("-inf"))
-            attended = (scores.softmax(dim=-1) @ v.unsqueeze(2)).reshape(batch, self.heads, count, self.head_dim)
+            weights = _softmax_with_optional_sinks(scores, sinks)
+            attended = (weights @ v.unsqueeze(2)).reshape(batch, self.heads, count, self.head_dim)
         else:
             attended = F.scaled_dot_product_attention(
                 q, k, v, attn_mask=mask, is_causal=is_causal,
@@ -938,7 +1081,16 @@ class Attention(nn.Module):
                 call_counts[id(self)] = cidx + 1
                 store[(id(self), cidx)] = (k, v)
 
-        if getattr(self, "_hndl_flex_attention", False) and not (is_2d_window and self._window_2d_mode == "local"):
+        sinks = self.sinks if self.attention_sinks else None
+        fwad_active = _is_forward_ad_active(q, k, v, mask, sinks)
+
+        if (
+            not self.attention_sinks
+            and self.chunk_size == 0
+            and not fwad_active
+            and getattr(self, "_hndl_flex_attention", False)
+            and not (is_2d_window and self._window_2d_mode == "local")
+        ):
             fused = specialized_attention(
                 q, k, v, causal=self.causal, window_size=self.window_size,
                 softcap=self.logit_softcap, dropout_p=self.dropout if self.training else 0.0,
@@ -952,7 +1104,19 @@ class Attention(nn.Module):
             attended = self._local_window_2d_attention(q, k, v)
             return self._output_project(x, attended)
 
-        if frozen_attn_mask is None and self.window_size > 0 and not window_2d_full:
+        if frozen_attn_mask is None and self.chunk_size > 0:
+            if torch.compiler.is_compiling():
+                c_mask = _chunk_bias(positions, x.device, q.dtype, self.chunk_size, self.causal)
+            else:
+                mask_key = ("chunk", self.chunk_size, self.causal, str(x.device), q.dtype)
+                cached = self._mask_cache.get(mask_key)
+                if cached is None or cached.shape[0] < positions:
+                    with torch.inference_mode(False), torch.no_grad():
+                        cached = _chunk_bias(positions, x.device, q.dtype, self.chunk_size, self.causal)
+                    self._mask_cache[mask_key] = cached
+                c_mask = cached if cached.shape[0] == positions else cached[:positions, :positions]
+            mask = c_mask if mask is None else mask + c_mask
+        elif frozen_attn_mask is None and self.window_size > 0 and not window_2d_full:
             if self.window_mode == "2d":
                 height, width = self.spatial_shape
                 if torch.compiler.is_compiling():
@@ -978,13 +1142,14 @@ class Attention(nn.Module):
                     w_mask = cached if cached.shape[0] == positions else cached[:positions, :positions]
             mask = w_mask if mask is None else mask + w_mask
 
-        if self.logit_softcap > 0.0:
+        if self.logit_softcap > 0.0 or self.attention_sinks or fwad_active:
             if self.kv_heads != self.heads:
                 repeats = self.heads // self.kv_heads
                 q_view = q.view(batch, self.kv_heads, repeats, positions, self.head_dim)
                 k_view = k.unsqueeze(2).transpose(-2, -1)
                 scores = (q_view @ k_view) / math.sqrt(self.head_dim)
-                scores = self.logit_softcap * torch.tanh(scores / self.logit_softcap)
+                if self.logit_softcap > 0.0:
+                    scores = self.logit_softcap * torch.tanh(scores / self.logit_softcap)
                 if mask is not None:
                     if mask.dim() == 2:
                         scores = scores + mask.view(1, 1, 1, positions, positions)
@@ -993,18 +1158,19 @@ class Attention(nn.Module):
                 elif self.causal:
                     causal_bias = self._get_causal_bias(positions, x.device, scores.dtype)
                     scores = scores + causal_bias.view(1, 1, 1, positions, positions)
-                weights = scores.softmax(dim=-1)
+                weights = _softmax_with_optional_sinks(scores, sinks)
                 if self.dropout > 0.0 and self.training:
                     weights = F.dropout(weights, p=self.dropout)
                 attended = (weights @ v.unsqueeze(2)).view(batch, self.heads, positions, self.head_dim)
             else:
                 scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)
-                scores = self.logit_softcap * torch.tanh(scores / self.logit_softcap)
+                if self.logit_softcap > 0.0:
+                    scores = self.logit_softcap * torch.tanh(scores / self.logit_softcap)
                 if mask is not None:
                     scores = scores + mask
                 elif self.causal:
                     scores = scores + self._get_causal_bias(positions, x.device, scores.dtype)
-                weights = scores.softmax(dim=-1)
+                weights = _softmax_with_optional_sinks(scores, sinks)
                 if self.dropout > 0.0 and self.training:
                     weights = F.dropout(weights, p=self.dropout)
                 attended = weights @ v
@@ -1035,6 +1201,10 @@ class Attention(nn.Module):
             opts += f", window_size={self.window_size}"
             if self.window_mode != "1d":
                 opts += f", window_mode={self.window_mode!r}"
+        if self.chunk_size > 0:
+            opts += f", chunk_size={self.chunk_size}"
+        if self.attention_sinks:
+            opts += ", attention_sinks=True"
         if self.logit_softcap > 0.0:
             opts += f", logit_softcap={self.logit_softcap}"
         if self.output_gate != "none":

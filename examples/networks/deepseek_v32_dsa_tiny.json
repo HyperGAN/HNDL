@@ -1,0 +1,9 @@
+{
+  "title": "Tiny DeepSeek-V3.2 DeepSeek Sparse Attention (DSA) + Hadamard Lightning Indexer",
+  "description": "A 2-layer causal sparse MLA transformer implementing DeepSeek-V3.2 DSA: each block computes low-rank MLA latents (decoupled d_qk=20 != d_v=16), rotates partial-RoPE Lightning Indexer queries and shared key via orthogonal Walsh-Hadamard transforms (hadamard()), scores all token pairs with weighted ReLU(q_I @ k_I^T), and routes token-level top-4 causal attention via block_sparse_attention(pattern='topk', block_size=1, v_head_dim=16). Emits both LM logits and per-layer indexer_scores for KL alignment.",
+  "input_shape": ["B", 16],
+  "output_shape": {"logits": ["B", 16, 128], "indexer_scores": ["B", 2, 16, 16]},
+  "input_dtype": "int64",
+  "parameters": 105680,
+  "reference": "Architecture follows DeepSeek-AI 2025, \"DeepSeek-V3.2: Pushing the Frontier of Open Large Language Models\" (arXiv:2512.02556); parameter count: tok_emb 8,192 + 2*(attn_norm 64 + q_a 1,536 + q_a_norm 24 + q_b_nope 1,152 + q_b_rope 768 + kv_a 1,024 + kv_a_norm 16 + k_b_nope 768 + k_rope 512 + v_b 1,024 + idx_q 1,536 + idx_k 1,024 + idx_k_norm 32 + idx_w 256 + o 4,096 + ffn_norm 64 + SwiGLU 30,720 = 44,616) + final_norm 64 + lm_head 8,192 = 105,680."
+}

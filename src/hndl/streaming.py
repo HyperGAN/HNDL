@@ -15,7 +15,7 @@ _TOKENWISE = frozenset({
     "identity", "dropout", "drop_path",
     "layer_norm", "rms_norm", "l2_norm", "softmax", "sinkhorn", "dy_tanh", "learned_scale",
     "scale", "cast", "add", "sub", "mul", "broadcast_mul", "broadcast_add", "broadcast_sub", "broadcast_div", "where",
-    "zeros_like", "stop_grad", "birkhoff_mix", "matmul", "einsum", "transpose", "repeat", "sum", "mean",
+    "zeros_like", "stop_grad", "birkhoff_mix", "hadamard", "matmul", "einsum", "transpose", "repeat", "sum", "mean",
     "sqrt", "log", "floor", "parameter", "slice",
     "swiglu", "feed_forward", "moe", "product_key_experts", "adaptive_norm", "adaln_zero", "split",
     "chunk", "concat", "stack", "flip", "rfft", "irfft", "query_merge", "quantize", "sinusoidal_embed", "cumsum", "shift",

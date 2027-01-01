@@ -20,7 +20,8 @@ def _constructor(spec, node, kwargs, bundle, submodels) -> str:
     """Return the PyTorch expression that constructs this node."""
     alias = spec.alias if spec.module.__module__.startswith("hndl.operators.") else ""
     if (alias == "linear" and not kwargs.get("equalized") and not kwargs.get("spectral_norm")
-            and kwargs.get("weight_norm", "none") == "none"):
+            and kwargs.get("weight_norm", "none") == "none"
+            and kwargs.get("weight_quant", "none") == "none"):
         in_f = kwargs["in_features"]
         out_f = kwargs["out_features"]
         bias = kwargs.get("bias", True)

@@ -1,6 +1,6 @@
 # `quantize`
 
-Differentiable Straight-Through Estimator (STE) quantization supporting BSQ, LFQ, FSQ, and Residual VQ.
+Differentiable Straight-Through Estimator (STE) quantization supporting BSQ, LFQ, FSQ, Residual VQ, and per-token AbsMax.
 
 **Category:** core · **Identity:** `quantize@1`
 
@@ -10,7 +10,7 @@ Differentiable Straight-Through Estimator (STE) quantization supporting BSQ, LFQ
 x[B, ..., D] -> out[B, ..., D]
 ```
 
-Relation: `x[B, ..., D] -> out[B, ..., D] (and int64 indices when return_indices=True: [B, ..., D] for bsq/lfq/fsq, [B, ...] for vq stages=1, [B, ..., stages] for vq stages>1)`
+Relation: `x[B, ..., D] -> out[B, ..., D] (and int64 indices when return_indices=True: [B, ..., D] for bsq/lfq/fsq/absmax, [B, ...] for vq stages=1, [B, ..., stages] for vq stages>1)`
 
 | Port | Direction | Pattern | dtype |
 | --- | --- | --- | --- |
@@ -22,12 +22,13 @@ Relation: `x[B, ..., D] -> out[B, ..., D] (and int64 indices when return_indices
 
 | Name | Type | Default | Constraints | Description |
 | --- | --- | --- | --- | --- |
-| `mode` (positional) | str | `"bsq"` | one of `bsq`, `lfq`, `fsq`, `vq` | Quantization mode: 'bsq' (Binary Spherical), 'lfq' (Lookup-Free), 'fsq' (Finite Scalar), or 'vq' (Vector / Residual Vector Quantization). |
+| `mode` (positional) | str | `"bsq"` | one of `bsq`, `lfq`, `fsq`, `vq`, `absmax` | Quantization mode: 'bsq' (Binary Spherical), 'lfq' (Lookup-Free), 'fsq' (Finite Scalar), 'vq' (Vector / Residual Vector Quantization), or 'absmax' (per-token symmetric signed integer activation STE, e.g. BitNet b1.58). |
 | `levels` | ints | `()` | >= 2 | Per-channel quantization levels for mode='fsq'; length must equal D and each level >= 2. |
 | `num_codes` | int | `256` | >= 1; <= 2147483647 | Codebook vocabulary size per stage for mode='vq'. |
 | `stages` | int | `1` | >= 1; <= 2147483647 | Number of sequential residual VQ stages for mode='vq'. |
-| `eps` | float | `1e-06` | > 0.0 | Small positive stabilizer added to the L2 norm in mode='bsq'. |
+| `eps` | float | `1e-06` | > 0.0 | Small positive stabilizer for L2 norm in mode='bsq' and absmax scale clamp in mode='absmax'. |
 | `return_indices` | bool | `False` | — | Return discrete int64 quantization indices as a second output port alongside out. |
+| `bits` | int | `8` | >= 2; <= 16 | Signed symmetric integer bit-width (Q_max = 2^(bits-1) - 1) for mode='absmax'. |
 
 ## Parameter roles
 
@@ -40,8 +41,8 @@ Relation: `x[B, ..., D] -> out[B, ..., D] (and int64 indices when return_indices
 Differentiable Straight-Through Estimator (STE) quantization on the last
 axis of rank 2--5 tensors ``x[B, ..., D]``.
 
-Four unified modes cover parameter-free bitwise/scalar quantizers and
-learned multi-stage residual codebooks:
+Five unified modes cover parameter-free bitwise/scalar/activation
+quantizers and learned multi-stage residual codebooks:
 
 - **``mode="bsq"`` (Binary Spherical Quantization, Infinity arXiv:2412.04431)**:
   L2-normalizes ``u = x / (||x||_2 + eps)``, quantizes each coordinate to
@@ -61,12 +62,19 @@ learned multi-stage residual codebooks:
   ``embedding``). Sequentially matches the nearest L2 entry ``e_{s, k*}``
   to residual ``r_s``, accumulates ``q += e_{s, k*}``, updates
   ``r_{s+1} = r_s - e_{s, k*}``, and returns STE ``out = x + (q - x).detach()``.
+- **``mode="absmax"`` (Per-Token Symmetric Activation Quantization, BitNet b1.58 arXiv:2504.12285)**:
+  computes per-token symmetric scale ``scale = max(|x|, dim=-1, keepdim=True).clamp(min=eps) / Q_max``
+  with ``Q_max = 2^(bits - 1) - 1`` (default ``bits=8``, ``Q_max=127``),
+  rounds ``q_int = round(clamp(x / scale, -Q_max, Q_max))``, rescales
+  ``q = q_int * scale``, and returns STE ``out = x + (q - x).detach()``.
+  Zero parameters.
 
 **Discrete indices.** Setting ``return_indices=True`` emits ``(out, indices)``
 where ``indices`` is ``int64``:
 
 - ``bsq`` / ``lfq``: ``[B, ..., D]`` binary bits in ``{0, 1}``.
 - ``fsq``: ``[B, ..., D]`` integer bins in ``[0, L_i - 1]``.
+- ``absmax``: ``[B, ..., D]`` signed integer codes in ``[-Q_max, Q_max]``.
 - ``vq`` (``stages == 1``): ``[B, ...]`` codebook ids in ``[0, num_codes - 1]``
   (requires input rank ``>= 3`` so ``indices`` has rank ``>= 2``).
 - ``vq`` (``stages > 1``): ``[B, ..., stages]`` per-stage codebook ids.
@@ -149,6 +157,24 @@ n0    quantize   x=input:x:[B, 8, 16]  out=[B, 8, 16]
 Parameters: 1,536
 
 ### Example 5
+
+Per-token symmetric INT8 activation STE quantization (BitNet b1.58).
+
+```python
+quantize("absmax", bits=8)
+```
+
+Input `['B', 8, 16]` → output `['B', 8, 16]`.
+
+```text
+Network: [B, 8, 16] -> [B, 8, 16]  dtype=float32
+name  operation  input shapes          output shapes
+n0    quantize   x=input:x:[B, 8, 16]  out=[B, 8, 16]
+```
+
+Parameters: 0
+
+### Example 6
 
 Single-stage VQ returning discrete int64 codebook indices [B, T] routed into a downstream embedding.
 

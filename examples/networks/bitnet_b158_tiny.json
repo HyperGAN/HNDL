@@ -1,0 +1,9 @@
+{
+  "title": "Tiny BitNet b1.58 2B4T Ternary LLM (SubLN + ReLU^2)",
+  "description": "A 2-layer causal GQA transformer implementing BitNet b1.58 2B4T: every attention and FFN projection is a BitLinear composing per-token INT8 absmax STE activation quantization (quantize(mode='absmax', bits=8)) with absmean ternary STE weights (linear(weight_quant='ternary_absmean')), paired with SubLN RMSNorm before o_proj and down_proj, RoPE, and a ReLU^2-gated FFN.",
+  "input_shape": ["B", 16],
+  "output_shape": ["B", 16, 128],
+  "input_dtype": "int64",
+  "parameters": 103168,
+  "reference": "Architecture follows Ma et al. 2025, \"BitNet b1.58 2B4T Technical Report\" (Microsoft Research, arXiv:2504.12285); parameter count: tok_emb 128*64=8,192 + 2*(attn_norm 64 + q 4,096 + k 2,048 + v 2,048 + attn_sub_norm 64 + o 4,096 + ffn_norm 64 + gate 10,240 + up 10,240 + ffn_sub_norm 160 + down 10,240 = 43,360) + final_norm 64 + lm_head 8,192 = 103,168."
+}

@@ -39,6 +39,7 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`cumsum`](cumsum.md) | Cumulative sum along one non-batch axis, with streaming accumulator support along axis 1. |
 | [`einsum`](einsum.md) | Static two-input Einstein summation contraction across ranks 2--5. |
 | [`floor`](floor.md) | Elementwise largest integer less than or equal to each element. |
+| [`hadamard`](hadamard.md) | Fast normalized orthogonal Walsh-Hadamard transform (H @ x / sqrt(D)) over the last axis. |
 | [`learned_scale`](learned_scale.md) | Multiply a tensor by a learned scalar or per-channel gain. |
 | [`log`](log.md) | Elementwise natural logarithm: ln(x) or numerically stable ln(1 + x). |
 | [`matmul`](matmul.md) | Batched matrix product of tensors with arbitrary leading batch dimensions. |
@@ -67,7 +68,7 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`int_remap`](int_remap.md) | Remap integer token IDs through a deterministic non-trainable lookup table. |
 | [`linear`](linear.md) | Fully connected layer: a learned affine map on the last axis. |
 | [`parameter`](parameter.md) | Emit a learnable tensor of fixed non-batch shape broadcast across the batch. |
-| [`quantize`](quantize.md) | Differentiable Straight-Through Estimator (STE) quantization supporting BSQ, LFQ, FSQ, and Residual VQ. |
+| [`quantize`](quantize.md) | Differentiable Straight-Through Estimator (STE) quantization supporting BSQ, LFQ, FSQ, Residual VQ, and per-token AbsMax. |
 | [`stop_grad`](stop_grad.md) | Pass values through unchanged while stopping gradient flow (explicit detach for truncated BPTT). |
 | [`where`](where.md) | Ternary conditional selection: out = where(cond, a, b). |
 
@@ -112,7 +113,7 @@ are generated from those declarations by `python -m hndl.docs`.
 | --- | --- |
 | [`ark_attention`](ark_attention.md) | Attention Routing Kernel (Ark) hybrid softmax-and-linear attention with learned per-KV-head token routing. |
 | [`attention`](attention.md) | Multi-head self-attention over a [B, T, D] sequence. |
-| [`block_sparse_attention`](block_sparse_attention.md) | Unified composable block-sparse attention on pre-projected Q, K, V supporting MoBA/NSA top-k, VAR/Infinity block-causal, and MIT Radial 3D patterns. |
+| [`block_sparse_attention`](block_sparse_attention.md) | Unified composable block-sparse attention on pre-projected Q, K, V supporting MoBA/NSA/DSA top-k, VAR/Infinity block-causal, MIT Radial 3D, BD3-LM staircase, and GNA/NATTEN neighborhood patterns. |
 | [`boundary_pack`](boundary_pack.md) | Pack tokens selected by a boolean boundary threshold into static capacity K with causal segment IDs and validity mask. |
 | [`cls_token`](cls_token.md) | Prepend one learned classification token to a sequence. |
 | [`cross_attention`](cross_attention.md) | Multi-head attention with queries from one sequence and keys and values from another. |

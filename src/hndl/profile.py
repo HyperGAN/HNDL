@@ -416,8 +416,15 @@ def _compute_node_parameters(
             gate_params = d * q_dim + (q_dim if qkv_bias else 0)
         else:
             gate_params = 0
-        total = q_proj + k_proj + v_proj + o_proj + qk_params + rpb_params + gate_params
+        sink_params = heads if args.get("attention_sinks", False) else 0
+        total = q_proj + k_proj + v_proj + o_proj + qk_params + rpb_params + gate_params + sink_params
         return total, total
+
+    if alias == "sdpa":
+        if args.get("attention_sinks", False):
+            heads = int(args["heads"])
+            return heads, heads
+        return 0, 0
 
     if alias == "linear_attention":
         d = in_shapes["x"][-1]
@@ -791,7 +798,16 @@ def _compute_node_flops(
         flops = 2 * num_tokens * din * dout
         if args.get("weight_norm", "none") != "none":
             flops += 3 * din * dout
+        if args.get("weight_quant", "none") != "none":
+            flops += 4 * din * dout
         return flops
+
+    if alias == "hadamard":
+        d = in_shapes["x"][-1]
+        if d <= 1:
+            return 0
+        tokens = math.prod(in_shapes["x"][:-1])
+        return tokens * d * (int(round(math.log2(d))) + 1)
 
     if alias == "embedding":
         if args.get("weight_norm", "none") == "l2":
@@ -956,11 +972,21 @@ def _compute_node_flops(
         ctx_shape = in_shapes.get("context", in_shapes["x"])
         t_kv = ctx_shape[1]
         d_cross = ctx_shape[2]
+        chunk_size = int(args.get("chunk_size", 0)) if alias == "attention" else 0
+        attention_sinks = bool(args.get("attention_sinks", False)) if alias == "attention" else False
 
         qkv_projs = 2 * b * t * d * (heads * head_dim) + 2 * 2 * b * t_kv * d_cross * (kv_heads * head_dim)
-        qk_matmul = 2 * b * heads * t * t_kv * head_dim
-        softmax_flops = 3 * b * heads * t * t_kv
-        attn_v_matmul = 2 * b * heads * t * t_kv * head_dim
+        if chunk_size > 0:
+            n_full, rem = divmod(t, chunk_size)
+            if args.get("causal", False):
+                pairs = n_full * (chunk_size * (chunk_size + 1) // 2) + rem * (rem + 1) // 2
+            else:
+                pairs = n_full * (chunk_size * chunk_size) + rem * rem
+        else:
+            pairs = t * t_kv
+        qk_matmul = 2 * b * heads * pairs * head_dim
+        softmax_flops = 3 * b * heads * (pairs + (t if attention_sinks else 0))
+        attn_v_matmul = 2 * b * heads * pairs * head_dim
         out_proj = 2 * b * t * (heads * head_dim) * d
         gate_flops = 0
         if alias == "attention":
@@ -979,10 +1005,20 @@ def _compute_node_flops(
         kv_heads = int(args.get("kv_heads", 0) or heads)
         head_dim = int(args.get("head_dim", 0) or (dq // heads))
         v_head_dim = int(args.get("v_head_dim", 0) or (dv // kv_heads))
-        qk_matmul = 2 * b * heads * t * t_kv * head_dim
-        softmax_flops = 3 * b * heads * t * t_kv
-        attn_v_matmul = 2 * b * heads * t * t_kv * v_head_dim
-        bias_flops = (b * heads * t * t_kv) if ("attn_bias" in in_shapes or "log_decay" in in_shapes) else 0
+        chunk_size = int(args.get("chunk_size", 0))
+        attention_sinks = bool(args.get("attention_sinks", False))
+        if chunk_size > 0:
+            n_full, rem = divmod(t, chunk_size)
+            if args.get("causal", False):
+                pairs = n_full * (chunk_size * (chunk_size + 1) // 2) + rem * (rem + 1) // 2
+            else:
+                pairs = n_full * (chunk_size * chunk_size) + rem * rem
+        else:
+            pairs = t * t_kv
+        qk_matmul = 2 * b * heads * pairs * head_dim
+        softmax_flops = 3 * b * heads * (pairs + (t if attention_sinks else 0))
+        attn_v_matmul = 2 * b * heads * pairs * v_head_dim
+        bias_flops = (b * heads * pairs) if ("attn_bias" in in_shapes or "log_decay" in in_shapes) else 0
         return qk_matmul + softmax_flops + attn_v_matmul + bias_flops
 
     if alias == "log_linear_scan":
@@ -1016,9 +1052,11 @@ def _compute_node_flops(
 
     if alias == "block_sparse_attention":
         b, t, dq = in_shapes["q"]
+        dv = in_shapes["v"][2]
         heads = int(args["heads"])
         kv_heads = int(args.get("kv_heads", 0) or heads)
         head_dim = int(args.get("head_dim", 0) or (dq // heads))
+        v_head_dim = int(args.get("v_head_dim", 0) or (dv // kv_heads))
         pattern = str(args.get("pattern", "topk"))
         causal = bool(args.get("causal", True))
         router_flops = 0
@@ -1050,6 +1088,50 @@ def _compute_node_flops(
             for sz in block_sizes:
                 prefix += sz
                 active_pairs += sz * prefix
+        elif pattern == "staircase":
+            block_size = int(args.get("block_size", 16))
+            half = t // 2
+            active_pairs = 0
+            prior = 0
+            pos = 0
+            while pos < half:
+                blk_len = min(block_size, half - pos)
+                active_pairs += 2 * blk_len * (prior + blk_len)
+                prior += blk_len
+                pos += blk_len
+        elif pattern == "neighborhood":
+            grid_shape = tuple(int(v) for v in args.get("grid_shape", ()))
+            window_size = tuple(int(v) for v in args.get("window_size", ()))
+            ndim = len(grid_shape)
+            stride = tuple(int(v) for v in args.get("stride", ())) or (1,) * ndim
+            dilation = tuple(int(v) for v in args.get("dilation", ())) or (1,) * ndim
+            if not causal:
+                active_pairs = t * math.prod(window_size)
+            else:
+                lt_sums = []
+                for g, w, st, dl in zip(grid_shape, window_size, stride, dilation):
+                    s_lt = 0
+                    for i_ax in range(g):
+                        r = i_ax % dl
+                        sub = i_ax // dl
+                        sub_len = (g - 1 - r) // dl + 1
+                        raw_start = (sub // st) * st + (st // 2) - (w // 2)
+                        start = min(max(raw_start, 0), sub_len - w)
+                        s_lt += sub - start
+                    lt_sums.append(s_lt)
+                if ndim == 1:
+                    active_pairs = lt_sums[0] + grid_shape[0]
+                elif ndim == 2:
+                    active_pairs = (
+                        lt_sums[0] * grid_shape[1] * window_size[1]
+                        + grid_shape[0] * (lt_sums[1] + grid_shape[1])
+                    )
+                else:
+                    active_pairs = (
+                        lt_sums[0] * grid_shape[1] * grid_shape[2] * window_size[1] * window_size[2]
+                        + grid_shape[0] * lt_sums[1] * grid_shape[2] * window_size[2]
+                        + grid_shape[0] * grid_shape[1] * (lt_sums[2] + grid_shape[2])
+                    )
         else:
             frames, height, width = (int(v) for v in args.get("grid_shape", (1, 1, 1)))
             sink_frames = int(args.get("sink_frames", 1))
@@ -1083,7 +1165,7 @@ def _compute_node_flops(
                         band = min(max_band, int(math.floor(math.log2(abs(fi - fj)))))
                         active_pairs += _axis_pairs(height, h_spans[band]) * _axis_pairs(width, w_spans[band])
 
-        sparse_sdpa = b * heads * active_pairs * (4 * head_dim + 3)
+        sparse_sdpa = b * heads * active_pairs * (2 * head_dim + 2 * v_head_dim + 3)
         return router_flops + sparse_sdpa
 
     if alias == "quantize":
@@ -1098,6 +1180,8 @@ def _compute_node_flops(
             return 2 * elems
         if mode == "fsq":
             return 8 * elems
+        if mode == "absmax":
+            return 6 * elems
         stages = int(args.get("stages", 1))
         num_codes = int(args.get("num_codes", 256))
         return stages * (2 * tokens * num_codes * d + 3 * tokens * num_codes + 2 * elems)
@@ -1539,7 +1623,10 @@ def _compute_kv_cache_bytes(
         batch, _, width = in_shapes["x"]
         positions = capacity or in_shapes.get("context", in_shapes["x"])[1]
         window = args.get("window_size", 0)
-        if window and args.get("causal"):
+        chunk = args.get("chunk_size", 0) if alias == "attention" else 0
+        if chunk and args.get("causal"):
+            positions = min(chunk, positions)
+        elif window and args.get("causal"):
             positions = min(window, positions)
         heads = args["heads"]
         head_dim = args.get("head_dim", 0) or width // heads
@@ -1552,8 +1639,11 @@ def _compute_kv_cache_bytes(
         batch, _, dq = in_shapes["q"]
         dv = in_shapes["v"][2]
         positions = capacity or in_shapes["k"][1]
+        chunk = int(args.get("chunk_size", 0))
         window = int(args.get("window_size", 0))
-        if window:
+        if chunk:
+            positions = min(chunk, positions)
+        elif window:
             positions = min(window, positions)
         heads = int(args["heads"])
         kv_heads = int(args.get("kv_heads", 0) or heads)
@@ -2063,6 +2153,13 @@ def _static_node_state(
         if str(args.get("qk_norm", "none")) == "rms_norm":
             params["q_norm.weight"] = (head_dim,)
             params["k_norm.weight"] = (head_dim,)
+        if args.get("attention_sinks", False):
+            params["sinks"] = (heads,)
+        return params, buffers
+
+    if alias == "sdpa":
+        if args.get("attention_sinks", False):
+            params["sinks"] = (int(args["heads"]),)
         return params, buffers
 
     if alias == "linear_attention":

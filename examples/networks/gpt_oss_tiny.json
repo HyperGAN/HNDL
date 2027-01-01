@@ -1,0 +1,9 @@
+{
+  "title": "Tiny OpenAI gpt-oss Alternating-Window Attention-Sink MoE Transformer",
+  "description": "A 4-layer causal GQA MoE transformer following OpenAI gpt-oss: layers alternate sliding-window (window_size=4) and full causal attention with learnable per-head softmax attention sinks (sdpa(attention_sinks=True)), paired with top-2 token-routed biased MoE experts using clamped biased SwiGLU (min(g, 7.0) * sigmoid(1.702 * g) * (clamp(u, -7.0, 7.0) + 1.0)). Supports full InferenceCache streaming.",
+  "input_shape": ["B", 16],
+  "output_shape": ["B", 16, 128],
+  "input_dtype": "int64",
+  "parameters": 267616,
+  "reference": "Architecture follows OpenAI 2025, \"gpt-oss-120b & gpt-oss-20b Model Card\" (arXiv:2508.10925, transformers modeling_gpt_oss.py); parameter count: tok_emb 8,192 + 4*(attn_norm 64 + q 4,160 + k 2,080 + v 2,080 + sinks 4 + o 4,160 + ffn_norm 64 + router 260 + 4*(gu 8,320 + down 4,160) = 62,792) + final_norm 64 + lm_head 8,192 = 267,616."
+}

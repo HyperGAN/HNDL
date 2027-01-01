@@ -25,13 +25,39 @@ x[B, ..., D_in] -> out[B, ..., D_out]
 | `spectral_norm` | bool | `False` | — | Divide the weight by its largest singular value, estimated by power iteration. |
 | `equalized` | bool | `False` | — | Initialize raw weights N(0,1), zero bias, and scale weights by 1/sqrt(fan_in) at runtime. |
 | `weight_norm` | str | `"none"` | one of `none`, `l2_in`, `l2_out` | Forward-time L2 weight normalization: 'none', 'l2_in' (unit rows along input dim=1), or 'l2_out' (unit columns along output dim=0). |
+| `weight_quant` | str | `"none"` | one of `none`, `ternary_absmean`, `int8_absmax`, `int4_absmax` | Forward-time Straight-Through Estimator (STE) weight quantization: 'none', 'ternary_absmean' (BitNet b1.58 {-1, 0, +1} scaled by mean(|W|)), 'int8_absmax' (per-channel symmetric INT8), or 'int4_absmax' (per-channel symmetric INT4). |
+| `allow_nd` | bool | `False` | — | Allow rank-4 (and rank-5) tensors on the last axis instead of enforcing the NCHW guard. |
 
 ## Description
 
 Computes ``out = x @ weight.T + bias`` with ``weight`` of shape
 ``[out_features, in_features]``, applied to the last axis of ``[B, D]``
-or ``[B, T, D]`` inputs. No activation is applied; add one explicitly.
-Parameters are ``weight`` and, when enabled, ``bias``.
+or ``[B, T, D]`` inputs (or ranks 2--5 when ``allow_nd=True``). No
+activation is applied; add one explicitly. Parameters are ``weight`` and,
+when enabled, ``bias``.
+
+## Weight quantization (QAT STE)
+
+``weight_quant`` enables quantization-aware training with Straight-Through
+Estimator gradients on the stored full-precision master ``weight``:
+
+- ``"ternary_absmean"`` (**BitNet b1.58 2B4T**, arXiv:2504.12285): scales by
+  ``gamma = mean(|W|).clamp(min=1e-5)`` and quantizes to
+  ``round(clamp(W / gamma, -1, 1)) * gamma`` in ``{-gamma, 0, +gamma}``.
+- ``"int8_absmax"`` / ``"int4_absmax"``: per-output-channel symmetric
+  absmax quantization with ``Q_max = 127`` (int8) or ``Q_max = 7`` (int4).
+
+Cannot combine with ``spectral_norm=True``, ``equalized=True``, or
+``weight_norm != "none"``. ``prepare_for_export(fold_weights=True)`` folds
+the quantized ``effective_weight()`` into a plain ``nn.Linear``.
+
+## Higher-rank inputs
+
+``allow_nd=True`` relaxes the rank guard from ``{2, 3}`` to ranks ``2--5``
+``[B, ..., in_features] -> [B, ..., out_features]`` (useful for trailing
+projections on 4D/5D tensors such as ``[B, H, W, D]`` or ``[B, T, H, W, D]``).
+When ``False`` (default), rank-4 NCHW feature maps are rejected so accidental
+missing flattens fail early.
 
 ## Equalized learning rate
 
@@ -153,6 +179,44 @@ Parameters: 1,024
 
 ### Example 5
 
+BitNet b1.58 BitLinear: per-token INT8 activation STE followed by absmean ternary weight STE.
+
+```python
+quantize("absmax", bits=8)
+linear(32, bias=False, weight_quant="ternary_absmean")
+```
+
+Input `['B', 8, 16]` → output `['B', 8, 32]`.
+
+```text
+Network: [B, 8, 16] -> [B, 8, 32]  dtype=float32
+name  operation  input shapes              output shapes
+n0    quantize   x=input:x:[B, 8, 16]      out=[B, 8, 16]
+n1    linear     x=node:n0/out:[B, 8, 16]  out=[B, 8, 32]
+```
+
+Parameters: 512
+
+### Example 6
+
+Trailing-axis projection over a rank-4 pairwise or spatial grid with allow_nd=True.
+
+```python
+linear(32, allow_nd=True)
+```
+
+Input `['B', 4, 4, 16]` → output `['B', 4, 4, 32]`.
+
+```text
+Network: [B, 4, 4, 16] -> [B, 4, 4, 32]  dtype=float32
+index  name  operation  input shape    output shape
+0      n0    linear     [B, 4, 4, 16]  [B, 4, 4, 32]
+```
+
+Parameters: 544
+
+### Example 7
+
 On a [B, T, D] sequence the map applies to every position.
 
 ```python
@@ -173,7 +237,7 @@ index  name  operation  input shape  output shape
 
 Parameters: 2,632
 
-### Example 6
+### Example 8
 
 A spectrally normalized GAN critic head: every layer is 1-Lipschitz by construction.
 

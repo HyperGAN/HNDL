@@ -417,7 +417,7 @@ layers: ``q_proj``, ``k_proj``, ``v_proj``, optional ``lin_q_down``,
         """
         ...
     @overload
-    def attention(self, x: Symbol, heads: int, *, causal: bool = False, dropout: float = 0.0, bias: bool = True, equalized: bool = False, qkv_bias: bool = True, out_bias: bool = True, rope: bool = False, relative_position_bias: bool = False, spatial_shape: int | tuple[int, int] = (0, 0), kv_heads: int = 0, head_dim: int = 0, qk_norm: str = "none", rope_theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, window_size: int = 0, window_mode: str = "1d", logit_softcap: float = 0.0, eps: float = 1e-06, output_gate: str = "none", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def attention(self, x: Symbol, heads: int, *, causal: bool = False, dropout: float = 0.0, bias: bool = True, equalized: bool = False, qkv_bias: bool = True, out_bias: bool = True, rope: bool = False, relative_position_bias: bool = False, spatial_shape: int | tuple[int, int] = (0, 0), kv_heads: int = 0, head_dim: int = 0, qk_norm: str = "none", rope_theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, window_size: int = 0, window_mode: str = "1d", logit_softcap: float = 0.0, eps: float = 1e-06, output_gate: str = "none", attention_sinks: bool = False, chunk_size: int = 0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Multi-head self-attention over a [B, T, D] sequence.
 
         Multi-head self-attention on a ``[B, T, D]`` sequence: ``B`` examples of
@@ -535,12 +535,21 @@ gates the SDPA output before ``o_proj``: ``o_proj(sdpa_out * sigmoid(gate_proj(x
 ``"head"`` and ``heads * head_dim`` under ``"elementwise"``, and follows the
 same ``equalized`` and ``bias and qkv_bias`` settings as the Q/K/V
 projections.
+
+**Attention sinks & chunked local attention.** Setting
+``attention_sinks=True`` (OpenAI ``gpt-oss``, arXiv:2508.10925) adds a
+learnable per-head sink logit parameter ``sinks[heads]`` (parameter role
+``operator_state``) to the softmax denominator with a zero value term.
+Setting ``chunk_size > 0`` (Llama 4 iRoPE, mutually exclusive with
+``window_size > 0``) restricts attention to non-overlapping blocks of length
+``chunk_size`` (causal within each chunk when ``causal=True``) and uses an
+``O(chunk_size)`` chunk-reset ``InferenceCache``.
 
 Everything else stays in the plan compute dtype.
         """
         ...
     @overload
-    def attention(self, heads: int, *, causal: bool = False, dropout: float = 0.0, bias: bool = True, equalized: bool = False, qkv_bias: bool = True, out_bias: bool = True, rope: bool = False, relative_position_bias: bool = False, spatial_shape: int | tuple[int, int] = (0, 0), kv_heads: int = 0, head_dim: int = 0, qk_norm: str = "none", rope_theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, window_size: int = 0, window_mode: str = "1d", logit_softcap: float = 0.0, eps: float = 1e-06, output_gate: str = "none", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def attention(self, heads: int, *, causal: bool = False, dropout: float = 0.0, bias: bool = True, equalized: bool = False, qkv_bias: bool = True, out_bias: bool = True, rope: bool = False, relative_position_bias: bool = False, spatial_shape: int | tuple[int, int] = (0, 0), kv_heads: int = 0, head_dim: int = 0, qk_norm: str = "none", rope_theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, window_size: int = 0, window_mode: str = "1d", logit_softcap: float = 0.0, eps: float = 1e-06, output_gate: str = "none", attention_sinks: bool = False, chunk_size: int = 0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Multi-head self-attention over a [B, T, D] sequence.
 
         Multi-head self-attention on a ``[B, T, D]`` sequence: ``B`` examples of
@@ -658,6 +667,15 @@ gates the SDPA output before ``o_proj``: ``o_proj(sdpa_out * sigmoid(gate_proj(x
 ``"head"`` and ``heads * head_dim`` under ``"elementwise"``, and follows the
 same ``equalized`` and ``bias and qkv_bias`` settings as the Q/K/V
 projections.
+
+**Attention sinks & chunked local attention.** Setting
+``attention_sinks=True`` (OpenAI ``gpt-oss``, arXiv:2508.10925) adds a
+learnable per-head sink logit parameter ``sinks[heads]`` (parameter role
+``operator_state``) to the softmax denominator with a zero value term.
+Setting ``chunk_size > 0`` (Llama 4 iRoPE, mutually exclusive with
+``window_size > 0``) restricts attention to non-overlapping blocks of length
+``chunk_size`` (causal within each chunk when ``causal=True``) and uses an
+``O(chunk_size)`` chunk-reset ``InferenceCache``.
 
 Everything else stays in the plan compute dtype.
         """
@@ -830,21 +848,25 @@ eval mode, supports ``torch.autograd.forward_ad`` and
 so rank-3/4 sequence inputs ``[B, T, ..., n!]`` are tokenwise streaming-safe.
         """
         ...
-    def block_sparse_attention(self, q: Symbol, k: Symbol, v: Symbol, heads: int, *, block_scores: Symbol | None = None, kv_heads: int = 0, head_dim: int = 0, pattern: str = "topk", block_size: int = 16, top_k: int = 2, block_sizes: int | Sequence[int] = (), grid_shape: int | Sequence[int] = (), sink_frames: int = 1, causal: bool = True, qk_scale: float = 0.0, logit_softcap: float = 0.0, dropout: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
-        """Unified composable block-sparse attention on pre-projected Q, K, V supporting MoBA/NSA top-k, VAR/Infinity block-causal, and MIT Radial 3D patterns.
+    def block_sparse_attention(self, q: Symbol, k: Symbol, v: Symbol, heads: int, *, block_scores: Symbol | None = None, kv_heads: int = 0, head_dim: int = 0, pattern: str = "topk", block_size: int = 16, top_k: int = 2, block_sizes: int | Sequence[int] = (), grid_shape: int | Sequence[int] = (), sink_frames: int = 1, causal: bool = True, qk_scale: float = 0.0, logit_softcap: float = 0.0, dropout: float = 0.0, window_size: int | Sequence[int] = (), stride: int | Sequence[int] = (), dilation: int | Sequence[int] = (), v_head_dim: int = 0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Unified composable block-sparse attention on pre-projected Q, K, V supporting MoBA/NSA/DSA top-k, VAR/Infinity block-causal, MIT Radial 3D, BD3-LM staircase, and GNA/NATTEN neighborhood patterns.
 
         Unified composable block-sparse attention on pre-projected sequences
 ``q[B, T, heads*head_dim]``, ``k[B, T, kv_heads*head_dim]``, and
-``v[B, T, kv_heads*head_dim]``.
+``v[B, T, kv_heads*v_head_dim]`` (returning ``[B, T, heads*v_head_dim]``;
+``v_head_dim`` may differ from ``head_dim`` for decoupled MLA projections).
 
-Supports three general block-sparsity patterns covering five SOTA families:
+Supports five general block-sparsity patterns covering SOTA sparse
+attention families:
 
-- **``pattern="topk"`` (Moonshot MoBA arXiv:2502.13189 & DeepSeek NSA arXiv:2502.11089)**:
+- **``pattern="topk"`` (Moonshot MoBA arXiv:2502.13189, DeepSeek NSA arXiv:2502.11089,
+  & DeepSeek-V3.2 DSA arXiv:2512.02556)**:
   partitions ``K, V`` into ``N_blk = ceil(T / block_size)`` blocks. When
   ``block_scores`` is omitted, computes mean-pooled block key centroids
   ``mean(K_b)`` (normalized by valid token count on non-divisible trailing
   blocks) and GQA-group-averaged query-centroid scores. When ``block_scores``
-  is supplied (``[B, kv_heads, T, N_blk]`` or ``[B, heads, T, N_blk]``),
+  is supplied (``[B, 1, T, N_blk]``, ``[B, kv_heads, T, N_blk]``, or
+  ``[B, heads, T, N_blk]``), broadcasts shared single-head indexer scores or
   groups per-head scores across GQA head groups. With ``causal=True``, each
   query token ``t`` in block ``b_t = t // block_size`` masks future blocks
   ``b > b_t``, selects top-``min(top_k, b_t)`` completed past blocks
@@ -864,6 +886,20 @@ Supports three general block-sparsity patterns covering five SOTA families:
   intra-frame), or ``(r_i, c_i)`` and ``(r_j, c_j)`` share the band's
   ``2^-b``-shrunk 2D spatial tile. Setting ``causal=True`` additionally
   masks future positions ``j > i``.
+- **``pattern="staircase"`` (BD3-LM Block Diffusion arXiv:2503.09573)**:
+  requires even sequence length ``2 * T_half`` packed as
+  ``[x_noisy, x_clean]`` and ``causal=True``. Applies the exact staircase
+  mask ``M_BD | M_OBC | M_BC`` over blocks of size ``block_size``: noisy
+  tokens attend bidirectionally within their own noisy block and strictly
+  to earlier clean blocks (``b_k < b_q``), while clean tokens attend
+  block-causally to clean blocks (``b_k <= b_q``) with zero leakage from
+  noisy tokens.
+- **``pattern="neighborhood"`` (GNA / NATTEN arXiv:2504.16922)**:
+  requires 1D/2D/3D ``grid_shape`` with ``prod(grid_shape) == T`` and
+  matching ``window_size`` (plus optional ``stride <= window_size`` and
+  ``dilation`` with ``window_size * dilation <= grid_shape``). Each token
+  attends to its strided, dilated Cartesian neighborhood window; setting
+  ``causal=True`` additionally enforces ``j <= i``.
 
 The operator is parameter-free and does not support incremental
 ``InferenceCache`` streaming.
@@ -2569,6 +2605,60 @@ Implemented purely out-of-place for full compatibility with autograd,
         """
         ...
     @overload
+    def hadamard(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Fast normalized orthogonal Walsh-Hadamard transform (H @ x / sqrt(D)) over the last axis.
+
+        Normalized orthogonal Walsh-Hadamard transform ``(H_D / sqrt(D)) @ x``
+applied along the last axis ``D`` of rank 2--5 tensors ``x[B, ..., D]``.
+
+``D`` must be a positive power of two (``1, 2, 4, 8, ...``). Computed via
+the ``O(D log D)`` Sylvester butterfly recurrence with zero parameters and
+zero persistent buffers:
+
+```text
+H_1  = [1]
+H_2m = [[H_m,  H_m],
+        [H_m, -H_m]]
+out  = (H_D @ x) / sqrt(D)
+```
+
+The transform is symmetric, orthogonal (``||hadamard(x)||_2 == ||x||_2``),
+and involutory (``hadamard(hadamard(x)) == x``). Reduced-precision inputs
+(``float16`` / ``bfloat16``) accumulate the butterfly stages in ``float32``
+before casting back to the input dtype. Strictly tokenwise along every
+non-feature axis and safe for ``InferenceCache`` streaming,
+``torch.autograd.forward_ad``, ``torch.compile(fullgraph=True)``, and
+standalone code generation.
+        """
+        ...
+    @overload
+    def hadamard(self, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Fast normalized orthogonal Walsh-Hadamard transform (H @ x / sqrt(D)) over the last axis.
+
+        Normalized orthogonal Walsh-Hadamard transform ``(H_D / sqrt(D)) @ x``
+applied along the last axis ``D`` of rank 2--5 tensors ``x[B, ..., D]``.
+
+``D`` must be a positive power of two (``1, 2, 4, 8, ...``). Computed via
+the ``O(D log D)`` Sylvester butterfly recurrence with zero parameters and
+zero persistent buffers:
+
+```text
+H_1  = [1]
+H_2m = [[H_m,  H_m],
+        [H_m, -H_m]]
+out  = (H_D @ x) / sqrt(D)
+```
+
+The transform is symmetric, orthogonal (``||hadamard(x)||_2 == ||x||_2``),
+and involutory (``hadamard(hadamard(x)) == x``). Reduced-precision inputs
+(``float16`` / ``bfloat16``) accumulate the butterfly stages in ``float32``
+before casting back to the input dtype. Strictly tokenwise along every
+non-feature axis and safe for ``InferenceCache`` streaming,
+``torch.autograd.forward_ad``, ``torch.compile(fullgraph=True)``, and
+standalone code generation.
+        """
+        ...
+    @overload
     def hardswish(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Piecewise-linear approximation of swish, x * relu6(x + 3) / 6.
 
@@ -3067,13 +3157,37 @@ not learned.
         """
         ...
     @overload
-    def linear(self, x: Symbol, out_features: int | None = None, *, in_features: int | None = None, bias: bool = True, spectral_norm: bool = False, equalized: bool = False, weight_norm: str = "none", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def linear(self, x: Symbol, out_features: int | None = None, *, in_features: int | None = None, bias: bool = True, spectral_norm: bool = False, equalized: bool = False, weight_norm: str = "none", weight_quant: str = "none", allow_nd: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Fully connected layer: a learned affine map on the last axis.
 
         Computes ``out = x @ weight.T + bias`` with ``weight`` of shape
 ``[out_features, in_features]``, applied to the last axis of ``[B, D]``
-or ``[B, T, D]`` inputs. No activation is applied; add one explicitly.
-Parameters are ``weight`` and, when enabled, ``bias``.
+or ``[B, T, D]`` inputs (or ranks 2--5 when ``allow_nd=True``). No
+activation is applied; add one explicitly. Parameters are ``weight`` and,
+when enabled, ``bias``.
+
+## Weight quantization (QAT STE)
+
+``weight_quant`` enables quantization-aware training with Straight-Through
+Estimator gradients on the stored full-precision master ``weight``:
+
+- ``"ternary_absmean"`` (**BitNet b1.58 2B4T**, arXiv:2504.12285): scales by
+  ``gamma = mean(|W|).clamp(min=1e-5)`` and quantizes to
+  ``round(clamp(W / gamma, -1, 1)) * gamma`` in ``{-gamma, 0, +gamma}``.
+- ``"int8_absmax"`` / ``"int4_absmax"``: per-output-channel symmetric
+  absmax quantization with ``Q_max = 127`` (int8) or ``Q_max = 7`` (int4).
+
+Cannot combine with ``spectral_norm=True``, ``equalized=True``, or
+``weight_norm != "none"``. ``prepare_for_export(fold_weights=True)`` folds
+the quantized ``effective_weight()`` into a plain ``nn.Linear``.
+
+## Higher-rank inputs
+
+``allow_nd=True`` relaxes the rank guard from ``{2, 3}`` to ranks ``2--5``
+``[B, ..., in_features] -> [B, ..., out_features]`` (useful for trailing
+projections on 4D/5D tensors such as ``[B, H, W, D]`` or ``[B, T, H, W, D]``).
+When ``False`` (default), rank-4 NCHW feature maps are rejected so accidental
+missing flattens fail early.
 
 ## Equalized learning rate
 
@@ -3117,13 +3231,37 @@ function of the stored state.
         """
         ...
     @overload
-    def linear(self, out_features: int | None = None, *, in_features: int | None = None, bias: bool = True, spectral_norm: bool = False, equalized: bool = False, weight_norm: str = "none", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def linear(self, out_features: int | None = None, *, in_features: int | None = None, bias: bool = True, spectral_norm: bool = False, equalized: bool = False, weight_norm: str = "none", weight_quant: str = "none", allow_nd: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Fully connected layer: a learned affine map on the last axis.
 
         Computes ``out = x @ weight.T + bias`` with ``weight`` of shape
 ``[out_features, in_features]``, applied to the last axis of ``[B, D]``
-or ``[B, T, D]`` inputs. No activation is applied; add one explicitly.
-Parameters are ``weight`` and, when enabled, ``bias``.
+or ``[B, T, D]`` inputs (or ranks 2--5 when ``allow_nd=True``). No
+activation is applied; add one explicitly. Parameters are ``weight`` and,
+when enabled, ``bias``.
+
+## Weight quantization (QAT STE)
+
+``weight_quant`` enables quantization-aware training with Straight-Through
+Estimator gradients on the stored full-precision master ``weight``:
+
+- ``"ternary_absmean"`` (**BitNet b1.58 2B4T**, arXiv:2504.12285): scales by
+  ``gamma = mean(|W|).clamp(min=1e-5)`` and quantizes to
+  ``round(clamp(W / gamma, -1, 1)) * gamma`` in ``{-gamma, 0, +gamma}``.
+- ``"int8_absmax"`` / ``"int4_absmax"``: per-output-channel symmetric
+  absmax quantization with ``Q_max = 127`` (int8) or ``Q_max = 7`` (int4).
+
+Cannot combine with ``spectral_norm=True``, ``equalized=True``, or
+``weight_norm != "none"``. ``prepare_for_export(fold_weights=True)`` folds
+the quantized ``effective_weight()`` into a plain ``nn.Linear``.
+
+## Higher-rank inputs
+
+``allow_nd=True`` relaxes the rank guard from ``{2, 3}`` to ranks ``2--5``
+``[B, ..., in_features] -> [B, ..., out_features]`` (useful for trailing
+projections on 4D/5D tensors such as ``[B, H, W, D]`` or ``[B, T, H, W, D]``).
+When ``False`` (default), rank-4 NCHW feature maps are rejected so accidental
+missing flattens fail early.
 
 ## Equalized learning rate
 
@@ -3622,7 +3760,7 @@ train and eval mode.
         """Block-level Mixture of Experts routing inputs across independent copies of an expert subgraph."""
         ...
     @overload
-    def moe(self, x: Symbol, experts: int, hidden: int, top_k: int = 2, *, activation: str = "gelu", expert_kind: str = "mlp", bias: bool = True, scoring: str = "softmax", routed_scaling_factor: float = 1.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def moe(self, x: Symbol, experts: int, hidden: int, top_k: int = 2, *, activation: str = "gelu", expert_kind: str = "mlp", bias: bool = True, scoring: str = "softmax", routed_scaling_factor: float = 1.0, weight_position: str = "post", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Sparse mixture of experts: route every token to its top-k feed-forward experts.
 
         A sparsely gated mixture of experts over the last axis of ``[B, D]`` or
@@ -3638,12 +3776,17 @@ out     = sum_k w[:, k] * expert[idx[:, k]](x)
 
 Each expert is either ``down(activation(up(x)))`` (for ``expert_kind="mlp"``)
 or ``down(silu(gate(x)) * up(x))`` (for ``expert_kind="swiglu"``).
+With ``weight_position="post"`` (default), router weights scale each
+expert's output (``sum_k w[:, k] * expert[idx[:, k]](x)``). With
+``weight_position="pre"`` (Llama 4 style), router weights scale each
+expert's input before the FFN (``sum_k expert[idx[:, k]](w[:, k] * x)``),
+masking unselected experts cleanly even when ``bias=True``.
 The experts live in an ``nn.ModuleList`` named ``experts``; the router is
 ``router.weight``.
         """
         ...
     @overload
-    def moe(self, experts: int, hidden: int, top_k: int = 2, *, activation: str = "gelu", expert_kind: str = "mlp", bias: bool = True, scoring: str = "softmax", routed_scaling_factor: float = 1.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def moe(self, experts: int, hidden: int, top_k: int = 2, *, activation: str = "gelu", expert_kind: str = "mlp", bias: bool = True, scoring: str = "softmax", routed_scaling_factor: float = 1.0, weight_position: str = "post", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Sparse mixture of experts: route every token to its top-k feed-forward experts.
 
         A sparsely gated mixture of experts over the last axis of ``[B, D]`` or
@@ -3659,6 +3802,11 @@ out     = sum_k w[:, k] * expert[idx[:, k]](x)
 
 Each expert is either ``down(activation(up(x)))`` (for ``expert_kind="mlp"``)
 or ``down(silu(gate(x)) * up(x))`` (for ``expert_kind="swiglu"``).
+With ``weight_position="post"`` (default), router weights scale each
+expert's output (``sum_k w[:, k] * expert[idx[:, k]](x)``). With
+``weight_position="pre"`` (Llama 4 style), router weights scale each
+expert's input before the FFN (``sum_k expert[idx[:, k]](w[:, k] * x)``),
+masking unselected experts cleanly even when ``bias=True``.
 The experts live in an ``nn.ModuleList`` named ``experts``; the router is
 ``router.weight``.
         """
@@ -4513,14 +4661,14 @@ Operates independently per token on ``[B, D]`` and ``[B, T, D]`` inputs
         """
         ...
     @overload
-    def quantize(self, x: Symbol, mode: str = "bsq", *, levels: int | Sequence[int] = (), num_codes: int = 256, stages: int = 1, eps: float = 1e-06, return_indices: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
-        """Differentiable Straight-Through Estimator (STE) quantization supporting BSQ, LFQ, FSQ, and Residual VQ.
+    def quantize(self, x: Symbol, mode: str = "bsq", *, levels: int | Sequence[int] = (), num_codes: int = 256, stages: int = 1, eps: float = 1e-06, return_indices: bool = False, bits: int = 8, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
+        """Differentiable Straight-Through Estimator (STE) quantization supporting BSQ, LFQ, FSQ, Residual VQ, and per-token AbsMax.
 
         Differentiable Straight-Through Estimator (STE) quantization on the last
 axis of rank 2--5 tensors ``x[B, ..., D]``.
 
-Four unified modes cover parameter-free bitwise/scalar quantizers and
-learned multi-stage residual codebooks:
+Five unified modes cover parameter-free bitwise/scalar/activation
+quantizers and learned multi-stage residual codebooks:
 
 - **``mode="bsq"`` (Binary Spherical Quantization, Infinity arXiv:2412.04431)**:
   L2-normalizes ``u = x / (||x||_2 + eps)``, quantizes each coordinate to
@@ -4540,12 +4688,19 @@ learned multi-stage residual codebooks:
   ``embedding``). Sequentially matches the nearest L2 entry ``e_{s, k*}``
   to residual ``r_s``, accumulates ``q += e_{s, k*}``, updates
   ``r_{s+1} = r_s - e_{s, k*}``, and returns STE ``out = x + (q - x).detach()``.
+- **``mode="absmax"`` (Per-Token Symmetric Activation Quantization, BitNet b1.58 arXiv:2504.12285)**:
+  computes per-token symmetric scale ``scale = max(|x|, dim=-1, keepdim=True).clamp(min=eps) / Q_max``
+  with ``Q_max = 2^(bits - 1) - 1`` (default ``bits=8``, ``Q_max=127``),
+  rounds ``q_int = round(clamp(x / scale, -Q_max, Q_max))``, rescales
+  ``q = q_int * scale``, and returns STE ``out = x + (q - x).detach()``.
+  Zero parameters.
 
 **Discrete indices.** Setting ``return_indices=True`` emits ``(out, indices)``
 where ``indices`` is ``int64``:
 
 - ``bsq`` / ``lfq``: ``[B, ..., D]`` binary bits in ``{0, 1}``.
 - ``fsq``: ``[B, ..., D]`` integer bins in ``[0, L_i - 1]``.
+- ``absmax``: ``[B, ..., D]`` signed integer codes in ``[-Q_max, Q_max]``.
 - ``vq`` (``stages == 1``): ``[B, ...]`` codebook ids in ``[0, num_codes - 1]``
   (requires input rank ``>= 3`` so ``indices`` has rank ``>= 2``).
 - ``vq`` (``stages > 1``): ``[B, ..., stages]`` per-stage codebook ids.
@@ -4555,14 +4710,14 @@ for incremental ``InferenceCache`` streaming.
         """
         ...
     @overload
-    def quantize(self, mode: str = "bsq", *, levels: int | Sequence[int] = (), num_codes: int = 256, stages: int = 1, eps: float = 1e-06, return_indices: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
-        """Differentiable Straight-Through Estimator (STE) quantization supporting BSQ, LFQ, FSQ, and Residual VQ.
+    def quantize(self, mode: str = "bsq", *, levels: int | Sequence[int] = (), num_codes: int = 256, stages: int = 1, eps: float = 1e-06, return_indices: bool = False, bits: int = 8, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
+        """Differentiable Straight-Through Estimator (STE) quantization supporting BSQ, LFQ, FSQ, Residual VQ, and per-token AbsMax.
 
         Differentiable Straight-Through Estimator (STE) quantization on the last
 axis of rank 2--5 tensors ``x[B, ..., D]``.
 
-Four unified modes cover parameter-free bitwise/scalar quantizers and
-learned multi-stage residual codebooks:
+Five unified modes cover parameter-free bitwise/scalar/activation
+quantizers and learned multi-stage residual codebooks:
 
 - **``mode="bsq"`` (Binary Spherical Quantization, Infinity arXiv:2412.04431)**:
   L2-normalizes ``u = x / (||x||_2 + eps)``, quantizes each coordinate to
@@ -4582,12 +4737,19 @@ learned multi-stage residual codebooks:
   ``embedding``). Sequentially matches the nearest L2 entry ``e_{s, k*}``
   to residual ``r_s``, accumulates ``q += e_{s, k*}``, updates
   ``r_{s+1} = r_s - e_{s, k*}``, and returns STE ``out = x + (q - x).detach()``.
+- **``mode="absmax"`` (Per-Token Symmetric Activation Quantization, BitNet b1.58 arXiv:2504.12285)**:
+  computes per-token symmetric scale ``scale = max(|x|, dim=-1, keepdim=True).clamp(min=eps) / Q_max``
+  with ``Q_max = 2^(bits - 1) - 1`` (default ``bits=8``, ``Q_max=127``),
+  rounds ``q_int = round(clamp(x / scale, -Q_max, Q_max))``, rescales
+  ``q = q_int * scale``, and returns STE ``out = x + (q - x).detach()``.
+  Zero parameters.
 
 **Discrete indices.** Setting ``return_indices=True`` emits ``(out, indices)``
 where ``indices`` is ``int64``:
 
 - ``bsq`` / ``lfq``: ``[B, ..., D]`` binary bits in ``{0, 1}``.
 - ``fsq``: ``[B, ..., D]`` integer bins in ``[0, L_i - 1]``.
+- ``absmax``: ``[B, ..., D]`` signed integer codes in ``[-Q_max, Q_max]``.
 - ``vq`` (``stages == 1``): ``[B, ...]`` codebook ids in ``[0, num_codes - 1]``
   (requires input rank ``>= 3`` so ``indices`` has rank ``>= 2``).
 - ``vq`` (``stages > 1``): ``[B, ..., stages]`` per-stage codebook ids.
@@ -5059,7 +5221,7 @@ with ``factor=1.0, bias=c`` it implements ``add_scalar``; and
 one-sided upper clipping ``min(x, c)``.
         """
         ...
-    def sdpa(self, q: Symbol, k: Symbol, v: Symbol, heads: int, *, attn_bias: Symbol | None = None, log_decay: Symbol | None = None, kv_heads: int = 0, head_dim: int = 0, v_head_dim: int = 0, causal: bool = False, window_size: int = 0, qk_scale: float = 0.0, logit_softcap: float = 0.0, dropout: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def sdpa(self, q: Symbol, k: Symbol, v: Symbol, heads: int, *, attn_bias: Symbol | None = None, log_decay: Symbol | None = None, kv_heads: int = 0, head_dim: int = 0, v_head_dim: int = 0, causal: bool = False, window_size: int = 0, qk_scale: float = 0.0, logit_softcap: float = 0.0, dropout: float = 0.0, attention_sinks: bool = False, chunk_size: int = 0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Standalone scaled dot-product attention on pre-projected Q, K, V sequences with optional bias and causal log-decay.
 
         Standalone Scaled Dot-Product Attention on pre-projected sequences
@@ -5099,11 +5261,20 @@ shape ``[B, T, T_kv]``, ``[B, 1, T, T_kv]``, or ``[B, heads, T, T_kv]``.
 ``log_decay`` requires ``causal=True`` and ``T_kv == T`` and accepts shape
 ``[B, T, heads]``.
 
+**Attention sinks & chunked local attention.** Setting
+``attention_sinks=True`` (OpenAI ``gpt-oss``, arXiv:2508.10925) registers a
+learnable per-head sink logit parameter ``sinks[heads]`` (parameter role
+``operator_state``) appended to the softmax denominator with a zero value
+vector so heads can shed excess probability mass without perturbing values.
+Setting ``chunk_size > 0`` (Llama 4 iRoPE, mutually exclusive with
+``window_size > 0``) partitions queries and keys into non-overlapping chunks
+of length ``chunk_size`` (causal within each chunk when ``causal=True``).
+
 **Incremental decoding.** With ``causal=True`` and without ``attn_bias``,
 ``SDPA`` supports ``InferenceCache``, caching head-major ``(K, V)``
-(window-bounded when ``window_size > 0``) plus the running scalar
-``c_t[B, heads, 1]`` and per-key cumulative log-decay values when
-``log_decay`` is connected.
+(window-bounded when ``window_size > 0``, chunk-reset to ``O(chunk_size)``
+when ``chunk_size > 0``) plus the running scalar ``c_t[B, heads, 1]`` and
+per-key cumulative log-decay values when ``log_decay`` is connected.
         """
         ...
     @overload

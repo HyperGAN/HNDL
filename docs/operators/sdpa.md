@@ -34,6 +34,14 @@ Relation: `q[B, T, heads*head_dim], k[B, T_kv, kv_heads*head_dim], v[B, T_kv, kv
 | `qk_scale` | float | `0.0` | >= 0.0 | Explicit dot-product scale overriding 1 / sqrt(head_dim); 0.0 uses 1 / sqrt(head_dim). |
 | `logit_softcap` | float | `0.0` | >= 0.0 | Logit soft-capping value C applied before bias/masking; 0.0 disables soft-capping. |
 | `dropout` | float | `0.0` | >= 0.0; < 1.0 | Dropout probability on attention weights, applied in training mode only. |
+| `attention_sinks` | bool | `False` | — | Learn a per-head sink logit sinks[heads] concatenated onto the softmax denominator with zero value (OpenAI gpt-oss). |
+| `chunk_size` | int | `0` | >= 0 | Non-overlapping local attention chunk length (Llama 4 iRoPE); 0 disables chunking. Cannot combine with window_size. |
+
+## Parameter roles
+
+| Parameter | Role |
+| --- | --- |
+| `sinks` | `operator_state` |
 
 ## Description
 
@@ -74,11 +82,20 @@ shape ``[B, T, T_kv]``, ``[B, 1, T, T_kv]``, or ``[B, heads, T, T_kv]``.
 ``log_decay`` requires ``causal=True`` and ``T_kv == T`` and accepts shape
 ``[B, T, heads]``.
 
+**Attention sinks & chunked local attention.** Setting
+``attention_sinks=True`` (OpenAI ``gpt-oss``, arXiv:2508.10925) registers a
+learnable per-head sink logit parameter ``sinks[heads]`` (parameter role
+``operator_state``) appended to the softmax denominator with a zero value
+vector so heads can shed excess probability mass without perturbing values.
+Setting ``chunk_size > 0`` (Llama 4 iRoPE, mutually exclusive with
+``window_size > 0``) partitions queries and keys into non-overlapping chunks
+of length ``chunk_size`` (causal within each chunk when ``causal=True``).
+
 **Incremental decoding.** With ``causal=True`` and without ``attn_bias``,
 ``SDPA`` supports ``InferenceCache``, caching head-major ``(K, V)``
-(window-bounded when ``window_size > 0``) plus the running scalar
-``c_t[B, heads, 1]`` and per-key cumulative log-decay values when
-``log_decay`` is connected.
+(window-bounded when ``window_size > 0``, chunk-reset to ``O(chunk_size)``
+when ``chunk_size > 0``) plus the running scalar ``c_t[B, heads, 1]`` and
+per-key cumulative log-decay values when ``log_decay`` is connected.
 
 ## Examples
 
@@ -161,6 +178,54 @@ n3    sdpa       q=node:n0/out:[B, 8, 16], k=node:n1/out:[B, 8, 16], v=node:n2/o
 Parameters: 2,048
 
 ### Example 4
+
+OpenAI gpt-oss learnable softmax attention sinks on causal GQA.
+
+```python
+q = linear(x, 32, bias=False)
+k = linear(x, 16, bias=False)
+v = linear(x, 16, bias=False)
+sdpa(q, k, v, 4, kv_heads=2, causal=True, attention_sinks=True)
+```
+
+Input `['B', 8, 32]` → output `['B', 8, 32]`.
+
+```text
+Network: [B, 8, 32] -> [B, 8, 32]  dtype=float32
+name  operation  input shapes                                                                  output shapes
+n0    linear     x=input:x:[B, 8, 32]                                                          out=[B, 8, 32]
+n1    linear     x=input:x:[B, 8, 32]                                                          out=[B, 8, 16]
+n2    linear     x=input:x:[B, 8, 32]                                                          out=[B, 8, 16]
+n3    sdpa       q=node:n0/out:[B, 8, 32], k=node:n1/out:[B, 8, 16], v=node:n2/out:[B, 8, 16]  out=[B, 8, 32]
+```
+
+Parameters: 2,052
+
+### Example 5
+
+Llama 4 non-overlapping chunked local causal attention (chunk_size=4).
+
+```python
+q = linear(x, 32, bias=False)
+k = linear(x, 16, bias=False)
+v = linear(x, 16, bias=False)
+sdpa(q, k, v, 4, kv_heads=2, causal=True, chunk_size=4)
+```
+
+Input `['B', 8, 32]` → output `['B', 8, 32]`.
+
+```text
+Network: [B, 8, 32] -> [B, 8, 32]  dtype=float32
+name  operation  input shapes                                                                  output shapes
+n0    linear     x=input:x:[B, 8, 32]                                                          out=[B, 8, 32]
+n1    linear     x=input:x:[B, 8, 32]                                                          out=[B, 8, 16]
+n2    linear     x=input:x:[B, 8, 32]                                                          out=[B, 8, 16]
+n3    sdpa       q=node:n0/out:[B, 8, 32], k=node:n1/out:[B, 8, 16], v=node:n2/out:[B, 8, 16]  out=[B, 8, 32]
+```
+
+Parameters: 2,048
+
+### Example 6
 
 Cross-attention with different query (T=4) and key/value (T_kv=6) lengths.
 

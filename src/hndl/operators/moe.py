@@ -255,8 +255,17 @@ def _reference(module):
         else:
             weights = torch.softmax(values, dim=-1)
         gates = torch.zeros_like(logits).scatter(1, indices, weights)
-        expert_outputs = torch.stack([expert_forward(e, flat) for e in module.experts], dim=-1)
-        scaled = (expert_outputs * gates.unsqueeze(1)).sum(dim=-1)
+        weight_position = getattr(module, "weight_position", "post")
+        if weight_position == "pre":
+            sel = torch.zeros_like(logits).scatter(1, indices, torch.ones_like(weights))
+            expert_outputs = torch.stack(
+                [expert_forward(e, flat * gates[:, idx : idx + 1].to(flat.dtype)) for idx, e in enumerate(module.experts)],
+                dim=-1,
+            )
+            scaled = (expert_outputs * sel.to(expert_outputs.dtype).unsqueeze(1)).sum(dim=-1)
+        else:
+            expert_outputs = torch.stack([expert_forward(e, flat) for e in module.experts], dim=-1)
+            scaled = (expert_outputs * gates.unsqueeze(1)).sum(dim=-1)
         factor = getattr(module, "routed_scaling_factor", 1.0)
         if factor != 1.0:
             scaled = scaled * factor
@@ -318,6 +327,15 @@ class SwiGLUExpert(nn.Module):
             since="0.10.0",
             help="Multiplier applied to routed expert outputs.",
         ),
+        "weight_position": Arg(
+            str,
+            "post",
+            choices=("post", "pre"),
+            positional=False,
+            since="0.21.0",
+            help="Where router weights multiply activations: 'post' (standard w * expert(x)) or "
+                 "'pre' (Llama 4 style expert(w * x)).",
+        ),
     },
     validate=_validate,
     reference=_reference,
@@ -332,6 +350,8 @@ class SwiGLUExpert(nn.Module):
                 "Four bias-free SwiGLU experts routed with top-2 softmax gating."),
         Example('moe(4, 32, scoring="sigmoid")', ("B", 8), ("B", 8),
                 "Top-2 routing with sigmoid affinity scoring normalized over selected experts."),
+        Example('moe(4, 32, expert_kind="swiglu", bias=False, scoring="sigmoid", weight_position="pre")', ("B", 8), ("B", 8),
+                "Llama 4 style pre-weighted MoE multiplying router weights into expert inputs before SwiGLU."),
     ],
     category="sequence",
 )
@@ -349,13 +369,21 @@ class MixtureOfExperts(nn.Module):
 
     Each expert is either ``down(activation(up(x)))`` (for ``expert_kind="mlp"``)
     or ``down(silu(gate(x)) * up(x))`` (for ``expert_kind="swiglu"``).
+    With ``weight_position="post"`` (default), router weights scale each
+    expert's output (``sum_k w[:, k] * expert[idx[:, k]](x)``). With
+    ``weight_position="pre"`` (Llama 4 style), router weights scale each
+    expert's input before the FFN (``sum_k expert[idx[:, k]](w[:, k] * x)``),
+    masking unselected experts cleanly even when ``bias=True``.
     The experts live in an ``nn.ModuleList`` named ``experts``; the router is
     ``router.weight``.
     """
 
     def __init__(self, experts, hidden, top_k, activation, *, D,
-                 expert_kind="mlp", bias=True, scoring="softmax", routed_scaling_factor=1.0):
+                 expert_kind="mlp", bias=True, scoring="softmax", routed_scaling_factor=1.0,
+                 weight_position="post"):
         super().__init__()
+        if weight_position not in ("post", "pre"):
+            raise HNDLError("E_ARGUMENT", f"moe weight_position must be 'post' or 'pre', got {weight_position!r}")
         self.d_model = D
         self.hidden = hidden
         self.top_k = top_k
@@ -364,6 +392,7 @@ class MixtureOfExperts(nn.Module):
         self.bias = bool(bias)
         self.scoring = scoring
         self.routed_scaling_factor = float(routed_scaling_factor)
+        self.weight_position = str(weight_position)
         self._dispatch = "auto"
         self._max_padding_bytes = 16 * 1024 * 1024
         self.router = nn.Linear(D, experts, bias=False)
@@ -455,24 +484,51 @@ class MixtureOfExperts(nn.Module):
         gate_mask = (indices.unsqueeze(-1) == expert_ids).to(weights.dtype)
         gates = (gate_mask * weights.unsqueeze(-1)).sum(dim=1)
         x_c = flat.to(compute_dtype) if flat.dtype != compute_dtype else flat
+        pre_weight = self.weight_position == "pre"
+        if pre_weight:
+            sel_mask = gate_mask.sum(dim=1)
 
         if getattr(self, "_export_stacked", False):
             up_w_c = _align_dtype(self._export_up_w, compute_dtype)
             up_b_c = _align_dtype(self._export_up_b, compute_dtype)
-            up = F.linear(x_c, up_w_c, up_b_c).reshape(flat.shape[0], num_experts, self.hidden)
-            if self.expert_kind == "swiglu":
-                gate_w_c = _align_dtype(self._export_gate_w, compute_dtype)
-                gate_b_c = _align_dtype(self._export_gate_b, compute_dtype)
-                gate = F.linear(x_c, gate_w_c, gate_b_c).reshape(flat.shape[0], num_experts, self.hidden)
-                hidden = F.silu(gate) * up
+            if pre_weight:
+                x_e = x_c.unsqueeze(0) * gates.to(compute_dtype).transpose(0, 1).unsqueeze(-1)
+                up_w_3d = up_w_c.reshape(num_experts, self.hidden, self.d_model)
+                up = torch.bmm(x_e, up_w_3d.transpose(1, 2))
+                if up_b_c is not None:
+                    up = up + up_b_c.reshape(num_experts, 1, self.hidden)
+                if self.expert_kind == "swiglu":
+                    gate_w_c = _align_dtype(self._export_gate_w, compute_dtype).reshape(
+                        num_experts, self.hidden, self.d_model
+                    )
+                    gate_b_c = _align_dtype(self._export_gate_b, compute_dtype)
+                    gate = torch.bmm(x_e, gate_w_c.transpose(1, 2))
+                    if gate_b_c is not None:
+                        gate = gate + gate_b_c.reshape(num_experts, 1, self.hidden)
+                    hidden = F.silu(gate) * up
+                else:
+                    hidden = self._activation_fn(up)
+                down_w_t_c = _align_dtype(self._export_down_w_t, compute_dtype)
+                down_b_c = _align_dtype(self._export_down_b, compute_dtype)
+                down_e = torch.bmm(hidden, down_w_t_c)
+                if down_b_c is not None:
+                    down_e = down_e + down_b_c
+                expert_out = down_e.transpose(0, 1)
             else:
-                hidden = self._activation_fn(up)
-            down_w_t_c = _align_dtype(self._export_down_w_t, compute_dtype)
-            down_b_c = _align_dtype(self._export_down_b, compute_dtype)
-            down_e = torch.bmm(hidden.transpose(0, 1), down_w_t_c)
-            if down_b_c is not None:
-                down_e = down_e + down_b_c
-            expert_out = down_e.transpose(0, 1)
+                up = F.linear(x_c, up_w_c, up_b_c).reshape(flat.shape[0], num_experts, self.hidden)
+                if self.expert_kind == "swiglu":
+                    gate_w_c = _align_dtype(self._export_gate_w, compute_dtype)
+                    gate_b_c = _align_dtype(self._export_gate_b, compute_dtype)
+                    gate = F.linear(x_c, gate_w_c, gate_b_c).reshape(flat.shape[0], num_experts, self.hidden)
+                    hidden = F.silu(gate) * up
+                else:
+                    hidden = self._activation_fn(up)
+                down_w_t_c = _align_dtype(self._export_down_w_t, compute_dtype)
+                down_b_c = _align_dtype(self._export_down_b, compute_dtype)
+                down_e = torch.bmm(hidden.transpose(0, 1), down_w_t_c)
+                if down_b_c is not None:
+                    down_e = down_e + down_b_c
+                expert_out = down_e.transpose(0, 1)
         elif self._can_batch_experts():
             up_w = expert_parameters(self, "up")
             down_w = expert_parameters(self, "down")
@@ -480,34 +536,64 @@ class MixtureOfExperts(nn.Module):
             down_b = expert_parameters(self, "down", "bias") if self.bias else None
             up_w_c, up_b_c = _align_dtype(up_w, compute_dtype), _align_dtype(up_b, compute_dtype)
             down_w_c, down_b_c = _align_dtype(down_w, compute_dtype), _align_dtype(down_b, compute_dtype)
-            up_in = guard_expert_input(self, "up", x_c, up_w)
-            up = F.linear(
-                up_in,
-                up_w_c.reshape(num_experts * self.hidden, self.d_model),
-                None if up_b_c is None else up_b_c.reshape(num_experts * self.hidden),
-            ).reshape(flat.shape[0], num_experts, self.hidden)
-            if self.expert_kind == "swiglu":
-                gate_w = expert_parameters(self, "gate")
-                gate_b = expert_parameters(self, "gate", "bias") if self.bias else None
-                gate_w_c, gate_b_c = _align_dtype(gate_w, compute_dtype), _align_dtype(gate_b, compute_dtype)
-                gate_in = guard_expert_input(self, "gate", x_c, gate_w)
-                gate = F.linear(
-                    gate_in,
-                    gate_w_c.reshape(num_experts * self.hidden, self.d_model),
-                    None if gate_b_c is None else gate_b_c.reshape(num_experts * self.hidden),
-                ).reshape(flat.shape[0], num_experts, self.hidden)
-                hidden = F.silu(gate) * up
+            if pre_weight:
+                x_e = x_c.unsqueeze(0) * gates.to(compute_dtype).transpose(0, 1).unsqueeze(-1)
+                up_in = guard_expert_input(self, "up", x_e, up_w)
+                up = torch.bmm(up_in, up_w_c.transpose(1, 2))
+                if up_b_c is not None:
+                    up = up + up_b_c.unsqueeze(1)
+                if self.expert_kind == "swiglu":
+                    gate_w = expert_parameters(self, "gate")
+                    gate_b = expert_parameters(self, "gate", "bias") if self.bias else None
+                    gate_w_c, gate_b_c = _align_dtype(gate_w, compute_dtype), _align_dtype(gate_b, compute_dtype)
+                    gate_in = guard_expert_input(self, "gate", x_e, gate_w)
+                    gate = torch.bmm(gate_in, gate_w_c.transpose(1, 2))
+                    if gate_b_c is not None:
+                        gate = gate + gate_b_c.unsqueeze(1)
+                    hidden = F.silu(gate) * up
+                else:
+                    hidden = self.experts[0].activation(up)
+                down_in = guard_expert_input(self, "down", hidden, down_w)
+                down_e = torch.bmm(down_in, down_w_c.transpose(1, 2))
+                if down_b_c is not None:
+                    down_e = down_e + down_b_c.unsqueeze(1)
+                expert_out = down_e.transpose(0, 1)
             else:
-                hidden = self.experts[0].activation(up)
-            down_in = guard_expert_input(self, "down", hidden.transpose(0, 1), down_w)
-            down_e = torch.bmm(down_in, down_w_c.transpose(1, 2))
-            if down_b_c is not None:
-                down_e = down_e + down_b_c.unsqueeze(1)
-            expert_out = down_e.transpose(0, 1)
+                up_in = guard_expert_input(self, "up", x_c, up_w)
+                up = F.linear(
+                    up_in,
+                    up_w_c.reshape(num_experts * self.hidden, self.d_model),
+                    None if up_b_c is None else up_b_c.reshape(num_experts * self.hidden),
+                ).reshape(flat.shape[0], num_experts, self.hidden)
+                if self.expert_kind == "swiglu":
+                    gate_w = expert_parameters(self, "gate")
+                    gate_b = expert_parameters(self, "gate", "bias") if self.bias else None
+                    gate_w_c, gate_b_c = _align_dtype(gate_w, compute_dtype), _align_dtype(gate_b, compute_dtype)
+                    gate_in = guard_expert_input(self, "gate", x_c, gate_w)
+                    gate = F.linear(
+                        gate_in,
+                        gate_w_c.reshape(num_experts * self.hidden, self.d_model),
+                        None if gate_b_c is None else gate_b_c.reshape(num_experts * self.hidden),
+                    ).reshape(flat.shape[0], num_experts, self.hidden)
+                    hidden = F.silu(gate) * up
+                else:
+                    hidden = self.experts[0].activation(up)
+                down_in = guard_expert_input(self, "down", hidden.transpose(0, 1), down_w)
+                down_e = torch.bmm(down_in, down_w_c.transpose(1, 2))
+                if down_b_c is not None:
+                    down_e = down_e + down_b_c.unsqueeze(1)
+                expert_out = down_e.transpose(0, 1)
         else:
-            expert_out = torch.stack([expert(flat) for expert in self.experts], dim=1)
+            if pre_weight:
+                expert_out = torch.stack(
+                    [expert(flat * gates[:, idx : idx + 1].to(flat.dtype)) for idx, expert in enumerate(self.experts)],
+                    dim=1,
+                )
+            else:
+                expert_out = torch.stack([expert(flat) for expert in self.experts], dim=1)
 
-        out = (expert_out * gates.to(expert_out.dtype).unsqueeze(-1)).sum(dim=1)
+        combine_weights = sel_mask if pre_weight else gates
+        out = (expert_out * combine_weights.to(expert_out.dtype).unsqueeze(-1)).sum(dim=1)
         if self.routed_scaling_factor != 1.0:
             out = out * self.routed_scaling_factor
         return out
@@ -566,6 +652,8 @@ class MixtureOfExperts(nn.Module):
                 estimated_padding = num_experts * flat.shape[0] * (2 * self.d_model + 3 * self.hidden) * element_size
                 padded = estimated_padding <= self._max_padding_bytes
 
+        pre_weight = self.weight_position == "pre"
+
         if not self._can_batch_experts():
             expert_ids = indices.reshape(-1)
             route_weights = weights.reshape(-1, 1)
@@ -577,8 +665,12 @@ class MixtureOfExperts(nn.Module):
                         and not any(_has_call_hooks(m) for m in expert.modules())):
                     continue
                 tokens = torch.div(routes, self.top_k, rounding_mode="floor")
-                contribution = expert(flat[tokens])
-                contribution = contribution * route_weights[routes].to(contribution.dtype)
+                if pre_weight:
+                    x_in = flat[tokens] * route_weights[routes].to(flat.dtype)
+                    contribution = expert(x_in)
+                else:
+                    contribution = expert(flat[tokens])
+                    contribution = contribution * route_weights[routes].to(contribution.dtype)
                 if out is None:
                     out = flat.new_zeros(flat.shape, dtype=contribution.dtype)
                 elif contribution.dtype != out.dtype:
@@ -607,6 +699,8 @@ class MixtureOfExperts(nn.Module):
             if routed_inputs.dtype != compute_dtype:
                 routed_inputs = routed_inputs.to(compute_dtype)
             routing_weights = weights.reshape(-1, 1)[order]
+            if pre_weight:
+                routed_inputs = routed_inputs * routing_weights.to(routed_inputs.dtype)
             up_w_c, up_b_c = _align_dtype(up_w, compute_dtype), _align_dtype(up_b, compute_dtype)
             down_w_c, down_b_c = _align_dtype(down_w, compute_dtype), _align_dtype(down_b, compute_dtype)
             gate_w_c, gate_b_c = _align_dtype(gate_w, compute_dtype), _align_dtype(gate_b, compute_dtype)
@@ -644,7 +738,8 @@ class MixtureOfExperts(nn.Module):
                 expert_out = torch._grouped_mm(down_in, down_w_c.transpose(1, 2), offsets)
                 if down_b_c is not None:
                     expert_out = _add_routed_bias(expert_out, down_b_c, expert_ids)
-                expert_out = expert_out * routing_weights.to(expert_out.dtype)
+                if not pre_weight:
+                    expert_out = expert_out * routing_weights.to(expert_out.dtype)
             elif padded:
                 experts = torch.arange(num_experts, device=expert_ids.device)
                 offsets = torch.searchsorted(expert_ids, experts)
@@ -672,7 +767,9 @@ class MixtureOfExperts(nn.Module):
                 down = torch.bmm(down_in, down_w_c.transpose(1, 2))
                 if down_b_c is not None:
                     down = down + down_b_c.unsqueeze(1)
-                expert_out = down[expert_ids, rows] * routing_weights.to(down.dtype)
+                expert_out = down[expert_ids, rows]
+                if not pre_weight:
+                    expert_out = expert_out * routing_weights.to(down.dtype)
             else:
                 # Sparse bounded-memory dispatch: one contiguous slice per active expert (no weight copies).
                 counts = torch.bincount(expert_ids, minlength=num_experts).tolist()
@@ -705,7 +802,8 @@ class MixtureOfExperts(nn.Module):
                         F.linear(down_chunks[e], down_w_c[e], None if down_b_c is None else down_b_c[e])
                     )
                 expert_out = torch.cat(out_parts, dim=0)
-                expert_out = expert_out * routing_weights.to(expert_out.dtype)
+                if not pre_weight:
+                    expert_out = expert_out * routing_weights.to(expert_out.dtype)
         else:
             expert_ids = indices.reshape(-1)
             token_ids = torch.arange(flat.shape[0], device=flat.device).repeat_interleave(self.top_k)
@@ -713,6 +811,8 @@ class MixtureOfExperts(nn.Module):
             if routed_inputs.dtype != compute_dtype:
                 routed_inputs = routed_inputs.to(compute_dtype)
             routing_weights = weights.reshape(-1, 1)
+            if pre_weight:
+                routed_inputs = routed_inputs * routing_weights.to(routed_inputs.dtype)
             up = _RoutedLinear.apply(guard_expert_input(self, "up", routed_inputs, up_w), up_w, expert_ids, up_b)
             if self.expert_kind == "swiglu":
                 gate = _RoutedLinear.apply(
@@ -724,7 +824,8 @@ class MixtureOfExperts(nn.Module):
             expert_out = _RoutedLinear.apply(
                 guard_expert_input(self, "down", hidden, down_w), down_w, expert_ids, down_b
             )
-            expert_out = expert_out * routing_weights.to(expert_out.dtype)
+            if not pre_weight:
+                expert_out = expert_out * routing_weights.to(expert_out.dtype)
 
         out = flat.new_zeros(flat.shape, dtype=expert_out.dtype).index_add(0, token_ids, expert_out)
         if self.routed_scaling_factor != 1.0:
@@ -745,5 +846,7 @@ class MixtureOfExperts(nn.Module):
             opts += f", scoring={self.scoring!r}"
         if getattr(self, "routed_scaling_factor", 1.0) != 1.0:
             opts += f", routed_scaling_factor={self.routed_scaling_factor}"
+        if getattr(self, "weight_position", "post") != "post":
+            opts += f", weight_position={self.weight_position!r}"
         return (f"experts={self.router.out_features}, hidden={self.hidden}, top_k={self.top_k}, "
                 f"activation={self.activation!r}{opts}")

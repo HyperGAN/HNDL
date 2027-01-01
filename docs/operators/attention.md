@@ -40,12 +40,15 @@ x[B, T, D] -> out[B, T, D]
 | `logit_softcap` | float | `0.0` | >= 0.0 | Logit soft-capping value C; 0.0 means disabled. |
 | `eps` | float | `1e-06` | > 0 | Epsilon for QK normalization. |
 | `output_gate` | str | `"none"` | one of `none`, `head`, `elementwise` | Post-SDPA, pre-o_proj input-dependent sigmoid gate (arXiv:2505.06708 G1): 'none' disables gating, 'head' learns one gate per head, 'elementwise' learns one gate per output channel. |
+| `attention_sinks` | bool | `False` | — | Learn a per-head sink logit sinks[heads] concatenated onto the softmax denominator with zero value (OpenAI gpt-oss). |
+| `chunk_size` | int | `0` | >= 0 | Non-overlapping local attention chunk length (Llama 4 iRoPE); 0 disables chunking. Cannot combine with window_size. |
 
 ## Parameter roles
 
 | Parameter | Role |
 | --- | --- |
 | `relative_position_bias_table` | `embedding` |
+| `sinks` | `operator_state` |
 
 ## Description
 
@@ -165,6 +168,15 @@ gates the SDPA output before ``o_proj``: ``o_proj(sdpa_out * sigmoid(gate_proj(x
 same ``equalized`` and ``bias and qkv_bias`` settings as the Q/K/V
 projections.
 
+**Attention sinks & chunked local attention.** Setting
+``attention_sinks=True`` (OpenAI ``gpt-oss``, arXiv:2508.10925) adds a
+learnable per-head sink logit parameter ``sinks[heads]`` (parameter role
+``operator_state``) to the softmax denominator with a zero value term.
+Setting ``chunk_size > 0`` (Llama 4 iRoPE, mutually exclusive with
+``window_size > 0``) restricts attention to non-overlapping blocks of length
+``chunk_size`` (causal within each chunk when ``causal=True``) and uses an
+``O(chunk_size)`` chunk-reset ``InferenceCache``.
+
 Everything else stays in the plan compute dtype.
 
 ## Examples
@@ -243,6 +255,42 @@ Parameters: 4,356
 
 ### Example 5
 
+OpenAI gpt-oss learnable softmax attention sinks on causal self-attention.
+
+```python
+attention(4, causal=True, attention_sinks=True)
+```
+
+Input `['B', 8, 32]` → output `['B', 8, 32]`.
+
+```text
+Network: [B, 8, 32] -> [B, 8, 32]  dtype=float32
+index  name  operation  input shape  output shape
+0      n0    attention  [B, 8, 32]   [B, 8, 32]
+```
+
+Parameters: 4,228
+
+### Example 6
+
+Llama 4 non-overlapping chunked local causal RoPE attention.
+
+```python
+attention(4, causal=True, rope=True, chunk_size=4)
+```
+
+Input `['B', 8, 32]` → output `['B', 8, 32]`.
+
+```text
+Network: [B, 8, 32] -> [B, 8, 32]  dtype=float32
+index  name  operation  input shape  output shape
+0      n0    attention  [B, 8, 32]   [B, 8, 32]
+```
+
+Parameters: 4,224
+
+### Example 7
+
 The model width 16 is set by the projection; rotary embeddings need an even head dimension.
 
 ```python
@@ -263,7 +311,7 @@ index  name  operation  input shape  output shape
 
 Parameters: 1,368
 
-### Example 6
+### Example 8
 
 The 16 tokens are read as a 4x4 grid and each head learns a bias per (dy, dx) offset.
 
@@ -281,7 +329,7 @@ index  name  operation  input shape  output shape
 
 Parameters: 1,186
 
-### Example 7
+### Example 9
 
 TransGAN's generator block: no bias on q/k/v, a bias on the output projection, and a relative-position bias over the 8x8 token grid.
 
@@ -299,7 +347,7 @@ index  name  operation  input shape  output shape
 
 Parameters: 5,028
 
-### Example 8
+### Example 10
 
 2D local spatial attention: each token on the 4x4 grid attends to its 3x3 Chebyshev neighborhood.
 
