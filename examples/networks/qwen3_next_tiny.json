@@ -1,0 +1,9 @@
+{
+  "title": "Tiny Qwen3-Next 3:1 Hybrid Sparse-MoE Decoder",
+  "description": "A 16-token Qwen3-Next / Qwen3.5 3:1 hybrid decoder: 3 asymmetric-head Gated DeltaNet layers (heads=2, v_heads=4, SiLU output gate, learnable dt_bias) interleaved with 1 Gated GQA Attention layer featuring shared zero-centered QK-RMSNorm, 25% partial RoPE via split+rope+concat, and elementwise sigmoid output gating, each paired with top-2/4 SwiGLU MoE plus a sigmoid-gated shared SwiGLU expert and exact InferenceCache streaming.",
+  "input_shape": ["B", 16],
+  "output_shape": ["B", 16, 256],
+  "input_dtype": "int64",
+  "parameters": 343480,
+  "reference": "Architecture follows Alibaba Qwen 2025/2026, Qwen3-Next-80B-A3B / Qwen3.5-397B-A17B (Qwen/Qwen3-Next-80B-A3B-Instruct); parameter count checked against plain PyTorch: tok_emb 16,384, 3 GDN+MoE blocks each (64 + 15,560 + 64 + 49,408 + 64 + 12,288 = 77,448) = 232,344, 1 Gated GQA+MoE block (64 + 4,096 + 2,048 + 2,048 + 4,096 + 16 + 16 + 4,096 + 64 + 49,408 + 64 + 12,288 = 78,304), final_norm 64, lm_head 16,384; total 343,480."
+}

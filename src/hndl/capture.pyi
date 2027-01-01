@@ -869,6 +869,36 @@ The operator is parameter-free and does not support incremental
 ``InferenceCache`` streaming.
         """
         ...
+    def boundary_pack(self, x: Symbol, probs: Symbol, max_chunks: int, *, threshold: float = 0.5, force_first: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> tuple[Symbol, ...]:
+        """Pack tokens selected by a boolean boundary threshold into static capacity K with causal segment IDs and validity mask.
+
+        Dynamic boolean boundary compression under HNDL's static shape contract,
+generalizing ``token_select`` for hierarchical sequence architectures such
+as H-Net (arXiv:2507.07955) and Byte Latent Transformer (arXiv:2412.09871).
+
+Given a sequence ``x[B, T, D]`` and boundary probabilities ``probs[B, T, 1]``
+(or ``[B, T]``), marks boundary positions ``b_t = (probs_t >= threshold)``
+(forcing ``b_0 = True`` when ``force_first=True``) and returns four tensors:
+
+```text
+packed       [B, K, D]      causal-ordered boundary tokens (zero-padded)
+packed_probs [B, K, 1]      boundary probabilities of packed tokens (zero-padded)
+seg_ids      [B, T]:int64   clamp(cumsum(b)[t] - 1, 0, K - 1)
+valid_mask   [B, K]:bool    True for real chunks, False for padding slots
+```
+
+Selected boundary tokens are gathered in strictly ascending temporal order
+via a deterministic composite-key ``topk`` so downstream causal models
+(e.g. ``masked_attention`` using ``valid_mask`` and ``ema_scan`` using
+``packed_probs``) never leak future tokens. Padded slots beyond the number
+of boundaries are explicitly zeroed so unused slots never leak values or
+spurious gradients into non-boundary positions.
+
+Gradients flow cleanly through ``packed`` into selected positions of ``x``
+and through ``packed_probs`` into selected positions of ``probs``. Pair
+with ``gather_axis(z_smooth, seg_ids, dim=1)`` for causal dechunking.
+        """
+        ...
     def broadcast_add(self, a: Symbol, b: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Elementwise sum of two tensors of equal rank, broadcasting size-1 axes.
 
@@ -1626,6 +1656,36 @@ indices ``>= t * stride_T``, cropping the trailing temporal excess to
 establishes the exact bidirectional relation ``T_out == T_in * stride_T``.
         """
         ...
+    def delta_scan(self, q: Symbol, k: Symbol, v: Symbol, beta: Symbol, heads: int, *, log_decay: Symbol | None = None, head_dim: int = 0, v_head_dim: int = 0, chunk_size: int = 64, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Composable pre-projected gated delta / Householder recurrence with chunkwise parallel WY evaluation and O(1) state.
+
+        Composable pre-projected gated delta / generalized Householder recurrence:
+
+```text
+S_decay = diag(exp(log_decay_t)) @ S_{t-1}        (or S_{t-1} when log_decay omitted)
+S_t     = (I - beta_t k_t k_t^T) @ S_decay + beta_t k_t v_t^T
+        = S_decay + beta_t k_t (v_t - S_decay^T k_t)^T
+o_t     = S_t^T q_t
+```
+
+Decouples the associative matrix-memory recurrence from surrounding input
+projections, convolutions, normalizations, and gating so architectures such
+as **DeltaProduct** (arXiv:2502.10297, interleaving ``n_h`` Householder
+steps per token with ``beta in (0, 2)``) and negative-eigenvalue Gated
+DeltaNet compose directly in ``.hndl`` graphs without monolith operators.
+
+- Supports arbitrary real step sizes ``beta`` (including ``beta in (0, 2)``
+  and exact orthogonal reflections at ``beta == 2`` with unit-norm keys).
+- Supports decoupled key/query width ``head_dim`` and value/output width
+  ``v_head_dim``.
+- Optional ``log_decay`` supports both head-wise ``[B, T, heads]`` and
+  channel-wise ``[B, T, heads * head_dim]`` decay schedules.
+- Evaluates in ``float32`` (or ``float64`` for ``float64`` inputs) using
+  chunkwise parallel WY representation via ``torch.linalg.solve_triangular``
+  and supports constant-memory ``O(1)`` ``InferenceCache`` streaming with
+  state ``[B, heads, head_dim, v_head_dim]``.
+        """
+        ...
     @overload
     def drop_path(self, x: Symbol, drop_prob: float = 0.0, *, scale_by_keep: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Stochastic depth (DropPath) residual regularization.
@@ -1816,6 +1876,33 @@ The operation is computed out of place in the activation dtype
 (float32, float16, or bfloat16), preserves any supported shape — rank 2
 `[B, F]`, rank 3 `[B, T, D]`, or rank 4 `[B, C, H, W]` — has no
 parameters, and behaves identically in train and eval mode.
+        """
+        ...
+    def ema_scan(self, x: Symbol, alpha: Symbol, *, init_from_first: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Causal first-order data-dependent diagonal EMA scan with parallel prefix evaluation and O(1) streaming state.
+
+        First-order causal data-dependent diagonal recurrence:
+
+```text
+h_0 = x_0                                 if init_from_first=True
+h_0 = alpha_0 * x_0                       if init_from_first=False
+h_t = (1 - alpha_t) * h_{t-1} + alpha_t * x_t     for t >= 1
+```
+
+Accepts ``x[B, T, D]`` and step-wise interpolation weights ``alpha`` of
+shape ``[B, T, 1]`` (shared across features, as in H-Net chunk smoothing)
+or ``[B, T, D]`` (per-channel gating, as in MinGRU / RG-LRU).
+
+Evaluation runs in ``float32`` (or ``float64`` for ``float64`` inputs)
+using an associative parallel prefix scan of depth ``ceil(log2(T))`` purely
+in linear space — avoiding log-domain singularities whenever ``alpha_t == 1``
+or ``alpha_t`` lies outside ``[0, 1]`` — and casts the output back to
+``x.dtype``.
+
+**Incremental streaming.** ``EmaScan`` supports ``InferenceCache`` with a
+constant-size ``[B, D]`` recurrent state tensor, yielding exact parity
+between full-sequence evaluation and arbitrary chunked or token-by-token
+decoding for both ``init_from_first=True`` and ``init_from_first=False``.
         """
         ...
     def embedding(self, ids: Symbol, num_embeddings: int, dim: int | None = None, *, weight_norm: str = "none", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
@@ -2116,7 +2203,7 @@ no randomness and gradients flow smoothly to the coordinates.
         """
         ...
     @overload
-    def gated_delta_attention(self, x: Symbol, heads: int, *, head_dim: int = 0, decay_kind: str = "channel", gate_rank: int = 0, conv_size: int = 4, chunk_size: int = 64, bias: bool = False, eps: float = 1e-06, rule: str = "delta", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def gated_delta_attention(self, x: Symbol, heads: int, *, head_dim: int = 0, decay_kind: str = "channel", gate_rank: int = 0, conv_size: int = 4, chunk_size: int = 64, bias: bool = False, eps: float = 1e-06, rule: str = "delta", v_heads: int = 0, output_gate_act: str = "sigmoid", dt_bias: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Kimi Delta Attention (KDA) and Gated DeltaNet with chunkwise parallel WY evaluation.
 
         Kimi Delta Attention (KDA), Gated DeltaNet, and RWKV-7 DPLR associative memory.
@@ -2138,7 +2225,7 @@ across chunks.
         """
         ...
     @overload
-    def gated_delta_attention(self, heads: int, *, head_dim: int = 0, decay_kind: str = "channel", gate_rank: int = 0, conv_size: int = 4, chunk_size: int = 64, bias: bool = False, eps: float = 1e-06, rule: str = "delta", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def gated_delta_attention(self, heads: int, *, head_dim: int = 0, decay_kind: str = "channel", gate_rank: int = 0, conv_size: int = 4, chunk_size: int = 64, bias: bool = False, eps: float = 1e-06, rule: str = "delta", v_heads: int = 0, output_gate_act: str = "sigmoid", dt_bias: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Kimi Delta Attention (KDA) and Gated DeltaNet with chunkwise parallel WY evaluation.
 
         Kimi Delta Attention (KDA), Gated DeltaNet, and RWKV-7 DPLR associative memory.
@@ -2157,6 +2244,31 @@ In ``forward()``, native PyTorch Tensor Core chunkwise parallel WY
 representation evaluates intra-chunk dependencies via
 ``torch.linalg.solve_triangular``, while inter-chunk states are propagated
 across chunks.
+        """
+        ...
+    def gather_axis(self, x: Symbol, indices: Symbol, *, dim: int = 1, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Gather slices or elements from x along a non-batch axis using int64 indices.
+
+        General batched index gather along a non-batch axis ``dim`` for tensors
+of rank 2 through 5.
+
+Supports two index layouts (both ``int64``):
+
+- **Axis-slice indices** ``indices[B, L]`` (rank 2): replaces axis ``dim``
+  of ``x`` with length ``L``, broadcasting across all other non-batch axes::
+
+      out[b, ..., l, ...] = x[b, ..., indices[b, l], ...]
+
+  For example, H-Net causal dechunking gathers ``packed[B, K, D]`` by
+  ``seg_ids[B, T]`` along ``dim=1`` to produce ``out[B, T, D]``.
+- **Full-rank indices** ``indices`` with ``indices.ndim == x.ndim`` matching
+  ``x`` along every axis except ``dim``: performs elementwise
+  ``torch.gather(x, dim=dim, index=indices)``.
+
+Zero learned parameters and zero floating-point arithmetic. Gradients
+scatter-add cleanly back into ``x`` (with duplicate index contributions
+summed exactly), and forward-mode AD (``fwAD``), ``torch.compile``,
+``prepare_for_export``, and standalone PyTorch export are all supported.
         """
         ...
     def gather_token(self, x: Symbol, ids: Symbol, *, mode: str = "argmax", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:

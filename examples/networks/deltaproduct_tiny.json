@@ -1,0 +1,9 @@
+{
+  "title": "Tiny DeltaProduct Multi-Step Householder Sequence Model",
+  "description": "A 16-token 2-layer DeltaProduct causal decoder with n_h = 2 generalized Householder transitions per token (beta in (0, 2) enabling negative eigenvalues), composed via interleaved virtual steps, composable delta_scan, final-substep extraction, and SwiGLU feed-forward blocks.",
+  "input_shape": ["B", 16],
+  "output_shape": ["B", 16, 256],
+  "input_dtype": "int64",
+  "parameters": 41580,
+  "reference": "Architecture follows Siems, Carstensen, Zela, Hutter, Pontil, and Grazzi 2025, \"DeltaProduct: Improving State-Tracking in Linear RNNs via Householder Products\" (arXiv:2502.10297, NeurIPS 2025); parameter count checked against plain PyTorch: tok_emb 256·32 = 8,192, 2 DeltaProduct+SwiGLU blocks each (32 + 1,024 + 2,048 + 2,048 + 132 + 66 + 32 + 1,024 + 32 + 6,144 = 12,582) = 25,164, final_norm 32, lm_head 32·256 = 8,192; total 41,580."
+}

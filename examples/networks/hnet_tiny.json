@@ -1,0 +1,9 @@
+{
+  "title": "Tiny H-Net Dynamic Chunking Byte Language Model",
+  "description": "A 16-byte H-Net hierarchical sequence model: byte embedding, Mamba-2 byte-level encoder, cosine-similarity boundary router, dynamic boundary_pack compression into capacity K=8, 2-layer causal masked Transformer main backbone, causal ema_scan chunk smoother, gather_axis causal dechunking with straight-through confidence residual, Mamba-2 byte-level decoder, and linear head.",
+  "input_shape": ["B", 16],
+  "output_shape": ["B", 16, 256],
+  "input_dtype": "int64",
+  "parameters": 58264,
+  "reference": "Architecture follows Hwang, Wang, and Gu 2025, \"Dynamic Chunking for End-to-End Hierarchical Sequence Modeling\" (arXiv:2507.07955); parameter count checked against plain PyTorch: byte_emb 256·32 = 8,192, enc_norm 32 + enc_mamba 9,036 = 9,068, router_q 1,024 + router_k 1,024 = 2,048, 2 main Transformer blocks each (32 + 4,096 + 32 + 6,144 = 10,304) = 20,608, main_out_norm 32, res_proj 1,024, dec_norm 32 + dec_mamba 9,036 = 9,068, final_norm 32, lm_head 32·256 = 8,192; total 58,264."
+}

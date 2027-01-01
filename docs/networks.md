@@ -959,6 +959,139 @@ lm_head          linear     x=node:final_norm/out:[B, 32, 128]                  
 
 Parameters: 1,181,312. Architecture follows Dai et al. 2024, "DeepSeekMoE: Towards Ultimate Expert Specialization in Mixture-of-Experts Language Models" (arXiv:2401.06066); parameter count checked against plain PyTorch: embedding 256·128 = 32,768, 2 layers with (RMSNorm 128 + 4·(128·128) attention + RMSNorm 128 + 3·(128·256) shared SwiGLU + router 128·4 + 4·3·(128·256) routed SwiGLU experts) = 2·557,824 = 1,115,648, final RMSNorm 128, head 128·256 = 32,768; total 32,768 + 1,115,648 + 128 + 32,768 = 1,181,312.
 
+## Tiny DeltaProduct Multi-Step Householder Sequence Model
+
+A 16-token 2-layer DeltaProduct causal decoder with n_h = 2 generalized Householder transitions per token (beta in (0, 2) enabling negative eigenvalues), composed via interleaved virtual steps, composable delta_scan, final-substep extraction, and SwiGLU feed-forward blocks.
+
+`examples/networks/deltaproduct_tiny.hndl`
+
+```python
+# DeltaProduct: Improving State-Tracking in Linear RNNs via Householder Products (arXiv:2502.10297, NeurIPS 2025)
+# 2-layer causal sequence model with n_h = 2 Householder transitions per token (beta in (0, 2)),
+# composed cleanly via interleaved virtual tokens -> delta_scan -> final-substep extraction + SwiGLU FFN.
+
+h = embedding(x, 256, 32, name="tok_emb")
+
+for _ in range(2):
+    h_in = rms_norm(h, name="dp_norm")
+
+    # Query per token (duplicated across n_h = 2 substeps and L2-normalized per head)
+    q_proj = linear(h_in, 32, bias=False, name="dp_q_proj")
+    q_dup = concat(q_proj, q_proj, axis=2, name="dp_q_dup")
+    q_inter = reshape(l2_norm(reshape(q_dup, (32, 2, -1), name="dp_q_heads"), dim=-1, name="dp_q_l2"), (32, -1), name="dp_q_inter")
+
+    # n_h = 2 unit-norm Householder reflection vectors k_{t,1}, k_{t,2} per token
+    k_proj = linear(h_in, 64, bias=False, name="dp_k_proj")
+    k_inter = reshape(l2_norm(reshape(k_proj, (32, 2, -1), name="dp_k_heads"), dim=-1, name="dp_k_l2"), (32, -1), name="dp_k_inter")
+
+    # n_h = 2 values v_{t,1}, v_{t,2} per token
+    v_proj = linear(h_in, 64, bias=False, name="dp_v_proj")
+    v_inter = reshape(v_proj, (32, -1), name="dp_v_inter")
+
+    # n_h = 2 Householder step sizes beta_{t,j} = 2 * sigmoid(...) in (0, 2) enabling negative eigenvalues
+    beta_raw = scale(sigmoid(linear(h_in, 4, bias=True, name="dp_beta_proj"), name="dp_beta_sig"), 2.0, name="dp_beta_scale")
+    beta_inter = reshape(beta_raw, (32, -1), name="dp_beta_inter")
+
+    # Token-level decay g_{t,1} = exp(-softplus(...)) in (0, 1), g_{t,2} = 1 (log_decay = 0)
+    log_g1 = scale(softplus(linear(h_in, 2, bias=True, name="dp_g_proj"), name="dp_g_sp"), -1.0, name="dp_log_g1")
+    log_g2 = zeros_like(log_g1, name="dp_log_g2")
+    log_decay_inter = reshape(concat(log_g1, log_g2, axis=2, name="dp_log_g_cat"), (32, -1), name="dp_log_g_inter")
+
+    # Composable chunkwise WY delta_scan over T * n_h = 32 virtual steps
+    y_inter = delta_scan(
+        q_inter, k_inter, v_inter, beta_inter, 2, log_decay=log_decay_inter, chunk_size=16, name="dp_scan"
+    )
+
+    # Extract final substep j = n_h = 2 output o_t = S_{t, n_h}^T q_t
+    y_pair = reshape(y_inter, (16, 2, -1), name="dp_y_pair")
+    _, y_last = split(y_pair, 1, dim=2, name="dp_y_split")
+    y_tok = reshape(y_last, (16, -1), name="dp_y_tok")
+
+    dp_out = linear(rms_norm(y_tok, name="dp_out_norm"), 32, bias=False, name="dp_o_proj")
+    h = add(h, dp_out, name="dp_res")
+
+    h = add(h, swiglu(rms_norm(h, name="ffn_norm"), 64, bias=False, name="ffn"), name="ffn_res")
+
+rms_norm(h, name="final_norm")
+linear(bias=False, name="lm_head")
+```
+
+Input `['B', 16]` (`input_dtype="int64"`) → output `['B', 16, 256]`.
+
+```text
+Network: [B, 16] -> [B, 16, 256]  dtype=float32  input_dtype=int64
+name             operation   input shapes                                                                                                                                                                                        output shapes
+tok_emb          embedding   ids=input:x:[B, 16]                                                                                                                                                                                 out=[B, 16, 32]
+dp_norm0         rms_norm    x=node:tok_emb/out:[B, 16, 32]                                                                                                                                                                      out=[B, 16, 32]
+dp_q_proj0       linear      x=node:dp_norm0/out:[B, 16, 32]                                                                                                                                                                     out=[B, 16, 32]
+dp_q_dup0        concat      x0=node:dp_q_proj0/out:[B, 16, 32], x1=node:dp_q_proj0/out:[B, 16, 32]                                                                                                                              out=[B, 16, 64]
+dp_q_heads0      reshape     x=node:dp_q_dup0/out:[B, 16, 64]                                                                                                                                                                    out=[B, 32, 2, 16]
+dp_q_l2_0        l2_norm     x=node:dp_q_heads0/out:[B, 32, 2, 16]                                                                                                                                                               out=[B, 32, 2, 16]
+dp_q_inter0      reshape     x=node:dp_q_l2_0/out:[B, 32, 2, 16]                                                                                                                                                                 out=[B, 32, 32]
+dp_k_proj0       linear      x=node:dp_norm0/out:[B, 16, 32]                                                                                                                                                                     out=[B, 16, 64]
+dp_k_heads0      reshape     x=node:dp_k_proj0/out:[B, 16, 64]                                                                                                                                                                   out=[B, 32, 2, 16]
+dp_k_l2_0        l2_norm     x=node:dp_k_heads0/out:[B, 32, 2, 16]                                                                                                                                                               out=[B, 32, 2, 16]
+dp_k_inter0      reshape     x=node:dp_k_l2_0/out:[B, 32, 2, 16]                                                                                                                                                                 out=[B, 32, 32]
+dp_v_proj0       linear      x=node:dp_norm0/out:[B, 16, 32]                                                                                                                                                                     out=[B, 16, 64]
+dp_v_inter0      reshape     x=node:dp_v_proj0/out:[B, 16, 64]                                                                                                                                                                   out=[B, 32, 32]
+dp_beta_proj0    linear      x=node:dp_norm0/out:[B, 16, 32]                                                                                                                                                                     out=[B, 16, 4]
+dp_beta_sig0     sigmoid     x=node:dp_beta_proj0/out:[B, 16, 4]                                                                                                                                                                 out=[B, 16, 4]
+dp_beta_scale0   scale       x=node:dp_beta_sig0/out:[B, 16, 4]                                                                                                                                                                  out=[B, 16, 4]
+dp_beta_inter0   reshape     x=node:dp_beta_scale0/out:[B, 16, 4]                                                                                                                                                                out=[B, 32, 2]
+dp_g_proj0       linear      x=node:dp_norm0/out:[B, 16, 32]                                                                                                                                                                     out=[B, 16, 2]
+dp_g_sp0         softplus    x=node:dp_g_proj0/out:[B, 16, 2]                                                                                                                                                                    out=[B, 16, 2]
+dp_log_g1_0      scale       x=node:dp_g_sp0/out:[B, 16, 2]                                                                                                                                                                      out=[B, 16, 2]
+dp_log_g2_0      zeros_like  x=node:dp_log_g1_0/out:[B, 16, 2]                                                                                                                                                                   out=[B, 16, 2]
+dp_log_g_cat0    concat      x0=node:dp_log_g1_0/out:[B, 16, 2], x1=node:dp_log_g2_0/out:[B, 16, 2]                                                                                                                              out=[B, 16, 4]
+dp_log_g_inter0  reshape     x=node:dp_log_g_cat0/out:[B, 16, 4]                                                                                                                                                                 out=[B, 32, 2]
+dp_scan0         delta_scan  q=node:dp_q_inter0/out:[B, 32, 32], k=node:dp_k_inter0/out:[B, 32, 32], v=node:dp_v_inter0/out:[B, 32, 32], beta=node:dp_beta_inter0/out:[B, 32, 2], log_decay=node:dp_log_g_inter0/out:[B, 32, 2]  out=[B, 32, 32]
+dp_y_pair0       reshape     x=node:dp_scan0/out:[B, 32, 32]                                                                                                                                                                     out=[B, 16, 2, 32]
+dp_y_split0      split       x=node:dp_y_pair0/out:[B, 16, 2, 32]                                                                                                                                                                first=[B, 16, 1, 32], rest=[B, 16, 1, 32]
+dp_y_tok0        reshape     x=node:dp_y_split0/rest:[B, 16, 1, 32]                                                                                                                                                              out=[B, 16, 32]
+dp_out_norm0     rms_norm    x=node:dp_y_tok0/out:[B, 16, 32]                                                                                                                                                                    out=[B, 16, 32]
+dp_o_proj0       linear      x=node:dp_out_norm0/out:[B, 16, 32]                                                                                                                                                                 out=[B, 16, 32]
+dp_res0          add         a=node:tok_emb/out:[B, 16, 32], b=node:dp_o_proj0/out:[B, 16, 32]                                                                                                                                   out=[B, 16, 32]
+ffn_norm0        rms_norm    x=node:dp_res0/out:[B, 16, 32]                                                                                                                                                                      out=[B, 16, 32]
+ffn0             swiglu      x=node:ffn_norm0/out:[B, 16, 32]                                                                                                                                                                    out=[B, 16, 32]
+ffn_res0         add         a=node:dp_res0/out:[B, 16, 32], b=node:ffn0/out:[B, 16, 32]                                                                                                                                         out=[B, 16, 32]
+dp_norm1         rms_norm    x=node:ffn_res0/out:[B, 16, 32]                                                                                                                                                                     out=[B, 16, 32]
+dp_q_proj1       linear      x=node:dp_norm1/out:[B, 16, 32]                                                                                                                                                                     out=[B, 16, 32]
+dp_q_dup1        concat      x0=node:dp_q_proj1/out:[B, 16, 32], x1=node:dp_q_proj1/out:[B, 16, 32]                                                                                                                              out=[B, 16, 64]
+dp_q_heads1      reshape     x=node:dp_q_dup1/out:[B, 16, 64]                                                                                                                                                                    out=[B, 32, 2, 16]
+dp_q_l2_1        l2_norm     x=node:dp_q_heads1/out:[B, 32, 2, 16]                                                                                                                                                               out=[B, 32, 2, 16]
+dp_q_inter1      reshape     x=node:dp_q_l2_1/out:[B, 32, 2, 16]                                                                                                                                                                 out=[B, 32, 32]
+dp_k_proj1       linear      x=node:dp_norm1/out:[B, 16, 32]                                                                                                                                                                     out=[B, 16, 64]
+dp_k_heads1      reshape     x=node:dp_k_proj1/out:[B, 16, 64]                                                                                                                                                                   out=[B, 32, 2, 16]
+dp_k_l2_1        l2_norm     x=node:dp_k_heads1/out:[B, 32, 2, 16]                                                                                                                                                               out=[B, 32, 2, 16]
+dp_k_inter1      reshape     x=node:dp_k_l2_1/out:[B, 32, 2, 16]                                                                                                                                                                 out=[B, 32, 32]
+dp_v_proj1       linear      x=node:dp_norm1/out:[B, 16, 32]                                                                                                                                                                     out=[B, 16, 64]
+dp_v_inter1      reshape     x=node:dp_v_proj1/out:[B, 16, 64]                                                                                                                                                                   out=[B, 32, 32]
+dp_beta_proj1    linear      x=node:dp_norm1/out:[B, 16, 32]                                                                                                                                                                     out=[B, 16, 4]
+dp_beta_sig1     sigmoid     x=node:dp_beta_proj1/out:[B, 16, 4]                                                                                                                                                                 out=[B, 16, 4]
+dp_beta_scale1   scale       x=node:dp_beta_sig1/out:[B, 16, 4]                                                                                                                                                                  out=[B, 16, 4]
+dp_beta_inter1   reshape     x=node:dp_beta_scale1/out:[B, 16, 4]                                                                                                                                                                out=[B, 32, 2]
+dp_g_proj1       linear      x=node:dp_norm1/out:[B, 16, 32]                                                                                                                                                                     out=[B, 16, 2]
+dp_g_sp1         softplus    x=node:dp_g_proj1/out:[B, 16, 2]                                                                                                                                                                    out=[B, 16, 2]
+dp_log_g1_1      scale       x=node:dp_g_sp1/out:[B, 16, 2]                                                                                                                                                                      out=[B, 16, 2]
+dp_log_g2_1      zeros_like  x=node:dp_log_g1_1/out:[B, 16, 2]                                                                                                                                                                   out=[B, 16, 2]
+dp_log_g_cat1    concat      x0=node:dp_log_g1_1/out:[B, 16, 2], x1=node:dp_log_g2_1/out:[B, 16, 2]                                                                                                                              out=[B, 16, 4]
+dp_log_g_inter1  reshape     x=node:dp_log_g_cat1/out:[B, 16, 4]                                                                                                                                                                 out=[B, 32, 2]
+dp_scan1         delta_scan  q=node:dp_q_inter1/out:[B, 32, 32], k=node:dp_k_inter1/out:[B, 32, 32], v=node:dp_v_inter1/out:[B, 32, 32], beta=node:dp_beta_inter1/out:[B, 32, 2], log_decay=node:dp_log_g_inter1/out:[B, 32, 2]  out=[B, 32, 32]
+dp_y_pair1       reshape     x=node:dp_scan1/out:[B, 32, 32]                                                                                                                                                                     out=[B, 16, 2, 32]
+dp_y_split1      split       x=node:dp_y_pair1/out:[B, 16, 2, 32]                                                                                                                                                                first=[B, 16, 1, 32], rest=[B, 16, 1, 32]
+dp_y_tok1        reshape     x=node:dp_y_split1/rest:[B, 16, 1, 32]                                                                                                                                                              out=[B, 16, 32]
+dp_out_norm1     rms_norm    x=node:dp_y_tok1/out:[B, 16, 32]                                                                                                                                                                    out=[B, 16, 32]
+dp_o_proj1       linear      x=node:dp_out_norm1/out:[B, 16, 32]                                                                                                                                                                 out=[B, 16, 32]
+dp_res1          add         a=node:ffn_res0/out:[B, 16, 32], b=node:dp_o_proj1/out:[B, 16, 32]                                                                                                                                  out=[B, 16, 32]
+ffn_norm1        rms_norm    x=node:dp_res1/out:[B, 16, 32]                                                                                                                                                                      out=[B, 16, 32]
+ffn1             swiglu      x=node:ffn_norm1/out:[B, 16, 32]                                                                                                                                                                    out=[B, 16, 32]
+ffn_res1         add         a=node:dp_res1/out:[B, 16, 32], b=node:ffn1/out:[B, 16, 32]                                                                                                                                         out=[B, 16, 32]
+final_norm       rms_norm    x=node:ffn_res1/out:[B, 16, 32]                                                                                                                                                                     out=[B, 16, 32]
+lm_head          linear      x=node:final_norm/out:[B, 16, 32]                                                                                                                                                                   out=[B, 16, 256]
+```
+
+Parameters: 41,580. Architecture follows Siems, Carstensen, Zela, Hutter, Pontil, and Grazzi 2025, "DeltaProduct: Improving State-Tracking in Linear RNNs via Householder Products" (arXiv:2502.10297, NeurIPS 2025); parameter count checked against plain PyTorch: tok_emb 256·32 = 8,192, 2 DeltaProduct+SwiGLU blocks each (32 + 1,024 + 2,048 + 2,048 + 132 + 66 + 32 + 1,024 + 32 + 6,144 = 12,582) = 25,164, final_norm 32, lm_head 32·256 = 8,192; total 41,580.
+
 ## Tiny Differential Transformer + Value Residual (ResFormer) Causal Decoder
 
 A 64-token causal decoder composing Differential Attention (half-width paired Q/K heads over full-width V via decoupled sdpa, learned differential subtraction, and tied per-head SubLN RMSNorm) with ResFormer cross-layer Value Residual connections blending layer-0 values v0 into deeper layers.
@@ -3223,6 +3356,136 @@ index  name     operation          input shape   output shape
 
 Parameters: 867,072. Block structure follows Radford et al. 2019, "Language Models are Unsupervised Multitask Learners" (GPT-2); the count was checked against the same architecture built in plain torch (256·128 + 64·128 + 4·(4·128 + 4·(128·128+128) + (512·128+512) + (128·512+128)) + 2·128 + 128·256 = 867,072), with the head untied rather than shared with the token embedding.
 
+## Tiny H-Net Dynamic Chunking Byte Language Model
+
+A 16-byte H-Net hierarchical sequence model: byte embedding, Mamba-2 byte-level encoder, cosine-similarity boundary router, dynamic boundary_pack compression into capacity K=8, 2-layer causal masked Transformer main backbone, causal ema_scan chunk smoother, gather_axis causal dechunking with straight-through confidence residual, Mamba-2 byte-level decoder, and linear head.
+
+`examples/networks/hnet_tiny.hndl`
+
+```python
+# H-Net: Dynamic Chunking for End-to-End Hierarchical Sequence Modeling (arXiv:2507.07955)
+# Byte-level Mamba-2 encoder -> cosine-similarity boundary router -> boundary_pack ->
+# 2-layer causal masked Transformer main backbone -> ema_scan smoother ->
+# gather_axis causal dechunking + STE confidence residual -> Mamba-2 decoder.
+
+h = embedding(x, 256, 32, name="byte_emb")
+
+h_enc = add(
+    h,
+    mamba2(rms_norm(h, name="enc_norm"), d_state=8, d_conv=4, expand=2, heads=4, head_dim=16, name="enc_mamba"),
+    name="enc_res",
+)
+
+# Cosine-similarity boundary router: p_0 = 1, p_t = 0.5 * (1 - cos(q_t, k_{t-1}))
+q_r = l2_norm(linear(h_enc, 32, bias=False, name="router_q"), name="router_q_norm")
+k_r = l2_norm(linear(h_enc, 32, bias=False, name="router_k"), name="router_k_norm")
+k_prev = shift(k_r, 1, name="router_k_shift")
+cos_sim = sum(mul(q_r, k_prev, name="router_dot"), 2, keepdim=True, name="router_cos")
+ones_p = constant(h_enc, 16, 1, value=1.0, name="router_ones")
+p_raw = scale(sub(ones_p, cos_sim, name="router_one_minus_cos"), 0.5, name="router_prob_raw")
+after_first = cast(shift(ones_p, 1, name="router_first_shift"), "bool", name="router_after_first")
+probs = where(after_first, p_raw, ones_p, name="router_probs")
+
+# Dynamic chunk packing under static capacity K = 8
+packed, packed_probs, seg_ids, valid_mask = boundary_pack(
+    h_enc, probs, 8, threshold=0.5, force_first=True, name="chunk_pack"
+)
+
+# Masked causal Transformer main backbone over compressed chunks
+z = packed
+for _ in range(2):
+    z = add(
+        z,
+        masked_attention(
+            rms_norm(z, name="main_attn_norm"), valid_mask, 4, causal=True, bias=False, name="main_attn"
+        ),
+        name="main_attn_res",
+    )
+    z = add(z, swiglu(rms_norm(z, name="main_ffn_norm"), 64, bias=False, name="main_ffn"), name="main_ffn_res")
+z = rms_norm(z, name="main_out_norm")
+
+# Causal EMA smoother: z_bar_0 = z_0, z_bar_j = P_j * z_j + (1 - P_j) * z_bar_{j-1}
+z_smooth = ema_scan(z, packed_probs, init_from_first=True, name="chunk_ema")
+
+# Causal dechunking + STE confidence residual: c_t = max(p_t, 1 - p_t), STE(c_t) = c_t + sg(1 - c_t)
+z_up = gather_axis(z_smooth, seg_ids, dim=1, name="chunk_unpack")
+conf = add(
+    sub(ones_p, probs, name="conf_one_minus_p"),
+    relu(sub(scale(probs, 2.0, name="conf_two_p"), ones_p, name="conf_margin"), name="conf_relu"),
+    name="conf_prob",
+)
+ste_c = add(conf, stop_grad(sub(ones_p, conf, name="ste_diff"), name="ste_sg"), name="ste_conf")
+h_res = linear(h_enc, 32, bias=False, name="res_proj")
+h_merged = add(broadcast_mul(z_up, ste_c, name="ste_scale"), h_res, name="chunk_residual")
+
+# Byte-level Mamba-2 decoder + LM head
+h_dec = add(
+    h_merged,
+    mamba2(rms_norm(h_merged, name="dec_norm"), d_state=8, d_conv=4, expand=2, heads=4, head_dim=16, name="dec_mamba"),
+    name="dec_res",
+)
+rms_norm(h_dec, name="final_norm")
+linear(bias=False, name="lm_head")
+```
+
+Input `['B', 16]` (`input_dtype="int64"`) → output `['B', 16, 256]`.
+
+```text
+Network: [B, 16] -> [B, 16, 256]  dtype=float32  input_dtype=int64
+name                  operation         input shapes                                                                                                           output shapes
+byte_emb              embedding         ids=input:x:[B, 16]                                                                                                    out=[B, 16, 32]
+enc_norm              rms_norm          x=node:byte_emb/out:[B, 16, 32]                                                                                        out=[B, 16, 32]
+enc_mamba             mamba2            x=node:enc_norm/out:[B, 16, 32]                                                                                        out=[B, 16, 32]
+enc_res               add               a=node:byte_emb/out:[B, 16, 32], b=node:enc_mamba/out:[B, 16, 32]                                                      out=[B, 16, 32]
+router_q              linear            x=node:enc_res/out:[B, 16, 32]                                                                                         out=[B, 16, 32]
+router_q_norm         l2_norm           x=node:router_q/out:[B, 16, 32]                                                                                        out=[B, 16, 32]
+router_k              linear            x=node:enc_res/out:[B, 16, 32]                                                                                         out=[B, 16, 32]
+router_k_norm         l2_norm           x=node:router_k/out:[B, 16, 32]                                                                                        out=[B, 16, 32]
+router_k_shift        shift             x=node:router_k_norm/out:[B, 16, 32]                                                                                   out=[B, 16, 32]
+router_dot            mul               a=node:router_q_norm/out:[B, 16, 32], b=node:router_k_shift/out:[B, 16, 32]                                            out=[B, 16, 32]
+router_cos            sum               x=node:router_dot/out:[B, 16, 32]                                                                                      out=[B, 16, 1]
+router_ones           constant          x=node:enc_res/out:[B, 16, 32]                                                                                         out=[B, 16, 1]
+router_one_minus_cos  sub               a=node:router_ones/out:[B, 16, 1], b=node:router_cos/out:[B, 16, 1]                                                    out=[B, 16, 1]
+router_prob_raw       scale             x=node:router_one_minus_cos/out:[B, 16, 1]                                                                             out=[B, 16, 1]
+router_first_shift    shift             x=node:router_ones/out:[B, 16, 1]                                                                                      out=[B, 16, 1]
+router_after_first    cast              x=node:router_first_shift/out:[B, 16, 1]                                                                               out=[B, 16, 1]
+router_probs          where             cond=node:router_after_first/out:[B, 16, 1], a=node:router_prob_raw/out:[B, 16, 1], b=node:router_ones/out:[B, 16, 1]  out=[B, 16, 1]
+chunk_pack            boundary_pack     x=node:enc_res/out:[B, 16, 32], probs=node:router_probs/out:[B, 16, 1]                                                 packed=[B, 8, 32], packed_probs=[B, 8, 1], seg_ids=[B, 16], valid_mask=[B, 8]
+main_attn_norm0       rms_norm          x=node:chunk_pack/packed:[B, 8, 32]                                                                                    out=[B, 8, 32]
+main_attn0            masked_attention  x=node:main_attn_norm0/out:[B, 8, 32], mask=node:chunk_pack/valid_mask:[B, 8]                                          out=[B, 8, 32]
+main_attn_res0        add               a=node:chunk_pack/packed:[B, 8, 32], b=node:main_attn0/out:[B, 8, 32]                                                  out=[B, 8, 32]
+main_ffn_norm0        rms_norm          x=node:main_attn_res0/out:[B, 8, 32]                                                                                   out=[B, 8, 32]
+main_ffn0             swiglu            x=node:main_ffn_norm0/out:[B, 8, 32]                                                                                   out=[B, 8, 32]
+main_ffn_res0         add               a=node:main_attn_res0/out:[B, 8, 32], b=node:main_ffn0/out:[B, 8, 32]                                                  out=[B, 8, 32]
+main_attn_norm1       rms_norm          x=node:main_ffn_res0/out:[B, 8, 32]                                                                                    out=[B, 8, 32]
+main_attn1            masked_attention  x=node:main_attn_norm1/out:[B, 8, 32], mask=node:chunk_pack/valid_mask:[B, 8]                                          out=[B, 8, 32]
+main_attn_res1        add               a=node:main_ffn_res0/out:[B, 8, 32], b=node:main_attn1/out:[B, 8, 32]                                                  out=[B, 8, 32]
+main_ffn_norm1        rms_norm          x=node:main_attn_res1/out:[B, 8, 32]                                                                                   out=[B, 8, 32]
+main_ffn1             swiglu            x=node:main_ffn_norm1/out:[B, 8, 32]                                                                                   out=[B, 8, 32]
+main_ffn_res1         add               a=node:main_attn_res1/out:[B, 8, 32], b=node:main_ffn1/out:[B, 8, 32]                                                  out=[B, 8, 32]
+main_out_norm         rms_norm          x=node:main_ffn_res1/out:[B, 8, 32]                                                                                    out=[B, 8, 32]
+chunk_ema             ema_scan          x=node:main_out_norm/out:[B, 8, 32], alpha=node:chunk_pack/packed_probs:[B, 8, 1]                                      out=[B, 8, 32]
+chunk_unpack          gather_axis       x=node:chunk_ema/out:[B, 8, 32], indices=node:chunk_pack/seg_ids:[B, 16]                                               out=[B, 16, 32]
+conf_one_minus_p      sub               a=node:router_ones/out:[B, 16, 1], b=node:router_probs/out:[B, 16, 1]                                                  out=[B, 16, 1]
+conf_two_p            scale             x=node:router_probs/out:[B, 16, 1]                                                                                     out=[B, 16, 1]
+conf_margin           sub               a=node:conf_two_p/out:[B, 16, 1], b=node:router_ones/out:[B, 16, 1]                                                    out=[B, 16, 1]
+conf_relu             relu              x=node:conf_margin/out:[B, 16, 1]                                                                                      out=[B, 16, 1]
+conf_prob             add               a=node:conf_one_minus_p/out:[B, 16, 1], b=node:conf_relu/out:[B, 16, 1]                                                out=[B, 16, 1]
+ste_diff              sub               a=node:router_ones/out:[B, 16, 1], b=node:conf_prob/out:[B, 16, 1]                                                     out=[B, 16, 1]
+ste_sg                stop_grad         x=node:ste_diff/out:[B, 16, 1]                                                                                         out=[B, 16, 1]
+ste_conf              add               a=node:conf_prob/out:[B, 16, 1], b=node:ste_sg/out:[B, 16, 1]                                                          out=[B, 16, 1]
+res_proj              linear            x=node:enc_res/out:[B, 16, 32]                                                                                         out=[B, 16, 32]
+ste_scale             broadcast_mul     a=node:chunk_unpack/out:[B, 16, 32], b=node:ste_conf/out:[B, 16, 1]                                                    out=[B, 16, 32]
+chunk_residual        add               a=node:ste_scale/out:[B, 16, 32], b=node:res_proj/out:[B, 16, 32]                                                      out=[B, 16, 32]
+dec_norm              rms_norm          x=node:chunk_residual/out:[B, 16, 32]                                                                                  out=[B, 16, 32]
+dec_mamba             mamba2            x=node:dec_norm/out:[B, 16, 32]                                                                                        out=[B, 16, 32]
+dec_res               add               a=node:chunk_residual/out:[B, 16, 32], b=node:dec_mamba/out:[B, 16, 32]                                                out=[B, 16, 32]
+final_norm            rms_norm          x=node:dec_res/out:[B, 16, 32]                                                                                         out=[B, 16, 32]
+lm_head               linear            x=node:final_norm/out:[B, 16, 32]                                                                                      out=[B, 16, 256]
+```
+
+Parameters: 58,264. Architecture follows Hwang, Wang, and Gu 2025, "Dynamic Chunking for End-to-End Hierarchical Sequence Modeling" (arXiv:2507.07955); parameter count checked against plain PyTorch: byte_emb 256·32 = 8,192, enc_norm 32 + enc_mamba 9,036 = 9,068, router_q 1,024 + router_k 1,024 = 2,048, 2 main Transformer blocks each (32 + 4,096 + 32 + 6,144 = 10,304) = 20,608, main_out_norm 32, res_proj 1,024, dec_norm 32 + dec_mamba 9,036 = 9,068, final_norm 32, lm_head 32·256 = 8,192; total 58,264.
+
 ## Hopfield classifier
 
 Classify a 28×28 image by projecting it to a 128-wide query, retrieving from a 64-pattern modern Hopfield memory, and reading out the classes. The final width is inferred from the output contract.
@@ -5422,6 +5685,182 @@ index  name        operation          input shape   output shape
 ```
 
 Parameters: 853,376. Architecture follows Qwen Team 2024/2025, "Qwen2.5 Technical Report" (arXiv:2412.15115); parameter count checked against plain PyTorch: embedding 256·128 = 32,768, 4 blocks with (norm1 128 + q_proj 128·128 + k_proj 128·64 + v_proj 128·64 + q_norm 32 + k_norm 32 + o_proj 128·128 + norm2 128 + SwiGLU 3·(128·384)) = 4·196,928 = 787,712, final RMSNorm 128, head 128·256 = 32,768; total 32,768 + 787,712 + 128 + 32,768 = 853,376.
+
+## Tiny Qwen3-Next 3:1 Hybrid Sparse-MoE Decoder
+
+A 16-token Qwen3-Next / Qwen3.5 3:1 hybrid decoder: 3 asymmetric-head Gated DeltaNet layers (heads=2, v_heads=4, SiLU output gate, learnable dt_bias) interleaved with 1 Gated GQA Attention layer featuring shared zero-centered QK-RMSNorm, 25% partial RoPE via split+rope+concat, and elementwise sigmoid output gating, each paired with top-2/4 SwiGLU MoE plus a sigmoid-gated shared SwiGLU expert and exact InferenceCache streaming.
+
+`examples/networks/qwen3_next_tiny.hndl`
+
+```python
+# Qwen3-Next / Qwen3.5 3:1 Hybrid Sparse-MoE Decoder (Qwen/Qwen3-Next-80B-A3B)
+# 3x asymmetric-head Gated DeltaNet (heads=2, v_heads=4, output_gate_act="silu", dt_bias=True)
+# + 1x Gated Attention with 25% partial RoPE (split + rope + concat) and zero-centered QK-RMSNorm,
+# each paired with top-2/4 SwiGLU MoE + sigmoid-gated shared SwiGLU expert and exact InferenceCache streaming.
+
+h = embedding(x, 256, 64, name="tok_emb")
+
+for _ in range(3):
+    gdn_in = rms_norm(h, zero_centered=True, name="gdn_norm")
+    gdn_out = gated_delta_attention(
+        gdn_in,
+        2,
+        v_heads=4,
+        head_dim=16,
+        decay_kind="head",
+        output_gate_act="silu",
+        dt_bias=True,
+        conv_size=4,
+        chunk_size=16,
+        bias=False,
+        name="gdn",
+    )
+    h = add(h, gdn_out, name="gdn_res")
+
+    moe_in = rms_norm(h, zero_centered=True, name="gdn_moe_norm")
+    routed = moe(moe_in, experts=4, top_k=2, hidden=64, expert_kind="swiglu", bias=False, name="gdn_routed_moe")
+    shared_gate = sigmoid(linear(moe_in, 1, bias=False, name="gdn_shared_gate_proj"), name="gdn_shared_gate")
+    shared = broadcast_mul(swiglu(moe_in, 64, bias=False, name="gdn_shared_expert"), shared_gate, name="gdn_shared_scaled")
+    h = add(h, add(routed, shared, name="gdn_moe_sum"), name="gdn_moe_res")
+
+# Global Gated GQA Attention layer (4 query heads, 2 KV heads, head_dim=16, 25% partial RoPE = 4 dims/head)
+attn_in = rms_norm(h, zero_centered=True, name="attn_norm")
+q_raw = linear(attn_in, 64, bias=False, name="attn_q_proj")
+k_raw = linear(attn_in, 32, bias=False, name="attn_k_proj")
+v_raw = linear(attn_in, 32, bias=False, name="attn_v_proj")
+attn_gate = sigmoid(linear(attn_in, 64, bias=False, name="attn_gate_proj"), name="attn_gate")
+
+# Zero-centered shared per-head Q-RMSNorm + 25% partial RoPE (4 rotated, 12 unrotated per head)
+q0, q1, q2, q3 = chunk(q_raw, 4, dim=2, name="q_split_heads")
+q0 = rms_norm(q0, zero_centered=True, name="q_norm_0")
+q1 = rms_norm(q1, zero_centered=True, name="q_norm_1", tie={"weight": "q_norm_0.weight"})
+q2 = rms_norm(q2, zero_centered=True, name="q_norm_2", tie={"weight": "q_norm_0.weight"})
+q3 = rms_norm(q3, zero_centered=True, name="q_norm_3", tie={"weight": "q_norm_0.weight"})
+
+q0_r, q0_p = split(q0, 4, dim=2, name="q0_part")
+q1_r, q1_p = split(q1, 4, dim=2, name="q1_part")
+q2_r, q2_p = split(q2, 4, dim=2, name="q2_part")
+q3_r, q3_p = split(q3, 4, dim=2, name="q3_part")
+q0 = concat(rope(q0_r, heads=1, name="q0_rope"), q0_p, axis=2, name="q0_cat")
+q1 = concat(rope(q1_r, heads=1, name="q1_rope"), q1_p, axis=2, name="q1_cat")
+q2 = concat(rope(q2_r, heads=1, name="q2_rope"), q2_p, axis=2, name="q2_cat")
+q3 = concat(rope(q3_r, heads=1, name="q3_rope"), q3_p, axis=2, name="q3_cat")
+q_full = concat(q0, q1, q2, q3, axis=2, name="q_merge_heads")
+
+# Zero-centered shared per-head K-RMSNorm + 25% partial RoPE
+k0, k1 = chunk(k_raw, 2, dim=2, name="k_split_heads")
+k0 = rms_norm(k0, zero_centered=True, name="k_norm_0")
+k1 = rms_norm(k1, zero_centered=True, name="k_norm_1", tie={"weight": "k_norm_0.weight"})
+k0_r, k0_p = split(k0, 4, dim=2, name="k0_part")
+k1_r, k1_p = split(k1, 4, dim=2, name="k1_part")
+k0 = concat(rope(k0_r, heads=1, name="k0_rope"), k0_p, axis=2, name="k0_cat")
+k1 = concat(rope(k1_r, heads=1, name="k1_rope"), k1_p, axis=2, name="k1_cat")
+k_full = concat(k0, k1, axis=2, name="k_merge_heads")
+
+attn_core = sdpa(q_full, k_full, v_raw, 4, kv_heads=2, causal=True, name="attn_sdpa")
+attn_out = linear(mul(attn_core, attn_gate, name="attn_gated"), 64, bias=False, name="attn_o_proj")
+h = add(h, attn_out, name="attn_res")
+
+attn_moe_in = rms_norm(h, zero_centered=True, name="attn_moe_norm")
+attn_routed = moe(attn_moe_in, experts=4, top_k=2, hidden=64, expert_kind="swiglu", bias=False, name="attn_routed_moe")
+attn_shared_gate = sigmoid(linear(attn_moe_in, 1, bias=False, name="attn_shared_gate_proj"), name="attn_shared_gate")
+attn_shared = broadcast_mul(swiglu(attn_moe_in, 64, bias=False, name="attn_shared_expert"), attn_shared_gate, name="attn_shared_scaled")
+h = add(h, add(attn_routed, attn_shared, name="attn_moe_sum"), name="attn_moe_res")
+
+rms_norm(h, zero_centered=True, name="final_norm")
+linear(bias=False, name="lm_head")
+```
+
+Input `['B', 16]` (`input_dtype="int64"`) → output `['B', 16, 256]`.
+
+```text
+Network: [B, 16] -> [B, 16, 256]  dtype=float32  input_dtype=int64
+name                   operation              input shapes                                                                                                                    output shapes
+tok_emb                embedding              ids=input:x:[B, 16]                                                                                                             out=[B, 16, 64]
+gdn_norm0              rms_norm               x=node:tok_emb/out:[B, 16, 64]                                                                                                  out=[B, 16, 64]
+gdn0                   gated_delta_attention  x=node:gdn_norm0/out:[B, 16, 64]                                                                                                out=[B, 16, 64]
+gdn_res0               add                    a=node:tok_emb/out:[B, 16, 64], b=node:gdn0/out:[B, 16, 64]                                                                     out=[B, 16, 64]
+gdn_moe_norm0          rms_norm               x=node:gdn_res0/out:[B, 16, 64]                                                                                                 out=[B, 16, 64]
+gdn_routed_moe0        moe                    x=node:gdn_moe_norm0/out:[B, 16, 64]                                                                                            out=[B, 16, 64]
+gdn_shared_gate_proj0  linear                 x=node:gdn_moe_norm0/out:[B, 16, 64]                                                                                            out=[B, 16, 1]
+gdn_shared_gate0       sigmoid                x=node:gdn_shared_gate_proj0/out:[B, 16, 1]                                                                                     out=[B, 16, 1]
+gdn_shared_expert0     swiglu                 x=node:gdn_moe_norm0/out:[B, 16, 64]                                                                                            out=[B, 16, 64]
+gdn_shared_scaled0     broadcast_mul          a=node:gdn_shared_expert0/out:[B, 16, 64], b=node:gdn_shared_gate0/out:[B, 16, 1]                                               out=[B, 16, 64]
+gdn_moe_sum0           add                    a=node:gdn_routed_moe0/out:[B, 16, 64], b=node:gdn_shared_scaled0/out:[B, 16, 64]                                               out=[B, 16, 64]
+gdn_moe_res0           add                    a=node:gdn_res0/out:[B, 16, 64], b=node:gdn_moe_sum0/out:[B, 16, 64]                                                            out=[B, 16, 64]
+gdn_norm1              rms_norm               x=node:gdn_moe_res0/out:[B, 16, 64]                                                                                             out=[B, 16, 64]
+gdn1                   gated_delta_attention  x=node:gdn_norm1/out:[B, 16, 64]                                                                                                out=[B, 16, 64]
+gdn_res1               add                    a=node:gdn_moe_res0/out:[B, 16, 64], b=node:gdn1/out:[B, 16, 64]                                                                out=[B, 16, 64]
+gdn_moe_norm1          rms_norm               x=node:gdn_res1/out:[B, 16, 64]                                                                                                 out=[B, 16, 64]
+gdn_routed_moe1        moe                    x=node:gdn_moe_norm1/out:[B, 16, 64]                                                                                            out=[B, 16, 64]
+gdn_shared_gate_proj1  linear                 x=node:gdn_moe_norm1/out:[B, 16, 64]                                                                                            out=[B, 16, 1]
+gdn_shared_gate1       sigmoid                x=node:gdn_shared_gate_proj1/out:[B, 16, 1]                                                                                     out=[B, 16, 1]
+gdn_shared_expert1     swiglu                 x=node:gdn_moe_norm1/out:[B, 16, 64]                                                                                            out=[B, 16, 64]
+gdn_shared_scaled1     broadcast_mul          a=node:gdn_shared_expert1/out:[B, 16, 64], b=node:gdn_shared_gate1/out:[B, 16, 1]                                               out=[B, 16, 64]
+gdn_moe_sum1           add                    a=node:gdn_routed_moe1/out:[B, 16, 64], b=node:gdn_shared_scaled1/out:[B, 16, 64]                                               out=[B, 16, 64]
+gdn_moe_res1           add                    a=node:gdn_res1/out:[B, 16, 64], b=node:gdn_moe_sum1/out:[B, 16, 64]                                                            out=[B, 16, 64]
+gdn_norm2              rms_norm               x=node:gdn_moe_res1/out:[B, 16, 64]                                                                                             out=[B, 16, 64]
+gdn2                   gated_delta_attention  x=node:gdn_norm2/out:[B, 16, 64]                                                                                                out=[B, 16, 64]
+gdn_res2               add                    a=node:gdn_moe_res1/out:[B, 16, 64], b=node:gdn2/out:[B, 16, 64]                                                                out=[B, 16, 64]
+gdn_moe_norm2          rms_norm               x=node:gdn_res2/out:[B, 16, 64]                                                                                                 out=[B, 16, 64]
+gdn_routed_moe2        moe                    x=node:gdn_moe_norm2/out:[B, 16, 64]                                                                                            out=[B, 16, 64]
+gdn_shared_gate_proj2  linear                 x=node:gdn_moe_norm2/out:[B, 16, 64]                                                                                            out=[B, 16, 1]
+gdn_shared_gate2       sigmoid                x=node:gdn_shared_gate_proj2/out:[B, 16, 1]                                                                                     out=[B, 16, 1]
+gdn_shared_expert2     swiglu                 x=node:gdn_moe_norm2/out:[B, 16, 64]                                                                                            out=[B, 16, 64]
+gdn_shared_scaled2     broadcast_mul          a=node:gdn_shared_expert2/out:[B, 16, 64], b=node:gdn_shared_gate2/out:[B, 16, 1]                                               out=[B, 16, 64]
+gdn_moe_sum2           add                    a=node:gdn_routed_moe2/out:[B, 16, 64], b=node:gdn_shared_scaled2/out:[B, 16, 64]                                               out=[B, 16, 64]
+gdn_moe_res2           add                    a=node:gdn_res2/out:[B, 16, 64], b=node:gdn_moe_sum2/out:[B, 16, 64]                                                            out=[B, 16, 64]
+attn_norm              rms_norm               x=node:gdn_moe_res2/out:[B, 16, 64]                                                                                             out=[B, 16, 64]
+attn_q_proj            linear                 x=node:attn_norm/out:[B, 16, 64]                                                                                                out=[B, 16, 64]
+attn_k_proj            linear                 x=node:attn_norm/out:[B, 16, 64]                                                                                                out=[B, 16, 32]
+attn_v_proj            linear                 x=node:attn_norm/out:[B, 16, 64]                                                                                                out=[B, 16, 32]
+attn_gate_proj         linear                 x=node:attn_norm/out:[B, 16, 64]                                                                                                out=[B, 16, 64]
+attn_gate              sigmoid                x=node:attn_gate_proj/out:[B, 16, 64]                                                                                           out=[B, 16, 64]
+q_split_heads          chunk                  x=node:attn_q_proj/out:[B, 16, 64]                                                                                              out0=[B, 16, 16], out1=[B, 16, 16], out2=[B, 16, 16], out3=[B, 16, 16]
+q_norm_0               rms_norm               x=node:q_split_heads/out0:[B, 16, 16]                                                                                           out=[B, 16, 16]
+q_norm_1               rms_norm               x=node:q_split_heads/out1:[B, 16, 16]                                                                                           out=[B, 16, 16]
+q_norm_2               rms_norm               x=node:q_split_heads/out2:[B, 16, 16]                                                                                           out=[B, 16, 16]
+q_norm_3               rms_norm               x=node:q_split_heads/out3:[B, 16, 16]                                                                                           out=[B, 16, 16]
+q0_part                split                  x=node:q_norm_0/out:[B, 16, 16]                                                                                                 first=[B, 16, 4], rest=[B, 16, 12]
+q1_part                split                  x=node:q_norm_1/out:[B, 16, 16]                                                                                                 first=[B, 16, 4], rest=[B, 16, 12]
+q2_part                split                  x=node:q_norm_2/out:[B, 16, 16]                                                                                                 first=[B, 16, 4], rest=[B, 16, 12]
+q3_part                split                  x=node:q_norm_3/out:[B, 16, 16]                                                                                                 first=[B, 16, 4], rest=[B, 16, 12]
+q0_rope                rope                   x=node:q0_part/first:[B, 16, 4]                                                                                                 out=[B, 16, 4]
+q0_cat                 concat                 x0=node:q0_rope/out:[B, 16, 4], x1=node:q0_part/rest:[B, 16, 12]                                                                out=[B, 16, 16]
+q1_rope                rope                   x=node:q1_part/first:[B, 16, 4]                                                                                                 out=[B, 16, 4]
+q1_cat                 concat                 x0=node:q1_rope/out:[B, 16, 4], x1=node:q1_part/rest:[B, 16, 12]                                                                out=[B, 16, 16]
+q2_rope                rope                   x=node:q2_part/first:[B, 16, 4]                                                                                                 out=[B, 16, 4]
+q2_cat                 concat                 x0=node:q2_rope/out:[B, 16, 4], x1=node:q2_part/rest:[B, 16, 12]                                                                out=[B, 16, 16]
+q3_rope                rope                   x=node:q3_part/first:[B, 16, 4]                                                                                                 out=[B, 16, 4]
+q3_cat                 concat                 x0=node:q3_rope/out:[B, 16, 4], x1=node:q3_part/rest:[B, 16, 12]                                                                out=[B, 16, 16]
+q_merge_heads          concat                 x0=node:q0_cat/out:[B, 16, 16], x1=node:q1_cat/out:[B, 16, 16], x2=node:q2_cat/out:[B, 16, 16], x3=node:q3_cat/out:[B, 16, 16]  out=[B, 16, 64]
+k_split_heads          chunk                  x=node:attn_k_proj/out:[B, 16, 32]                                                                                              out0=[B, 16, 16], out1=[B, 16, 16]
+k_norm_0               rms_norm               x=node:k_split_heads/out0:[B, 16, 16]                                                                                           out=[B, 16, 16]
+k_norm_1               rms_norm               x=node:k_split_heads/out1:[B, 16, 16]                                                                                           out=[B, 16, 16]
+k0_part                split                  x=node:k_norm_0/out:[B, 16, 16]                                                                                                 first=[B, 16, 4], rest=[B, 16, 12]
+k1_part                split                  x=node:k_norm_1/out:[B, 16, 16]                                                                                                 first=[B, 16, 4], rest=[B, 16, 12]
+k0_rope                rope                   x=node:k0_part/first:[B, 16, 4]                                                                                                 out=[B, 16, 4]
+k0_cat                 concat                 x0=node:k0_rope/out:[B, 16, 4], x1=node:k0_part/rest:[B, 16, 12]                                                                out=[B, 16, 16]
+k1_rope                rope                   x=node:k1_part/first:[B, 16, 4]                                                                                                 out=[B, 16, 4]
+k1_cat                 concat                 x0=node:k1_rope/out:[B, 16, 4], x1=node:k1_part/rest:[B, 16, 12]                                                                out=[B, 16, 16]
+k_merge_heads          concat                 x0=node:k0_cat/out:[B, 16, 16], x1=node:k1_cat/out:[B, 16, 16]                                                                  out=[B, 16, 32]
+attn_sdpa              sdpa                   q=node:q_merge_heads/out:[B, 16, 64], k=node:k_merge_heads/out:[B, 16, 32], v=node:attn_v_proj/out:[B, 16, 32]                  out=[B, 16, 64]
+attn_gated             mul                    a=node:attn_sdpa/out:[B, 16, 64], b=node:attn_gate/out:[B, 16, 64]                                                              out=[B, 16, 64]
+attn_o_proj            linear                 x=node:attn_gated/out:[B, 16, 64]                                                                                               out=[B, 16, 64]
+attn_res               add                    a=node:gdn_moe_res2/out:[B, 16, 64], b=node:attn_o_proj/out:[B, 16, 64]                                                         out=[B, 16, 64]
+attn_moe_norm          rms_norm               x=node:attn_res/out:[B, 16, 64]                                                                                                 out=[B, 16, 64]
+attn_routed_moe        moe                    x=node:attn_moe_norm/out:[B, 16, 64]                                                                                            out=[B, 16, 64]
+attn_shared_gate_proj  linear                 x=node:attn_moe_norm/out:[B, 16, 64]                                                                                            out=[B, 16, 1]
+attn_shared_gate       sigmoid                x=node:attn_shared_gate_proj/out:[B, 16, 1]                                                                                     out=[B, 16, 1]
+attn_shared_expert     swiglu                 x=node:attn_moe_norm/out:[B, 16, 64]                                                                                            out=[B, 16, 64]
+attn_shared_scaled     broadcast_mul          a=node:attn_shared_expert/out:[B, 16, 64], b=node:attn_shared_gate/out:[B, 16, 1]                                               out=[B, 16, 64]
+attn_moe_sum           add                    a=node:attn_routed_moe/out:[B, 16, 64], b=node:attn_shared_scaled/out:[B, 16, 64]                                               out=[B, 16, 64]
+attn_moe_res           add                    a=node:attn_res/out:[B, 16, 64], b=node:attn_moe_sum/out:[B, 16, 64]                                                            out=[B, 16, 64]
+final_norm             rms_norm               x=node:attn_moe_res/out:[B, 16, 64]                                                                                             out=[B, 16, 64]
+lm_head                linear                 x=node:final_norm/out:[B, 16, 64]                                                                                               out=[B, 16, 256]
+```
+
+Parameters: 343,480. Architecture follows Alibaba Qwen 2025/2026, Qwen3-Next-80B-A3B / Qwen3.5-397B-A17B (Qwen/Qwen3-Next-80B-A3B-Instruct); parameter count checked against plain PyTorch: tok_emb 16,384, 3 GDN+MoE blocks each (64 + 15,560 + 64 + 49,408 + 64 + 12,288 = 77,448) = 232,344, 1 Gated GQA+MoE block (64 + 4,096 + 2,048 + 2,048 + 4,096 + 16 + 16 + 4,096 + 64 + 49,408 + 64 + 12,288 = 78,304), final_norm 64, lm_head 16,384; total 343,480.
 
 ## ResNet-18
 
