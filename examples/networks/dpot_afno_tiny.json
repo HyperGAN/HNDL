@@ -1,0 +1,8 @@
+{
+  "title": "Tiny DPOT / AFNO 2D Spectral Transformer",
+  "description": "A DPOT / Adaptive Fourier Neural Operator (AFNO) 2D spectral transformer: 2×2 patchify stem (3 → 32 on an 8×8 patch grid), 2 pre-LayerNorm AFNO blocks each performing 2D real-valued rfft, a shared block-diagonal 2-layer complex MLP across 4 channel blocks (8 → 16 → 8 per block with ReLU and exact soft-shrinkage λ=0.01), 2D irfft residual, and a residual GELU MLP, followed by final LayerNorm and a 2×2 transposed-convolution spatial head.",
+  "input_shape": ["B", 3, 16, 16],
+  "output_shape": ["B", 1, 16, 16],
+  "parameters": 13729,
+  "reference": "Architecture follows Hao et al. 2024, \"DPOT: Auto-Regressive Denoising Operator Transformer for Large-Scale PDE Pre-Training\" (arXiv:2403.03542, ICML 2024) and Guibas et al. 2022, \"Adaptive Fourier Neural Operators: Efficient Token Mixers for Transformers\" (arXiv:2111.13587, ICLR 2022); parameter count checked against plain PyTorch: patch_embed 32·3·2·2+32 = 416, 2 AFNO blocks each (norm1 64, fc1 complex block-diagonal 2·(4·16·8+64) = 1,152, fc2 complex block-diagonal 2·(4·8·16+32) = 1,088, norm2 64, mlp 32·64+64+64·32+32 = 4,192; block total 6,560) = 13,120, final_norm 64, head 32·1·2·2+1 = 129; total 416 + 13,120 + 64 + 129 = 13,729."
+}

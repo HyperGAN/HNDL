@@ -1,0 +1,55 @@
+# Tiny DPOT / AFNO 2D Spectral Transformer (Hao et al., arXiv:2403.03542,
+# ICML 2024; Guibas et al., arXiv:2111.13587, ICLR 2022):
+# 2x2 patch embedding -> 2 pre-LayerNorm AFNO blocks, each applying 2D rfft,
+# a block-diagonal 2-layer complex MLP shared across spatial frequencies
+# (4 channel blocks: 8 -> 16 -> 8 per block, ReLU activation, weight-tied
+# complex affine transforms), exact soft-shrinkage (v - clamp(v, -0.01, 0.01)),
+# 2D irfft residual, and a channel GELU MLP residual -> final LayerNorm + 2x2
+# transposed-convolution spatial projection head.
+
+D = 32
+BLOCKS = 4
+HID = 64
+H = 8
+W = 8
+W_SPEC = 5
+SPEC_LEN = 40
+
+
+def complex_block_linear(re, im, out_ch):
+    wr_r = conv1d(re, out_ch, kernel_size=1, groups=BLOCKS, bias=True, name="w_re")
+    wi_i = conv1d(im, out_ch, kernel_size=1, groups=BLOCKS, bias=False, name="w_im")
+    y_re = sub(wr_r, wi_i)
+    wi_r = conv1d(re, out_ch, kernel_size=1, groups=BLOCKS, bias=True, name="w_im_b", tie={"weight": "w_im.weight"})
+    wr_i = conv1d(im, out_ch, kernel_size=1, groups=BLOCKS, bias=False, name="w_re_nb", tie={"weight": "w_re.weight"})
+    y_im = add(wi_r, wr_i)
+    return y_re, y_im
+
+
+def softshrink(v):
+    return sub(v, clamp(v, -0.01, 0.01))
+
+
+def afno_block(x):
+    h = permute(layer_norm(x, name="norm1"), 3, 1, 2)
+    re, im = rfft(h, dims=(-2, -1), norm="ortho", name="rfft")
+    re_f = reshape(re, D, SPEC_LEN)
+    im_f = reshape(im, D, SPEC_LEN)
+    o1_re, o1_im = complex_block_linear(re_f, im_f, HID, name="fc1")
+    o1_re = relu(o1_re)
+    o1_im = relu(o1_im)
+    o2_re, o2_im = complex_block_linear(o1_re, o1_im, D, name="fc2")
+    y_re = reshape(softshrink(o2_re), D, H, W_SPEC)
+    y_im = reshape(softshrink(o2_im), D, H, W_SPEC)
+    spec = permute(irfft(y_re, y_im, sizes=(H, W), dims=(-2, -1), norm="ortho", name="irfft"), 2, 3, 1)
+    x = add(x, spec)
+    h2 = fold_batch(layer_norm(x, name="norm2"), 1)
+    ffn = unfold_batch(feed_forward(h2, HID, activation="gelu", name="mlp"), H, 1)
+    return add(x, ffn)
+
+
+x = permute(conv(x, D, kernel_size=2, stride=2, name="patch_embed"), 2, 3, 1)
+x = afno_block(x, name="block0")
+x = afno_block(x, name="block1")
+x = permute(layer_norm(x, name="final_norm"), 3, 1, 2)
+deconv(x, 1, kernel_size=2, stride=2, name="head")

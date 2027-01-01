@@ -1236,6 +1236,23 @@ def _compute_node_flops(
             return tokens * (2 * d_in * k + out_s[-1])
         return 2 * tokens * d_in * k + 2 * tokens * k
 
+    if alias == "rfft":
+        x_s = in_shapes["x"]
+        rank = len(x_s)
+        dims = args.get("dims", (-1,))
+        fft_volume = math.prod(x_s[int(d) + rank if int(d) < 0 else int(d)] for d in dims)
+        if fft_volume <= 1:
+            return 0
+        return int(round(2.5 * math.prod(x_s) * math.log2(fft_volume)))
+
+    if alias == "irfft":
+        out_full = out_shapes["out"]
+        sizes = args.get("sizes", ())
+        fft_volume = math.prod(int(sz) for sz in sizes) if sizes else 1
+        if fft_volume <= 1:
+            return 0
+        return int(round(2.5 * math.prod(out_full) * math.log2(fft_volume)))
+
     if alias == "hopfield":
         tokens = math.prod(in_shapes["x"][:-1])
         d = in_shapes["x"][-1]

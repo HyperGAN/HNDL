@@ -1255,6 +1255,150 @@ to_pixels           pixel_shuffle  x=node:unpatchify/out:[B, 48, 8, 8]          
 
 Parameters: 678,960. Architecture follows Peebles & Xie 2023, "Scalable Diffusion Models with Transformers" (DiT, ICCV 2023, arXiv:2212.09748); parameter count checked against plain PyTorch: patch_stem 128·3·4·4+128 = 6,272, pos_emb 64·128 = 8,192, 2 DiT blocks each (attn_adaln 128·384+384 = 49,536, attn 4·(128·128+128)+64 = 66,112, ffn_adaln 128·384+384 = 49,536, SwiGLU 3·(128·384) = 147,456; block total 312,640) = 625,280, final_adaln 128·256+256 = 33,024, unpatchify 48·128·1·1+48 = 6,192, pixel_shuffle 0; total 6,272 + 8,192 + 625,280 + 33,024 + 6,192 = 678,960.
 
+## Tiny DPOT / AFNO 2D Spectral Transformer
+
+A DPOT / Adaptive Fourier Neural Operator (AFNO) 2D spectral transformer: 2×2 patchify stem (3 → 32 on an 8×8 patch grid), 2 pre-LayerNorm AFNO blocks each performing 2D real-valued rfft, a shared block-diagonal 2-layer complex MLP across 4 channel blocks (8 → 16 → 8 per block with ReLU and exact soft-shrinkage λ=0.01), 2D irfft residual, and a residual GELU MLP, followed by final LayerNorm and a 2×2 transposed-convolution spatial head.
+
+`examples/networks/dpot_afno_tiny.hndl`
+
+```python
+# Tiny DPOT / AFNO 2D Spectral Transformer (Hao et al., arXiv:2403.03542,
+# ICML 2024; Guibas et al., arXiv:2111.13587, ICLR 2022):
+# 2x2 patch embedding -> 2 pre-LayerNorm AFNO blocks, each applying 2D rfft,
+# a block-diagonal 2-layer complex MLP shared across spatial frequencies
+# (4 channel blocks: 8 -> 16 -> 8 per block, ReLU activation, weight-tied
+# complex affine transforms), exact soft-shrinkage (v - clamp(v, -0.01, 0.01)),
+# 2D irfft residual, and a channel GELU MLP residual -> final LayerNorm + 2x2
+# transposed-convolution spatial projection head.
+
+D = 32
+BLOCKS = 4
+HID = 64
+H = 8
+W = 8
+W_SPEC = 5
+SPEC_LEN = 40
+
+
+def complex_block_linear(re, im, out_ch):
+    wr_r = conv1d(re, out_ch, kernel_size=1, groups=BLOCKS, bias=True, name="w_re")
+    wi_i = conv1d(im, out_ch, kernel_size=1, groups=BLOCKS, bias=False, name="w_im")
+    y_re = sub(wr_r, wi_i)
+    wi_r = conv1d(re, out_ch, kernel_size=1, groups=BLOCKS, bias=True, name="w_im_b", tie={"weight": "w_im.weight"})
+    wr_i = conv1d(im, out_ch, kernel_size=1, groups=BLOCKS, bias=False, name="w_re_nb", tie={"weight": "w_re.weight"})
+    y_im = add(wi_r, wr_i)
+    return y_re, y_im
+
+
+def softshrink(v):
+    return sub(v, clamp(v, -0.01, 0.01))
+
+
+def afno_block(x):
+    h = permute(layer_norm(x, name="norm1"), 3, 1, 2)
+    re, im = rfft(h, dims=(-2, -1), norm="ortho", name="rfft")
+    re_f = reshape(re, D, SPEC_LEN)
+    im_f = reshape(im, D, SPEC_LEN)
+    o1_re, o1_im = complex_block_linear(re_f, im_f, HID, name="fc1")
+    o1_re = relu(o1_re)
+    o1_im = relu(o1_im)
+    o2_re, o2_im = complex_block_linear(o1_re, o1_im, D, name="fc2")
+    y_re = reshape(softshrink(o2_re), D, H, W_SPEC)
+    y_im = reshape(softshrink(o2_im), D, H, W_SPEC)
+    spec = permute(irfft(y_re, y_im, sizes=(H, W), dims=(-2, -1), norm="ortho", name="irfft"), 2, 3, 1)
+    x = add(x, spec)
+    h2 = fold_batch(layer_norm(x, name="norm2"), 1)
+    ffn = unfold_batch(feed_forward(h2, HID, activation="gelu", name="mlp"), H, 1)
+    return add(x, ffn)
+
+
+x = permute(conv(x, D, kernel_size=2, stride=2, name="patch_embed"), 2, 3, 1)
+x = afno_block(x, name="block0")
+x = afno_block(x, name="block1")
+x = permute(layer_norm(x, name="final_norm"), 3, 1, 2)
+deconv(x, 1, kernel_size=2, stride=2, name="head")
+```
+
+Input `['B', 3, 16, 16]` → output `['B', 1, 16, 16]`.
+
+```text
+Network: [B, 3, 16, 16] -> [B, 1, 16, 16]  dtype=float32
+name                     operation     input shapes                                                                           output shapes
+patch_embed              conv          x=input:x:[B, 3, 16, 16]                                                               out=[B, 32, 8, 8]
+n1                       permute       x=node:patch_embed/out:[B, 32, 8, 8]                                                   out=[B, 8, 8, 32]
+block0_norm1             layer_norm    x=node:n1/out:[B, 8, 8, 32]                                                            out=[B, 8, 8, 32]
+block0_n3                permute       x=node:block0_norm1/out:[B, 8, 8, 32]                                                  out=[B, 32, 8, 8]
+block0_rfft              rfft          x=node:block0_n3/out:[B, 32, 8, 8]                                                     real=[B, 32, 8, 5], imag=[B, 32, 8, 5]
+block0_n5                reshape       x=node:block0_rfft/real:[B, 32, 8, 5]                                                  out=[B, 32, 40]
+block0_n6                reshape       x=node:block0_rfft/imag:[B, 32, 8, 5]                                                  out=[B, 32, 40]
+block0_fc1_w_re          conv1d        x=node:block0_n5/out:[B, 32, 40]                                                       out=[B, 64, 40]
+block0_fc1_w_im          conv1d        x=node:block0_n6/out:[B, 32, 40]                                                       out=[B, 64, 40]
+block0_fc1_n9            sub           a=node:block0_fc1_w_re/out:[B, 64, 40], b=node:block0_fc1_w_im/out:[B, 64, 40]         out=[B, 64, 40]
+block0_fc1_w_im_b        conv1d        x=node:block0_n5/out:[B, 32, 40]                                                       out=[B, 64, 40]
+block0_fc1_w_re_nb       conv1d        x=node:block0_n6/out:[B, 32, 40]                                                       out=[B, 64, 40]
+block0_fc1_n12           add           a=node:block0_fc1_w_im_b/out:[B, 64, 40], b=node:block0_fc1_w_re_nb/out:[B, 64, 40]    out=[B, 64, 40]
+block0_n13               relu          x=node:block0_fc1_n9/out:[B, 64, 40]                                                   out=[B, 64, 40]
+block0_n14               relu          x=node:block0_fc1_n12/out:[B, 64, 40]                                                  out=[B, 64, 40]
+block0_fc2_w_re          conv1d        x=node:block0_n13/out:[B, 64, 40]                                                      out=[B, 32, 40]
+block0_fc2_w_im          conv1d        x=node:block0_n14/out:[B, 64, 40]                                                      out=[B, 32, 40]
+block0_fc2_n17           sub           a=node:block0_fc2_w_re/out:[B, 32, 40], b=node:block0_fc2_w_im/out:[B, 32, 40]         out=[B, 32, 40]
+block0_fc2_w_im_b        conv1d        x=node:block0_n13/out:[B, 64, 40]                                                      out=[B, 32, 40]
+block0_fc2_w_re_nb       conv1d        x=node:block0_n14/out:[B, 64, 40]                                                      out=[B, 32, 40]
+block0_fc2_n20           add           a=node:block0_fc2_w_im_b/out:[B, 32, 40], b=node:block0_fc2_w_re_nb/out:[B, 32, 40]    out=[B, 32, 40]
+block0_softshrink_0_n21  clamp         x=node:block0_fc2_n17/out:[B, 32, 40]                                                  out=[B, 32, 40]
+block0_softshrink_0_n22  sub           a=node:block0_fc2_n17/out:[B, 32, 40], b=node:block0_softshrink_0_n21/out:[B, 32, 40]  out=[B, 32, 40]
+block0_n23               reshape       x=node:block0_softshrink_0_n22/out:[B, 32, 40]                                         out=[B, 32, 8, 5]
+block0_softshrink_1_n24  clamp         x=node:block0_fc2_n20/out:[B, 32, 40]                                                  out=[B, 32, 40]
+block0_softshrink_1_n25  sub           a=node:block0_fc2_n20/out:[B, 32, 40], b=node:block0_softshrink_1_n24/out:[B, 32, 40]  out=[B, 32, 40]
+block0_n26               reshape       x=node:block0_softshrink_1_n25/out:[B, 32, 40]                                         out=[B, 32, 8, 5]
+block0_irfft             irfft         real=node:block0_n23/out:[B, 32, 8, 5], imag=node:block0_n26/out:[B, 32, 8, 5]         out=[B, 32, 8, 8]
+block0_n28               permute       x=node:block0_irfft/out:[B, 32, 8, 8]                                                  out=[B, 8, 8, 32]
+block0_n29               add           a=node:n1/out:[B, 8, 8, 32], b=node:block0_n28/out:[B, 8, 8, 32]                       out=[B, 8, 8, 32]
+block0_norm2             layer_norm    x=node:block0_n29/out:[B, 8, 8, 32]                                                    out=[B, 8, 8, 32]
+block0_n31               fold_batch    x=node:block0_norm2/out:[B, 8, 8, 32]                                                  out=[8*B, 8, 32]
+block0_mlp               feed_forward  x=node:block0_n31/out:[8*B, 8, 32]                                                     out=[8*B, 8, 32]
+block0_n33               unfold_batch  x=node:block0_mlp/out:[8*B, 8, 32]                                                     out=[B, 8, 8, 32]
+block0_n34               add           a=node:block0_n29/out:[B, 8, 8, 32], b=node:block0_n33/out:[B, 8, 8, 32]               out=[B, 8, 8, 32]
+block1_norm1             layer_norm    x=node:block0_n34/out:[B, 8, 8, 32]                                                    out=[B, 8, 8, 32]
+block1_n36               permute       x=node:block1_norm1/out:[B, 8, 8, 32]                                                  out=[B, 32, 8, 8]
+block1_rfft              rfft          x=node:block1_n36/out:[B, 32, 8, 8]                                                    real=[B, 32, 8, 5], imag=[B, 32, 8, 5]
+block1_n38               reshape       x=node:block1_rfft/real:[B, 32, 8, 5]                                                  out=[B, 32, 40]
+block1_n39               reshape       x=node:block1_rfft/imag:[B, 32, 8, 5]                                                  out=[B, 32, 40]
+block1_fc1_w_re          conv1d        x=node:block1_n38/out:[B, 32, 40]                                                      out=[B, 64, 40]
+block1_fc1_w_im          conv1d        x=node:block1_n39/out:[B, 32, 40]                                                      out=[B, 64, 40]
+block1_fc1_n42           sub           a=node:block1_fc1_w_re/out:[B, 64, 40], b=node:block1_fc1_w_im/out:[B, 64, 40]         out=[B, 64, 40]
+block1_fc1_w_im_b        conv1d        x=node:block1_n38/out:[B, 32, 40]                                                      out=[B, 64, 40]
+block1_fc1_w_re_nb       conv1d        x=node:block1_n39/out:[B, 32, 40]                                                      out=[B, 64, 40]
+block1_fc1_n45           add           a=node:block1_fc1_w_im_b/out:[B, 64, 40], b=node:block1_fc1_w_re_nb/out:[B, 64, 40]    out=[B, 64, 40]
+block1_n46               relu          x=node:block1_fc1_n42/out:[B, 64, 40]                                                  out=[B, 64, 40]
+block1_n47               relu          x=node:block1_fc1_n45/out:[B, 64, 40]                                                  out=[B, 64, 40]
+block1_fc2_w_re          conv1d        x=node:block1_n46/out:[B, 64, 40]                                                      out=[B, 32, 40]
+block1_fc2_w_im          conv1d        x=node:block1_n47/out:[B, 64, 40]                                                      out=[B, 32, 40]
+block1_fc2_n50           sub           a=node:block1_fc2_w_re/out:[B, 32, 40], b=node:block1_fc2_w_im/out:[B, 32, 40]         out=[B, 32, 40]
+block1_fc2_w_im_b        conv1d        x=node:block1_n46/out:[B, 64, 40]                                                      out=[B, 32, 40]
+block1_fc2_w_re_nb       conv1d        x=node:block1_n47/out:[B, 64, 40]                                                      out=[B, 32, 40]
+block1_fc2_n53           add           a=node:block1_fc2_w_im_b/out:[B, 32, 40], b=node:block1_fc2_w_re_nb/out:[B, 32, 40]    out=[B, 32, 40]
+block1_softshrink_2_n54  clamp         x=node:block1_fc2_n50/out:[B, 32, 40]                                                  out=[B, 32, 40]
+block1_softshrink_2_n55  sub           a=node:block1_fc2_n50/out:[B, 32, 40], b=node:block1_softshrink_2_n54/out:[B, 32, 40]  out=[B, 32, 40]
+block1_n56               reshape       x=node:block1_softshrink_2_n55/out:[B, 32, 40]                                         out=[B, 32, 8, 5]
+block1_softshrink_3_n57  clamp         x=node:block1_fc2_n53/out:[B, 32, 40]                                                  out=[B, 32, 40]
+block1_softshrink_3_n58  sub           a=node:block1_fc2_n53/out:[B, 32, 40], b=node:block1_softshrink_3_n57/out:[B, 32, 40]  out=[B, 32, 40]
+block1_n59               reshape       x=node:block1_softshrink_3_n58/out:[B, 32, 40]                                         out=[B, 32, 8, 5]
+block1_irfft             irfft         real=node:block1_n56/out:[B, 32, 8, 5], imag=node:block1_n59/out:[B, 32, 8, 5]         out=[B, 32, 8, 8]
+block1_n61               permute       x=node:block1_irfft/out:[B, 32, 8, 8]                                                  out=[B, 8, 8, 32]
+block1_n62               add           a=node:block0_n34/out:[B, 8, 8, 32], b=node:block1_n61/out:[B, 8, 8, 32]               out=[B, 8, 8, 32]
+block1_norm2             layer_norm    x=node:block1_n62/out:[B, 8, 8, 32]                                                    out=[B, 8, 8, 32]
+block1_n64               fold_batch    x=node:block1_norm2/out:[B, 8, 8, 32]                                                  out=[8*B, 8, 32]
+block1_mlp               feed_forward  x=node:block1_n64/out:[8*B, 8, 32]                                                     out=[8*B, 8, 32]
+block1_n66               unfold_batch  x=node:block1_mlp/out:[8*B, 8, 32]                                                     out=[B, 8, 8, 32]
+block1_n67               add           a=node:block1_n62/out:[B, 8, 8, 32], b=node:block1_n66/out:[B, 8, 8, 32]               out=[B, 8, 8, 32]
+final_norm               layer_norm    x=node:block1_n67/out:[B, 8, 8, 32]                                                    out=[B, 8, 8, 32]
+n69                      permute       x=node:final_norm/out:[B, 8, 8, 32]                                                    out=[B, 32, 8, 8]
+head                     deconv        x=node:n69/out:[B, 32, 8, 8]                                                           out=[B, 1, 16, 16]
+```
+
+Parameters: 13,729. Architecture follows Hao et al. 2024, "DPOT: Auto-Regressive Denoising Operator Transformer for Large-Scale PDE Pre-Training" (arXiv:2403.03542, ICML 2024) and Guibas et al. 2022, "Adaptive Fourier Neural Operators: Efficient Token Mixers for Transformers" (arXiv:2111.13587, ICLR 2022); parameter count checked against plain PyTorch: patch_embed 32·3·2·2+32 = 416, 2 AFNO blocks each (norm1 64, fc1 complex block-diagonal 2·(4·16·8+64) = 1,152, fc2 complex block-diagonal 2·(4·8·16+32) = 1,088, norm2 64, mlp 32·64+64+64·32+32 = 4,192; block total 6,560) = 13,120, final_norm 64, head 32·1·2·2+1 = 129; total 416 + 13,120 + 64 + 129 = 13,729.
+
 ## Tiny E(n)-Equivariant Graph Neural Network (EGNN)
 
 A 2-layer E(3)-equivariant pairwise geometric message-passing network over node features h[B, 12, 32] and 3D coordinates x[B, 12, 3]: exact pairwise differences via broadcast_sub, invariant squared distances, edge MLP via repeat + lin4, equivariant coordinate update, and invariant node update.
@@ -1862,6 +2006,105 @@ block_1_final_norm  layer_norm    x=node:block_1_ff2_res/out:[B, 16, 64]        
 ```
 
 Parameters: 204,608. Architecture follows Rekesh et al. 2023, "Fast Conformer with Linearly Scalable Attention for Efficient Speech Recognition" (arXiv:2305.05084; NVIDIA Parakeet-TDT encoder backbone) building on Gulati et al. 2020 (Conformer, arXiv:2005.08100); parameter count checked against plain PyTorch: 8x dw_striding stem (sub_conv0 320 + sub_dw1 320 + sub_pw1 1,056 + sub_dw2 320 + sub_pw2 1,056 + sub_out 8,256 = 11,328) + 2 Conformer blocks each (ff1_norm 128 + ff1 33,088 + attn_norm 128 + windowed RoPE attn 16,640 + conv_norm 128 + conv_pw1 8,320 + conv_dw 576 + conv_bn 128 + conv_pw2 4,160 + ff2_norm 128 + ff2 33,088 + final_norm 128 = 96,640) = 193,280; total 204,608.
+
+## Tiny 2D Fourier Neural Operator (FNO-2D)
+
+A 2D Fourier Neural Operator (FNO-2D) for discretization-invariant PDE surrogate modeling: 1×1 lifting convolution (3 → 16), 2 spectral Fourier layers using real-valued rfft with low-frequency truncation (8 vertical modes = 4 positive + 4 negative, 4 horizontal non-negative modes), per-mode complex channel mixing (W_re R - W_im I, W_im R + W_re I) via grouped 1×1 conv1d(groups=32), zero-padded irfft, pointwise 1×1 residual convolution, and GELU, followed by a 2-layer 1×1 projection head (16 → 32 → 1).
+
+`examples/networks/fno_tiny.hndl`
+
+```python
+# Tiny 2D Fourier Neural Operator (FNO-2D, Li et al., arXiv:2010.08895):
+# lifting 1x1 convolution -> 2 spectral Fourier layers with low-frequency mode
+# truncation (K1=8 vertical modes = 4 positive + 4 negative, K2=4 horizontal
+# modes), per-mode complex channel mixing composed via grouped 1x1 conv1d
+# (groups=K1*K2=32) over stacked (real, imag) channels, inverse rfft, pointwise
+# skip conv(1x1), and GELU -> 2-layer 1x1 projection head.
+
+WIDTH = 16
+K1 = 8
+K2 = 4
+MODES = 32
+FLAT = 512
+H = 16
+W = 16
+
+
+def fno_layer(h):
+    re, im = rfft(h, dims=(-2, -1), modes=(K1, K2), norm="ortho", name="rfft")
+    re_f = reshape(permute(re, 2, 3, 1), FLAT, 1)
+    im_f = reshape(permute(im, 2, 3, 1), FLAT, 1)
+    ri = concat(re_f, im_f, axis=2)
+    wr = conv1d(ri, FLAT, kernel_size=1, groups=MODES, bias=False, name="w_re")
+    wi = conv1d(ri, FLAT, kernel_size=1, groups=MODES, bias=False, name="w_im")
+    wr_r, wr_i = split(wr, 1, dim=2)
+    wi_r, wi_i = split(wi, 1, dim=2)
+    y_re = permute(reshape(sub(wr_r, wi_i), K1, K2, WIDTH), 3, 1, 2)
+    y_im = permute(reshape(add(wi_r, wr_i), K1, K2, WIDTH), 3, 1, 2)
+    spec = irfft(y_re, y_im, sizes=(H, W), dims=(-2, -1), norm="ortho", name="irfft")
+    local = conv(h, WIDTH, kernel_size=1, name="skip")
+    return gelu(add(spec, local))
+
+
+h = conv(x, WIDTH, kernel_size=1, name="lift")
+h = fno_layer(h, name="fno0")
+h = fno_layer(h, name="fno1")
+h = gelu(conv(h, 32, kernel_size=1, name="proj1"))
+conv(h, 1, kernel_size=1, name="proj2")
+```
+
+Input `['B', 3, 16, 16]` → output `['B', 1, 16, 16]`.
+
+```text
+Network: [B, 3, 16, 16] -> [B, 1, 16, 16]  dtype=float32
+name        operation  input shapes                                                                 output shapes
+lift        conv       x=input:x:[B, 3, 16, 16]                                                     out=[B, 16, 16, 16]
+fno0_rfft   rfft       x=node:lift/out:[B, 16, 16, 16]                                              real=[B, 16, 8, 4], imag=[B, 16, 8, 4]
+fno0_n2     permute    x=node:fno0_rfft/real:[B, 16, 8, 4]                                          out=[B, 8, 4, 16]
+fno0_n3     reshape    x=node:fno0_n2/out:[B, 8, 4, 16]                                             out=[B, 512, 1]
+fno0_n4     permute    x=node:fno0_rfft/imag:[B, 16, 8, 4]                                          out=[B, 8, 4, 16]
+fno0_n5     reshape    x=node:fno0_n4/out:[B, 8, 4, 16]                                             out=[B, 512, 1]
+fno0_n6     concat     x0=node:fno0_n3/out:[B, 512, 1], x1=node:fno0_n5/out:[B, 512, 1]             out=[B, 512, 2]
+fno0_w_re   conv1d     x=node:fno0_n6/out:[B, 512, 2]                                               out=[B, 512, 2]
+fno0_w_im   conv1d     x=node:fno0_n6/out:[B, 512, 2]                                               out=[B, 512, 2]
+fno0_n9     split      x=node:fno0_w_re/out:[B, 512, 2]                                             first=[B, 512, 1], rest=[B, 512, 1]
+fno0_n10    split      x=node:fno0_w_im/out:[B, 512, 2]                                             first=[B, 512, 1], rest=[B, 512, 1]
+fno0_n11    sub        a=node:fno0_n9/first:[B, 512, 1], b=node:fno0_n10/rest:[B, 512, 1]           out=[B, 512, 1]
+fno0_n12    reshape    x=node:fno0_n11/out:[B, 512, 1]                                              out=[B, 8, 4, 16]
+fno0_n13    permute    x=node:fno0_n12/out:[B, 8, 4, 16]                                            out=[B, 16, 8, 4]
+fno0_n14    add        a=node:fno0_n10/first:[B, 512, 1], b=node:fno0_n9/rest:[B, 512, 1]           out=[B, 512, 1]
+fno0_n15    reshape    x=node:fno0_n14/out:[B, 512, 1]                                              out=[B, 8, 4, 16]
+fno0_n16    permute    x=node:fno0_n15/out:[B, 8, 4, 16]                                            out=[B, 16, 8, 4]
+fno0_irfft  irfft      real=node:fno0_n13/out:[B, 16, 8, 4], imag=node:fno0_n16/out:[B, 16, 8, 4]   out=[B, 16, 16, 16]
+fno0_skip   conv       x=node:lift/out:[B, 16, 16, 16]                                              out=[B, 16, 16, 16]
+fno0_n19    add        a=node:fno0_irfft/out:[B, 16, 16, 16], b=node:fno0_skip/out:[B, 16, 16, 16]  out=[B, 16, 16, 16]
+fno0_n20    gelu       x=node:fno0_n19/out:[B, 16, 16, 16]                                          out=[B, 16, 16, 16]
+fno1_rfft   rfft       x=node:fno0_n20/out:[B, 16, 16, 16]                                          real=[B, 16, 8, 4], imag=[B, 16, 8, 4]
+fno1_n22    permute    x=node:fno1_rfft/real:[B, 16, 8, 4]                                          out=[B, 8, 4, 16]
+fno1_n23    reshape    x=node:fno1_n22/out:[B, 8, 4, 16]                                            out=[B, 512, 1]
+fno1_n24    permute    x=node:fno1_rfft/imag:[B, 16, 8, 4]                                          out=[B, 8, 4, 16]
+fno1_n25    reshape    x=node:fno1_n24/out:[B, 8, 4, 16]                                            out=[B, 512, 1]
+fno1_n26    concat     x0=node:fno1_n23/out:[B, 512, 1], x1=node:fno1_n25/out:[B, 512, 1]           out=[B, 512, 2]
+fno1_w_re   conv1d     x=node:fno1_n26/out:[B, 512, 2]                                              out=[B, 512, 2]
+fno1_w_im   conv1d     x=node:fno1_n26/out:[B, 512, 2]                                              out=[B, 512, 2]
+fno1_n29    split      x=node:fno1_w_re/out:[B, 512, 2]                                             first=[B, 512, 1], rest=[B, 512, 1]
+fno1_n30    split      x=node:fno1_w_im/out:[B, 512, 2]                                             first=[B, 512, 1], rest=[B, 512, 1]
+fno1_n31    sub        a=node:fno1_n29/first:[B, 512, 1], b=node:fno1_n30/rest:[B, 512, 1]          out=[B, 512, 1]
+fno1_n32    reshape    x=node:fno1_n31/out:[B, 512, 1]                                              out=[B, 8, 4, 16]
+fno1_n33    permute    x=node:fno1_n32/out:[B, 8, 4, 16]                                            out=[B, 16, 8, 4]
+fno1_n34    add        a=node:fno1_n30/first:[B, 512, 1], b=node:fno1_n29/rest:[B, 512, 1]          out=[B, 512, 1]
+fno1_n35    reshape    x=node:fno1_n34/out:[B, 512, 1]                                              out=[B, 8, 4, 16]
+fno1_n36    permute    x=node:fno1_n35/out:[B, 8, 4, 16]                                            out=[B, 16, 8, 4]
+fno1_irfft  irfft      real=node:fno1_n33/out:[B, 16, 8, 4], imag=node:fno1_n36/out:[B, 16, 8, 4]   out=[B, 16, 16, 16]
+fno1_skip   conv       x=node:fno0_n20/out:[B, 16, 16, 16]                                          out=[B, 16, 16, 16]
+fno1_n39    add        a=node:fno1_irfft/out:[B, 16, 16, 16], b=node:fno1_skip/out:[B, 16, 16, 16]  out=[B, 16, 16, 16]
+fno1_n40    gelu       x=node:fno1_n39/out:[B, 16, 16, 16]                                          out=[B, 16, 16, 16]
+proj1       conv       x=node:fno1_n40/out:[B, 16, 16, 16]                                          out=[B, 32, 16, 16]
+n42         gelu       x=node:proj1/out:[B, 32, 16, 16]                                             out=[B, 32, 16, 16]
+proj2       conv       x=node:n42/out:[B, 32, 16, 16]                                               out=[B, 1, 16, 16]
+```
+
+Parameters: 33,953. Architecture follows Li et al. 2021, "Fourier Neural Operator for Parametric Partial Differential Equations" (arXiv:2010.08895, ICLR 2021); parameter count checked against plain PyTorch: lift 16·3+16 = 64, 2 FNO layers each (w_re 32·16·16 = 8,192, w_im 32·16·16 = 8,192, skip 16·16+16 = 272; layer total 16,656) = 33,312, proj1 32·16+32 = 544, proj2 1·32+1 = 33; total 64 + 33,312 + 544 + 33 = 33,953.
 
 ## Tiny Forgetting Transformer (FoX) + Gated Attention Causal Decoder
 
