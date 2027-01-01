@@ -1,0 +1,8 @@
+{
+  "title": "Tiny V-JEPA 2 Spatiotemporal Video Encoder with Attentive Pooler",
+  "description": "A 5D video representation encoder with a 3D tubelet Conv3d patchification stem, 2-layer Vision Transformer using 3D Axial RoPE over grid_shape=(2, 4, 4), and a learned-query cross-attention attentive pooler with classification head.",
+  "input_shape": ["B", 3, 4, 16, 16],
+  "output_shape": ["B", 10],
+  "parameters": 90202,
+  "reference": "Architecture follows Assran et al. 2025, \"V-JEPA 2: Self-Supervised Video Models Enable Understanding, Prediction and Planning\" (arXiv:2506.09985); parameter count checked against plain PyTorch: tubelet_embed 48·3·32+48 = 4,656, 2 ViT blocks each (norm1 96, q/k/v/o 4·2,352 = 9,408, norm2 96, ffn 48·192+192 + 192·48+48 = 18,672 -> 28,272 each = 56,544), enc_norm 96, attentive pooler (probe_query 48, pool_q_norm 96, pool_kv_norm 96, pool_xattn 9,408, pool_norm2 96, pool_ffn 18,672) = 28,416, head 48·10+10 = 490; total = 90,202."
+}

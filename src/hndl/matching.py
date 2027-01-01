@@ -49,6 +49,8 @@ _ALWAYS_STATELESS_OPS: frozenset[str] = frozenset({
     "gelu@1",
     "global_avg_pool@1",
     "grid_sample@1",
+    "haar_dwt@1",
+    "haar_idwt@1",
     "hardswish@1",
     "identity@1",
     "l2_norm@1",
@@ -206,6 +208,19 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
         groups = int(args.get("groups", 1))
         return (op, cin, cout, k, groups)
 
+    if op in ("conv3d@1", "deconv3d@1", "conv_transpose3d@1"):
+        cin = int(in_s["x"][1])
+        cout = int(out_s["out"][1])
+        k = args.get("kernel_size", (1, 1, 1))
+        if isinstance(k, int):
+            k_triple = (int(k), int(k), int(k))
+        elif len(k) == 1:
+            k_triple = (int(k[0]), int(k[0]), int(k[0]))
+        else:
+            k_triple = (int(k[0]), int(k[1]), int(k[2]))
+        groups = int(args.get("groups", 1))
+        return (op, cin, cout, k_triple, groups)
+
     if op == "embedding@1":
         num_emb = int(args["num_embeddings"])
         dim = int(args.get("dim") or out_s["out"][-1])
@@ -248,7 +263,12 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
             return (op, mode, int(args.get("stages", 1)), int(args.get("num_codes", 256)), d)
         return (op, mode, d)
 
-    if op in ("rms_norm@1", "layer_norm@1"):
+    if op == "rms_norm@1":
+        if bool(args.get("channel_first", False)):
+            return (op, int(in_s["x"][1]), True)
+        return (op, int(in_s["x"][-1]))
+
+    if op == "layer_norm@1":
         return (op, int(in_s["x"][-1]))
 
     if op in ("group_norm@1", "batch_norm@1", "instance_norm@1", "grn@1"):
