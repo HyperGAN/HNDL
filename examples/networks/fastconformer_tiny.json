@@ -1,0 +1,8 @@
+{
+  "title": "Tiny FastConformer Speech Encoder",
+  "description": "A compact FastConformer ASR encoder composed purely from built-in HNDL operators: an 8x depthwise-separable 2D strided convolutional subsampling stem downsampling 128x32 log-mel frames to 16 tokens, followed by 2 Conformer blocks pairing Macaron half-step Swish FFNs (scale(0.5)), 1D sliding-window RoPE multi-head self-attention (window_size=4), the Conformer Convolution Module (LayerNorm -> Linear(2D) -> GLU -> depthwise Conv1d(k=9) -> BatchNorm1d -> SiLU -> Linear(D)), a second half-step FFN, and final LayerNorm.",
+  "input_shape": ["B", 128, 32],
+  "output_shape": ["B", 16, 64],
+  "parameters": 204608,
+  "reference": "Architecture follows Rekesh et al. 2023, \"Fast Conformer with Linearly Scalable Attention for Efficient Speech Recognition\" (arXiv:2305.05084; NVIDIA Parakeet-TDT encoder backbone) building on Gulati et al. 2020 (Conformer, arXiv:2005.08100); parameter count checked against plain PyTorch: 8x dw_striding stem (sub_conv0 320 + sub_dw1 320 + sub_pw1 1,056 + sub_dw2 320 + sub_pw2 1,056 + sub_out 8,256 = 11,328) + 2 Conformer blocks each (ff1_norm 128 + ff1 33,088 + attn_norm 128 + windowed RoPE attn 16,640 + conv_norm 128 + conv_pw1 8,320 + conv_dw 576 + conv_bn 128 + conv_pw2 4,160 + ff2_norm 128 + ff2 33,088 + final_norm 128 = 96,640) = 193,280; total 204,608."
+}

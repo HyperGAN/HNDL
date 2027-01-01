@@ -1,0 +1,86 @@
+# Tiny SmolVLA (Shukor et al., arXiv:2506.01844; Hugging Face lerobot/smolvla_base)
+# Vision-Language-Action model composed purely from built-in HNDL 0.20.0 operators:
+# multimodal VLM prefix stream (vision patches + language tokens + robot state)
+# processed by 2 bidirectional RoPE GQA layers, coupled to a 0.75x-width Flow-Matching
+# Action Expert with sinusoidal timestep + action-time MLP conditioning and 4 blocks
+# interleaving VLM cross-attention and causal action-chunk self-attention.
+
+D_VLM = 64
+HEADS_VLM = 4
+KV_HEADS_VLM = 2
+FFN_VLM = 192
+
+D_EXP = 48
+HEADS_EXP = 4
+KV_HEADS_EXP = 2
+FFN_EXP = 128
+
+VOCAB = 64
+D_ACT = 8
+
+def vlm_block(h):
+    a = attention(
+        rms_norm(h, name="attn_norm"),
+        HEADS_VLM,
+        kv_heads=KV_HEADS_VLM,
+        rope=True,
+        bias=False,
+        name="attn",
+    )
+    h = add(h, a, name="attn_res")
+    f = swiglu(rms_norm(h, name="ffn_norm"), FFN_VLM, bias=False, name="ffn")
+    return add(h, f, name="ffn_res")
+
+def expert_cross_block(act, vlm_ctx):
+    a = cross_attention(
+        rms_norm(act, name="attn_norm"),
+        rms_norm(vlm_ctx, name="ctx_norm"),
+        HEADS_EXP,
+        kv_heads=KV_HEADS_EXP,
+        bias=False,
+        name="cross_attn",
+    )
+    act = add(act, a, name="attn_res")
+    f = swiglu(rms_norm(act, name="ffn_norm"), FFN_EXP, bias=False, name="ffn")
+    return add(act, f, name="ffn_res")
+
+def expert_causal_self_block(act):
+    a = attention(
+        rms_norm(act, name="attn_norm"),
+        HEADS_EXP,
+        kv_heads=KV_HEADS_EXP,
+        causal=True,
+        rope=True,
+        bias=False,
+        name="self_attn",
+    )
+    act = add(act, a, name="attn_res")
+    f = swiglu(rms_norm(act, name="ffn_norm"), FFN_EXP, bias=False, name="ffn")
+    return add(act, f, name="ffn_res")
+
+# Multimodal VLM prefix: 16 vision tokens + 8 language tokens + 1 robot-state token
+vis = pos_embed(patch_embed(image, D_VLM, 4, name="vision_patch"), 16, name="vision_pos")
+lang = embedding(lang_ids, VOCAB, D_VLM, name="lang_emb")
+state = reshape(linear(robot_state, D_VLM, name="state_proj"), 1, D_VLM, name="state_token")
+vlm = concat(vis, lang, state, axis=1, name="vlm_prefix")
+
+# Action-chunk embedding + sinusoidal flow-matching timestep MLP
+act_in = linear(noisy_actions, D_EXP, name="action_in_proj")
+t_sin = sinusoidal_embed(timestep, D_EXP, name="time_sin_emb")
+t_emb = linear(silu(linear(t_sin, D_EXP, name="time_mlp_in")), D_EXP, name="time_mlp_out")
+t_tok = reshape(t_emb, 1, D_EXP, name="time_expand")
+act = broadcast_add(act_in, t_tok, name="action_time_add")
+act = linear(silu(linear(act, D_EXP, name="action_time_mlp_in")), D_EXP, name="action_time_mlp_out")
+
+# Layer-aligned VLM stream + interleaved Cross-Attention / Causal Self-Attention Action Expert
+vlm = vlm_block(vlm, name="vlm_0")
+act = expert_cross_block(act, vlm, name="exp_0")
+act = expert_causal_self_block(act, name="exp_1")
+
+vlm = vlm_block(vlm, name="vlm_1")
+act = expert_cross_block(act, vlm, name="exp_2")
+act = expert_causal_self_block(act, name="exp_3")
+
+# Action flow-matching velocity prediction head
+act = rms_norm(act, name="exp_final_norm")
+linear(act, D_ACT, name="action_out_proj")
