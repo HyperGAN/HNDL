@@ -1,0 +1,112 @@
+# Tiny Pi0 (Black et al., Physical Intelligence, arXiv:2410.24164; openpi)
+# Vision-Language-Action Flow-Matching model composed purely from built-in HNDL
+# operators + higher-order `route(...)`:
+# - Multimodal VLM prefix (route_id=0): 16 vision patches + 8 language tokens (24 tokens)
+# - Flow-Matching Action Expert suffix (route_id=1): 1 proprioceptive state token +
+#   8 noisy action-chunk tokens fused with sinusoidal flow timestep via Pi0's
+#   action-time MLP: W3 * silu(W2 * concat(W1 * a_tau, phi(tau)))
+# - 2 joint layers routing heterogeneous VLM (SwiGLU-192) vs smaller Action Expert
+#   (SwiGLU-64) with decoupled RMSNorm/Q/K/V/O/FFN weights through shared 1D RoPE
+#   and explicit 3-block causal prefix-LM SDPA:
+#     Block 1 (VLM, 24)    -> attends only within Block 1 (exact KV-cache independence)
+#     Block 2 (State, 1)   -> attends to Blocks 1 + 2
+#     Block 3 (Actions, 8) -> attends to Blocks 1 + 2 + bidirectional within Block 3
+
+D = 64
+D_EXP = 32
+HEADS = 4
+KV_HEADS = 2
+KV_DIM = 32
+VOCAB = 64
+D_ACT = 8
+H_ACT = 8
+
+
+def vlm_qkv(h):
+    h = rms_norm(h, name="norm")
+    q = linear(h, D, bias=False, name="q")
+    k = linear(h, KV_DIM, bias=False, name="k")
+    v = linear(h, KV_DIM, bias=False, name="v")
+    return q, k, v
+
+
+def expert_qkv(h):
+    h = rms_norm(h, name="norm")
+    q = linear(h, D, bias=False, name="q")
+    k = linear(h, KV_DIM, bias=False, name="k")
+    v = linear(h, KV_DIM, bias=False, name="v")
+    return q, k, v
+
+
+def branch_o(h):
+    return linear(h, D, bias=False, name="o")
+
+
+def vlm_ffn(h):
+    h = rms_norm(h, name="norm")
+    return swiglu(h, 192, bias=False, name="ffn")
+
+
+def expert_ffn(h):
+    h = rms_norm(h, name="norm")
+    return swiglu(h, 64, bias=False, name="ffn")
+
+
+def pi0_block(h, route_ids, block_mask):
+    q, k, v = route((vlm_qkv, expert_qkv), h, route_ids, name="qkv")
+    q = rope(q, HEADS, name="rope_q")
+    k = rope(k, KV_HEADS, name="rope_k")
+    y = sdpa(q, k, v, HEADS, kv_heads=KV_HEADS, attn_bias=block_mask, causal=False, name="sdpa")
+    h = add(h, route((branch_o, branch_o), y, route_ids, name="o_proj"), name="attn_res")
+    h = add(h, route((vlm_ffn, expert_ffn), h, route_ids, name="ffn"), name="ffn_res")
+    return h
+
+
+# Deterministic routing IDs: 24 VLM prefix tokens (0) + 9 Action Expert suffix tokens (1)
+vlm_ids = constant(image, 24, value=0.0, name="vlm_route_ids")
+exp_ids = constant(image, 9, value=1.0, name="exp_route_ids")
+route_ids = cast(concat(vlm_ids, exp_ids, axis=1, name="concat_route_ids"), "int64", name="route_ids")
+
+# Explicit Pi0 3-block causal attention bias [B, 33, 33]
+row_vlm = concat(
+    constant(image, 24, 24, value=0.0, name="mask_vlm_vlm"),
+    constant(image, 24, 9, value=-1e9, name="mask_vlm_suf"),
+    axis=2,
+    name="mask_row_vlm",
+)
+row_state = concat(
+    constant(image, 1, 25, value=0.0, name="mask_st_pre"),
+    constant(image, 1, 8, value=-1e9, name="mask_st_act"),
+    axis=2,
+    name="mask_row_state",
+)
+row_act = constant(image, 8, 33, value=0.0, name="mask_row_act")
+block_mask = concat(row_vlm, row_state, row_act, axis=1, name="block_causal_mask")
+
+# Block 1: Vision + Language VLM prefix [B, 24, 64]
+vis = pos_embed(patch_embed(image, D, 4, name="vision_patch"), 16, name="vision_pos")
+lang = embedding(lang_ids, VOCAB, D, name="lang_emb")
+
+# Block 2: Proprioceptive robot state token [B, 1, 64]
+state_tok = reshape(linear(robot_state, D, name="state_proj"), 1, D, name="state_token")
+
+# Block 3: Noisy action chunk + sinusoidal flow timestep MLP [B, 8, 64]
+act_emb = linear(noisy_actions, D_EXP, name="action_in_proj")
+t_sin = sinusoidal_embed(timestep, D_EXP, name="time_sin_emb")
+t_rep = repeat(reshape(t_sin, 1, D_EXP, name="time_unsqueeze"), H_ACT, dim=1, name="time_expand")
+act_time = concat(act_emb, t_rep, axis=2, name="action_time_concat")
+act_tok = linear(
+    silu(linear(act_time, D_EXP, name="action_time_mlp_in"), name="action_time_silu"),
+    D,
+    name="action_time_mlp_out",
+)
+
+# Joint heterogeneous VLM + Action Expert Transformer trunk
+h = concat(vis, lang, state_tok, act_tok, axis=1, name="joint_seq")
+for _ in range(2):
+    h = pi0_block(h, route_ids, block_mask, name="block")
+
+# Separate VLM prefix readout (prefix-isolated) and continuous action velocity head
+vlm_out = rms_norm(slice(h, 1, 0, 24, name="vlm_slice"), name="vlm_final_norm")
+act_h = rms_norm(slice(h, 1, 25, 0, name="act_slice"), name="act_final_norm")
+velocity = linear(act_h, D_ACT, name="action_out_proj")

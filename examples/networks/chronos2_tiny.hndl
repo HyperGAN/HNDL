@@ -1,0 +1,85 @@
+# Tiny Chronos-2 (Ansari et al., Amazon Science, arXiv:2510.15821; amazon/chronos-2)
+# Universal univariate + multivariate + covariate time-series foundation model over
+# patched multivariate series [B, V=4 variates, P=8 patches (6 ctx + 2 fut), patch_len=8]
+# with explicit group attention mask [B, 1, V=4, V=4]:
+# - Input ResidualBlock patch embedding -> shared learnable [REG] separator/sink token
+#   via parameter() + repeat() + concat() between context and future patches (P+1 = 9)
+# - 2 Chronos2EncoderBlocks alternating:
+#     (1) Time-Axis RoPE Self-Attention across P+1=9 patches per variate (fold_batch(1))
+#     (2) Group-Axis Cross-Variate Self-Attention (NoPE) across V=4 variates per time step
+#         (transpose + fold_batch(1)) with group mask tiled via repeat(dim=0, interleave=True)
+#     (3) Pre-RMSNorm T5 ReLU Feed-Forward Network
+# - Final RMSNorm -> future patch slice -> Multi-Quantile ResidualBlock output head
+#   producing [B, V=4, Q=9 quantiles, H_fut=16 forecast steps].
+
+V = 4
+P_CTX = 6
+P_FUT = 2
+P_TOTAL = 9
+PATCH_LEN = 8
+D = 32
+HEADS = 4
+FFN = 64
+Q = 9
+HORIZON = 16
+
+
+def chronos2_block(h, g_bias):
+    # 1. Time-Axis RoPE self-attention across P+1=9 time steps independently per variate
+    hn = rms_norm(h, name="time_norm")
+    ht = fold_batch(hn, 1, name="time_fold")
+    tq = rope(linear(ht, D, bias=False, name="time_q"), HEADS, name="time_rope_q")
+    tk = rope(linear(ht, D, bias=False, name="time_k"), HEADS, name="time_rope_k")
+    tv = linear(ht, D, bias=False, name="time_v")
+    ta = linear(sdpa(tq, tk, tv, HEADS, name="time_sdpa"), D, bias=False, name="time_o")
+    h = add(h, unfold_batch(ta, V, 1, name="time_unfold"), name="time_res")
+
+    # 2. Group-Axis Cross-Variate self-attention (NoPE) across V=4 variates per time step
+    hn2 = rms_norm(h, name="group_norm")
+    hg = fold_batch(transpose(hn2, 1, 2, name="group_t_in"), 1, name="group_fold")
+    gq = linear(hg, D, bias=False, name="group_q")
+    gk = linear(hg, D, bias=False, name="group_k")
+    gv = linear(hg, D, bias=False, name="group_v")
+    ga = linear(sdpa(gq, gk, gv, HEADS, attn_bias=g_bias, name="group_sdpa"), D, bias=False, name="group_o")
+    h = add(h, transpose(unfold_batch(ga, P_TOTAL, 1, name="group_unfold"), 1, 2, name="group_t_out"), name="group_res")
+
+    # 3. Position-wise Pre-RMSNorm ReLU Feed-Forward Network
+    hn3 = rms_norm(h, name="ffn_norm")
+    hf = fold_batch(hn3, 1, name="ffn_fold")
+    fo = feed_forward(hf, FFN, activation="relu", bias=False, name="ffn")
+    return add(h, unfold_batch(fo, V, 1, name="ffn_unfold"), name="ffn_res")
+
+
+# Input patch ResidualBlock: [B, V, P, patch_len] -> [B, V, P, D]
+s_flat = fold_batch(series, 1, name="in_fold")
+in_hid = relu(linear(s_flat, D, bias=True, name="in_hid"), name="in_relu")
+in_out = linear(in_hid, D, bias=True, name="in_out")
+in_res = linear(s_flat, D, bias=True, name="in_res")
+emb = unfold_batch(add(in_out, in_res, name="in_add"), V, 1, name="in_unfold")
+
+# Insert shared learnable [REG] separator token between context and future patches
+ctx = slice(emb, 2, 0, P_CTX, name="ctx_slice")
+fut = slice(emb, 2, P_CTX, 0, name="fut_slice")
+reg_tok = parameter(series, 1, 1, D, init_std=0.02, role="embedding", name="reg_token")
+reg_v = repeat(reg_tok, V, dim=1, name="reg_expand")
+h = concat(ctx, reg_v, fut, axis=2, name="insert_reg")
+
+# Tile [B, 1, V, V] group mask -> [P_TOTAL*B, 1, V, V] aligned with per-time-step group attention
+g_bias = repeat(group_mask, P_TOTAL, dim=0, interleave=True, name="tile_group_mask")
+
+# 2 alternating Time-Axis + Group-Axis Chronos-2 encoder blocks
+for _ in range(2):
+    h = chronos2_block(h, g_bias, name="block")
+
+# Final RMSNorm + slice future patch representations -> Multi-Quantile ResidualBlock head
+h = rms_norm(h, name="final_norm")
+fut_h = slice(h, 2, P_CTX + 1, 0, name="future_slice")
+fut_f = fold_batch(fut_h, 1, name="out_fold")
+q_hid = relu(linear(fut_f, D, bias=True, name="out_hid"), name="out_relu")
+q_out = linear(q_hid, Q * PATCH_LEN, bias=True, name="out_proj")
+q_res = linear(fut_f, Q * PATCH_LEN, bias=True, name="out_res")
+q_flat = add(q_out, q_res, name="out_add")
+
+# Reorder [V*B, P_FUT, Q*PATCH_LEN] -> [B, V, Q, P_FUT*PATCH_LEN]
+q_grid = transpose(reshape(q_flat, P_FUT, Q, PATCH_LEN, name="q_split"), 1, 2, name="q_transpose")
+quantiles = unfold_batch(reshape(q_grid, Q, HORIZON, name="q_merge_horizon"), V, 1, name="quantiles")

@@ -1,0 +1,80 @@
+# Tiny CUT3R (Wang et al., CVPR 2025 Highlight, arXiv:2501.12387)
+# Continuous 3D Perception Model with Persistent Recurrent State:
+# - Takes incoming frame ViT image patch tokens x[B, P=16, D=32] (4x4 spatial grid)
+#   and persistent recurrent 3D scene state tokens state[B, M=8, D=32]
+# - Prepends a learnable camera pose token via parameter() + concat() -> [B, 17, 32]
+# - Runs 2 dual-stream interacting Transformer blocks alternating:
+#     (1) Image stream (State-Read): 2D axial RoPE self-attention (spatial_shape=(4, 4),
+#         skip_prefix=1 leaving the pose token unrotated) + State-Read Cross-Attention
+#         (img queries persistent state) + GELU FFN
+#     (2) State stream (State-Write): permutation-equivariant NoPE self-attention +
+#         State-Write Cross-Attention (state queries updated img) + GELU FFN
+# - Outputs updated persistent state_next[B, 8, 32], dense per-patch 3D pointmap +
+#   confidence pts3d[B, 16, 4], and camera pose[B, 7] (translation + quaternion).
+
+D = 32
+HEADS = 4
+FFN = 64
+
+
+def cut3r_block(img, st):
+    # 1. Image stream (State-Read): 2D RoPE Self-Attention + Cross-Attention to state + FFN
+    in1 = layer_norm(img, name="img_sa_norm")
+    iq = rope(linear(in1, D, name="img_q"), HEADS, spatial_shape=(4, 4), skip_prefix=1, name="img_rope_q")
+    ik = rope(linear(in1, D, name="img_k"), HEADS, spatial_shape=(4, 4), skip_prefix=1, name="img_rope_k")
+    iv = linear(in1, D, name="img_v")
+    ia = linear(sdpa(iq, ik, iv, HEADS, name="img_sdpa"), D, name="img_o")
+    img = add(img, ia, name="img_sa_res")
+
+    read_out = cross_attention(
+        layer_norm(img, name="read_q_norm"),
+        layer_norm(st, name="read_kv_norm"),
+        HEADS,
+        name="state_read",
+    )
+    img = add(img, read_out, name="read_res")
+    img = add(
+        img,
+        feed_forward(layer_norm(img, name="img_ffn_norm"), FFN, activation="gelu", name="img_ffn"),
+        name="img_ffn_res",
+    )
+
+    # 2. State stream (State-Write): NoPE Self-Attention + Cross-Attention to img + FFN
+    st = add(
+        st,
+        attention(layer_norm(st, name="state_sa_norm"), HEADS, name="state_self_attn"),
+        name="state_sa_res",
+    )
+    write_out = cross_attention(
+        layer_norm(st, name="write_q_norm"),
+        layer_norm(img, name="write_kv_norm"),
+        HEADS,
+        name="state_write",
+    )
+    st = add(st, write_out, name="write_res")
+    st = add(
+        st,
+        feed_forward(layer_norm(st, name="state_ffn_norm"), FFN, activation="gelu", name="state_ffn"),
+        name="state_ffn_res",
+    )
+    return img, st
+
+
+# Prepend learnable camera pose token to incoming 4x4 patch tokens
+pose_tok = parameter(x, 1, D, init_std=0.02, role="embedding", name="pose_token")
+img = concat(pose_tok, x, axis=1, name="prepend_pose")
+st = state
+
+for _ in range(2):
+    img, st = cut3r_block(img, st, name="block")
+
+# Recurrent persistent state readout for next frame t+1
+state_next = layer_norm(st, name="state_final_norm")
+
+# Dense 3D pointmap + confidence head and camera pose head
+img_out = layer_norm(img, name="img_final_norm")
+pose_feat = reshape(slice(img_out, 1, 0, 1, name="pose_slice"), D, name="pose_squeeze")
+pose = linear(gelu(linear(pose_feat, D, name="pose_fc1"), name="pose_gelu"), 7, name="pose_head")
+
+patch_feat = slice(img_out, 1, 1, 0, name="patch_slice")
+pts3d = linear(gelu(linear(patch_feat, D, name="pts_fc1"), name="pts_gelu"), 4, name="pts_head")

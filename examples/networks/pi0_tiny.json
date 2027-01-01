@@ -1,0 +1,20 @@
+{
+  "title": "Tiny Pi0 Vision-Language-Action Flow-Matching Model",
+  "description": "A compact Pi0 (arXiv:2410.24164) Vision-Language-Action Flow-Matching architecture composed purely from built-in HNDL operators and higher-order route(...): a 24-token VLM prefix (16 vision patches + 8 language tokens, route_id=0) and a 9-token Action Expert suffix (1 proprioceptive state token + 8 noisy action-chunk tokens conditioned on sinusoidal flow timestep via W3*silu(W2*concat(W1*a, phi(tau))), route_id=1) routed through 2 heterogeneous dual-branch Transformer layers (VLM SwiGLU-192 vs smaller Action Expert SwiGLU-64) sharing 1D RoPE and an explicit 3-block causal prefix-LM attention mask guaranteeing exact zero action-to-VLM leakage.",
+  "input_shape": {
+    "image": ["B", 3, 16, 16],
+    "lang_ids": ["B", 8],
+    "robot_state": ["B", 8],
+    "noisy_actions": ["B", 8, 8],
+    "timestep": ["B", 1]
+  },
+  "output_shape": {
+    "velocity": ["B", 8, 8],
+    "vlm_out": ["B", 24, 64]
+  },
+  "input_dtype": {
+    "lang_ids": "int64"
+  },
+  "parameters": 161928,
+  "reference": "Architecture follows Black et al. 2024, \"pi0: A Vision-Language-Action Flow Model for General Robot Control\" (Physical Intelligence, arXiv:2410.24164; Physical-Intelligence/openpi); parameter count checked against plain PyTorch: VLM stems (vision_patch 3,136 + vision_pos 1,024 + lang_emb 4,096 = 8,256) + Action Expert stems (state_proj 576 + action_in_proj 288 + action_time_mlp_in 2,080 + action_time_mlp_out 2,112 = 5,056) + 2 joint routed layers (2 x [qkv 16,512 + o_proj 8,192 + VLM SwiGLU-192 36,928 + Expert SwiGLU-64 12,352 = 73,984] = 147,968) + final norms (vlm 64 + act 64) + action_out_proj 520; total 161,928."
+}

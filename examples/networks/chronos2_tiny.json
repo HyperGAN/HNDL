@@ -1,0 +1,11 @@
+{
+  "title": "Tiny Chronos-2 Universal Multivariate Time-Series Foundation Model",
+  "description": "A compact Chronos-2 (arXiv:2510.15821, amazon/chronos-2) universal forecasting model over patched multivariate time series [B, V=4, P=8 (6 context + 2 future), patch_len=8] with explicit group attention mask [B, 1, 4, 4]: ResidualBlock patch embedding, shared learnable [REG] separator/register token via parameter()+repeat()+concat(), 2 alternating Time-Axis RoPE (over P+1=9 patches per variate via fold_batch(1)) and Group-Axis NoPE Cross-Variate (over V=4 variates per time step via transpose+fold_batch(1)+repeat(dim=0, interleave=True)+sdpa(..., attn_bias=...)) encoder blocks with T5 ReLU FFNs, and a multi-quantile ResidualBlock head outputting [B, 4, 9, 16] probabilistic forecasts.",
+  "input_shape": {
+    "series": ["B", 4, 8, 8],
+    "group_mask": ["B", 1, 4, 4]
+  },
+  "output_shape": ["B", 4, 9, 16],
+  "parameters": 32272,
+  "reference": "Architecture follows Ansari et al. 2025, \"Chronos-2: From Univariate to Universal Forecasting\" (Amazon Science, arXiv:2510.15821; HF amazon/chronos-2); parameter count checked against plain PyTorch: input ResidualBlock (288 + 1,056 + 288 = 1,632) + shared [REG] token (32) + 2 Chronos2EncoderBlocks (2 x [TimeAttn 4,128 + GroupAttn 4,128 + ReLU FFN 4,128 = 12,384] = 24,768) + final RMSNorm (32) + multi-quantile output ResidualBlock (1,056 + 2,376 + 2,376 = 5,808); total 32,272."
+}

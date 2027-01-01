@@ -1,0 +1,15 @@
+{
+  "title": "Tiny CUT3R Continuous 3D Perception Model with Persistent Recurrent State",
+  "description": "A compact CUT3R (arXiv:2501.12387, CVPR 2025 Highlight) recurrent 3D scene perception model taking incoming frame 4x4 ViT patch tokens x[B, 16, 32] and persistent recurrent 3D state tokens state[B, 8, 32]: prepends a learnable camera pose token via parameter()+concat(), runs 2 dual-stream Transformer blocks alternating Image State-Read (2D axial RoPE self-attention skipping the pose token + cross-attention reading state + GELU FFN) and State-Write (NoPE permutation-equivariant self-attention + cross-attention writing from image + GELU FFN), and outputs updated state_next[B, 8, 32], dense 3D pointmap+confidence pts3d[B, 16, 4], and camera pose[B, 7].",
+  "input_shape": {
+    "x": ["B", 16, 32],
+    "state": ["B", 8, 32]
+  },
+  "output_shape": {
+    "state_next": ["B", 8, 32],
+    "pts3d": ["B", 16, 4],
+    "pose": ["B", 7]
+  },
+  "parameters": 54219,
+  "reference": "Architecture follows Wang et al. 2025, \"Continuous 3D Perception Model with Persistent State\" (CUT3R, CVPR 2025 Highlight, arXiv:2501.12387); parameter count checked against plain PyTorch: pose_token (32) + 2 dual-stream blocks (2 x [Image State-Read 12,896 + State-Write 12,896 = 25,792] = 51,584) + final norms (64 + 64) + pose MLP head (1,056 + 231 = 1,287) + pts3d MLP head (1,056 + 132 = 1,188); total 54,219."
+}

@@ -424,6 +424,188 @@ lm_head                      linear     x=node:final_norm/out:[B, 16, 64]       
 
 Parameters: 103,168. Architecture follows Ma et al. 2025, "BitNet b1.58 2B4T Technical Report" (Microsoft Research, arXiv:2504.12285); parameter count: tok_emb 128*64=8,192 + 2*(attn_norm 64 + q 4,096 + k 2,048 + v 2,048 + attn_sub_norm 64 + o 4,096 + ffn_norm 64 + gate 10,240 + up 10,240 + ffn_sub_norm 160 + down 10,240 = 43,360) + final_norm 64 + lm_head 8,192 = 103,168.
 
+## Tiny Chronos-2 Universal Multivariate Time-Series Foundation Model
+
+A compact Chronos-2 (arXiv:2510.15821, amazon/chronos-2) universal forecasting model over patched multivariate time series [B, V=4, P=8 (6 context + 2 future), patch_len=8] with explicit group attention mask [B, 1, 4, 4]: ResidualBlock patch embedding, shared learnable [REG] separator/register token via parameter()+repeat()+concat(), 2 alternating Time-Axis RoPE (over P+1=9 patches per variate via fold_batch(1)) and Group-Axis NoPE Cross-Variate (over V=4 variates per time step via transpose+fold_batch(1)+repeat(dim=0, interleave=True)+sdpa(..., attn_bias=...)) encoder blocks with T5 ReLU FFNs, and a multi-quantile ResidualBlock head outputting [B, 4, 9, 16] probabilistic forecasts.
+
+`examples/networks/chronos2_tiny.hndl`
+
+```python
+# Tiny Chronos-2 (Ansari et al., Amazon Science, arXiv:2510.15821; amazon/chronos-2)
+# Universal univariate + multivariate + covariate time-series foundation model over
+# patched multivariate series [B, V=4 variates, P=8 patches (6 ctx + 2 fut), patch_len=8]
+# with explicit group attention mask [B, 1, V=4, V=4]:
+# - Input ResidualBlock patch embedding -> shared learnable [REG] separator/sink token
+#   via parameter() + repeat() + concat() between context and future patches (P+1 = 9)
+# - 2 Chronos2EncoderBlocks alternating:
+#     (1) Time-Axis RoPE Self-Attention across P+1=9 patches per variate (fold_batch(1))
+#     (2) Group-Axis Cross-Variate Self-Attention (NoPE) across V=4 variates per time step
+#         (transpose + fold_batch(1)) with group mask tiled via repeat(dim=0, interleave=True)
+#     (3) Pre-RMSNorm T5 ReLU Feed-Forward Network
+# - Final RMSNorm -> future patch slice -> Multi-Quantile ResidualBlock output head
+#   producing [B, V=4, Q=9 quantiles, H_fut=16 forecast steps].
+
+V = 4
+P_CTX = 6
+P_FUT = 2
+P_TOTAL = 9
+PATCH_LEN = 8
+D = 32
+HEADS = 4
+FFN = 64
+Q = 9
+HORIZON = 16
+
+
+def chronos2_block(h, g_bias):
+    # 1. Time-Axis RoPE self-attention across P+1=9 time steps independently per variate
+    hn = rms_norm(h, name="time_norm")
+    ht = fold_batch(hn, 1, name="time_fold")
+    tq = rope(linear(ht, D, bias=False, name="time_q"), HEADS, name="time_rope_q")
+    tk = rope(linear(ht, D, bias=False, name="time_k"), HEADS, name="time_rope_k")
+    tv = linear(ht, D, bias=False, name="time_v")
+    ta = linear(sdpa(tq, tk, tv, HEADS, name="time_sdpa"), D, bias=False, name="time_o")
+    h = add(h, unfold_batch(ta, V, 1, name="time_unfold"), name="time_res")
+
+    # 2. Group-Axis Cross-Variate self-attention (NoPE) across V=4 variates per time step
+    hn2 = rms_norm(h, name="group_norm")
+    hg = fold_batch(transpose(hn2, 1, 2, name="group_t_in"), 1, name="group_fold")
+    gq = linear(hg, D, bias=False, name="group_q")
+    gk = linear(hg, D, bias=False, name="group_k")
+    gv = linear(hg, D, bias=False, name="group_v")
+    ga = linear(sdpa(gq, gk, gv, HEADS, attn_bias=g_bias, name="group_sdpa"), D, bias=False, name="group_o")
+    h = add(h, transpose(unfold_batch(ga, P_TOTAL, 1, name="group_unfold"), 1, 2, name="group_t_out"), name="group_res")
+
+    # 3. Position-wise Pre-RMSNorm ReLU Feed-Forward Network
+    hn3 = rms_norm(h, name="ffn_norm")
+    hf = fold_batch(hn3, 1, name="ffn_fold")
+    fo = feed_forward(hf, FFN, activation="relu", bias=False, name="ffn")
+    return add(h, unfold_batch(fo, V, 1, name="ffn_unfold"), name="ffn_res")
+
+
+# Input patch ResidualBlock: [B, V, P, patch_len] -> [B, V, P, D]
+s_flat = fold_batch(series, 1, name="in_fold")
+in_hid = relu(linear(s_flat, D, bias=True, name="in_hid"), name="in_relu")
+in_out = linear(in_hid, D, bias=True, name="in_out")
+in_res = linear(s_flat, D, bias=True, name="in_res")
+emb = unfold_batch(add(in_out, in_res, name="in_add"), V, 1, name="in_unfold")
+
+# Insert shared learnable [REG] separator token between context and future patches
+ctx = slice(emb, 2, 0, P_CTX, name="ctx_slice")
+fut = slice(emb, 2, P_CTX, 0, name="fut_slice")
+reg_tok = parameter(series, 1, 1, D, init_std=0.02, role="embedding", name="reg_token")
+reg_v = repeat(reg_tok, V, dim=1, name="reg_expand")
+h = concat(ctx, reg_v, fut, axis=2, name="insert_reg")
+
+# Tile [B, 1, V, V] group mask -> [P_TOTAL*B, 1, V, V] aligned with per-time-step group attention
+g_bias = repeat(group_mask, P_TOTAL, dim=0, interleave=True, name="tile_group_mask")
+
+# 2 alternating Time-Axis + Group-Axis Chronos-2 encoder blocks
+for _ in range(2):
+    h = chronos2_block(h, g_bias, name="block")
+
+# Final RMSNorm + slice future patch representations -> Multi-Quantile ResidualBlock head
+h = rms_norm(h, name="final_norm")
+fut_h = slice(h, 2, P_CTX + 1, 0, name="future_slice")
+fut_f = fold_batch(fut_h, 1, name="out_fold")
+q_hid = relu(linear(fut_f, D, bias=True, name="out_hid"), name="out_relu")
+q_out = linear(q_hid, Q * PATCH_LEN, bias=True, name="out_proj")
+q_res = linear(fut_f, Q * PATCH_LEN, bias=True, name="out_res")
+q_flat = add(q_out, q_res, name="out_add")
+
+# Reorder [V*B, P_FUT, Q*PATCH_LEN] -> [B, V, Q, P_FUT*PATCH_LEN]
+q_grid = transpose(reshape(q_flat, P_FUT, Q, PATCH_LEN, name="q_split"), 1, 2, name="q_transpose")
+quantiles = unfold_batch(reshape(q_grid, Q, HORIZON, name="q_merge_horizon"), V, 1, name="quantiles")
+```
+
+Input `series=['B', 4, 8, 8]`, `group_mask=['B', 1, 4, 4]` → output `['B', 4, 9, 16]`.
+
+```text
+Network: series=[B, 4, 8, 8], group_mask=[B, 1, 4, 4] -> [B, 4, 9, 16]  dtype=float32
+name                  operation     input shapes                                                                                                                                                                  output shapes
+in_fold               fold_batch    x=input:series:[B, 4, 8, 8]                                                                                                                                                   out=[4*B, 8, 8]
+in_hid                linear        x=node:in_fold/out:[4*B, 8, 8]                                                                                                                                                out=[4*B, 8, 32]
+in_relu               relu          x=node:in_hid/out:[4*B, 8, 32]                                                                                                                                                out=[4*B, 8, 32]
+in_out                linear        x=node:in_relu/out:[4*B, 8, 32]                                                                                                                                               out=[4*B, 8, 32]
+in_res                linear        x=node:in_fold/out:[4*B, 8, 8]                                                                                                                                                out=[4*B, 8, 32]
+in_add                add           a=node:in_out/out:[4*B, 8, 32], b=node:in_res/out:[4*B, 8, 32]                                                                                                                out=[4*B, 8, 32]
+in_unfold             unfold_batch  x=node:in_add/out:[4*B, 8, 32]                                                                                                                                                out=[B, 4, 8, 32]
+ctx_slice             slice         x=node:in_unfold/out:[B, 4, 8, 32]                                                                                                                                            out=[B, 4, 6, 32]
+fut_slice             slice         x=node:in_unfold/out:[B, 4, 8, 32]                                                                                                                                            out=[B, 4, 2, 32]
+reg_token             parameter     x=input:series:[B, 4, 8, 8]                                                                                                                                                   out=[B, 1, 1, 32]
+reg_expand            repeat        x=node:reg_token/out:[B, 1, 1, 32]                                                                                                                                            out=[B, 4, 1, 32]
+insert_reg            concat        x0=node:ctx_slice/out:[B, 4, 6, 32], x1=node:reg_expand/out:[B, 4, 1, 32], x2=node:fut_slice/out:[B, 4, 2, 32]                                                                out=[B, 4, 9, 32]
+tile_group_mask       repeat        x=input:group_mask:[B, 1, 4, 4]                                                                                                                                               out=[9*B, 1, 4, 4]
+block_0_time_norm     rms_norm      x=node:insert_reg/out:[B, 4, 9, 32]                                                                                                                                           out=[B, 4, 9, 32]
+block_0_time_fold     fold_batch    x=node:block_0_time_norm/out:[B, 4, 9, 32]                                                                                                                                    out=[4*B, 9, 32]
+block_0_time_q        linear        x=node:block_0_time_fold/out:[4*B, 9, 32]                                                                                                                                     out=[4*B, 9, 32]
+block_0_time_rope_q   rope          x=node:block_0_time_q/out:[4*B, 9, 32]                                                                                                                                        out=[4*B, 9, 32]
+block_0_time_k        linear        x=node:block_0_time_fold/out:[4*B, 9, 32]                                                                                                                                     out=[4*B, 9, 32]
+block_0_time_rope_k   rope          x=node:block_0_time_k/out:[4*B, 9, 32]                                                                                                                                        out=[4*B, 9, 32]
+block_0_time_v        linear        x=node:block_0_time_fold/out:[4*B, 9, 32]                                                                                                                                     out=[4*B, 9, 32]
+block_0_time_sdpa     sdpa          q=node:block_0_time_rope_q/out:[4*B, 9, 32], k=node:block_0_time_rope_k/out:[4*B, 9, 32], v=node:block_0_time_v/out:[4*B, 9, 32]                                              out=[4*B, 9, 32]
+block_0_time_o        linear        x=node:block_0_time_sdpa/out:[4*B, 9, 32]                                                                                                                                     out=[4*B, 9, 32]
+block_0_time_unfold   unfold_batch  x=node:block_0_time_o/out:[4*B, 9, 32]                                                                                                                                        out=[B, 4, 9, 32]
+block_0_time_res      add           a=node:insert_reg/out:[B, 4, 9, 32], b=node:block_0_time_unfold/out:[B, 4, 9, 32]                                                                                             out=[B, 4, 9, 32]
+block_0_group_norm    rms_norm      x=node:block_0_time_res/out:[B, 4, 9, 32]                                                                                                                                     out=[B, 4, 9, 32]
+block_0_group_t_in    transpose     x=node:block_0_group_norm/out:[B, 4, 9, 32]                                                                                                                                   out=[B, 9, 4, 32]
+block_0_group_fold    fold_batch    x=node:block_0_group_t_in/out:[B, 9, 4, 32]                                                                                                                                   out=[9*B, 4, 32]
+block_0_group_q       linear        x=node:block_0_group_fold/out:[9*B, 4, 32]                                                                                                                                    out=[9*B, 4, 32]
+block_0_group_k       linear        x=node:block_0_group_fold/out:[9*B, 4, 32]                                                                                                                                    out=[9*B, 4, 32]
+block_0_group_v       linear        x=node:block_0_group_fold/out:[9*B, 4, 32]                                                                                                                                    out=[9*B, 4, 32]
+block_0_group_sdpa    sdpa          q=node:block_0_group_q/out:[9*B, 4, 32], k=node:block_0_group_k/out:[9*B, 4, 32], v=node:block_0_group_v/out:[9*B, 4, 32], attn_bias=node:tile_group_mask/out:[9*B, 1, 4, 4]  out=[9*B, 4, 32]
+block_0_group_o       linear        x=node:block_0_group_sdpa/out:[9*B, 4, 32]                                                                                                                                    out=[9*B, 4, 32]
+block_0_group_unfold  unfold_batch  x=node:block_0_group_o/out:[9*B, 4, 32]                                                                                                                                       out=[B, 9, 4, 32]
+block_0_group_t_out   transpose     x=node:block_0_group_unfold/out:[B, 9, 4, 32]                                                                                                                                 out=[B, 4, 9, 32]
+block_0_group_res     add           a=node:block_0_time_res/out:[B, 4, 9, 32], b=node:block_0_group_t_out/out:[B, 4, 9, 32]                                                                                       out=[B, 4, 9, 32]
+block_0_ffn_norm      rms_norm      x=node:block_0_group_res/out:[B, 4, 9, 32]                                                                                                                                    out=[B, 4, 9, 32]
+block_0_ffn_fold      fold_batch    x=node:block_0_ffn_norm/out:[B, 4, 9, 32]                                                                                                                                     out=[4*B, 9, 32]
+block_0_ffn           feed_forward  x=node:block_0_ffn_fold/out:[4*B, 9, 32]                                                                                                                                      out=[4*B, 9, 32]
+block_0_ffn_unfold    unfold_batch  x=node:block_0_ffn/out:[4*B, 9, 32]                                                                                                                                           out=[B, 4, 9, 32]
+block_0_ffn_res       add           a=node:block_0_group_res/out:[B, 4, 9, 32], b=node:block_0_ffn_unfold/out:[B, 4, 9, 32]                                                                                       out=[B, 4, 9, 32]
+block_1_time_norm     rms_norm      x=node:block_0_ffn_res/out:[B, 4, 9, 32]                                                                                                                                      out=[B, 4, 9, 32]
+block_1_time_fold     fold_batch    x=node:block_1_time_norm/out:[B, 4, 9, 32]                                                                                                                                    out=[4*B, 9, 32]
+block_1_time_q        linear        x=node:block_1_time_fold/out:[4*B, 9, 32]                                                                                                                                     out=[4*B, 9, 32]
+block_1_time_rope_q   rope          x=node:block_1_time_q/out:[4*B, 9, 32]                                                                                                                                        out=[4*B, 9, 32]
+block_1_time_k        linear        x=node:block_1_time_fold/out:[4*B, 9, 32]                                                                                                                                     out=[4*B, 9, 32]
+block_1_time_rope_k   rope          x=node:block_1_time_k/out:[4*B, 9, 32]                                                                                                                                        out=[4*B, 9, 32]
+block_1_time_v        linear        x=node:block_1_time_fold/out:[4*B, 9, 32]                                                                                                                                     out=[4*B, 9, 32]
+block_1_time_sdpa     sdpa          q=node:block_1_time_rope_q/out:[4*B, 9, 32], k=node:block_1_time_rope_k/out:[4*B, 9, 32], v=node:block_1_time_v/out:[4*B, 9, 32]                                              out=[4*B, 9, 32]
+block_1_time_o        linear        x=node:block_1_time_sdpa/out:[4*B, 9, 32]                                                                                                                                     out=[4*B, 9, 32]
+block_1_time_unfold   unfold_batch  x=node:block_1_time_o/out:[4*B, 9, 32]                                                                                                                                        out=[B, 4, 9, 32]
+block_1_time_res      add           a=node:block_0_ffn_res/out:[B, 4, 9, 32], b=node:block_1_time_unfold/out:[B, 4, 9, 32]                                                                                        out=[B, 4, 9, 32]
+block_1_group_norm    rms_norm      x=node:block_1_time_res/out:[B, 4, 9, 32]                                                                                                                                     out=[B, 4, 9, 32]
+block_1_group_t_in    transpose     x=node:block_1_group_norm/out:[B, 4, 9, 32]                                                                                                                                   out=[B, 9, 4, 32]
+block_1_group_fold    fold_batch    x=node:block_1_group_t_in/out:[B, 9, 4, 32]                                                                                                                                   out=[9*B, 4, 32]
+block_1_group_q       linear        x=node:block_1_group_fold/out:[9*B, 4, 32]                                                                                                                                    out=[9*B, 4, 32]
+block_1_group_k       linear        x=node:block_1_group_fold/out:[9*B, 4, 32]                                                                                                                                    out=[9*B, 4, 32]
+block_1_group_v       linear        x=node:block_1_group_fold/out:[9*B, 4, 32]                                                                                                                                    out=[9*B, 4, 32]
+block_1_group_sdpa    sdpa          q=node:block_1_group_q/out:[9*B, 4, 32], k=node:block_1_group_k/out:[9*B, 4, 32], v=node:block_1_group_v/out:[9*B, 4, 32], attn_bias=node:tile_group_mask/out:[9*B, 1, 4, 4]  out=[9*B, 4, 32]
+block_1_group_o       linear        x=node:block_1_group_sdpa/out:[9*B, 4, 32]                                                                                                                                    out=[9*B, 4, 32]
+block_1_group_unfold  unfold_batch  x=node:block_1_group_o/out:[9*B, 4, 32]                                                                                                                                       out=[B, 9, 4, 32]
+block_1_group_t_out   transpose     x=node:block_1_group_unfold/out:[B, 9, 4, 32]                                                                                                                                 out=[B, 4, 9, 32]
+block_1_group_res     add           a=node:block_1_time_res/out:[B, 4, 9, 32], b=node:block_1_group_t_out/out:[B, 4, 9, 32]                                                                                       out=[B, 4, 9, 32]
+block_1_ffn_norm      rms_norm      x=node:block_1_group_res/out:[B, 4, 9, 32]                                                                                                                                    out=[B, 4, 9, 32]
+block_1_ffn_fold      fold_batch    x=node:block_1_ffn_norm/out:[B, 4, 9, 32]                                                                                                                                     out=[4*B, 9, 32]
+block_1_ffn           feed_forward  x=node:block_1_ffn_fold/out:[4*B, 9, 32]                                                                                                                                      out=[4*B, 9, 32]
+block_1_ffn_unfold    unfold_batch  x=node:block_1_ffn/out:[4*B, 9, 32]                                                                                                                                           out=[B, 4, 9, 32]
+block_1_ffn_res       add           a=node:block_1_group_res/out:[B, 4, 9, 32], b=node:block_1_ffn_unfold/out:[B, 4, 9, 32]                                                                                       out=[B, 4, 9, 32]
+final_norm            rms_norm      x=node:block_1_ffn_res/out:[B, 4, 9, 32]                                                                                                                                      out=[B, 4, 9, 32]
+future_slice          slice         x=node:final_norm/out:[B, 4, 9, 32]                                                                                                                                           out=[B, 4, 2, 32]
+out_fold              fold_batch    x=node:future_slice/out:[B, 4, 2, 32]                                                                                                                                         out=[4*B, 2, 32]
+out_hid               linear        x=node:out_fold/out:[4*B, 2, 32]                                                                                                                                              out=[4*B, 2, 32]
+out_relu              relu          x=node:out_hid/out:[4*B, 2, 32]                                                                                                                                               out=[4*B, 2, 32]
+out_proj              linear        x=node:out_relu/out:[4*B, 2, 32]                                                                                                                                              out=[4*B, 2, 72]
+out_res               linear        x=node:out_fold/out:[4*B, 2, 32]                                                                                                                                              out=[4*B, 2, 72]
+out_add               add           a=node:out_proj/out:[4*B, 2, 72], b=node:out_res/out:[4*B, 2, 72]                                                                                                             out=[4*B, 2, 72]
+q_split               reshape       x=node:out_add/out:[4*B, 2, 72]                                                                                                                                               out=[4*B, 2, 9, 8]
+q_transpose           transpose     x=node:q_split/out:[4*B, 2, 9, 8]                                                                                                                                             out=[4*B, 9, 2, 8]
+q_merge_horizon       reshape       x=node:q_transpose/out:[4*B, 9, 2, 8]                                                                                                                                         out=[4*B, 9, 16]
+quantiles             unfold_batch  x=node:q_merge_horizon/out:[4*B, 9, 16]                                                                                                                                       out=[B, 4, 9, 16]
+```
+
+Parameters: 32,272. Architecture follows Ansari et al. 2025, "Chronos-2: From Univariate to Universal Forecasting" (Amazon Science, arXiv:2510.15821; HF amazon/chronos-2); parameter count checked against plain PyTorch: input ResidualBlock (288 + 1,056 + 288 = 1,632) + shared [REG] token (32) + 2 Chronos2EncoderBlocks (2 x [TimeAttn 4,128 + GroupAttn 4,128 + ReLU FFN 4,128 = 12,384] = 24,768) + final RMSNorm (32) + multi-quantile output ResidualBlock (1,056 + 2,376 + 2,376 = 5,808); total 32,272.
+
 ## Tiny CLIP Dual-Encoder Vision-Language Model
 
 A multimodal dual-encoder aligning vision and text representations: convolutional patch stem with cls_token and ViT block for images, learned embedding and causal transformer block with gather_token for text, QuickGELU projection heads, L2 normalization, and scaled dot-product similarity.
@@ -774,6 +956,169 @@ idwt3d         haar_idwt  x=node:dec_out/out:[B, 24, 2, 8, 8]                   
 ```
 
 Parameters: 82,668. Architecture follows Agarwal et al. 2025, "Cosmos World Foundation Model Platform for Physical AI" (Cosmos Tokenizer, arXiv:2501.03575); parameter count checked against plain PyTorch: encoder (enc_in 16·24·27+16 = 10,384, enc_b1 2·(16 + 16·16·27+16) = 13,888, enc_down 24·16·27+24 = 10,392, enc_out_norm 24, enc_to_fsq 4·24·27+4 = 2,596) + decoder (dec_in 24·4·27+24 = 2,616, dec_up_norm 24, dec_up 24·16·48+16 = 18,448, dec_b1 13,888, dec_out_norm 16, dec_out 24·16·27+24 = 10,392); total = 82,668.
+
+## Tiny CUT3R Continuous 3D Perception Model with Persistent Recurrent State
+
+A compact CUT3R (arXiv:2501.12387, CVPR 2025 Highlight) recurrent 3D scene perception model taking incoming frame 4x4 ViT patch tokens x[B, 16, 32] and persistent recurrent 3D state tokens state[B, 8, 32]: prepends a learnable camera pose token via parameter()+concat(), runs 2 dual-stream Transformer blocks alternating Image State-Read (2D axial RoPE self-attention skipping the pose token + cross-attention reading state + GELU FFN) and State-Write (NoPE permutation-equivariant self-attention + cross-attention writing from image + GELU FFN), and outputs updated state_next[B, 8, 32], dense 3D pointmap+confidence pts3d[B, 16, 4], and camera pose[B, 7].
+
+`examples/networks/cut3r_tiny.hndl`
+
+```python
+# Tiny CUT3R (Wang et al., CVPR 2025 Highlight, arXiv:2501.12387)
+# Continuous 3D Perception Model with Persistent Recurrent State:
+# - Takes incoming frame ViT image patch tokens x[B, P=16, D=32] (4x4 spatial grid)
+#   and persistent recurrent 3D scene state tokens state[B, M=8, D=32]
+# - Prepends a learnable camera pose token via parameter() + concat() -> [B, 17, 32]
+# - Runs 2 dual-stream interacting Transformer blocks alternating:
+#     (1) Image stream (State-Read): 2D axial RoPE self-attention (spatial_shape=(4, 4),
+#         skip_prefix=1 leaving the pose token unrotated) + State-Read Cross-Attention
+#         (img queries persistent state) + GELU FFN
+#     (2) State stream (State-Write): permutation-equivariant NoPE self-attention +
+#         State-Write Cross-Attention (state queries updated img) + GELU FFN
+# - Outputs updated persistent state_next[B, 8, 32], dense per-patch 3D pointmap +
+#   confidence pts3d[B, 16, 4], and camera pose[B, 7] (translation + quaternion).
+
+D = 32
+HEADS = 4
+FFN = 64
+
+
+def cut3r_block(img, st):
+    # 1. Image stream (State-Read): 2D RoPE Self-Attention + Cross-Attention to state + FFN
+    in1 = layer_norm(img, name="img_sa_norm")
+    iq = rope(linear(in1, D, name="img_q"), HEADS, spatial_shape=(4, 4), skip_prefix=1, name="img_rope_q")
+    ik = rope(linear(in1, D, name="img_k"), HEADS, spatial_shape=(4, 4), skip_prefix=1, name="img_rope_k")
+    iv = linear(in1, D, name="img_v")
+    ia = linear(sdpa(iq, ik, iv, HEADS, name="img_sdpa"), D, name="img_o")
+    img = add(img, ia, name="img_sa_res")
+
+    read_out = cross_attention(
+        layer_norm(img, name="read_q_norm"),
+        layer_norm(st, name="read_kv_norm"),
+        HEADS,
+        name="state_read",
+    )
+    img = add(img, read_out, name="read_res")
+    img = add(
+        img,
+        feed_forward(layer_norm(img, name="img_ffn_norm"), FFN, activation="gelu", name="img_ffn"),
+        name="img_ffn_res",
+    )
+
+    # 2. State stream (State-Write): NoPE Self-Attention + Cross-Attention to img + FFN
+    st = add(
+        st,
+        attention(layer_norm(st, name="state_sa_norm"), HEADS, name="state_self_attn"),
+        name="state_sa_res",
+    )
+    write_out = cross_attention(
+        layer_norm(st, name="write_q_norm"),
+        layer_norm(img, name="write_kv_norm"),
+        HEADS,
+        name="state_write",
+    )
+    st = add(st, write_out, name="write_res")
+    st = add(
+        st,
+        feed_forward(layer_norm(st, name="state_ffn_norm"), FFN, activation="gelu", name="state_ffn"),
+        name="state_ffn_res",
+    )
+    return img, st
+
+
+# Prepend learnable camera pose token to incoming 4x4 patch tokens
+pose_tok = parameter(x, 1, D, init_std=0.02, role="embedding", name="pose_token")
+img = concat(pose_tok, x, axis=1, name="prepend_pose")
+st = state
+
+for _ in range(2):
+    img, st = cut3r_block(img, st, name="block")
+
+# Recurrent persistent state readout for next frame t+1
+state_next = layer_norm(st, name="state_final_norm")
+
+# Dense 3D pointmap + confidence head and camera pose head
+img_out = layer_norm(img, name="img_final_norm")
+pose_feat = reshape(slice(img_out, 1, 0, 1, name="pose_slice"), D, name="pose_squeeze")
+pose = linear(gelu(linear(pose_feat, D, name="pose_fc1"), name="pose_gelu"), 7, name="pose_head")
+
+patch_feat = slice(img_out, 1, 1, 0, name="patch_slice")
+pts3d = linear(gelu(linear(patch_feat, D, name="pts_fc1"), name="pts_gelu"), 4, name="pts_head")
+```
+
+Input `x=['B', 16, 32]`, `state=['B', 8, 32]` → output `state_next=['B', 8, 32]`, `pts3d=['B', 16, 4]`, `pose=['B', 7]`.
+
+```text
+Network: x=[B, 16, 32], state=[B, 8, 32] -> state_next=[B, 8, 32], pts3d=[B, 16, 4], pose=[B, 7]  dtype=float32
+name                     operation        input shapes                                                                                                                output shapes
+pose_token               parameter        x=input:x:[B, 16, 32]                                                                                                       out=[B, 1, 32]
+prepend_pose             concat           x0=node:pose_token/out:[B, 1, 32], x1=input:x:[B, 16, 32]                                                                   out=[B, 17, 32]
+block_0_img_sa_norm      layer_norm       x=node:prepend_pose/out:[B, 17, 32]                                                                                         out=[B, 17, 32]
+block_0_img_q            linear           x=node:block_0_img_sa_norm/out:[B, 17, 32]                                                                                  out=[B, 17, 32]
+block_0_img_rope_q       rope             x=node:block_0_img_q/out:[B, 17, 32]                                                                                        out=[B, 17, 32]
+block_0_img_k            linear           x=node:block_0_img_sa_norm/out:[B, 17, 32]                                                                                  out=[B, 17, 32]
+block_0_img_rope_k       rope             x=node:block_0_img_k/out:[B, 17, 32]                                                                                        out=[B, 17, 32]
+block_0_img_v            linear           x=node:block_0_img_sa_norm/out:[B, 17, 32]                                                                                  out=[B, 17, 32]
+block_0_img_sdpa         sdpa             q=node:block_0_img_rope_q/out:[B, 17, 32], k=node:block_0_img_rope_k/out:[B, 17, 32], v=node:block_0_img_v/out:[B, 17, 32]  out=[B, 17, 32]
+block_0_img_o            linear           x=node:block_0_img_sdpa/out:[B, 17, 32]                                                                                     out=[B, 17, 32]
+block_0_img_sa_res       add              a=node:prepend_pose/out:[B, 17, 32], b=node:block_0_img_o/out:[B, 17, 32]                                                   out=[B, 17, 32]
+block_0_read_q_norm      layer_norm       x=node:block_0_img_sa_res/out:[B, 17, 32]                                                                                   out=[B, 17, 32]
+block_0_read_kv_norm     layer_norm       x=input:state:[B, 8, 32]                                                                                                    out=[B, 8, 32]
+block_0_state_read       cross_attention  x=node:block_0_read_q_norm/out:[B, 17, 32], context=node:block_0_read_kv_norm/out:[B, 8, 32]                                out=[B, 17, 32]
+block_0_read_res         add              a=node:block_0_img_sa_res/out:[B, 17, 32], b=node:block_0_state_read/out:[B, 17, 32]                                        out=[B, 17, 32]
+block_0_img_ffn_norm     layer_norm       x=node:block_0_read_res/out:[B, 17, 32]                                                                                     out=[B, 17, 32]
+block_0_img_ffn          feed_forward     x=node:block_0_img_ffn_norm/out:[B, 17, 32]                                                                                 out=[B, 17, 32]
+block_0_img_ffn_res      add              a=node:block_0_read_res/out:[B, 17, 32], b=node:block_0_img_ffn/out:[B, 17, 32]                                             out=[B, 17, 32]
+block_0_state_sa_norm    layer_norm       x=input:state:[B, 8, 32]                                                                                                    out=[B, 8, 32]
+block_0_state_self_attn  attention        x=node:block_0_state_sa_norm/out:[B, 8, 32]                                                                                 out=[B, 8, 32]
+block_0_state_sa_res     add              a=input:state:[B, 8, 32], b=node:block_0_state_self_attn/out:[B, 8, 32]                                                     out=[B, 8, 32]
+block_0_write_q_norm     layer_norm       x=node:block_0_state_sa_res/out:[B, 8, 32]                                                                                  out=[B, 8, 32]
+block_0_write_kv_norm    layer_norm       x=node:block_0_img_ffn_res/out:[B, 17, 32]                                                                                  out=[B, 17, 32]
+block_0_state_write      cross_attention  x=node:block_0_write_q_norm/out:[B, 8, 32], context=node:block_0_write_kv_norm/out:[B, 17, 32]                              out=[B, 8, 32]
+block_0_write_res        add              a=node:block_0_state_sa_res/out:[B, 8, 32], b=node:block_0_state_write/out:[B, 8, 32]                                       out=[B, 8, 32]
+block_0_state_ffn_norm   layer_norm       x=node:block_0_write_res/out:[B, 8, 32]                                                                                     out=[B, 8, 32]
+block_0_state_ffn        feed_forward     x=node:block_0_state_ffn_norm/out:[B, 8, 32]                                                                                out=[B, 8, 32]
+block_0_state_ffn_res    add              a=node:block_0_write_res/out:[B, 8, 32], b=node:block_0_state_ffn/out:[B, 8, 32]                                            out=[B, 8, 32]
+block_1_img_sa_norm      layer_norm       x=node:block_0_img_ffn_res/out:[B, 17, 32]                                                                                  out=[B, 17, 32]
+block_1_img_q            linear           x=node:block_1_img_sa_norm/out:[B, 17, 32]                                                                                  out=[B, 17, 32]
+block_1_img_rope_q       rope             x=node:block_1_img_q/out:[B, 17, 32]                                                                                        out=[B, 17, 32]
+block_1_img_k            linear           x=node:block_1_img_sa_norm/out:[B, 17, 32]                                                                                  out=[B, 17, 32]
+block_1_img_rope_k       rope             x=node:block_1_img_k/out:[B, 17, 32]                                                                                        out=[B, 17, 32]
+block_1_img_v            linear           x=node:block_1_img_sa_norm/out:[B, 17, 32]                                                                                  out=[B, 17, 32]
+block_1_img_sdpa         sdpa             q=node:block_1_img_rope_q/out:[B, 17, 32], k=node:block_1_img_rope_k/out:[B, 17, 32], v=node:block_1_img_v/out:[B, 17, 32]  out=[B, 17, 32]
+block_1_img_o            linear           x=node:block_1_img_sdpa/out:[B, 17, 32]                                                                                     out=[B, 17, 32]
+block_1_img_sa_res       add              a=node:block_0_img_ffn_res/out:[B, 17, 32], b=node:block_1_img_o/out:[B, 17, 32]                                            out=[B, 17, 32]
+block_1_read_q_norm      layer_norm       x=node:block_1_img_sa_res/out:[B, 17, 32]                                                                                   out=[B, 17, 32]
+block_1_read_kv_norm     layer_norm       x=node:block_0_state_ffn_res/out:[B, 8, 32]                                                                                 out=[B, 8, 32]
+block_1_state_read       cross_attention  x=node:block_1_read_q_norm/out:[B, 17, 32], context=node:block_1_read_kv_norm/out:[B, 8, 32]                                out=[B, 17, 32]
+block_1_read_res         add              a=node:block_1_img_sa_res/out:[B, 17, 32], b=node:block_1_state_read/out:[B, 17, 32]                                        out=[B, 17, 32]
+block_1_img_ffn_norm     layer_norm       x=node:block_1_read_res/out:[B, 17, 32]                                                                                     out=[B, 17, 32]
+block_1_img_ffn          feed_forward     x=node:block_1_img_ffn_norm/out:[B, 17, 32]                                                                                 out=[B, 17, 32]
+block_1_img_ffn_res      add              a=node:block_1_read_res/out:[B, 17, 32], b=node:block_1_img_ffn/out:[B, 17, 32]                                             out=[B, 17, 32]
+block_1_state_sa_norm    layer_norm       x=node:block_0_state_ffn_res/out:[B, 8, 32]                                                                                 out=[B, 8, 32]
+block_1_state_self_attn  attention        x=node:block_1_state_sa_norm/out:[B, 8, 32]                                                                                 out=[B, 8, 32]
+block_1_state_sa_res     add              a=node:block_0_state_ffn_res/out:[B, 8, 32], b=node:block_1_state_self_attn/out:[B, 8, 32]                                  out=[B, 8, 32]
+block_1_write_q_norm     layer_norm       x=node:block_1_state_sa_res/out:[B, 8, 32]                                                                                  out=[B, 8, 32]
+block_1_write_kv_norm    layer_norm       x=node:block_1_img_ffn_res/out:[B, 17, 32]                                                                                  out=[B, 17, 32]
+block_1_state_write      cross_attention  x=node:block_1_write_q_norm/out:[B, 8, 32], context=node:block_1_write_kv_norm/out:[B, 17, 32]                              out=[B, 8, 32]
+block_1_write_res        add              a=node:block_1_state_sa_res/out:[B, 8, 32], b=node:block_1_state_write/out:[B, 8, 32]                                       out=[B, 8, 32]
+block_1_state_ffn_norm   layer_norm       x=node:block_1_write_res/out:[B, 8, 32]                                                                                     out=[B, 8, 32]
+block_1_state_ffn        feed_forward     x=node:block_1_state_ffn_norm/out:[B, 8, 32]                                                                                out=[B, 8, 32]
+block_1_state_ffn_res    add              a=node:block_1_write_res/out:[B, 8, 32], b=node:block_1_state_ffn/out:[B, 8, 32]                                            out=[B, 8, 32]
+state_final_norm         layer_norm       x=node:block_1_state_ffn_res/out:[B, 8, 32]                                                                                 out=[B, 8, 32]
+img_final_norm           layer_norm       x=node:block_1_img_ffn_res/out:[B, 17, 32]                                                                                  out=[B, 17, 32]
+pose_slice               slice            x=node:img_final_norm/out:[B, 17, 32]                                                                                       out=[B, 1, 32]
+pose_squeeze             reshape          x=node:pose_slice/out:[B, 1, 32]                                                                                            out=[B, 32]
+pose_fc1                 linear           x=node:pose_squeeze/out:[B, 32]                                                                                             out=[B, 32]
+pose_gelu                gelu             x=node:pose_fc1/out:[B, 32]                                                                                                 out=[B, 32]
+pose_head                linear           x=node:pose_gelu/out:[B, 32]                                                                                                out=[B, 7]
+patch_slice              slice            x=node:img_final_norm/out:[B, 17, 32]                                                                                       out=[B, 16, 32]
+pts_fc1                  linear           x=node:patch_slice/out:[B, 16, 32]                                                                                          out=[B, 16, 32]
+pts_gelu                 gelu             x=node:pts_fc1/out:[B, 16, 32]                                                                                              out=[B, 16, 32]
+pts_head                 linear           x=node:pts_gelu/out:[B, 16, 32]                                                                                             out=[B, 16, 4]
+```
+
+Parameters: 54,219. Architecture follows Wang et al. 2025, "Continuous 3D Perception Model with Persistent State" (CUT3R, CVPR 2025 Highlight, arXiv:2501.12387); parameter count checked against plain PyTorch: pose_token (32) + 2 dual-stream blocks (2 x [Image State-Read 12,896 + State-Write 12,896 = 25,792] = 51,584) + final norms (64 + 64) + pose MLP head (1,056 + 231 = 1,287) + pts3d MLP head (1,056 + 132 = 1,188); total 54,219.
 
 ## Tiny Deep Compression Autoencoder (DC-AE / DC-AE 1.5)
 
@@ -6555,6 +6900,183 @@ lm_head                  linear               x=node:final_norm/out:[B, 16, 64] 
 ```
 
 Parameters: 352,704. He, "Mixture of A Million Experts" (Google DeepMind, arXiv:2407.04153, 2024); tok_emb 16,384 + 2*(attn_norm 64 + attn 16,384 + peer_norm 64 + peer [query_proj 8,192 + q_norm 64 + subkeys 4,096 + u/v tables 131,072 = 143,424]) + final_norm 64 + lm_head 16,384 = 352,704 total stored parameters (98,752 active per token).
+
+## Tiny Pi0 Vision-Language-Action Flow-Matching Model
+
+A compact Pi0 (arXiv:2410.24164) Vision-Language-Action Flow-Matching architecture composed purely from built-in HNDL operators and higher-order route(...): a 24-token VLM prefix (16 vision patches + 8 language tokens, route_id=0) and a 9-token Action Expert suffix (1 proprioceptive state token + 8 noisy action-chunk tokens conditioned on sinusoidal flow timestep via W3*silu(W2*concat(W1*a, phi(tau))), route_id=1) routed through 2 heterogeneous dual-branch Transformer layers (VLM SwiGLU-192 vs smaller Action Expert SwiGLU-64) sharing 1D RoPE and an explicit 3-block causal prefix-LM attention mask guaranteeing exact zero action-to-VLM leakage.
+
+`examples/networks/pi0_tiny.hndl`
+
+```python
+# Tiny Pi0 (Black et al., Physical Intelligence, arXiv:2410.24164; openpi)
+# Vision-Language-Action Flow-Matching model composed purely from built-in HNDL
+# operators + higher-order `route(...)`:
+# - Multimodal VLM prefix (route_id=0): 16 vision patches + 8 language tokens (24 tokens)
+# - Flow-Matching Action Expert suffix (route_id=1): 1 proprioceptive state token +
+#   8 noisy action-chunk tokens fused with sinusoidal flow timestep via Pi0's
+#   action-time MLP: W3 * silu(W2 * concat(W1 * a_tau, phi(tau)))
+# - 2 joint layers routing heterogeneous VLM (SwiGLU-192) vs smaller Action Expert
+#   (SwiGLU-64) with decoupled RMSNorm/Q/K/V/O/FFN weights through shared 1D RoPE
+#   and explicit 3-block causal prefix-LM SDPA:
+#     Block 1 (VLM, 24)    -> attends only within Block 1 (exact KV-cache independence)
+#     Block 2 (State, 1)   -> attends to Blocks 1 + 2
+#     Block 3 (Actions, 8) -> attends to Blocks 1 + 2 + bidirectional within Block 3
+
+D = 64
+D_EXP = 32
+HEADS = 4
+KV_HEADS = 2
+KV_DIM = 32
+VOCAB = 64
+D_ACT = 8
+H_ACT = 8
+
+
+def vlm_qkv(h):
+    h = rms_norm(h, name="norm")
+    q = linear(h, D, bias=False, name="q")
+    k = linear(h, KV_DIM, bias=False, name="k")
+    v = linear(h, KV_DIM, bias=False, name="v")
+    return q, k, v
+
+
+def expert_qkv(h):
+    h = rms_norm(h, name="norm")
+    q = linear(h, D, bias=False, name="q")
+    k = linear(h, KV_DIM, bias=False, name="k")
+    v = linear(h, KV_DIM, bias=False, name="v")
+    return q, k, v
+
+
+def branch_o(h):
+    return linear(h, D, bias=False, name="o")
+
+
+def vlm_ffn(h):
+    h = rms_norm(h, name="norm")
+    return swiglu(h, 192, bias=False, name="ffn")
+
+
+def expert_ffn(h):
+    h = rms_norm(h, name="norm")
+    return swiglu(h, 64, bias=False, name="ffn")
+
+
+def pi0_block(h, route_ids, block_mask):
+    q, k, v = route((vlm_qkv, expert_qkv), h, route_ids, name="qkv")
+    q = rope(q, HEADS, name="rope_q")
+    k = rope(k, KV_HEADS, name="rope_k")
+    y = sdpa(q, k, v, HEADS, kv_heads=KV_HEADS, attn_bias=block_mask, causal=False, name="sdpa")
+    h = add(h, route((branch_o, branch_o), y, route_ids, name="o_proj"), name="attn_res")
+    h = add(h, route((vlm_ffn, expert_ffn), h, route_ids, name="ffn"), name="ffn_res")
+    return h
+
+
+# Deterministic routing IDs: 24 VLM prefix tokens (0) + 9 Action Expert suffix tokens (1)
+vlm_ids = constant(image, 24, value=0.0, name="vlm_route_ids")
+exp_ids = constant(image, 9, value=1.0, name="exp_route_ids")
+route_ids = cast(concat(vlm_ids, exp_ids, axis=1, name="concat_route_ids"), "int64", name="route_ids")
+
+# Explicit Pi0 3-block causal attention bias [B, 33, 33]
+row_vlm = concat(
+    constant(image, 24, 24, value=0.0, name="mask_vlm_vlm"),
+    constant(image, 24, 9, value=-1e9, name="mask_vlm_suf"),
+    axis=2,
+    name="mask_row_vlm",
+)
+row_state = concat(
+    constant(image, 1, 25, value=0.0, name="mask_st_pre"),
+    constant(image, 1, 8, value=-1e9, name="mask_st_act"),
+    axis=2,
+    name="mask_row_state",
+)
+row_act = constant(image, 8, 33, value=0.0, name="mask_row_act")
+block_mask = concat(row_vlm, row_state, row_act, axis=1, name="block_causal_mask")
+
+# Block 1: Vision + Language VLM prefix [B, 24, 64]
+vis = pos_embed(patch_embed(image, D, 4, name="vision_patch"), 16, name="vision_pos")
+lang = embedding(lang_ids, VOCAB, D, name="lang_emb")
+
+# Block 2: Proprioceptive robot state token [B, 1, 64]
+state_tok = reshape(linear(robot_state, D, name="state_proj"), 1, D, name="state_token")
+
+# Block 3: Noisy action chunk + sinusoidal flow timestep MLP [B, 8, 64]
+act_emb = linear(noisy_actions, D_EXP, name="action_in_proj")
+t_sin = sinusoidal_embed(timestep, D_EXP, name="time_sin_emb")
+t_rep = repeat(reshape(t_sin, 1, D_EXP, name="time_unsqueeze"), H_ACT, dim=1, name="time_expand")
+act_time = concat(act_emb, t_rep, axis=2, name="action_time_concat")
+act_tok = linear(
+    silu(linear(act_time, D_EXP, name="action_time_mlp_in"), name="action_time_silu"),
+    D,
+    name="action_time_mlp_out",
+)
+
+# Joint heterogeneous VLM + Action Expert Transformer trunk
+h = concat(vis, lang, state_tok, act_tok, axis=1, name="joint_seq")
+for _ in range(2):
+    h = pi0_block(h, route_ids, block_mask, name="block")
+
+# Separate VLM prefix readout (prefix-isolated) and continuous action velocity head
+vlm_out = rms_norm(slice(h, 1, 0, 24, name="vlm_slice"), name="vlm_final_norm")
+act_h = rms_norm(slice(h, 1, 25, 0, name="act_slice"), name="act_final_norm")
+velocity = linear(act_h, D_ACT, name="action_out_proj")
+```
+
+Input `image=['B', 3, 16, 16]`, `lang_ids=['B', 8]`, `robot_state=['B', 8]`, `noisy_actions=['B', 8, 8]`, `timestep=['B', 1]` (`input_dtype="{'lang_ids': 'int64'}"`) → output `velocity=['B', 8, 8]`, `vlm_out=['B', 24, 64]`.
+
+```text
+Network: image=[B, 3, 16, 16], lang_ids=[B, 8], robot_state=[B, 8], noisy_actions=[B, 8, 8], timestep=[B, 1] -> velocity=[B, 8, 8], vlm_out=[B, 24, 64]  dtype=float32  input_dtype=lang_ids=int64
+name                 operation               input shapes                                                                                                                                                         output shapes
+vlm_route_ids        constant                x=input:image:[B, 3, 16, 16]                                                                                                                                         out=[B, 24]
+exp_route_ids        constant                x=input:image:[B, 3, 16, 16]                                                                                                                                         out=[B, 9]
+concat_route_ids     concat                  x0=node:vlm_route_ids/out:[B, 24], x1=node:exp_route_ids/out:[B, 9]                                                                                                  out=[B, 33]
+route_ids            cast                    x=node:concat_route_ids/out:[B, 33]                                                                                                                                  out=[B, 33]
+mask_vlm_vlm         constant                x=input:image:[B, 3, 16, 16]                                                                                                                                         out=[B, 24, 24]
+mask_vlm_suf         constant                x=input:image:[B, 3, 16, 16]                                                                                                                                         out=[B, 24, 9]
+mask_row_vlm         concat                  x0=node:mask_vlm_vlm/out:[B, 24, 24], x1=node:mask_vlm_suf/out:[B, 24, 9]                                                                                            out=[B, 24, 33]
+mask_st_pre          constant                x=input:image:[B, 3, 16, 16]                                                                                                                                         out=[B, 1, 25]
+mask_st_act          constant                x=input:image:[B, 3, 16, 16]                                                                                                                                         out=[B, 1, 8]
+mask_row_state       concat                  x0=node:mask_st_pre/out:[B, 1, 25], x1=node:mask_st_act/out:[B, 1, 8]                                                                                                out=[B, 1, 33]
+mask_row_act         constant                x=input:image:[B, 3, 16, 16]                                                                                                                                         out=[B, 8, 33]
+block_causal_mask    concat                  x0=node:mask_row_vlm/out:[B, 24, 33], x1=node:mask_row_state/out:[B, 1, 33], x2=node:mask_row_act/out:[B, 8, 33]                                                     out=[B, 33, 33]
+vision_patch         patch_embed             x=input:image:[B, 3, 16, 16]                                                                                                                                         out=[B, 16, 64]
+vision_pos           pos_embed               x=node:vision_patch/out:[B, 16, 64]                                                                                                                                  out=[B, 16, 64]
+lang_emb             embedding               ids=input:lang_ids:[B, 8]                                                                                                                                            out=[B, 8, 64]
+state_proj           linear                  x=input:robot_state:[B, 8]                                                                                                                                           out=[B, 64]
+state_token          reshape                 x=node:state_proj/out:[B, 64]                                                                                                                                        out=[B, 1, 64]
+action_in_proj       linear                  x=input:noisy_actions:[B, 8, 8]                                                                                                                                      out=[B, 8, 32]
+time_sin_emb         sinusoidal_embed        x=input:timestep:[B, 1]                                                                                                                                              out=[B, 32]
+time_unsqueeze       reshape                 x=node:time_sin_emb/out:[B, 32]                                                                                                                                      out=[B, 1, 32]
+time_expand          repeat                  x=node:time_unsqueeze/out:[B, 1, 32]                                                                                                                                 out=[B, 8, 32]
+action_time_concat   concat                  x0=node:action_in_proj/out:[B, 8, 32], x1=node:time_expand/out:[B, 8, 32]                                                                                            out=[B, 8, 64]
+action_time_mlp_in   linear                  x=node:action_time_concat/out:[B, 8, 64]                                                                                                                             out=[B, 8, 32]
+action_time_silu     silu                    x=node:action_time_mlp_in/out:[B, 8, 32]                                                                                                                             out=[B, 8, 32]
+action_time_mlp_out  linear                  x=node:action_time_silu/out:[B, 8, 32]                                                                                                                               out=[B, 8, 64]
+joint_seq            concat                  x0=node:vision_pos/out:[B, 16, 64], x1=node:lang_emb/out:[B, 8, 64], x2=node:state_token/out:[B, 1, 64], x3=node:action_time_mlp_out/out:[B, 8, 64]                  out=[B, 33, 64]
+block_0_qkv          route_block(2x, token)  x=node:joint_seq/out:[B, 33, 64], route_ids=node:route_ids/out:[B, 33]                                                                                               out0=[B, 33, 64], out1=[B, 33, 32], out2=[B, 33, 32]
+block_0_rope_q       rope                    x=node:block_0_qkv/out0:[B, 33, 64]                                                                                                                                  out=[B, 33, 64]
+block_0_rope_k       rope                    x=node:block_0_qkv/out1:[B, 33, 32]                                                                                                                                  out=[B, 33, 32]
+block_0_sdpa         sdpa                    q=node:block_0_rope_q/out:[B, 33, 64], k=node:block_0_rope_k/out:[B, 33, 32], v=node:block_0_qkv/out2:[B, 33, 32], attn_bias=node:block_causal_mask/out:[B, 33, 33]  out=[B, 33, 64]
+block_0_o_proj       route_block(2x, token)  x=node:block_0_sdpa/out:[B, 33, 64], route_ids=node:route_ids/out:[B, 33]                                                                                            out=[B, 33, 64]
+block_0_attn_res     add                     a=node:joint_seq/out:[B, 33, 64], b=node:block_0_o_proj/out:[B, 33, 64]                                                                                              out=[B, 33, 64]
+block_0_ffn          route_block(2x, token)  x=node:block_0_attn_res/out:[B, 33, 64], route_ids=node:route_ids/out:[B, 33]                                                                                        out=[B, 33, 64]
+block_0_ffn_res      add                     a=node:block_0_attn_res/out:[B, 33, 64], b=node:block_0_ffn/out:[B, 33, 64]                                                                                          out=[B, 33, 64]
+block_1_qkv          route_block(2x, token)  x=node:block_0_ffn_res/out:[B, 33, 64], route_ids=node:route_ids/out:[B, 33]                                                                                         out0=[B, 33, 64], out1=[B, 33, 32], out2=[B, 33, 32]
+block_1_rope_q       rope                    x=node:block_1_qkv/out0:[B, 33, 64]                                                                                                                                  out=[B, 33, 64]
+block_1_rope_k       rope                    x=node:block_1_qkv/out1:[B, 33, 32]                                                                                                                                  out=[B, 33, 32]
+block_1_sdpa         sdpa                    q=node:block_1_rope_q/out:[B, 33, 64], k=node:block_1_rope_k/out:[B, 33, 32], v=node:block_1_qkv/out2:[B, 33, 32], attn_bias=node:block_causal_mask/out:[B, 33, 33]  out=[B, 33, 64]
+block_1_o_proj       route_block(2x, token)  x=node:block_1_sdpa/out:[B, 33, 64], route_ids=node:route_ids/out:[B, 33]                                                                                            out=[B, 33, 64]
+block_1_attn_res     add                     a=node:block_0_ffn_res/out:[B, 33, 64], b=node:block_1_o_proj/out:[B, 33, 64]                                                                                        out=[B, 33, 64]
+block_1_ffn          route_block(2x, token)  x=node:block_1_attn_res/out:[B, 33, 64], route_ids=node:route_ids/out:[B, 33]                                                                                        out=[B, 33, 64]
+block_1_ffn_res      add                     a=node:block_1_attn_res/out:[B, 33, 64], b=node:block_1_ffn/out:[B, 33, 64]                                                                                          out=[B, 33, 64]
+vlm_slice            slice                   x=node:block_1_ffn_res/out:[B, 33, 64]                                                                                                                               out=[B, 24, 64]
+vlm_final_norm       rms_norm                x=node:vlm_slice/out:[B, 24, 64]                                                                                                                                     out=[B, 24, 64]
+act_slice            slice                   x=node:block_1_ffn_res/out:[B, 33, 64]                                                                                                                               out=[B, 8, 64]
+act_final_norm       rms_norm                x=node:act_slice/out:[B, 8, 64]                                                                                                                                      out=[B, 8, 64]
+action_out_proj      linear                  x=node:act_final_norm/out:[B, 8, 64]                                                                                                                                 out=[B, 8, 8]
+```
+
+Parameters: 161,928. Architecture follows Black et al. 2024, "pi0: A Vision-Language-Action Flow Model for General Robot Control" (Physical Intelligence, arXiv:2410.24164; Physical-Intelligence/openpi); parameter count checked against plain PyTorch: VLM stems (vision_patch 3,136 + vision_pos 1,024 + lang_emb 4,096 = 8,256) + Action Expert stems (state_proj 576 + action_in_proj 288 + action_time_mlp_in 2,080 + action_time_mlp_out 2,112 = 5,056) + 2 joint routed layers (2 x [qkv 16,512 + o_proj 8,192 + VLM SwiGLU-192 36,928 + Expert SwiGLU-64 12,352 = 73,984] = 147,968) + final norms (vlm 64 + act 64) + action_out_proj 520; total 161,928.
 
 ## Tiny PixelDiT Dual-Level Diffusion Transformer
 
