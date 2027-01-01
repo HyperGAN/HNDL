@@ -596,6 +596,104 @@ class _Interpreter:
                 _body_builder=_build_flow_body,
                 **kwargs,
             )
+        if kind == "grad_block_call":
+            macro_name = expression["macro"]
+            macro = self.macros[macro_name]
+            args = [self.evaluate(item) for item in expression["args"]]
+            kwargs = {name: self.evaluate(value) for name, value in expression["kwargs"]}
+            source = self.where(expression["source"])
+            x_val = _DEFAULT
+            if len(args) == 2:
+                x_val, const_pos = args
+                if "const" in kwargs:
+                    raise _error("E_BINDING", "Duplicate input binding const", source)
+                kwargs["const"] = const_pos
+            elif len(args) == 1:
+                x_val = args[0]
+            elif len(args) > 2:
+                raise _error("E_ARGUMENT", "Too many positional arguments for input_grad(fn_macro, x, const, ...)", source)
+            if "x" in kwargs:
+                if x_val is not _DEFAULT:
+                    raise _error("E_BINDING", "Duplicate input binding x", source)
+                x_val = kwargs.pop("x")
+            raw_local_name = kwargs["name"] if "name" in kwargs and isinstance(kwargs["name"], str) else None
+            if "name" in kwargs:
+                kwargs["name"] = self.node_name(kwargs["name"], source)
+            if self.macro_stack:
+                body_index = self.macro_body_counts[-1]
+                self.macro_body_counts[-1] = body_index + 1
+                source = {
+                    **source,
+                    "explicit_name": (raw_local_name is not None) and all(self.macro_explicit_stack),
+                    "local_name": raw_local_name,
+                    "macro_body_index": body_index,
+                }
+
+            def _build_grad_body(body_capture, const_ports, *, single_const=False):
+                child = _Interpreter(body_capture)
+                child.macros = dict(self.macros)
+                child.constants = dict(self.constants)
+                params = macro["params"]
+                if single_const:
+                    if len(params) < 2:
+                        raise _error(
+                            "E_ARGUMENT",
+                            f"input_grad() macro {macro_name!r} must declare at least 2 parameters (x, const) when passed a single const tensor",
+                            source,
+                        )
+                    child.locals.pop("x", None)
+                    child.locals.pop(const_ports[0], None)
+                    child.locals[params[0]] = body_capture.inputs["x"]
+                    child.locals[params[1]] = body_capture.inputs[const_ports[0]]
+                    for p in params[2:]:
+                        if p in macro["defaults"]:
+                            child.locals[p] = child.evaluate(macro["defaults"][p])
+                        else:
+                            raise _error(
+                                "E_ARGUMENT",
+                                f"input_grad() macro {macro_name!r} has unbound parameter {p!r}",
+                                source,
+                            )
+                else:
+                    param_set = set(params)
+                    missing_const = [c for c in const_ports if c not in param_set]
+                    if missing_const:
+                        raise _error(
+                            "E_ARGUMENT",
+                            f"input_grad() macro {macro_name!r} does not declare const parameter(s): {', '.join(missing_const)}",
+                            source,
+                        )
+                    const_set = set(const_ports)
+                    non_const = [p for p in params if p not in const_set]
+                    if non_const:
+                        primary = non_const[0]
+                        if primary != "x":
+                            child.locals.pop("x", None)
+                        child.locals[primary] = body_capture.inputs["x"]
+                        for p in non_const[1:]:
+                            if p in macro["defaults"]:
+                                child.locals[p] = child.evaluate(macro["defaults"][p])
+                            else:
+                                raise _error(
+                                    "E_ARGUMENT",
+                                    f"input_grad() macro {macro_name!r} has unbound parameter {p!r}",
+                                    source,
+                                )
+                    for c in const_ports:
+                        child.locals[c] = body_capture.inputs[c]
+                for stmt in macro["body"]:
+                    if stmt["kind"] == "return":
+                        return child.evaluate(stmt["value"]) if stmt["value"] else body_capture.current
+                    child.STATEMENTS[stmt["kind"]](child, stmt)
+                return body_capture.current
+
+            return self.capture.emit_input_grad(
+                None,
+                x_val,
+                source=source,
+                _body_builder=_build_grad_body,
+                **kwargs,
+            )
         if kind == "init_call":
             # A scheme record is plain data: no registry lookup, no emitted node.
             arguments = {name: self.evaluate(value) for name, value in expression["kwargs"]}

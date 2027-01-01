@@ -183,6 +183,8 @@ def _is_stateful_node(node: ResolvedNode) -> bool:
         return str(node.args.get("mode", "bsq")) == "vq"
     if op == "sdpa@1":
         return bool(node.args.get("attention_sinks", False))
+    if op == "grad_block@1":
+        return any(_is_stateful_node(n) for n in node.body.nodes) if node.body is not None else False
     return True
 
 
@@ -438,6 +440,14 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
             args.get("scale_clamp"),
             tuple(args.get("const_ports", ())),
             tuple(node.body.outputs) if node.body is not None else (),
+            body_sig,
+        )
+
+    if op == "grad_block@1":
+        body_sig = tuple((n.op, _param_shape_signature(n)) for n in node.body.nodes) if node.body is not None else ()
+        return (
+            op,
+            tuple(args.get("const_ports", ())),
             body_sig,
         )
 

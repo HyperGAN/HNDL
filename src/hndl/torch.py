@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 import copy
 from dataclasses import dataclass
 import heapq
@@ -21,6 +22,7 @@ import weakref
 import torch
 from torch.func import functional_call as _functional_call, grad as _func_grad, vmap as _func_vmap
 from torch.nn import functional as _F
+from torch.nn.attention import SDPBackend as _SDPBackend, sdpa_kernel as _sdpa_kernel
 from torch.utils.checkpoint import checkpoint as _checkpoint
 from torch import nn
 from torch.nn.modules import module as _torch_module
@@ -30,9 +32,9 @@ from .inference import InferenceCache, _get_kv_reuse, _kv_reuse_scope, _suspend_
 from .matching import _json_plain, align_plans
 from .operator import COMPUTE_DTYPES
 from .settings import MATRIX_SCHEMES, normalize_initialization
-from .types import (EXTERNAL_OUTPUT, FLOW_BLOCK_OP, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, STRUCTURED_OPS,
-                    TTT_BLOCK_OP, _collect_loop_defaults, _is_chain, _loop_aliases, _resolve_loop_steps,
-                    batch_multiple, contract_header, moe_block_router_dim)
+from .types import (EXTERNAL_OUTPUT, FLOW_BLOCK_OP, GRAD_BLOCK_OP, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP,
+                    STRUCTURED_OPS, TTT_BLOCK_OP, _collect_loop_defaults, _is_chain, _loop_aliases,
+                    _resolve_loop_steps, batch_multiple, contract_header, moe_block_router_dim)
 
 if TYPE_CHECKING:
     from .registry import Registry
@@ -41,6 +43,7 @@ if TYPE_CHECKING:
 __all__ = [
     "ExportModule",
     "FlowBlockModule",
+    "GradBlockModule",
     "GraphModule",
     "InferenceCache",
     "KeyMatch",
@@ -1622,24 +1625,159 @@ class FlowBlockModule(nn.Module):
         return ", ".join(parts)
 
 
+_GRAD_MATH_SDPA: ContextVar[bool] = ContextVar("hndl_grad_math_sdpa", default=False)
+
+
+@contextmanager
+def _grad_math_sdpa_scope():
+    token = _GRAD_MATH_SDPA.set(True)
+    try:
+        with _sdpa_kernel(_SDPBackend.MATH):
+            yield
+    finally:
+        _GRAD_MATH_SDPA.reset(token)
+
+
+class GradBlockModule(nn.Module):
+    """Higher-order input-gradient block computing ``(out, d(out.sum())/dx)`` with optional higher-order graph."""
+
+    _hndl_cuda_graph_safe = False
+
+    def __init__(
+        self,
+        node,
+        *,
+        device,
+        registry=None,
+        limits=None,
+        checkpoint=False,
+        init_policy="default",
+        _allow_meta=False,
+        _inherit_seed_mode=False,
+    ):
+        super().__init__()
+        self.node_id = node.id
+        self.create_graph = str(node.args.get("create_graph", "auto"))
+        self.const_ports = tuple(node.args.get("const_ports", ()))
+        self._out_tail_shape = tuple(node.output_shapes["out"][1:])
+        device_obj = device if isinstance(device, torch.device) else torch.device(device)
+        self.fn = _build(
+            node.body,
+            device=device_obj,
+            initialization_seed=None,
+            registry=registry,
+            facade=False,
+            limits=limits,
+            checkpoint=checkpoint,
+            init_policy=init_policy,
+            _allow_meta=_allow_meta,
+            _inherit_seed_mode=_inherit_seed_mode,
+        )
+
+    def _run_fn(self, x_req: torch.Tensor, const_vals: tuple[torch.Tensor, ...]) -> torch.Tensor:
+        fn_inputs = (x_req, *const_vals)
+        if hasattr(self.fn, "_execute"):
+            return self.fn._execute(fn_inputs, single=True)
+        return self.fn(*fn_inputs)
+
+    def forward(self, *inputs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        x = inputs[0]
+        const_vals = inputs[1:]
+        if x.shape[0] == 0:
+            out_empty = x.new_zeros((0, *self._out_tail_shape))
+            grad_empty = (x * 0) if (torch.is_grad_enabled() and x.requires_grad) else torch.zeros_like(x)
+            return out_empty, grad_empty
+        outer_grad = torch.is_grad_enabled()
+        if self.create_graph == "auto":
+            cg = outer_grad
+        elif self.create_graph == "always":
+            cg = True
+        else:
+            cg = False
+        retain = cg or outer_grad
+
+        if torch.is_inference_mode_enabled():
+            with torch.inference_mode(False), torch.enable_grad():
+                x_req = x.detach().clone().requires_grad_(True)
+                c_in = tuple(c.detach().clone() for c in const_vals)
+                cm = _grad_math_sdpa_scope() if cg else nullcontext()
+                with cm:
+                    out = self._run_fn(x_req, c_in)
+                    if not out.requires_grad:
+                        grad_x = torch.zeros_like(x_req)
+                    else:
+                        grad_x = torch.autograd.grad(
+                            out.sum(),
+                            x_req,
+                            create_graph=cg,
+                            retain_graph=cg,
+                            allow_unused=True,
+                        )[0]
+                        if grad_x is None:
+                            grad_x = torch.zeros_like(x_req)
+                if not cg:
+                    out = out.detach()
+                    grad_x = grad_x.detach()
+            return out, grad_x
+
+        with torch.enable_grad():
+            if not outer_grad and not cg:
+                x_req = x.detach().requires_grad_(True)
+                c_in = tuple(c.detach() for c in const_vals)
+            else:
+                x_req = x if x.requires_grad else x.detach().requires_grad_(True)
+                c_in = const_vals
+            cm = _grad_math_sdpa_scope() if cg else nullcontext()
+            with cm:
+                out = self._run_fn(x_req, c_in)
+                if not out.requires_grad:
+                    grad_x = torch.zeros_like(x_req)
+                else:
+                    grad_x = torch.autograd.grad(
+                        out.sum(),
+                        x_req,
+                        create_graph=cg,
+                        retain_graph=retain,
+                        allow_unused=True,
+                    )[0]
+                    if grad_x is None:
+                        grad_x = torch.zeros_like(x_req)
+            if not outer_grad and not cg:
+                out = out.detach()
+                grad_x = grad_x.detach()
+        return out, grad_x
+
+    def extra_repr(self) -> str:
+        parts = [f"create_graph={self.create_graph!r}"]
+        if self.const_ports:
+            parts.append(f"const_ports={self.const_ports!r}")
+        return ", ".join(parts)
+
+
 def _checkpoint_node(module, *args):
     # Replaying only one participant cannot reconstruct a shared first-pass KV store.
     if _get_kv_reuse() is not None:
         return module(*args)
     runtime = _get_loop_runtime()
-    if runtime is None or not isinstance(module, (LoopModule, MoEBlockModule, RouteBlockModule, TTTBlockModule, FlowBlockModule)):
+    need_loop = runtime is not None and isinstance(
+        module, (LoopModule, MoEBlockModule, RouteBlockModule, TTTBlockModule, FlowBlockModule, GradBlockModule)
+    )
+    need_math = _GRAD_MATH_SDPA.get()
+    if not need_loop and not need_math:
         return _checkpoint(module, *args, use_reentrant=False)
 
-    replay = dict(runtime, trace=None)
+    replay = dict(runtime, trace=None) if need_loop else None
 
     def run(*inputs):
-        if _get_loop_runtime() is runtime:
-            return module(*inputs)
-        token = _push_loop_runtime(replay)
-        try:
-            return module(*inputs)
-        finally:
-            _pop_loop_runtime(token)
+        cm = _grad_math_sdpa_scope() if need_math else nullcontext()
+        with cm:
+            if not need_loop or _get_loop_runtime() is runtime:
+                return module(*inputs)
+            token = _push_loop_runtime(replay)
+            try:
+                return module(*inputs)
+            finally:
+                _pop_loop_runtime(token)
 
     return _checkpoint(run, *args, use_reentrant=False)
 
@@ -1801,6 +1939,21 @@ class GraphModule(nn.Module):
                     produced_is_compute[ref] = True
                 self._port_dtypes[node.id] = {port: None if name == "any" else DTYPES[name] for port, name in declared.items()}
                 continue
+            if node.op == GRAD_BLOCK_OP:
+                declared = {}
+                for port, producer_ref in node.inputs.items():
+                    d = produced[producer_ref]
+                    declared[port] = d
+                    if produced_is_compute.get(producer_ref, False):
+                        self._symbolic_compute_ports.add((node.id, port))
+                for port in ("out", "grad_x"):
+                    declared[port] = plan.dtype
+                    self._symbolic_compute_ports.add((node.id, port))
+                    ref = f"node:{node.id}/{port}"
+                    produced[ref] = plan.dtype
+                    produced_is_compute[ref] = True
+                self._port_dtypes[node.id] = {port: None if name == "any" else DTYPES[name] for port, name in declared.items()}
+                continue
             spec = plan.registry.by_identity(node.op)
             declared = {}
             for port in (*node.inputs, *node.outputs):
@@ -1850,6 +2003,8 @@ class GraphModule(nn.Module):
                 bodies = ((None, layer.memory),)
             elif node.op == FLOW_BLOCK_OP:
                 bodies = ((None, layer.conditioner),)
+            elif node.op == GRAD_BLOCK_OP:
+                bodies = ((None, layer.fn),)
             else:
                 bodies = tuple((f"branches.{idx}", br) for idx, br in enumerate(layer.branches))
             for sub_prefix, body in bodies:
@@ -2923,6 +3078,8 @@ class GraphModule(nn.Module):
             return "ttt_block"
         if op == FLOW_BLOCK_OP:
             return "flow_block"
+        if op == GRAD_BLOCK_OP:
+            return "grad_block"
         registry = self.plan.registry
         try:
             return registry.by_identity(op).alias if registry is not None else op.split("@")[0]
@@ -3152,10 +3309,14 @@ def parameter_counts(
                     total_p += sum(inner_counts.values())
                 counts[node.id] = None if failed else total_p
                 continue
-            if node.op in (TTT_BLOCK_OP, FLOW_BLOCK_OP):
+            if node.op in (TTT_BLOCK_OP, FLOW_BLOCK_OP, GRAD_BLOCK_OP):
                 if node.parameter_ties or node.id in sources:
                     try:
-                        cls = TTTBlockModule if node.op == TTT_BLOCK_OP else FlowBlockModule
+                        cls = (
+                            TTTBlockModule if node.op == TTT_BLOCK_OP
+                            else FlowBlockModule if node.op == FLOW_BLOCK_OP
+                            else GradBlockModule
+                        )
                         layer = cls(node, device="meta", registry=registry, _allow_meta=True)
                         tied = _tie_parameters(layer, node, layers, compute_dtype=DTYPES[plan.dtype])
                     except Exception:
@@ -3564,7 +3725,7 @@ def _depth_scaled_exit_weights(layer: nn.Module) -> list[torch.Tensor]:
             weights.append(down.weight)
         if weights:
             return weights
-    if isinstance(layer, (MoEBlockModule, RouteBlockModule, TTTBlockModule, FlowBlockModule)):
+    if isinstance(layer, (MoEBlockModule, RouteBlockModule, TTTBlockModule, FlowBlockModule, GradBlockModule)):
         weights = []
         if isinstance(layer, MoEBlockModule):
             subgraphs = layer.experts
@@ -3572,8 +3733,10 @@ def _depth_scaled_exit_weights(layer: nn.Module) -> list[torch.Tensor]:
             subgraphs = layer.branches
         elif isinstance(layer, TTTBlockModule):
             subgraphs = (layer.memory,)
-        else:
+        elif isinstance(layer, FlowBlockModule):
             subgraphs = (layer.conditioner,)
+        else:
+            subgraphs = (layer.fn,)
         for sub in subgraphs:
             for sub_node in reversed(sub.plan.nodes):
                 sub_mod = sub.nodes[f"n_{sub_node.id}"]
@@ -3778,6 +3941,8 @@ def _build(
             if node.op == TTT_BLOCK_OP
             else ("x", *tuple(node.args["const_ports"]))
             if node.op == FLOW_BLOCK_OP
+            else ("x", *tuple(node.args["const_ports"]))
+            if node.op == GRAD_BLOCK_OP
             else specs[node.id].input_ports_for(node.args, node.inputs)
         )
         for node in plan.nodes
@@ -3852,6 +4017,14 @@ def _build(
                         )
                     elif node.op == FLOW_BLOCK_OP:
                         probe = FlowBlockModule(
+                            node,
+                            device="meta",
+                            registry=registry,
+                            limits=bounds,
+                            _allow_meta=True,
+                        )
+                    elif node.op == GRAD_BLOCK_OP:
+                        probe = GradBlockModule(
                             node,
                             device="meta",
                             registry=registry,
@@ -3942,6 +4115,17 @@ def _build(
                 )
             elif node.op == FLOW_BLOCK_OP:
                 layer = FlowBlockModule(
+                    node,
+                    device=device,
+                    registry=registry,
+                    limits=bounds,
+                    checkpoint=checkpoint if isinstance(checkpoint, bool) else False,
+                    init_policy=init_policy,
+                    _allow_meta=(device.type == "meta"),
+                    _inherit_seed_mode=seed_mode,
+                )
+            elif node.op == GRAD_BLOCK_OP:
+                layer = GradBlockModule(
                     node,
                     device=device,
                     registry=registry,
@@ -5022,6 +5206,8 @@ def _node_port_order(plan: ResolvedPlan, node) -> tuple[str, ...]:
     if node.op == TTT_BLOCK_OP:
         return tuple(p for p in ("q", "k", "v", "lr", "decay", "momentum") if p in node.inputs)
     if node.op == FLOW_BLOCK_OP:
+        return ("x", *tuple(node.args["const_ports"]))
+    if node.op == GRAD_BLOCK_OP:
         return ("x", *tuple(node.args["const_ports"]))
     registry = plan.registry
     if registry is None:
