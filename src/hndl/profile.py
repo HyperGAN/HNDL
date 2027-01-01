@@ -556,43 +556,50 @@ def _compute_node_parameters(
     if alias == "gated_delta_attention":
         d = in_shapes["x"][-1]
         heads = int(args["heads"])
-        head_dim = int(args.get("head_dim", 0) or (d // heads))
-        inner_dim = heads * head_dim
+        v_heads = int(args.get("v_heads", 0) or heads)
+        head_dim = int(args.get("head_dim", 0) or (d // v_heads))
+        qk_inner_dim = heads * head_dim
+        v_inner_dim = v_heads * head_dim
         conv_size = int(args.get("conv_size", 4))
         bias = bool(args.get("bias", False))
         decay_kind = str(args.get("decay_kind", "channel"))
         rule = str(args.get("rule", "delta"))
+        use_dt_bias = bool(args.get("dt_bias", False))
         gate_rank = int(args.get("gate_rank", 0) or max(head_dim, max(1, d // 16)))
 
-        q_proj = d * inner_dim + (inner_dim if bias else 0)
-        k_proj = d * inner_dim + (inner_dim if bias else 0)
-        v_proj = d * inner_dim + (inner_dim if bias else 0)
+        q_proj = d * qk_inner_dim + (qk_inner_dim if bias else 0)
+        k_proj = d * qk_inner_dim + (qk_inner_dim if bias else 0)
+        v_proj = d * v_inner_dim + (v_inner_dim if bias else 0)
         if rule == "dplr":
-            kappa_proj = d * inner_dim + (inner_dim if bias else 0)
-            conv_params = 4 * (conv_size * inner_dim + inner_dim) if conv_size > 0 else 0
-            lr_params = d * gate_rank + gate_rank * inner_dim + inner_dim
+            kappa_proj = d * qk_inner_dim + (qk_inner_dim if bias else 0)
+            total_conv = 3 * qk_inner_dim + v_inner_dim
+            conv_params = (conv_size * total_conv + total_conv) if conv_size > 0 else 0
+            lr_params = d * gate_rank + gate_rank * v_inner_dim + v_inner_dim
         else:
             kappa_proj = 0
-            conv_params = 3 * (conv_size * inner_dim + inner_dim) if conv_size > 0 else 0
-            lr_params = d * heads + (heads if bias else 0)
+            total_conv = 2 * qk_inner_dim + v_inner_dim
+            conv_params = (conv_size * total_conv + total_conv) if conv_size > 0 else 0
+            lr_params = d * v_heads + (v_heads if bias else 0)
 
         if decay_kind == "channel":
             alpha_down = d * gate_rank
-            alpha_up = gate_rank * inner_dim + inner_dim
-            a_log = heads * head_dim
+            alpha_up = gate_rank * v_inner_dim + v_inner_dim
+            a_log = v_heads * head_dim
+            dt_bias_p = (v_heads * head_dim) if use_dt_bias else 0
         else:
             alpha_down = 0
-            alpha_up = d * heads + (heads if bias else 0)
-            a_log = heads
+            alpha_up = d * v_heads + (v_heads if bias else 0)
+            a_log = v_heads
+            dt_bias_p = v_heads if use_dt_bias else 0
 
         gate_down = d * gate_rank
-        gate_up = gate_rank * inner_dim
-        rms_norm_w = heads * head_dim
-        o_proj = inner_dim * d + (d if bias else 0)
+        gate_up = gate_rank * v_inner_dim
+        rms_norm_w = v_heads * head_dim
+        o_proj = v_inner_dim * d + (d if bias else 0)
 
         total = (
             q_proj + k_proj + v_proj + kappa_proj + conv_params + lr_params
-            + alpha_down + alpha_up + a_log + gate_down + gate_up + rms_norm_w + o_proj
+            + alpha_down + alpha_up + a_log + dt_bias_p + gate_down + gate_up + rms_norm_w + o_proj
         )
         return total, total
 
@@ -1151,32 +1158,53 @@ def _compute_node_flops(
     if alias == "gated_delta_attention":
         b, t, d = in_shapes["x"]
         heads = int(args["heads"])
-        head_dim = int(args.get("head_dim", 0) or (d // heads))
-        inner_dim = heads * head_dim
+        v_heads = int(args.get("v_heads", 0) or heads)
+        head_dim = int(args.get("head_dim", 0) or (d // v_heads))
+        qk_inner_dim = heads * head_dim
+        v_inner_dim = v_heads * head_dim
         conv_size = int(args.get("conv_size", 4))
         decay_kind = str(args.get("decay_kind", "channel"))
         rule = str(args.get("rule", "delta"))
         gate_rank = int(args.get("gate_rank", 0) or max(head_dim, max(1, d // 16)))
 
         if rule == "dplr":
-            qkv_projs = 4 * 2 * b * t * d * inner_dim
-            conv_flops = (4 * 2 * b * t * inner_dim * conv_size) if conv_size > 0 else 0
-            lr_projs = 2 * b * t * (d * gate_rank + gate_rank * inner_dim)
-            recurrence = 9 * b * t * heads * head_dim * head_dim
+            total_qkv = 3 * qk_inner_dim + v_inner_dim
+            qkv_projs = 2 * b * t * d * total_qkv
+            conv_flops = (2 * b * t * total_qkv * conv_size) if conv_size > 0 else 0
+            lr_projs = 2 * b * t * (d * gate_rank + gate_rank * v_inner_dim)
+            recurrence = 9 * b * t * v_heads * head_dim * head_dim
         else:
-            qkv_projs = 3 * 2 * b * t * d * inner_dim
-            conv_flops = (3 * 2 * b * t * inner_dim * conv_size) if conv_size > 0 else 0
-            lr_projs = 2 * b * t * d * heads
+            total_qkv = 2 * qk_inner_dim + v_inner_dim
+            qkv_projs = 2 * b * t * d * total_qkv
+            conv_flops = (2 * b * t * total_qkv * conv_size) if conv_size > 0 else 0
+            lr_projs = 2 * b * t * d * v_heads
             # Delta-rule state decay + v_pred + rank-1 update + readout per step
-            recurrence = 7 * b * t * heads * head_dim * head_dim
+            recurrence = 7 * b * t * v_heads * head_dim * head_dim
         if decay_kind == "channel":
-            alpha_projs = 2 * b * t * (d * gate_rank + gate_rank * inner_dim)
+            alpha_projs = 2 * b * t * (d * gate_rank + gate_rank * v_inner_dim)
         else:
-            alpha_projs = 2 * b * t * d * heads
-        gate_projs = 2 * b * t * (d * gate_rank + gate_rank * inner_dim)
-        norm_flops = 5 * b * t * inner_dim
-        o_proj = 2 * b * t * inner_dim * d
+            alpha_projs = 2 * b * t * d * v_heads
+        gate_projs = 2 * b * t * (d * gate_rank + gate_rank * v_inner_dim)
+        norm_flops = 5 * b * t * v_inner_dim
+        o_proj = 2 * b * t * v_inner_dim * d
         return qkv_projs + conv_flops + lr_projs + alpha_projs + gate_projs + recurrence + norm_flops + o_proj
+
+    if alias == "delta_scan":
+        b, t, dq = in_shapes["q"]
+        dv = in_shapes["v"][2]
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (dq // heads))
+        v_head_dim = int(args.get("v_head_dim", 0) or (dv // heads))
+        return 7 * b * t * heads * head_dim * v_head_dim
+
+    if alias == "ema_scan":
+        b, t, d = in_shapes["x"]
+        return 4 * b * t * d
+
+    if alias == "boundary_pack":
+        b, t, d = in_shapes["x"]
+        k = int(args["max_chunks"])
+        return b * t * (2 + max(1, math.ceil(math.log2(max(2, t))))) + 2 * b * k * d
 
     if alias in ("mamba2", "ssd"):
         b, t, _ = in_shapes["x"]
@@ -1428,7 +1456,7 @@ def _compute_node_flops(
         return gen_flops + exp_flops + apply_flops
 
     if alias in (
-        "stop_grad", "shift", "patch_unfold", "patch_fold", "fold_batch", "unfold_batch",
+        "stop_grad", "shift", "gather_axis", "patch_unfold", "patch_fold", "fold_batch", "unfold_batch",
         "flip", "repeat", "parameter", "slice", "pixel_unshuffle",
     ):
         return 0
@@ -1572,13 +1600,28 @@ def _compute_kv_cache_bytes(
 
     if alias == "gated_delta_attention":
         batch, _, width = in_shapes["x"]
-        heads = args["heads"]
-        head_dim = args.get("head_dim", 0) or width // heads
+        heads = int(args["heads"])
+        v_heads = int(args.get("v_heads", 0) or heads)
+        head_dim = int(args.get("head_dim", 0) or (width // v_heads))
+        qk_inner_dim = heads * head_dim
+        v_inner_dim = v_heads * head_dim
         rule = str(args.get("rule", "delta"))
-        recurrent_state = batch * heads * head_dim ** 2 * max(4, dtype_size)
-        conv_channels = (4 if rule == "dplr" else 3) * heads * head_dim
+        recurrent_state = batch * v_heads * head_dim ** 2 * max(4, dtype_size)
+        conv_channels = (3 * qk_inner_dim + v_inner_dim) if rule == "dplr" else (2 * qk_inner_dim + v_inner_dim)
         history = max(0, args.get("conv_size", 4) - 1)
         return recurrent_state + batch * conv_channels * history * dtype_size
+
+    if alias == "delta_scan":
+        batch, _, dq = in_shapes["q"]
+        dv = in_shapes["v"][2]
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (dq // heads))
+        v_head_dim = int(args.get("v_head_dim", 0) or (dv // heads))
+        return batch * heads * head_dim * v_head_dim * max(4, dtype_size)
+
+    if alias == "ema_scan":
+        batch, _, width = in_shapes["x"]
+        return batch * width * max(4, dtype_size)
 
     if alias in ("mamba2", "ssd"):
         batch = in_shapes["x"][0]

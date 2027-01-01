@@ -1,0 +1,76 @@
+# Qwen3-Next / Qwen3.5 3:1 Hybrid Sparse-MoE Decoder (Qwen/Qwen3-Next-80B-A3B)
+# 3x asymmetric-head Gated DeltaNet (heads=2, v_heads=4, output_gate_act="silu", dt_bias=True)
+# + 1x Gated Attention with 25% partial RoPE (split + rope + concat) and zero-centered QK-RMSNorm,
+# each paired with top-2/4 SwiGLU MoE + sigmoid-gated shared SwiGLU expert and exact InferenceCache streaming.
+
+h = embedding(x, 256, 64, name="tok_emb")
+
+for _ in range(3):
+    gdn_in = rms_norm(h, zero_centered=True, name="gdn_norm")
+    gdn_out = gated_delta_attention(
+        gdn_in,
+        2,
+        v_heads=4,
+        head_dim=16,
+        decay_kind="head",
+        output_gate_act="silu",
+        dt_bias=True,
+        conv_size=4,
+        chunk_size=16,
+        bias=False,
+        name="gdn",
+    )
+    h = add(h, gdn_out, name="gdn_res")
+
+    moe_in = rms_norm(h, zero_centered=True, name="gdn_moe_norm")
+    routed = moe(moe_in, experts=4, top_k=2, hidden=64, expert_kind="swiglu", bias=False, name="gdn_routed_moe")
+    shared_gate = sigmoid(linear(moe_in, 1, bias=False, name="gdn_shared_gate_proj"), name="gdn_shared_gate")
+    shared = broadcast_mul(swiglu(moe_in, 64, bias=False, name="gdn_shared_expert"), shared_gate, name="gdn_shared_scaled")
+    h = add(h, add(routed, shared, name="gdn_moe_sum"), name="gdn_moe_res")
+
+# Global Gated GQA Attention layer (4 query heads, 2 KV heads, head_dim=16, 25% partial RoPE = 4 dims/head)
+attn_in = rms_norm(h, zero_centered=True, name="attn_norm")
+q_raw = linear(attn_in, 64, bias=False, name="attn_q_proj")
+k_raw = linear(attn_in, 32, bias=False, name="attn_k_proj")
+v_raw = linear(attn_in, 32, bias=False, name="attn_v_proj")
+attn_gate = sigmoid(linear(attn_in, 64, bias=False, name="attn_gate_proj"), name="attn_gate")
+
+# Zero-centered shared per-head Q-RMSNorm + 25% partial RoPE (4 rotated, 12 unrotated per head)
+q0, q1, q2, q3 = chunk(q_raw, 4, dim=2, name="q_split_heads")
+q0 = rms_norm(q0, zero_centered=True, name="q_norm_0")
+q1 = rms_norm(q1, zero_centered=True, name="q_norm_1", tie={"weight": "q_norm_0.weight"})
+q2 = rms_norm(q2, zero_centered=True, name="q_norm_2", tie={"weight": "q_norm_0.weight"})
+q3 = rms_norm(q3, zero_centered=True, name="q_norm_3", tie={"weight": "q_norm_0.weight"})
+
+q0_r, q0_p = split(q0, 4, dim=2, name="q0_part")
+q1_r, q1_p = split(q1, 4, dim=2, name="q1_part")
+q2_r, q2_p = split(q2, 4, dim=2, name="q2_part")
+q3_r, q3_p = split(q3, 4, dim=2, name="q3_part")
+q0 = concat(rope(q0_r, heads=1, name="q0_rope"), q0_p, axis=2, name="q0_cat")
+q1 = concat(rope(q1_r, heads=1, name="q1_rope"), q1_p, axis=2, name="q1_cat")
+q2 = concat(rope(q2_r, heads=1, name="q2_rope"), q2_p, axis=2, name="q2_cat")
+q3 = concat(rope(q3_r, heads=1, name="q3_rope"), q3_p, axis=2, name="q3_cat")
+q_full = concat(q0, q1, q2, q3, axis=2, name="q_merge_heads")
+
+# Zero-centered shared per-head K-RMSNorm + 25% partial RoPE
+k0, k1 = chunk(k_raw, 2, dim=2, name="k_split_heads")
+k0 = rms_norm(k0, zero_centered=True, name="k_norm_0")
+k1 = rms_norm(k1, zero_centered=True, name="k_norm_1", tie={"weight": "k_norm_0.weight"})
+k0_r, k0_p = split(k0, 4, dim=2, name="k0_part")
+k1_r, k1_p = split(k1, 4, dim=2, name="k1_part")
+k0 = concat(rope(k0_r, heads=1, name="k0_rope"), k0_p, axis=2, name="k0_cat")
+k1 = concat(rope(k1_r, heads=1, name="k1_rope"), k1_p, axis=2, name="k1_cat")
+k_full = concat(k0, k1, axis=2, name="k_merge_heads")
+
+attn_core = sdpa(q_full, k_full, v_raw, 4, kv_heads=2, causal=True, name="attn_sdpa")
+attn_out = linear(mul(attn_core, attn_gate, name="attn_gated"), 64, bias=False, name="attn_o_proj")
+h = add(h, attn_out, name="attn_res")
+
+attn_moe_in = rms_norm(h, zero_centered=True, name="attn_moe_norm")
+attn_routed = moe(attn_moe_in, experts=4, top_k=2, hidden=64, expert_kind="swiglu", bias=False, name="attn_routed_moe")
+attn_shared_gate = sigmoid(linear(attn_moe_in, 1, bias=False, name="attn_shared_gate_proj"), name="attn_shared_gate")
+attn_shared = broadcast_mul(swiglu(attn_moe_in, 64, bias=False, name="attn_shared_expert"), attn_shared_gate, name="attn_shared_scaled")
+h = add(h, add(attn_routed, attn_shared, name="attn_moe_sum"), name="attn_moe_res")
+
+rms_norm(h, zero_centered=True, name="final_norm")
+linear(bias=False, name="lm_head")

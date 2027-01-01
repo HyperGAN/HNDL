@@ -29,6 +29,7 @@ _ALWAYS_STATELESS_OPS: frozenset[str] = frozenset({
     "avg_pool2d@1",
     "birkhoff_mix@1",
     "block_sparse_attention@1",
+    "boundary_pack@1",
     "broadcast_add@1",
     "broadcast_div@1",
     "broadcast_mul@1",
@@ -39,14 +40,17 @@ _ALWAYS_STATELESS_OPS: frozenset[str] = frozenset({
     "concat@1",
     "constant@1",
     "cumsum@1",
+    "delta_scan@1",
     "dropout@1",
     "einsum@1",
     "elu@1",
+    "ema_scan@1",
     "erf@1",
     "flatten@1",
     "flip@1",
     "floor@1",
     "fold_batch@1",
+    "gather_axis@1",
     "gather_token@1",
     "gelu@1",
     "global_avg_pool@1",
@@ -452,14 +456,20 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
     if op == "gated_delta_attention@1":
         d = int(in_s["x"][-1])
         heads = int(args["heads"])
-        head_dim = int(args.get("head_dim", 0) or (d // heads))
+        v_heads_arg = int(args.get("v_heads", 0))
+        eff_v_heads = v_heads_arg if v_heads_arg > 0 else heads
+        head_dim = int(args.get("head_dim", 0) or (d // eff_v_heads))
         conv_size = int(args.get("conv_size", 4))
         decay_kind = str(args.get("decay_kind", "channel"))
         gate_rank = int(args.get("gate_rank", 0) or max(head_dim, max(1, d // 16)))
         rule = str(args.get("rule", "delta"))
-        if rule != "delta":
-            return (op, d, heads, head_dim, conv_size, decay_kind, gate_rank, rule)
-        return (op, d, heads, head_dim, conv_size, decay_kind, gate_rank)
+        use_dt_bias = bool(args.get("dt_bias", False))
+        base = (op, d, heads, head_dim, conv_size, decay_kind, gate_rank)
+        if rule == "delta" and eff_v_heads == heads and not use_dt_bias:
+            return base
+        if eff_v_heads == heads and not use_dt_bias:
+            return (*base, rule)
+        return (*base, rule, eff_v_heads, use_dt_bias)
 
     if op == "ssd@1":
         d_model = int(args.get("d_model", 0) or in_s["x"][-1])

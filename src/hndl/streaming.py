@@ -207,6 +207,11 @@ def _axes_info(model, *, input_axes=None):
                 raise HNDLError("E_UNSUPPORTED", f"incremental sdpa {node.id!r} does not support explicit attn_bias")
             if set(streaming) != set(node.inputs):
                 raise HNDLError("E_UNSUPPORTED", f"incremental sdpa {node.id!r} requires sequence inputs on all connected ports")
+        elif alias in {"ema_scan", "delta_scan"}:
+            if stream_axis != 1:
+                raise HNDLError("E_UNSUPPORTED", f"incremental {alias} {node.id!r} requires rank-3 sequence inputs")
+            if set(streaming) != set(node.inputs):
+                raise HNDLError("E_UNSUPPORTED", f"incremental {alias} {node.id!r} requires sequence inputs on all connected ports")
         elif alias in {"cumsum", "shift"}:
             if not cached and (layer.dim % len(input_shape)) in {0, stream_axis}:
                 raise HNDLError("E_UNSUPPORTED", f"incremental {alias} cannot mix the batch or sequence axis")
