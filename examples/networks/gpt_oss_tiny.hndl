@@ -1,0 +1,58 @@
+# Tiny OpenAI gpt-oss causal MoE transformer (arXiv:2508.10925)
+# 4 layers alternating sliding-window (window_size=4) and full causal GQA,
+# each with learnable per-head softmax attention sinks (attention_sinks=True)
+# and top-2 routed clamped biased SwiGLU MoE experts.
+
+VOCAB = 128
+T = 16
+D = 64
+HEADS = 4
+KV_HEADS = 2
+KV_DIM = 32
+WIN = 4
+EXPERTS = 4
+TOP_K = 2
+FFN = 64
+
+def gpt_oss_expert(h):
+    # [g0, u0] = W_gu h + b_gu; g = min(g0, 7.0); u = clamp(u0, -7.0, 7.0)
+    # y = W_d((u + 1.0) * g * sigmoid(1.702 * g)) + b_d
+    gu = linear(h, 2 * FFN, bias=True, name="gu_proj")
+    g0, u0 = chunk(gu, 2, dim=1)
+    c7 = constant(g0, FFN, value=7.0)
+    g = sub(c7, relu(sub(c7, g0)))
+    u = clamp(u0, -7.0, 7.0)
+    c1 = constant(u, FFN, value=1.0)
+    u1 = add(u, c1)
+    act = mul(g, sigmoid(scale(g, 1.702)))
+    return linear(mul(u1, act), D, bias=True, name="down_proj")
+
+def gpt_oss_layer(x, window_size):
+    h = rms_norm(x, name="attn_norm")
+    q = rope(linear(h, D, bias=True, name="q_proj"), HEADS)
+    k = rope(linear(h, KV_DIM, bias=True, name="k_proj"), KV_HEADS)
+    v = linear(h, KV_DIM, bias=True, name="v_proj")
+    a = sdpa(q, k, v, HEADS, kv_heads=KV_HEADS, causal=True, window_size=window_size, attention_sinks=True, name="attn")
+    x = add(x, linear(a, D, bias=True, name="o_proj"))
+    h2 = rms_norm(x, name="ffn_norm")
+    m = moe(
+        gpt_oss_expert,
+        h2,
+        experts=EXPERTS,
+        top_k=TOP_K,
+        granularity="token",
+        scoring="softmax",
+        router_bias=True,
+        init={"router.weight": normal(std=0.02)},
+        name="moe",
+    )
+    return add(x, m)
+
+x = embedding(VOCAB, D, name="tok_emb")
+x = gpt_oss_layer(x, WIN, name="layer0")
+x = gpt_oss_layer(x, 0, name="layer1")
+x = gpt_oss_layer(x, WIN, name="layer2")
+x = gpt_oss_layer(x, 0, name="layer3")
+
+rms_norm(x, name="final_norm")
+linear(bias=False, name="lm_head")

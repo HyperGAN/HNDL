@@ -1,0 +1,79 @@
+# Tiny Llama 4 iRoPE + Pre-Weighted MoE causal transformer (meta-llama/Llama-4-Scout)
+# 3:1 interleaved attention: 3 local non-overlapping chunked RoPE layers with
+# post-RoPE unweighted RMS QK-Norm (sdpa(chunk_size=4)) followed by 1 global NoPE
+# causal GQA layer; every layer pairs a shared SwiGLU expert with a pre-weighted
+# sigmoid-routed MoE (moe(weight_position="pre")). Supports full InferenceCache streaming.
+
+VOCAB = 128
+T = 16
+D = 64
+HEADS = 4
+KV_HEADS = 2
+KV_DIM = 32
+CHUNK = 4
+EXPERTS = 4
+TOP_K = 2
+FFN = 64
+
+def local_irope_layer(x):
+    h = rms_norm(x, name="attn_norm")
+    q = rope(linear(h, D, bias=False, name="q_proj"), HEADS)
+    k = rope(linear(h, KV_DIM, bias=False, name="k_proj"), KV_HEADS)
+    v = linear(h, KV_DIM, bias=False, name="v_proj")
+    # Post-RoPE per-head unweighted RMS QK-Norm (Llama4TextL2Norm), stream-safe via chunk/concat
+    q0, q1, q2, q3 = chunk(q, 4, dim=2)
+    q = concat(
+        rms_norm(q0, affine=False),
+        rms_norm(q1, affine=False),
+        rms_norm(q2, affine=False),
+        rms_norm(q3, affine=False),
+        axis=2,
+    )
+    k0, k1 = chunk(k, 2, dim=2)
+    k = concat(rms_norm(k0, affine=False), rms_norm(k1, affine=False), axis=2)
+    a = sdpa(q, k, v, HEADS, kv_heads=KV_HEADS, causal=True, chunk_size=CHUNK, name="attn")
+    x = add(x, linear(a, D, bias=False, name="o_proj"))
+    n = rms_norm(x, name="ffn_norm")
+    shared = swiglu(n, FFN, bias=False, name="shared_expert")
+    routed = moe(
+        n,
+        EXPERTS,
+        FFN,
+        top_k=TOP_K,
+        expert_kind="swiglu",
+        bias=False,
+        scoring="sigmoid",
+        weight_position="pre",
+        init={"router.weight": normal(std=0.02)},
+        name="routed_experts",
+    )
+    return add(x, add(shared, routed))
+
+def global_nope_layer(x):
+    h = rms_norm(x, name="attn_norm")
+    a = attention(h, HEADS, kv_heads=KV_HEADS, causal=True, rope=False, bias=False, name="attn")
+    x = add(x, a)
+    n = rms_norm(x, name="ffn_norm")
+    shared = swiglu(n, FFN, bias=False, name="shared_expert")
+    routed = moe(
+        n,
+        EXPERTS,
+        FFN,
+        top_k=TOP_K,
+        expert_kind="swiglu",
+        bias=False,
+        scoring="sigmoid",
+        weight_position="pre",
+        init={"router.weight": normal(std=0.02)},
+        name="routed_experts",
+    )
+    return add(x, add(shared, routed))
+
+x = embedding(VOCAB, D, name="tok_emb")
+x = local_irope_layer(x, name="layer0")
+x = local_irope_layer(x, name="layer1")
+x = local_irope_layer(x, name="layer2")
+x = global_nope_layer(x, name="layer3")
+
+rms_norm(x, name="final_norm")
+linear(bias=False, name="lm_head")

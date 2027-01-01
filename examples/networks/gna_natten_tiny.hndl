@@ -1,0 +1,59 @@
+# Tiny Generalized Neighborhood Attention (GNA / NATTEN, arXiv:2504.16922)
+# Dual 2D (8x8 image grid: strided + dilated) and 3D (3x4x4 video grid: strided + blocked)
+# sparse attention stacks using block_sparse_attention(pattern="neighborhood") + N-D axial RoPE.
+
+D = 48
+HEADS = 2
+FFN = 64
+
+def gna_2d_block(x, win, stride, dilation):
+    h = rms_norm(x, name="attn_norm")
+    q = rope(linear(h, D, bias=False, name="q_proj"), HEADS, grid_shape=(8, 8))
+    k = rope(linear(h, D, bias=False, name="k_proj"), HEADS, grid_shape=(8, 8))
+    v = linear(h, D, bias=False, name="v_proj")
+    a = block_sparse_attention(
+        q,
+        k,
+        v,
+        HEADS,
+        pattern="neighborhood",
+        grid_shape=(8, 8),
+        window_size=win,
+        stride=stride,
+        dilation=dilation,
+        causal=False,
+        name="gna_attn",
+    )
+    x = add(x, linear(a, D, bias=False, name="o_proj"))
+    return add(x, swiglu(rms_norm(x, name="ffn_norm"), FFN, bias=False, name="ffn"))
+
+def gna_3d_block(x, win, stride, dilation):
+    h = rms_norm(x, name="attn_norm")
+    q = rope(linear(h, D, bias=False, name="q_proj"), HEADS, grid_shape=(3, 4, 4))
+    k = rope(linear(h, D, bias=False, name="k_proj"), HEADS, grid_shape=(3, 4, 4))
+    v = linear(h, D, bias=False, name="v_proj")
+    a = block_sparse_attention(
+        q,
+        k,
+        v,
+        HEADS,
+        pattern="neighborhood",
+        grid_shape=(3, 4, 4),
+        window_size=win,
+        stride=stride,
+        dilation=dilation,
+        causal=False,
+        name="gna_attn",
+    )
+    x = add(x, linear(a, D, bias=False, name="o_proj"))
+    return add(x, swiglu(rms_norm(x, name="ffn_norm"), FFN, bias=False, name="ffn"))
+
+# 2D image stream (8x8 = 64 tokens): strided (w=3, s=2) then dilated (w=3, s=1, d=2)
+img_h = gna_2d_block(img, (3, 3), (2, 2), (1, 1), name="img_strided")
+img_h = gna_2d_block(img_h, (3, 3), (1, 1), (2, 2), name="img_dilated")
+img_out = rms_norm(img_h, name="img_final_norm")
+
+# 3D video stream (3x4x4 = 48 tokens): strided (w=(2,3,3), s=(1,2,2)) then blocked (w=(3,2,2), s=(3,2,2))
+vid_h = gna_3d_block(vid, (2, 3, 3), (1, 2, 2), (1, 1, 1), name="vid_strided")
+vid_h = gna_3d_block(vid_h, (3, 2, 2), (3, 2, 2), (1, 1, 1), name="vid_blocked")
+vid_out = rms_norm(vid_h, name="vid_final_norm")

@@ -57,6 +57,7 @@ _ALWAYS_STATELESS_OPS: frozenset[str] = frozenset({
     "grid_sample@1",
     "haar_dwt@1",
     "haar_idwt@1",
+    "hadamard@1",
     "hardswish@1",
     "identity@1",
     "irfft@1",
@@ -83,7 +84,6 @@ _ALWAYS_STATELESS_OPS: frozenset[str] = frozenset({
     "reshape@1",
     "rfft@1",
     "scale@1",
-    "sdpa@1",
     "shift@1",
     "sigmoid@1",
     "silu@1",
@@ -181,6 +181,8 @@ def _is_stateful_node(node: ResolvedNode) -> bool:
         return str(node.args.get("mode", "axial")) != "axial"
     if op == "quantize@1":
         return str(node.args.get("mode", "bsq")) == "vq"
+    if op == "sdpa@1":
+        return bool(node.args.get("attention_sinks", False))
     return True
 
 
@@ -336,21 +338,26 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
         dout = int(args.get("out_features") or out_s["out"][-1])
         return (op, din, hidden, dout)
 
+    if op == "sdpa@1":
+        return (op, int(args["heads"]), bool(args.get("attention_sinks", False)))
+
     if op in ("attention@1", "masked_attention@1"):
         d = int(in_s["x"][-1])
         heads = int(args["heads"])
         head_dim = int(args.get("head_dim", 0) or (d // heads))
         kv_heads = int(args.get("kv_heads", 0) or heads)
         output_gate = str(args.get("output_gate", "none"))
+        attention_sinks = bool(args.get("attention_sinks", False))
         # Even when the table sizes match, changing the grid changes the
         # relative offset represented by each row.
-        if args.get("relative_position_bias") and output_gate != "none":
-            return (op, d, heads, head_dim, kv_heads, tuple(args["spatial_shape"]), output_gate)
+        sig: tuple[Any, ...] = (op, d, heads, head_dim, kv_heads)
         if args.get("relative_position_bias"):
-            return (op, d, heads, head_dim, kv_heads, tuple(args["spatial_shape"]))
+            sig = (*sig, tuple(args["spatial_shape"]))
         if output_gate != "none":
-            return (op, d, heads, head_dim, kv_heads, output_gate)
-        return (op, d, heads, head_dim, kv_heads)
+            sig = (*sig, output_gate)
+        if attention_sinks:
+            sig = (*sig, ("sinks", True))
+        return sig
 
     if op == "linear_attention@1":
         d = int(in_s["x"][-1])

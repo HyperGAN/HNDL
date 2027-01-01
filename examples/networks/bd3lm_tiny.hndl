@@ -1,0 +1,35 @@
+# Tiny Block Diffusion Language Model (BD3-LM, arXiv:2503.09573, ICLR '25 Oral)
+# Vectorized 2T = [x_noisy || x_clean] training graph with repeated [0..T-1, 0..T-1] RoPE,
+# block_sparse_attention(pattern="staircase", block_size=4) enforcing zero clean->noisy
+# same/future block leakage, and AdaLN-Zero noise-level conditioning.
+
+T = 8
+BLK = 4
+D = 32
+HEADS = 4
+FFN = 96
+
+def bd3lm_block(h, cond):
+    h_attn, g_attn = adaln_zero(h, cond, name="attn_adaln")
+    q = linear(h_attn, D, bias=False, name="q_proj")
+    k = linear(h_attn, D, bias=False, name="k_proj")
+    v = linear(h_attn, D, bias=False, name="v_proj")
+    # Repeated [0..T-1, 0..T-1] RoPE across noisy and clean halves
+    qn, qc = split(q, T, dim=1)
+    q = concat(rope(qn, HEADS), rope(qc, HEADS), axis=1)
+    kn, kc = split(k, T, dim=1)
+    k = concat(rope(kn, HEADS), rope(kc, HEADS), axis=1)
+    a = block_sparse_attention(q, k, v, HEADS, pattern="staircase", block_size=BLK, name="stair_attn")
+    h = add(h, broadcast_mul(linear(a, D, bias=False, name="o_proj"), g_attn))
+
+    h_ffn, g_ffn = adaln_zero(h, cond, name="ffn_adaln")
+    f = swiglu(h_ffn, FFN, bias=False, name="ffn")
+    return add(h, broadcast_mul(f, g_ffn))
+
+cond = silu(linear(sinusoidal_embed(sigma, D), D, name="sigma_proj"))
+h = concat(x_noisy, x_clean, axis=1)
+
+for _ in range(2):
+    h = bd3lm_block(h, cond, name="block")
+
+linear(rms_norm(h, name="final_norm"), D, bias=False, name="out_proj")

@@ -1,0 +1,43 @@
+# Tiny BitNet b1.58 2B4T causal transformer (arXiv:2504.12285, Microsoft Research)
+# Native 1.58-bit ternary BitLinear projections (per-token INT8 absmax activation STE
+# + absmean ternary weight STE), SubLN RMSNorm before o_proj and down_proj,
+# RoPE GQA attention, and squared-ReLU (ReLU^2) gated FFN.
+
+VOCAB = 128
+T = 16
+D = 64
+HEADS = 4
+KV_HEADS = 2
+HEAD_DIM = 16
+KV_DIM = 32
+FFN = 160
+
+def bitlinear(x, out_dim):
+    x_q = quantize(x, "absmax", bits=8, eps=1e-5, name="act_quant")
+    return linear(x_q, out_dim, bias=False, weight_quant="ternary_absmean", name="proj")
+
+def bitnet_block(x):
+    h = rms_norm(x, name="attn_norm")
+    q = rope(bitlinear(h, D, name="q_proj"), HEADS)
+    k = rope(bitlinear(h, KV_DIM, name="k_proj"), KV_HEADS)
+    v = bitlinear(h, KV_DIM, name="v_proj")
+    a = sdpa(q, k, v, HEADS, kv_heads=KV_HEADS, causal=True, name="attn")
+    # SubLN directly before o_proj
+    a = rms_norm(a, name="attn_sub_norm")
+    x = add(x, bitlinear(a, D, name="o_proj"))
+
+    h2 = rms_norm(x, name="ffn_norm")
+    g = relu(bitlinear(h2, FFN, name="gate_proj"))
+    g2 = mul(g, g)
+    u = bitlinear(h2, FFN, name="up_proj")
+    # SubLN directly before down_proj
+    m = rms_norm(mul(g2, u), name="ffn_sub_norm")
+    return add(x, bitlinear(m, D, name="down_proj"))
+
+x = embedding(VOCAB, D, name="tok_emb")
+
+for _ in range(2):
+    x = bitnet_block(x, name="block")
+
+rms_norm(x, name="final_norm")
+linear(bias=False, name="lm_head")

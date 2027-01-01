@@ -22,6 +22,7 @@ from .operators._packing import clear_packed
 from .operators.attention import (
     Attention,
     _causal_bias,
+    _chunk_bias,
     _local_window_2d_rel_pos_index,
     _local_window_2d_tables,
     _window_bias,
@@ -30,7 +31,9 @@ from .operators.attention import (
 from .operators.block_sparse_attention import (
     BlockSparseAttention,
     _block_causal_bias as _bsa_block_causal_bias,
+    _neighborhood_bias as _bsa_neighborhood_bias,
     _radial_bias as _bsa_radial_bias,
+    _staircase_bias as _bsa_staircase_bias,
 )
 from .operators.drop_path import DropPath
 from .operators.dropout import Dropout
@@ -45,6 +48,7 @@ from .operators.rope import RoPE, _resolve_rotary_dim, _static_nd_coords, comput
 from .operators.sdpa import (
     SDPA,
     _causal_bias as _sdpa_causal_bias,
+    _chunk_bias as _sdpa_chunk_bias,
     _window_bias as _sdpa_window_bias,
 )
 from .operators.sinusoidal_embed import SinusoidalEmbed
@@ -455,6 +459,8 @@ def _can_fold_bn_into_producer(producer: nn.Module, bn: nn.Module, producer_out_
         return False
     if getattr(producer, "weight_norm", "none") != "none":
         return False
+    if getattr(producer, "weight_quant", "none") != "none":
+        return False
     if isinstance(producer, nn.Conv2d):
         return getattr(producer, "padding_mode", "zeros") == "zeros" and producer.out_channels == bn.num_features
     if isinstance(producer, nn.Conv3d):
@@ -591,7 +597,11 @@ def _fold_equal_linear_module(module: EqualLinear) -> nn.Linear:
 def _fold_equal_linear_recursive(module: nn.Module) -> tuple[nn.Module, bool]:
     if isinstance(module, EqualLinear) and module.equalized and not _has_forward_hooks(module):
         return _fold_equal_linear_module(module), True
-    if isinstance(module, Linear) and module.weight_norm != "none" and not _has_forward_hooks(module):
+    if (
+        isinstance(module, Linear)
+        and (module.weight_norm != "none" or module.weight_quant != "none")
+        and not _has_forward_hooks(module)
+    ):
         with torch.no_grad():
             new_w = module.effective_weight().detach().clone().contiguous()
             new_b = None if module.bias is None else module.bias.detach().clone().contiguous()
@@ -733,14 +743,17 @@ def _freeze_attention_caches(attn: Attention, seq_len: int | None, device: torch
                 mask = attn.position_bias().detach().to(device=dev, dtype=dt)
                 if attn.causal:
                     mask = mask + _causal_bias(positions, dev, dt)
-            if attn.window_size > 0 and not window_2d_full:
+            if attn.chunk_size > 0:
+                c_mask = _chunk_bias(positions, dev, dt, attn.chunk_size, attn.causal)
+                mask = c_mask if mask is None else mask + c_mask
+            elif attn.window_size > 0 and not window_2d_full:
                 if attn.window_mode == "2d":
                     height, width = attn.spatial_shape
                     w_mask = _window_bias_2d(height, width, dev, dt, attn.window_size)
                 else:
                     w_mask = _window_bias(positions, dev, dt, attn.window_size, attn.causal)
                 mask = w_mask if mask is None else mask + w_mask
-            if mask is None and attn.causal and attn.logit_softcap > 0.0:
+            if mask is None and attn.causal and (attn.logit_softcap > 0.0 or attn.attention_sinks):
                 mask = _causal_bias(positions, dev, dt)
             if mask is not None:
                 attn.register_buffer("_frozen_attn_mask", mask.detach().clone())
@@ -772,9 +785,11 @@ def _freeze_leaf_caches(
         if q_len is not None:
             with torch.no_grad():
                 mask = None
-                if module.window_size > 0:
+                if module.chunk_size > 0:
+                    mask = _sdpa_chunk_bias(q_len, device, dtype, module.chunk_size, module.causal)
+                elif module.window_size > 0:
                     mask = _sdpa_window_bias(q_len, device, dtype, module.window_size, module.causal)
-                elif module.causal and module.logit_softcap > 0.0 and not module._extra_ports:
+                elif module.causal and (module.logit_softcap > 0.0 or module.attention_sinks) and not module._extra_ports:
                     mask = _sdpa_causal_bias(q_len, device, dtype)
                 if mask is not None:
                     module.register_buffer("_frozen_attn_mask", mask.detach().clone())
@@ -795,10 +810,22 @@ def _freeze_leaf_caches(
     if isinstance(module, BlockSparseAttention):
         q_shape = input_shapes.get("q") if input_shapes else None
         q_len = q_shape[1] if (q_shape is not None and len(q_shape) >= 2 and isinstance(q_shape[1], int)) else None
-        if q_len is not None and module.pattern in ("block_causal", "radial"):
+        if q_len is not None and module.pattern in ("block_causal", "radial", "staircase", "neighborhood"):
             with torch.no_grad():
                 if module.pattern == "block_causal":
                     mask = _bsa_block_causal_bias(module.block_sizes, device, dtype)
+                elif module.pattern == "staircase":
+                    mask = _bsa_staircase_bias(q_len, module.block_size, device, dtype)
+                elif module.pattern == "neighborhood":
+                    mask = _bsa_neighborhood_bias(
+                        module.grid_shape,
+                        module.window_size,
+                        module.stride,
+                        module.dilation,
+                        module.causal,
+                        device,
+                        dtype,
+                    )
                 else:
                     mask = _bsa_radial_bias(module.grid_shape, module.sink_frames, module.causal, device, dtype)
                 module.register_buffer("_frozen_attn_mask", mask.detach().clone())

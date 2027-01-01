@@ -1,0 +1,79 @@
+# Tiny DeepSeek-V3.2 DeepSeek Sparse Attention (DSA, arXiv:2512.02556)
+# Hadamard-rotated ReLU(q_I @ k_I^T) Lightning Indexer producing token-level
+# importance scores I[B, 1, T, T] -> block_sparse_attention(pattern="topk",
+# block_size=1, top_k=4, v_head_dim=16) sparse MLA with decoupled QK (20) / V (16) dims.
+
+VOCAB = 128
+T = 16
+D = 64
+HEADS = 4
+R_Q = 24
+R_KV = 16
+D_NOPE = 12
+D_ROPE = 8
+D_QK = 20
+D_V = 16
+H_I = 4
+D_I = 16
+D_I_ROPE = 8
+TOP_K = 4
+FFN = 160
+
+def dsa_block(x):
+    h = rms_norm(x, name="attn_norm")
+
+    # MLA low-rank query latent + decoupled NoPE/RoPE heads (head_dim = 12 + 8 = 20)
+    c_q = rms_norm(linear(h, R_Q, bias=False, name="q_a_proj"), name="q_a_norm")
+    q_nope = reshape(linear(c_q, HEADS * D_NOPE, bias=False, name="q_b_nope"), T, HEADS, D_NOPE)
+    q_rope = reshape(rope(linear(c_q, HEADS * D_ROPE, bias=False, name="q_b_rope"), HEADS), T, HEADS, D_ROPE)
+    q = reshape(concat(q_nope, q_rope, axis=3), T, HEADS * D_QK)
+
+    # MLA low-rank KV latent + shared RoPE key + decoupled V (v_head_dim = 16 != 20)
+    c_kv = rms_norm(linear(h, R_KV, bias=False, name="kv_a_proj"), name="kv_a_norm")
+    k_nope = reshape(linear(c_kv, HEADS * D_NOPE, bias=False, name="k_b_nope"), T, HEADS, D_NOPE)
+    k_rope_1 = reshape(rope(linear(h, D_ROPE, bias=False, name="k_rope_proj"), 1), T, 1, D_ROPE)
+    k_rope = concat(k_rope_1, k_rope_1, k_rope_1, k_rope_1, axis=2)
+    k = reshape(concat(k_nope, k_rope, axis=3), T, HEADS * D_QK)
+    v = linear(c_kv, HEADS * D_V, bias=False, name="v_b_proj")
+
+    # Hadamard-rotated Lightning Indexer: I_{t,s} = sum_j w_{t,j} ReLU(q_I_{t,j} . k_I_s)
+    q_i_4d = reshape(linear(c_q, H_I * D_I, bias=False, name="idx_q_proj"), T, H_I, D_I)
+    q_i_r, q_i_n = split(q_i_4d, D_I_ROPE, dim=3)
+    q_i_r_rot = rope(transpose(q_i_r, 1, 2), H_I)
+    q_i = hadamard(concat(q_i_r_rot, transpose(q_i_n, 1, 2), axis=3))
+
+    k_i_ln = layer_norm(linear(h, D_I, bias=False, name="idx_k_proj"), name="idx_k_norm")
+    k_i_r, k_i_n = split(k_i_ln, D_I_ROPE, dim=2)
+    k_i = hadamard(concat(rope(k_i_r, 1), k_i_n, axis=2))
+    k_i_t = transpose(reshape(k_i, 1, T, D_I), 2, 3)
+    k_i_exp = concat(k_i_t, k_i_t, k_i_t, k_i_t, axis=1)
+
+    idx_dots = relu(matmul(q_i, k_i_exp))
+    # H_I^(-1/2) * D_I^(-1/2) = 1 / sqrt(4 * 16) = 0.125
+    w_i = reshape(transpose(scale(linear(h, H_I, bias=False, name="idx_w_proj"), 0.125), 1, 2), H_I, T, 1)
+    idx_scores = sum(broadcast_mul(idx_dots, w_i), dim=1, keepdim=True)
+
+    # Token-level top-k sparse MLA (block_size=1, decoupled v_head_dim=16)
+    y = block_sparse_attention(
+        q,
+        k,
+        v,
+        HEADS,
+        pattern="topk",
+        block_size=1,
+        top_k=TOP_K,
+        causal=True,
+        v_head_dim=D_V,
+        block_scores=idx_scores,
+        name="dsa_attn",
+    )
+    x = add(x, linear(y, D, bias=False, name="o_proj"))
+    out = add(x, swiglu(rms_norm(x, name="ffn_norm"), FFN, bias=False, name="ffn"))
+    return out, idx_scores
+
+x = embedding(VOCAB, D, name="tok_emb")
+x, s0 = dsa_block(x, name="layer0")
+x, s1 = dsa_block(x, name="layer1")
+
+logits = linear(rms_norm(x, name="final_norm"), VOCAB, bias=False, name="lm_head")
+indexer_scores = concat(s0, s1, axis=1)

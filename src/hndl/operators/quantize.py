@@ -16,6 +16,7 @@ def _validate(args):
     levels = args["levels"]
     num_codes = args["num_codes"]
     stages = args["stages"]
+    bits = args.get("bits", 8)
     if mode == "fsq":
         if not levels:
             raise HNDLError("E_ARGUMENT", "quantize mode='fsq' requires a non-empty levels tuple of integers >= 2")
@@ -28,6 +29,8 @@ def _validate(args):
             raise HNDLError("E_ARGUMENT", f"quantize num_codes is only valid for mode='vq', got mode={mode!r}")
         if stages != 1:
             raise HNDLError("E_ARGUMENT", f"quantize stages is only valid for mode='vq', got mode={mode!r}")
+    if mode != "absmax" and bits != 8:
+        raise HNDLError("E_ARGUMENT", f"quantize bits is only valid for mode='absmax', got mode={mode!r}")
 
 
 def _output_ports_for(self, args):
@@ -211,11 +214,36 @@ def _quantize_vq(x, codebooks, stages, return_indices):
     return out
 
 
+def _quantize_absmax(x, bits, eps, return_indices):
+    q_max = float((1 << (bits - 1)) - 1)
+    calc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+    x_f = x.to(calc_dtype) if x.dtype != calc_dtype else x
+    scale = x_f.abs().amax(dim=-1, keepdim=True).clamp(min=eps) / q_max
+    q_int = torch.round(torch.clamp(x_f / scale, -q_max, q_max))
+    q = (q_int * scale).to(x.dtype) if x.dtype != calc_dtype else (q_int * scale)
+    out = x + (q - x).detach()
+    if return_indices:
+        return out, q_int.to(torch.int64)
+    return out
+
+
 def _reference(module):
-    """Explicit straight-through reference implementation for all four quantization modes."""
+    """Explicit straight-through reference implementation for all quantization modes."""
 
     def run(x):
         mode = module.mode
+        if mode == "absmax":
+            q_max = float((1 << (module.bits - 1)) - 1)
+            calc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+            x_f = x.to(calc_dtype)
+            scale = x_f.abs().amax(dim=-1, keepdim=True).clamp(min=module.eps) / q_max
+            q_int = torch.round(torch.clamp(x_f / scale, -q_max, q_max))
+            q = (q_int * scale).to(x.dtype)
+            out = x + (q - x).detach()
+            if module.return_indices:
+                return out, q_int.to(torch.int64)
+            return out
+
         if mode == "bsq":
             d = x.shape[-1]
             if x.dtype in (torch.float16, torch.bfloat16):
@@ -283,20 +311,21 @@ def _reference(module):
 @operator(
     "quantize",
     param_roles={"codebooks": "embedding"},
-    summary="Differentiable Straight-Through Estimator (STE) quantization supporting BSQ, LFQ, FSQ, and Residual VQ.",
+    summary="Differentiable Straight-Through Estimator (STE) quantization supporting BSQ, LFQ, FSQ, Residual VQ, and per-token AbsMax.",
     shape="x[B, ..., D] -> out[B, ..., D]",
     relation=_relation,
     validate=_validate,
     shape_text="x[B, ..., D] -> out[B, ..., D] (and int64 indices when return_indices=True: "
-               "[B, ..., D] for bsq/lfq/fsq, [B, ...] for vq stages=1, [B, ..., stages] for vq stages>1)",
+               "[B, ..., D] for bsq/lfq/fsq/absmax, [B, ...] for vq stages=1, [B, ..., stages] for vq stages>1)",
     args={
         "mode": Arg(
             str,
             "bsq",
-            choices=("bsq", "lfq", "fsq", "vq"),
+            choices=("bsq", "lfq", "fsq", "vq", "absmax"),
             positional=True,
             help="Quantization mode: 'bsq' (Binary Spherical), 'lfq' (Lookup-Free), "
-                 "'fsq' (Finite Scalar), or 'vq' (Vector / Residual Vector Quantization).",
+                 "'fsq' (Finite Scalar), 'vq' (Vector / Residual Vector Quantization), "
+                 "or 'absmax' (per-token symmetric signed integer activation STE, e.g. BitNet b1.58).",
         ),
         "levels": Arg(
             INTS,
@@ -327,13 +356,22 @@ def _reference(module):
             min=0.0,
             exclusive_min=True,
             positional=False,
-            help="Small positive stabilizer added to the L2 norm in mode='bsq'.",
+            help="Small positive stabilizer for L2 norm in mode='bsq' and absmax scale clamp in mode='absmax'.",
         ),
         "return_indices": Arg(
             bool,
             False,
             positional=False,
             help="Return discrete int64 quantization indices as a second output port alongside out.",
+        ),
+        "bits": Arg(
+            int,
+            8,
+            min=2,
+            max=16,
+            positional=False,
+            since="0.21.0",
+            help="Signed symmetric integer bit-width (Q_max = 2^(bits-1) - 1) for mode='absmax'.",
         ),
     },
     reference=_reference,
@@ -363,6 +401,12 @@ def _reference(module):
             "Three-stage Residual Vector Quantization (RVQ) with learned codebooks [3, 32, 16].",
         ),
         Example(
+            'quantize("absmax", bits=8)',
+            ("B", 8, 16),
+            ("B", 8, 16),
+            "Per-token symmetric INT8 activation STE quantization (BitNet b1.58).",
+        ),
+        Example(
             'q, idx = quantize("vq", num_codes=16, stages=1, return_indices=True)\nadd(q, embedding(idx, 16))',
             ("B", 8, 16),
             ("B", 8, 16),
@@ -375,8 +419,8 @@ class Quantize(nn.Module):
     """Differentiable Straight-Through Estimator (STE) quantization on the last
     axis of rank 2--5 tensors ``x[B, ..., D]``.
 
-    Four unified modes cover parameter-free bitwise/scalar quantizers and
-    learned multi-stage residual codebooks:
+    Five unified modes cover parameter-free bitwise/scalar/activation
+    quantizers and learned multi-stage residual codebooks:
 
     - **``mode="bsq"`` (Binary Spherical Quantization, Infinity arXiv:2412.04431)**:
       L2-normalizes ``u = x / (||x||_2 + eps)``, quantizes each coordinate to
@@ -396,12 +440,19 @@ class Quantize(nn.Module):
       ``embedding``). Sequentially matches the nearest L2 entry ``e_{s, k*}``
       to residual ``r_s``, accumulates ``q += e_{s, k*}``, updates
       ``r_{s+1} = r_s - e_{s, k*}``, and returns STE ``out = x + (q - x).detach()``.
+    - **``mode="absmax"`` (Per-Token Symmetric Activation Quantization, BitNet b1.58 arXiv:2504.12285)**:
+      computes per-token symmetric scale ``scale = max(|x|, dim=-1, keepdim=True).clamp(min=eps) / Q_max``
+      with ``Q_max = 2^(bits - 1) - 1`` (default ``bits=8``, ``Q_max=127``),
+      rounds ``q_int = round(clamp(x / scale, -Q_max, Q_max))``, rescales
+      ``q = q_int * scale``, and returns STE ``out = x + (q - x).detach()``.
+      Zero parameters.
 
     **Discrete indices.** Setting ``return_indices=True`` emits ``(out, indices)``
     where ``indices`` is ``int64``:
 
     - ``bsq`` / ``lfq``: ``[B, ..., D]`` binary bits in ``{0, 1}``.
     - ``fsq``: ``[B, ..., D]`` integer bins in ``[0, L_i - 1]``.
+    - ``absmax``: ``[B, ..., D]`` signed integer codes in ``[-Q_max, Q_max]``.
     - ``vq`` (``stages == 1``): ``[B, ...]`` codebook ids in ``[0, num_codes - 1]``
       (requires input rank ``>= 3`` so ``indices`` has rank ``>= 2``).
     - ``vq`` (``stages > 1``): ``[B, ..., stages]`` per-stage codebook ids.
@@ -418,20 +469,26 @@ class Quantize(nn.Module):
         stages=1,
         eps=1e-6,
         return_indices=False,
+        bits=8,
         *,
         D=None,
     ):
         super().__init__()
         mode = str(mode)
-        if mode not in ("bsq", "lfq", "fsq", "vq"):
-            raise HNDLError("E_ARGUMENT", f"quantize mode must be 'bsq', 'lfq', 'fsq', or 'vq', got {mode!r}")
+        if mode not in ("bsq", "lfq", "fsq", "vq", "absmax"):
+            raise HNDLError("E_ARGUMENT", f"quantize mode must be 'bsq', 'lfq', 'fsq', 'vq', or 'absmax', got {mode!r}")
         levels_tuple = tuple(int(v) for v in levels)
         num_codes = int(num_codes)
         stages = int(stages)
         eps = float(eps)
         return_indices = bool(return_indices)
+        bits = int(bits)
         if eps <= 0.0 or not math.isfinite(eps):
             raise HNDLError("E_ARGUMENT", f"quantize eps must be finite and > 0, got {eps!r}")
+        if not 2 <= bits <= 16:
+            raise HNDLError("E_ARGUMENT", f"quantize bits must be in [2, 16], got {bits}")
+        if mode != "absmax" and bits != 8:
+            raise HNDLError("E_ARGUMENT", f"quantize bits is only valid for mode='absmax', got mode={mode!r}")
         if mode == "fsq":
             if not levels_tuple or any(v < 2 for v in levels_tuple):
                 raise HNDLError("E_ARGUMENT", f"quantize mode='fsq' requires non-empty levels >= 2, got {levels_tuple!r}")
@@ -461,6 +518,7 @@ class Quantize(nn.Module):
         self.stages = stages
         self.eps = eps
         self.return_indices = return_indices
+        self.bits = bits
         self.D = int(D) if D is not None else (len(levels_tuple) if levels_tuple else None)
 
         if self.mode == "fsq":
@@ -484,6 +542,8 @@ class Quantize(nn.Module):
             return _quantize_lfq(x, self.return_indices)
         if self.mode == "fsq":
             return _quantize_fsq(x, self._fsq_levels, self.return_indices)
+        if self.mode == "absmax":
+            return _quantize_absmax(x, self.bits, self.eps, self.return_indices)
         return _quantize_vq(x, self.codebooks, self.stages, self.return_indices)
 
     def extra_repr(self):
@@ -494,6 +554,8 @@ class Quantize(nn.Module):
             parts.append(f"num_codes={self.num_codes}, stages={self.stages}, D={self.D}")
         elif self.mode == "bsq":
             parts.append(f"eps={self.eps}")
+        elif self.mode == "absmax":
+            parts.append(f"bits={self.bits}, eps={self.eps}")
         if self.return_indices:
             parts.append("return_indices=True")
         return ", ".join(parts)
