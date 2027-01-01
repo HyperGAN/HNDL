@@ -54,7 +54,7 @@ from .operators.sdpa import (
 from .operators.sinusoidal_embed import SinusoidalEmbed
 from .operators.stop_grad import StopGrad
 from .operators.transformer_block import TransformerBlock
-from .types import FLOW_BLOCK_OP, GRAD_BLOCK_OP, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, TTT_BLOCK_OP
+from .types import FLOW_BLOCK_OP, GRAD_BLOCK_OP, JVP_BLOCK_OP, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP, TTT_BLOCK_OP
 
 __all__ = ["ExportModule", "prepare_for_export"]
 
@@ -933,6 +933,7 @@ def _configure_and_lower_graph(
         FlowBlockModule,
         GradBlockModule,
         GraphModule,
+        JVPBlockModule,
         LoopModule,
         MoEBlockModule,
         RouteBlockModule,
@@ -1172,7 +1173,9 @@ def _configure_and_lower_graph(
                 cond.rebind_state()
             continue
 
-        if node.op == GRAD_BLOCK_OP and isinstance(layer, GradBlockModule):
+        if (node.op == GRAD_BLOCK_OP and isinstance(layer, GradBlockModule)) or (
+            node.op == JVP_BLOCK_OP and isinstance(layer, JVPBlockModule)
+        ):
             fn_mod = layer.fn
             fn_nodes, _ = _configure_and_lower_graph(
                 fn_mod,
@@ -1251,7 +1254,7 @@ def _configure_and_lower_graph(
         for node in plan.nodes:
             key = f"n_{node.id}"
             layer = node_modules[key]
-            if isinstance(layer, (_UnrolledLoopModule, MoEBlockModule, RouteBlockModule, TTTBlockModule, FlowBlockModule, GradBlockModule, _ExportSubgraph, GraphModule)):
+            if isinstance(layer, (_UnrolledLoopModule, MoEBlockModule, RouteBlockModule, TTTBlockModule, FlowBlockModule, GradBlockModule, JVPBlockModule, _ExportSubgraph, GraphModule)):
                 continue
             if _fold_parametrizations_recursive(layer):
                 folded_flags[node.id] = True
@@ -1310,7 +1313,7 @@ def _configure_and_lower_graph(
         for node in plan.nodes:
             key = f"n_{node.id}"
             layer = node_modules[key]
-            if isinstance(layer, (_UnrolledLoopModule, MoEBlockModule, RouteBlockModule, TTTBlockModule, FlowBlockModule, GradBlockModule, _ExportSubgraph, GraphModule)):
+            if isinstance(layer, (_UnrolledLoopModule, MoEBlockModule, RouteBlockModule, TTTBlockModule, FlowBlockModule, GradBlockModule, JVPBlockModule, _ExportSubgraph, GraphModule)):
                 continue
             new_layer, stripped = _strip_training_ops_recursive(layer)
             if stripped:
@@ -1321,7 +1324,7 @@ def _configure_and_lower_graph(
     for node in plan.nodes:
         key = f"n_{node.id}"
         layer = node_modules[key]
-        if isinstance(layer, (_UnrolledLoopModule, MoEBlockModule, RouteBlockModule, TTTBlockModule, FlowBlockModule, GradBlockModule, _ExportSubgraph, GraphModule)):
+        if isinstance(layer, (_UnrolledLoopModule, MoEBlockModule, RouteBlockModule, TTTBlockModule, FlowBlockModule, GradBlockModule, JVPBlockModule, _ExportSubgraph, GraphModule)):
             continue
         if moe_dispatch == "dense":
             for child in layer.modules():

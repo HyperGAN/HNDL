@@ -16,9 +16,9 @@ from .operator import MAX_DIMENSION_LITERAL, MAX_INTEGER_ARGUMENT
 from .registry import Registry, normalize_arguments
 from .resolver import _limits, _validate_port_reservations
 from .settings import normalize_settings
-from .types import (EXTERNAL_INPUT, EXTERNAL_OUTPUT, FLOW_BLOCK_OP, GRAD_BLOCK_OP, LOOP_OP, MAX_EXTERNAL_PORTS,
-                    MOE_BLOCK_OP, ROUTE_BLOCK_OP, TTT_BLOCK_OP, Graph, Node,
-                    _validate_port_name, named_contracts, named_dtypes)
+from .types import (EXTERNAL_INPUT, EXTERNAL_OUTPUT, FLOW_BLOCK_OP, GRAD_BLOCK_OP, JVP_BLOCK_OP, LOOP_OP,
+                    MAX_EXTERNAL_PORTS, MAX_JVP_PRIMALS, MOE_BLOCK_OP, ROUTE_BLOCK_OP, TTT_BLOCK_OP, Graph, Node,
+                    _validate_port_name, jvp_primal_ports, jvp_tangent_ports, named_contracts, named_dtypes)
 
 if TYPE_CHECKING:
     from .operator import Operator
@@ -1942,6 +1942,278 @@ class Capture:
         self.current = None
         return out_sym, grad_x_sym
 
+    @staticmethod
+    def _invoke_jvp_callable(fn, body_capture, primal_ports, const_ports, single_const, source, node_name):
+        primal_syms = tuple(body_capture.inputs[p] for p in primal_ports)
+        if single_const:
+            const_sym = body_capture.inputs[const_ports[0]]
+            try:
+                return fn(*primal_syms, const_sym)
+            except TypeError as exc:
+                raise _error("E_ARGUMENT", f"Failed to invoke jvp callable: {exc}", source, node=node_name) from None
+        if not const_ports:
+            try:
+                return fn(*primal_syms)
+            except TypeError as exc:
+                raise _error("E_ARGUMENT", f"Failed to invoke jvp callable: {exc}", source, node=node_name) from None
+        const_kwargs = {c: body_capture.inputs[c] for c in const_ports}
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            sig = None
+        if sig is not None:
+            params = list(sig.parameters.values())
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+            kw_names = {
+                p.name for p in params
+                if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            }
+            if has_varkw or set(body_capture.inputs) <= kw_names:
+                return fn(**body_capture.inputs)
+            pos_params = [
+                p for p in params
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            if any(p.name in const_kwargs for p in pos_params[: len(primal_syms)]):
+                non_const = [p.name for p in params if p.name not in const_kwargs and p.name in kw_names]
+                if len(non_const) >= len(primal_syms):
+                    bound = {non_const[i]: primal_syms[i] for i in range(len(primal_syms))}
+                    return fn(**bound, **const_kwargs)
+        try:
+            return fn(*primal_syms, **const_kwargs)
+        except TypeError as exc:
+            raise _error("E_ARGUMENT", f"Failed to invoke jvp callable: {exc}", source, node=node_name) from None
+
+    def _normalize_jvp_tensors(self, value: Any, role: str, source, node_context) -> tuple[Symbol, ...]:
+        if isinstance(value, Symbol):
+            return (self._symbol(value, source, node=node_context),)
+        if isinstance(value, (tuple, list)):
+            if not value:
+                raise _error(
+                    "E_ARGUMENT",
+                    f"jvp() {role} must contain between 1 and {MAX_JVP_PRIMALS} symbolic tensors",
+                    source,
+                    node=node_context,
+                )
+            if len(value) > MAX_JVP_PRIMALS:
+                raise _error(
+                    "E_ARGUMENT",
+                    f"jvp() supports at most {MAX_JVP_PRIMALS} {role}, got {len(value)}",
+                    source,
+                    node=node_context,
+                )
+            return tuple(self._symbol(item, source, node=node_context) for item in value)
+        raise _error(
+            "E_ARGUMENT",
+            f"jvp() {role} must be a symbolic tensor or a tuple/list of 1-{MAX_JVP_PRIMALS} symbolic tensors",
+            source,
+            node=node_context,
+        )
+
+    def emit_jvp(
+        self,
+        fn: Callable[..., Any] | None,
+        primals: Any,
+        tangents: Any,
+        const: Symbol | Mapping[str, Symbol] | None = None,
+        *,
+        stop_tangent_grad: Any = False,
+        name: Any = _DEFAULT,
+        init: Any = _DEFAULT,
+        trainable: Any = _DEFAULT,
+        tie: Any = _DEFAULT,
+        source: Mapping[str, Any] | None = None,
+        _body_builder: Callable[..., Any] | None = None,
+    ) -> tuple[Symbol, Symbol]:
+        curr_scope = _SCOPE_PREFIX.get()
+        raw_name = _DEFAULT if name is None else name
+        node_context = (
+            f"{curr_scope}_{raw_name}" if curr_scope else raw_name
+        ) if (raw_name is not _DEFAULT and isinstance(raw_name, str) and _NODE_ID.fullmatch(raw_name)) else None
+
+        if _body_builder is None and not callable(fn):
+            raise _error("E_ARGUMENT", "jvp() body must be a callable", source, node=node_context)
+        normalized_tie = _normalize_tie(tie, source=source, node=node_context) if tie is not _DEFAULT else None
+        construction = {}
+        if init is not _DEFAULT:
+            construction["init"] = init
+        if trainable is not _DEFAULT:
+            construction["trainable"] = trainable
+        try:
+            initialization, trainability = normalize_settings(**construction)
+        except HNDLError as exc:
+            _rethrow_with_source(exc, source, node_context)
+
+        if type(stop_tangent_grad) is not bool:
+            raise _error(
+                "E_ARGUMENT",
+                f"jvp() stop_tangent_grad must be a bool, got {stop_tangent_grad!r}",
+                source,
+                node=node_context,
+            )
+
+        primal_syms = self._normalize_jvp_tensors(primals, "primals", source, node_context)
+        tangent_syms = self._normalize_jvp_tensors(tangents, "tangents", source, node_context)
+        if len(primal_syms) != len(tangent_syms):
+            raise _error(
+                "E_ARGUMENT",
+                f"jvp() primals ({len(primal_syms)}) and tangents ({len(tangent_syms)}) must have matching arity",
+                source,
+                node=node_context,
+            )
+        num_primals = len(primal_syms)
+        primal_ports = jvp_primal_ports(num_primals)
+        tangent_ports = jvp_tangent_ports(num_primals)
+        reserved_jvp_ports = set(primal_ports) | set(tangent_ports)
+
+        const_map: dict[str, Symbol] = {}
+        single_const = False
+        if const is not None:
+            if isinstance(const, Symbol):
+                single_const = True
+                const_map["const"] = self._symbol(const, source, node=node_context)
+            elif isinstance(const, Mapping):
+                for key, val in const.items():
+                    try:
+                        _validate_port_name(key, "const port")
+                    except HNDLError as exc:
+                        _rethrow_with_source(exc, source, node_context)
+                    if key in reserved_jvp_ports:
+                        raise _error(
+                            "E_BINDING",
+                            f"jvp() const port cannot collide with primal/tangent port {key!r}",
+                            source,
+                            node=node_context,
+                        )
+                    const_map[key] = self._symbol(val, source, node=node_context)
+            else:
+                raise _error(
+                    "E_ARGUMENT",
+                    "jvp() const must be a symbolic tensor, a mapping of port names to symbolic tensors, or None",
+                    source,
+                    node=node_context,
+                )
+        const_ports = tuple(const_map.keys())
+        if const_ports:
+            try:
+                _validate_port_reservations(set(const_ports), self.registry)
+            except HNDLError as exc:
+                _rethrow_with_source(exc, source, node_context)
+
+        if raw_name is _DEFAULT:
+            node_name = f"{curr_scope}_n{len(self.nodes)}" if curr_scope else f"n{len(self.nodes)}"
+        else:
+            if type(raw_name) is not str or _NODE_ID.fullmatch(raw_name) is None:
+                raise _error("E_NAME", "Node names must match [a-z][a-z0-9_]*", source)
+            node_name = f"{curr_scope}_{raw_name}" if curr_scope else raw_name
+        if node_name in self._ids:
+            raise _error("E_NAME", f"Duplicate node name {node_name!r}", source, node=node_name)
+        if len(self.nodes) >= self.max_nodes:
+            raise _error("E_RESOURCE", "Graph exceeds max_nodes", source, node=node_name)
+
+        body_in_ports = (*primal_ports, *const_ports)
+        single_body_input = len(body_in_ports) == 1
+        body_input_shapes: tuple[Any, ...] | dict[str, tuple[Any, ...]] = (
+            () if single_body_input else {p: () for p in body_in_ports}
+        )
+        body_input_dtypes: str | dict[str, str] = (
+            self.dtype if single_body_input else {p: self.dtype for p in body_in_ports}
+        )
+        body_capture = Capture(
+            input_shape=body_input_shapes,
+            output_shape=(),
+            dtype=self.dtype,
+            registry=self.registry,
+            frontend=self.frontend,
+            limits={"max_nodes": self.max_nodes},
+            input_dtype=body_input_dtypes,
+        )
+        scope_token = _SCOPE_PREFIX.set("")
+        try:
+            with body_capture:
+                if _body_builder is not None:
+                    raw_out = _body_builder(body_capture, primal_ports, const_ports, single_const=single_const)
+                else:
+                    raw_out = self._invoke_jvp_callable(
+                        fn, body_capture, primal_ports, const_ports, single_const, source, node_name
+                    )
+                if not body_capture.nodes:
+                    raise _error(
+                        "E_SCHEMA",
+                        "jvp() body must contain at least one operation",
+                        source,
+                        node=node_name,
+                    )
+                if raw_out is None:
+                    if body_capture.current is None:
+                        raise _error(
+                            "E_OUTPUT",
+                            "jvp() body must return a single symbolic tensor",
+                            source,
+                            node=node_name,
+                        )
+                    body_graph = body_capture.finish(body_capture._symbol(body_capture.current, source, node=node_name))
+                elif isinstance(raw_out, Symbol):
+                    body_graph = body_capture.finish(body_capture._symbol(raw_out, source, node=node_name))
+                else:
+                    raise _error(
+                        "E_OUTPUT",
+                        "jvp() body must return a single symbolic tensor",
+                        source,
+                        node=node_name,
+                    )
+        finally:
+            _SCOPE_PREFIX.reset(scope_token)
+
+        jvp_args = {
+            "num_primals": num_primals,
+            "stop_tangent_grad": stop_tangent_grad,
+            "const_ports": const_ports,
+        }
+        metadata = dict(source or {})
+        metadata["argument_origins"] = {
+            "num_primals": "explicit" if num_primals != 1 else "operator default",
+            "stop_tangent_grad": "explicit" if stop_tangent_grad else "operator default",
+            "const_ports": "explicit" if const_ports else "operator default",
+        }
+        if normalized_tie is not None:
+            metadata["tie"] = normalized_tie
+            if curr_scope:
+                metadata["tie_scope"] = curr_scope
+        if "explicit_name" not in metadata:
+            if curr_scope:
+                metadata["explicit_name"] = raw_name is not _DEFAULT
+                metadata["local_name"] = raw_name if isinstance(raw_name, str) else None
+            elif isinstance(raw_name, str) and (
+                _AUTO_NODE_ID.fullmatch(raw_name) is not None
+                or _SCOPED_AUTO_ID.fullmatch(raw_name) is not None
+            ):
+                metadata["explicit_name"] = True
+                metadata["local_name"] = raw_name
+
+        outer_inputs = {
+            **{p: sym.ref for p, sym in zip(primal_ports, primal_syms)},
+            **{t: sym.ref for t, sym in zip(tangent_ports, tangent_syms)},
+            **{port: sym.ref for port, sym in const_map.items()},
+        }
+        node = Node(
+            id=node_name,
+            op=JVP_BLOCK_OP,
+            args=jvp_args,
+            inputs=outer_inputs,
+            outputs=("out", "dout"),
+            source=metadata,
+            initialization=initialization,
+            trainability=trainability,
+            body=body_graph,
+        )
+        self.nodes.append(node)
+        self._ids.add(node_name)
+        out_sym = Symbol(self, f"node:{node_name}/out")
+        dout_sym = Symbol(self, f"node:{node_name}/dout")
+        self.current = None
+        return out_sym, dout_sym
+
     def finish(self, selected: Any = _DEFAULT) -> Graph:
         if self.named_outputs:
             if not isinstance(selected, Mapping):
@@ -2291,6 +2563,36 @@ class OperatorNamespace:
             _DEFAULT if x is None else x,
             const=const,
             create_graph=create_graph,
+            name=_DEFAULT if name is None else name,
+            init=init,
+            trainable=trainable,
+            tie=tie,
+            source={"line": lineno},
+        )
+
+    @staticmethod
+    def jvp(
+        fn: Callable[..., Any],
+        primals: Symbol | Sequence[Symbol],
+        tangents: Symbol | Sequence[Symbol],
+        const: Symbol | Mapping[str, Symbol] | None = None,
+        *,
+        stop_tangent_grad: bool = False,
+        name: str | None = None,
+        init: Any = _DEFAULT,
+        trainable: Any = _DEFAULT,
+        tie: Any = _DEFAULT,
+    ) -> tuple[Symbol, Symbol]:
+        capture = _ACTIVE.get()
+        if capture is None:
+            raise HNDLError("E_CAPTURE", "Symbolic operations require an active authoring capture")
+        lineno = sys._getframe(1).f_lineno
+        return capture.emit_jvp(
+            fn,
+            primals,
+            tangents,
+            const=const,
+            stop_tangent_grad=stop_tangent_grad,
             name=_DEFAULT if name is None else name,
             init=init,
             trainable=trainable,

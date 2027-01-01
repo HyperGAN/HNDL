@@ -5589,6 +5589,69 @@ lm_head                   linear     x=node:final_norm/out:[B, 64, 64]          
 
 Parameters: 389,376. Architecture follows Lahoti, Li, Chen, Wang, Bick, Kolter, Dao, and Gu 2026, "Mamba-3: Improved Sequence Modeling using State Space Principles" (arXiv:2603.15569); parameter count checked against plain PyTorch: tok_emb 256·64 = 16,384, 4 blocks each (ssm_norm 64 + mamba3 52,144 + ffn_norm 64 + SwiGLU 36,864 = 89,136) = 356,544, final_norm 64, lm_head 64·256 = 16,384; total 16,384 + 356,544 + 64 + 16,384 = 389,376.
 
+## Tiny MeanFlow DiT (Forward-Mode JVP One-Step Generative Model)
+
+MeanFlow Diffusion Transformer over 4x4 latent tokens z[B, 16, 32], dual timesteps r, t[B, 1], tangents (v_z, v_t), and conditioning vector c[B, 32]: embeds t and (t - r) via sinusoidal embeddings into a 2-block AdaLN-Zero / 2D-RoPE / QK-RMSNorm / SwiGLU DiT wrapped in jvp(..., stop_tangent_grad=True) to emit average velocity u, detached JVP total derivative du_dt, and the MeanFlow regression target u_tgt = v_z - (t - r) * sg(du_dt).
+
+`examples/networks/meanflow_tiny.hndl`
+
+```python
+# MeanFlow (Geng et al., NeurIPS 2025, arXiv:2505.13447)
+# DiT backbone u_theta(z, r, t, c) over 4x4 latent tokens z[B, 16, 32] with dual-time
+# sinusoidal embeddings for t and (t - r), AdaLN-Zero conditioning, 2D axial RoPE,
+# QK-RMSNorm self-attention, and SwiGLU FFNs, wrapped in forward-mode jvp(..., stop_tangent_grad=True)
+# to compute the MeanFlow identity target u_tgt = v_z - (t - r) * sg(du/dt) in one pass.
+
+def meanflow_dit(z_in, t_in, r, c):
+    t_emb = sinusoidal_embed(t_in, 32, name="t_sin")
+    h_emb = sinusoidal_embed(sub(t_in, r, name="t_minus_r"), 32, name="h_sin")
+    t_feat = linear(silu(linear(t_emb, 32, name="t_fc1"), name="t_act"), 32, name="t_fc2")
+    h_feat = linear(silu(linear(h_emb, 32, name="h_fc1"), name="h_act"), 32, name="h_fc2")
+    c_feat = linear(silu(linear(c, 32, name="c_fc1"), name="c_act"), 32, name="c_fc2")
+    cond = add(add(t_feat, h_feat, name="th_sum"), c_feat, name="cond")
+
+    h = z_in
+    for _ in range(2):
+        normed_attn, gate_attn = adaln_zero(h, cond, name="attn_adaln")
+        a = attention(
+            normed_attn, 4, rope=True, spatial_shape=(4, 4), qk_norm="rms_norm", name="attn"
+        )
+        h = add(h, broadcast_mul(a, gate_attn, name="attn_gate"), name="attn_res")
+
+        normed_ffn, gate_ffn = adaln_zero(h, cond, name="ffn_adaln")
+        f = swiglu(normed_ffn, 64, bias=False, name="ffn")
+        h = add(h, broadcast_mul(f, gate_ffn, name="ffn_gate"), name="ffn_res")
+
+    h_out = adaln_zero(h, cond, gate=False, name="final_adaln")
+    return linear(h_out, 32, name="out_proj")
+
+
+u, du_dt = jvp(
+    meanflow_dit,
+    (z, t),
+    (v_z, v_t),
+    const={"r": r, "c": c},
+    stop_tangent_grad=True,
+    name="meanflow_jvp",
+)
+dt = reshape(sub(t, r, name="tr_diff"), 1, 1, name="tr_bc")
+u_tgt = sub(v_z, broadcast_mul(dt, du_dt, name="scaled_du_dt"), name="u_tgt")
+```
+
+Input `z=['B', 16, 32]`, `t=['B', 1]`, `r=['B', 1]`, `v_z=['B', 16, 32]`, `v_t=['B', 1]`, `c=['B', 32]` → output `u=['B', 16, 32]`, `du_dt=['B', 16, 32]`, `u_tgt=['B', 16, 32]`.
+
+```text
+Network: z=[B, 16, 32], t=[B, 1], r=[B, 1], v_z=[B, 16, 32], v_t=[B, 1], c=[B, 32] -> u=[B, 16, 32], du_dt=[B, 16, 32], u_tgt=[B, 16, 32]  dtype=float32
+name          operation                                     input shapes                                                                                                                   output shapes
+meanflow_jvp  jvp_block(primals=2, stop_tangent_grad=True)  x0=input:z:[B, 16, 32], x1=input:t:[B, 1], v0=input:v_z:[B, 16, 32], v1=input:v_t:[B, 1], r=input:r:[B, 1], c=input:c:[B, 32]  out=[B, 16, 32], dout=[B, 16, 32]
+tr_diff       sub                                           a=input:t:[B, 1], b=input:r:[B, 1]                                                                                             out=[B, 1]
+tr_bc         reshape                                       x=node:tr_diff/out:[B, 1]                                                                                                      out=[B, 1, 1]
+scaled_du_dt  broadcast_mul                                 a=node:tr_bc/out:[B, 1, 1], b=node:meanflow_jvp/dout:[B, 16, 32]                                                               out=[B, 16, 32]
+u_tgt         sub                                           a=input:v_z:[B, 16, 32], b=node:scaled_du_dt/out:[B, 16, 32]                                                                   out=[B, 16, 32]
+```
+
+Parameters: 42,944. Architecture follows Geng et al. 2025, "Mean Flows for One-step Generative Modeling" (NeurIPS 2025, arXiv:2505.13447; also underpins Improved Mean Flows / iMF, arXiv:2512.02012); parameter count checked against plain PyTorch: 3 conditioning MLPs (t, t-r, c) each 2*(32*32+32)=2,112 -> 6,336 + 2 DiT blocks each (attn_adaln 32*96+96=3,168 + attention q/k/v/o 4*(32*32+32)+q_norm 8+k_norm 8=4,240 + ffn_adaln 3,168 + SwiGLU 3*32*64=6,144 -> 16,720) + final_adaln 32*64+64=2,112 + out_proj 1,056 = 42,944.
+
 ## Tiny MesaNet Locally Optimal Test-Time Training Language Model
 
 A 16-token causal MesaNet language model: token embeddings followed by 2 pre-RMSNorm Mesa blocks (short causal depthwise conv1d + SiLU + L2-norm on Q/K, 4-head exponentially-weighted ridge regression solved via 4-step chunked Conjugate Gradient with learned per-head diagonal regularization, SiLU-gated RMSNorm output, and SwiGLU FFNs), final RMSNorm, and a linear LM head. Supports O(1) recurrent InferenceCache streaming and runtime-tunable cg_steps.
@@ -8050,6 +8113,70 @@ to_pixels    patch_fold        x=node:unpatchify/out:[B, 64, 48]                
 ```
 
 Parameters: 152,304. Architecture follows Xie et al. 2024, "SANA: Efficient High-Resolution Image Synthesis with Linear Diffusion Transformers" (arXiv:2410.10629); parameter count checked against plain PyTorch: patch_stem 64·3·4·4+64 = 3,136, 2 SANA blocks each (attn_adaln 64·192+192 = 12,480, lin_attn 4·64·64+64 = 16,448, ffn_adaln 12,480, mix_up 64·256+256 = 16,640, mix_dwconv 256·3·3+256 = 2,560, mix_down 128·64+64 = 8,256; block total 68,864) = 137,728, final_adaln 64·128+128 = 8,320, unpatchify 64·48+48 = 3,120, patch_fold 0; total 3,136 + 137,728 + 8,320 + 3,120 = 152,304.
+
+## Tiny sCM / TrigFlow Continuous-Time Consistency Model
+
+Continuous-time Consistency Model with TrigFlow preconditioning f_theta(x_t, t, c) = cos(t)*x_t - sin(t)*F_theta(x_t, t, c) over 4x4 latent tokens x_t[B, 16, 32], TrigFlow angle t[B, 1], tangents (dx_dt, ones_t), and conditioning vector c[B, 32]: wraps a 2-block AdaLN-Zero / 2D-RoPE / QK-RMSNorm / SwiGLU DiT inside jvp(..., stop_tangent_grad=True) to emit consistency prediction f and detached total time derivative df_dt.
+
+`examples/networks/scm_trigflow_tiny.hndl`
+
+```python
+# Continuous-Time Consistency Model / TrigFlow (sCM, Lu & Song, ICLR 2025, arXiv:2410.11081)
+# TrigFlow-preconditioned DiT consistency function f_theta(x_t, t, c) = cos(t)*x_t - sin(t)*F_theta(x_t, t, c)
+# over 4x4 latent tokens x_t[B, 16, 32], angle t[B, 1], tangents (dx_dt, ones_t), and condition c[B, 32],
+# wrapped in jvp(..., stop_tangent_grad=True) to emit (f, sg(df/dt)) in a single forward-mode AD pass.
+
+def trigflow_dit(x_in, t_in, c):
+    t_emb = sinusoidal_embed(t_in, 32, name="t_sin")
+    t_feat = linear(silu(linear(t_emb, 32, name="t_fc1"), name="t_act"), 32, name="t_fc2")
+    c_feat = linear(silu(linear(c, 32, name="c_fc1"), name="c_act"), 32, name="c_fc2")
+    cond = add(t_feat, c_feat, name="cond")
+
+    h = x_in
+    for _ in range(2):
+        normed_attn, gate_attn = adaln_zero(h, cond, name="attn_adaln")
+        a = attention(
+            normed_attn, 4, rope=True, spatial_shape=(4, 4), qk_norm="rms_norm", name="attn"
+        )
+        h = add(h, broadcast_mul(a, gate_attn, name="attn_gate"), name="attn_res")
+
+        normed_ffn, gate_ffn = adaln_zero(h, cond, name="ffn_adaln")
+        f_ffn = swiglu(normed_ffn, 64, bias=False, name="ffn")
+        h = add(h, broadcast_mul(f_ffn, gate_ffn, name="ffn_gate"), name="ffn_res")
+
+    h_out = adaln_zero(h, cond, gate=False, name="final_adaln")
+    f_net = linear(h_out, 32, name="out_proj")
+
+    # sinusoidal_embed(t, 2) emits [sin(t), cos(t)] with exact analytical JVP derivatives.
+    sin_t, cos_t = chunk(sinusoidal_embed(t_in, 2, name="trig_t"), 2, dim=1, name="trig_split")
+    sin_bc = reshape(sin_t, 1, 1, name="sin_bc")
+    cos_bc = reshape(cos_t, 1, 1, name="cos_bc")
+    return sub(
+        broadcast_mul(cos_bc, x_in, name="cos_x"),
+        broadcast_mul(sin_bc, f_net, name="sin_f"),
+        name="trigflow_out",
+    )
+
+
+f, df_dt = jvp(
+    trigflow_dit,
+    (x_t, t),
+    (dx_dt, ones_t),
+    const={"c": c},
+    stop_tangent_grad=True,
+    name="scm_jvp",
+)
+```
+
+Input `x_t=['B', 16, 32]`, `t=['B', 1]`, `dx_dt=['B', 16, 32]`, `ones_t=['B', 1]`, `c=['B', 32]` → output `f=['B', 16, 32]`, `df_dt=['B', 16, 32]`.
+
+```text
+Network: x_t=[B, 16, 32], t=[B, 1], dx_dt=[B, 16, 32], ones_t=[B, 1], c=[B, 32] -> f=[B, 16, 32], df_dt=[B, 16, 32]  dtype=float32
+name     operation                                     input shapes                                                                                                        output shapes
+scm_jvp  jvp_block(primals=2, stop_tangent_grad=True)  x0=input:x_t:[B, 16, 32], x1=input:t:[B, 1], v0=input:dx_dt:[B, 16, 32], v1=input:ones_t:[B, 1], c=input:c:[B, 32]  out=[B, 16, 32], dout=[B, 16, 32]
+```
+
+Parameters: 40,832. Architecture follows Lu & Song 2025, "Simplifying, Stabilizing and Scaling Continuous-Time Consistency Models" (sCM / TrigFlow, ICLR 2025, arXiv:2410.11081); parameter count checked against plain PyTorch: 2 conditioning MLPs (t, c) each 2*(32*32+32)=2,112 -> 4,224 + 2 DiT blocks each (attn_adaln 3,168 + attention 4,240 + ffn_adaln 3,168 + SwiGLU 6,144 -> 16,720) + final_adaln 2,112 + out_proj 1,056 = 40,832.
 
 ## Tiny SmolVLA Flow-Matching Vision-Language-Action Model
 

@@ -7,9 +7,9 @@ from typing import TYPE_CHECKING
 
 from .errors import HNDLError
 from ._source_bundle import SourceBundle
-from .types import (EXTERNAL_OUTPUT, FLOW_BLOCK_OP, GRAD_BLOCK_OP, LOOP_OP, MOE_BLOCK_OP, ROUTE_BLOCK_OP,
-                    STRUCTURED_OPS, TTT_BLOCK_OP, _collect_loop_defaults, _has_loop, _resolve_loop_steps,
-                    moe_block_router_dim, plain)
+from .types import (EXTERNAL_OUTPUT, FLOW_BLOCK_OP, GRAD_BLOCK_OP, JVP_BLOCK_OP, LOOP_OP, MOE_BLOCK_OP,
+                    ROUTE_BLOCK_OP, STRUCTURED_OPS, TTT_BLOCK_OP, _collect_loop_defaults, _has_loop,
+                    _resolve_loop_steps, jvp_primal_ports, jvp_tangent_ports, moe_block_router_dim, plain)
 from ._version import __version__
 
 if TYPE_CHECKING:
@@ -762,6 +762,121 @@ def _grad_block_source() -> str:
     ])
 
 
+def _jvp_block_source() -> str:
+    return "\n".join([
+        "from contextlib import nullcontext as _jvp_nullcontext",
+        "from torch.func import jvp as _jvp_func_jvp",
+        "from torch.overrides import TorchFunctionMode as _JVPFunctionMode",
+        "",
+        "",
+        "class _JVPAlignDualTangentMode(_JVPFunctionMode):",
+        "    def __torch_function__(self, func, types, args=(), kwargs=None):",
+        "        out = func(*args, **(kwargs or {}))",
+        "        if isinstance(out, torch.Tensor):",
+        "            if out.dtype in (torch.float16, torch.bfloat16):",
+        "                p, t = torch.autograd.forward_ad.unpack_dual(out)",
+        "                if t is not None and t.dtype != p.dtype:",
+        "                    return torch.autograd.forward_ad.make_dual(p, t.to(p.dtype))",
+        "            return out",
+        "        if isinstance(out, tuple):",
+        "            changed = False",
+        "            items = []",
+        "            for item in out:",
+        "                if isinstance(item, torch.Tensor) and item.dtype in (torch.float16, torch.bfloat16):",
+        "                    p, t = torch.autograd.forward_ad.unpack_dual(item)",
+        "                    if t is not None and t.dtype != p.dtype:",
+        "                        items.append(torch.autograd.forward_ad.make_dual(p, t.to(p.dtype)))",
+        "                        changed = True",
+        "                        continue",
+        "                items.append(item)",
+        "            if changed:",
+        "                return tuple(items)",
+        "        return out",
+        "",
+        "",
+        "class _JVPBlock(torch.nn.Module):",
+        "    def __init__(self, fn_cls, num_primals: int, stop_tangent_grad: bool, has_loop: bool, out_tail_shape: tuple[int, ...]):",
+        "        super().__init__()",
+        "        self.num_primals = int(num_primals)",
+        "        self.stop_tangent_grad = bool(stop_tangent_grad)",
+        "        self._has_loop = bool(has_loop)",
+        "        self._out_tail_shape = tuple(out_tail_shape)",
+        "        self.fn = fn_cls()",
+        "",
+        "    def _run_fn(self, fn_inputs, loop_steps):",
+        "        if self._has_loop:",
+        "            return self.fn(*fn_inputs, loop_steps=loop_steps)",
+        "        return self.fn(*fn_inputs)",
+        "",
+        "    def forward(self, *inputs, loop_steps=None):",
+        "        k = self.num_primals",
+        "        primals = inputs[:k]",
+        "        tangents = inputs[k : 2 * k]",
+        "        const_vals = inputs[2 * k :]",
+        "        if primals[0].shape[0] == 0:",
+        "            out_empty = primals[0].new_zeros((0, *self._out_tail_shape))",
+        "            dout_empty = primals[0].new_zeros((0, *self._out_tail_shape))",
+        "            if torch.is_grad_enabled():",
+        "                dep = None",
+        "                for t in (*primals, *const_vals):",
+        "                    if t.requires_grad:",
+        "                        z = t.sum() * 0",
+        "                        dep = z if dep is None else (dep + z)",
+        "                if dep is not None:",
+        "                    out_empty = out_empty + dep",
+        "                if not self.stop_tangent_grad:",
+        "                    tdep = dep",
+        "                    for t in tangents:",
+        "                        if t.requires_grad:",
+        "                            z = t.sum() * 0",
+        "                            tdep = z if tdep is None else (tdep + z)",
+        "                    if tdep is not None:",
+        "                        dout_empty = dout_empty + tdep",
+        "            return out_empty, dout_empty",
+        "        need_align = any(p.dtype in (torch.float16, torch.bfloat16) for p in primals)",
+        "        if torch.is_inference_mode_enabled():",
+        "            with torch.inference_mode(False), torch.no_grad():",
+        "                p_in = tuple(p.detach().clone() for p in primals)",
+        "                t_in = tuple(t.detach().clone() for t in tangents)",
+        "                c_in = tuple(c.detach().clone() for c in const_vals)",
+        "                align_cm = _JVPAlignDualTangentMode() if need_align else _jvp_nullcontext()",
+        "                with torch.autograd.forward_ad.dual_level(), align_cm:",
+        "                    dual_primals = tuple(torch.autograd.forward_ad.make_dual(p, t) for p, t in zip(p_in, t_in))",
+        "                    y = self._run_fn((*dual_primals, *c_in), loop_steps)",
+        "                    out, dout = torch.autograd.forward_ad.unpack_dual(y)",
+        "                    if dout is None:",
+        "                        dout = torch.zeros_like(out)",
+        "            return out, dout",
+        "        if not torch.is_grad_enabled():",
+        "            align_cm = _JVPAlignDualTangentMode() if need_align else _jvp_nullcontext()",
+        "            with torch.autograd.forward_ad.dual_level(), align_cm:",
+        "                dual_primals = tuple(torch.autograd.forward_ad.make_dual(p.detach(), t.detach()) for p, t in zip(primals, tangents))",
+        "                c_in = tuple(c.detach() for c in const_vals)",
+        "                y = self._run_fn((*dual_primals, *c_in), loop_steps)",
+        "                out, dout = torch.autograd.forward_ad.unpack_dual(y)",
+        "                if dout is None:",
+        "                    dout = torch.zeros_like(out)",
+        "            return out, dout",
+        "        if self.stop_tangent_grad:",
+        "            align_cm = _JVPAlignDualTangentMode() if need_align else _jvp_nullcontext()",
+        "            with torch.autograd.forward_ad.dual_level(), align_cm:",
+        "                dual_primals = tuple(torch.autograd.forward_ad.make_dual(p, t.detach()) for p, t in zip(primals, tangents))",
+        "                y = self._run_fn((*dual_primals, *const_vals), loop_steps)",
+        "                out, dout = torch.autograd.forward_ad.unpack_dual(y)",
+        "                if dout is None:",
+        "                    dout = torch.zeros_like(out)",
+        "                else:",
+        "                    dout = dout.detach()",
+        "            return out, dout",
+        "        def _call(*p_args):",
+        "            cm = _JVPAlignDualTangentMode() if need_align else _jvp_nullcontext()",
+        "            with cm:",
+        "                return self._run_fn((*p_args, *const_vals), loop_steps)",
+        "        return _jvp_func_jvp(_call, primals, tangents)",
+        "",
+    ])
+
+
 def _emit_loop_forward(node, output_lines, path, bundle, ref_expr):
     nid = node.id
     state_ports = tuple(node.args["state_ports"])
@@ -1010,6 +1125,17 @@ def _model_source(plan, class_name, bundle, submodels, is_submodule, prefix=""):
                 f"_GradBlock({sub_cls_name}, {str(node.args['create_graph'])!r}, {nested_loop!r}, {out_tail_shape!r})"
             )
             continue
+        if node.op == JVP_BLOCK_OP:
+            if "_JVPBlock" not in submodels:
+                submodels["_JVPBlock"] = _jvp_block_source()
+            sub_cls_name = _submodel(node.body, node.id, bundle, submodels, prefix + node.id + "/")
+            nested_loop = _has_loop(node.body.nodes)
+            out_tail_shape = tuple(node.output_shapes["out"][1:])
+            node_calls[node.id] = (
+                f"_JVPBlock({sub_cls_name}, {int(node.args['num_primals'])!r}, "
+                f"{bool(node.args['stop_tangent_grad'])!r}, {nested_loop!r}, {out_tail_shape!r})"
+            )
+            continue
         spec = specs[node.id]
         kwargs = {name: arg.default for name, arg in spec.args.items() if arg.since is not None}
         kwargs.update(node.args)
@@ -1187,6 +1313,25 @@ def _model_source(plan, class_name, bundle, submodels, is_submodule, prefix=""):
             out_vars = ", ".join(ref_expr(f"node:{node.id}/{port}") for port in node.outputs)
             output_lines.append(f"        {out_vars} = self.nodes['n_{node.id}']({', '.join(call_parts)})")
             continue
+        if node.op == JVP_BLOCK_OP:
+            num_p = int(node.args["num_primals"])
+            p_ports = jvp_primal_ports(num_p)
+            t_ports = jvp_tangent_ports(num_p)
+            const_ports = tuple(node.args["const_ports"])
+            call_parts = [
+                *(ref_expr(node.inputs[p]) for p in p_ports),
+                *(ref_expr(node.inputs[t]) for t in t_ports),
+                *(ref_expr(node.inputs[c]) for c in const_ports),
+            ]
+            if _has_loop(node.body.nodes):
+                call_parts.append("loop_steps=loop_steps")
+            out_shapes = [str(list(s)) for s in node.output_shapes.values()]
+            output_lines.append(
+                f"        # [{node.id}] jvp_block(primals={num_p}, stop_tangent_grad={bool(node.args['stop_tangent_grad'])}) -> shape {', '.join(out_shapes)}"
+            )
+            out_vars = ", ".join(ref_expr(f"node:{node.id}/{port}") for port in node.outputs)
+            output_lines.append(f"        {out_vars} = self.nodes['n_{node.id}']({', '.join(call_parts)})")
+            continue
         spec = specs[node.id]
         port_order = spec.input_ports_for(node.args, node.inputs)
         call_args = ", ".join(ref_expr(node.inputs[port]) for port in port_order)
@@ -1279,6 +1424,21 @@ def _model_source(plan, class_name, bundle, submodels, is_submodule, prefix=""):
                 if cnode.op == GRAD_BLOCK_OP:
                     c_consts = tuple(cnode.args["const_ports"])
                     c_parts = [inv_ref_expr(cnode.inputs["x"]), *(inv_ref_expr(cnode.inputs[c]) for c in c_consts)]
+                    if _has_loop(cnode.body.nodes):
+                        c_parts.append("loop_steps=loop_steps")
+                    c_outs = ", ".join(inv_ref_expr(f"node:{cnode.id}/{port}") for port in cnode.outputs)
+                    output_lines.append(f"        {c_outs} = self.nodes['n_{cnode.id}']({', '.join(c_parts)})")
+                    continue
+                if cnode.op == JVP_BLOCK_OP:
+                    c_num_p = int(cnode.args["num_primals"])
+                    c_p = jvp_primal_ports(c_num_p)
+                    c_t = jvp_tangent_ports(c_num_p)
+                    c_consts = tuple(cnode.args["const_ports"])
+                    c_parts = [
+                        *(inv_ref_expr(cnode.inputs[p]) for p in c_p),
+                        *(inv_ref_expr(cnode.inputs[t]) for t in c_t),
+                        *(inv_ref_expr(cnode.inputs[c]) for c in c_consts),
+                    ]
                     if _has_loop(cnode.body.nodes):
                         c_parts.append("loop_steps=loop_steps")
                     c_outs = ", ".join(inv_ref_expr(f"node:{cnode.id}/{port}") for port in cnode.outputs)

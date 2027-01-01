@@ -344,6 +344,19 @@ def generate_pyi(registry=None):
         "        trainable: Mapping[str, bool] | bool | None = None,",
         "        tie: Mapping[str, str] | str | None = None,",
         "    ) -> tuple[Symbol, Symbol]: ...",
+        "    def jvp(",
+        "        self,",
+        "        fn: Callable[..., Any],",
+        "        primals: Symbol | Sequence[Symbol],",
+        "        tangents: Symbol | Sequence[Symbol],",
+        "        const: Symbol | Mapping[str, Symbol] | None = None,",
+        "        *,",
+        "        stop_tangent_grad: bool = False,",
+        "        name: str | None = None,",
+        "        init: Mapping[str, Any] | None = None,",
+        "        trainable: Mapping[str, bool] | bool | None = None,",
+        "        tie: Mapping[str, str] | str | None = None,",
+        "    ) -> tuple[Symbol, Symbol]: ...",
     ]
 
     for alias, op in sorted(registry._aliases.items()):

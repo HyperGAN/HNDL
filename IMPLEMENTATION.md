@@ -45,14 +45,22 @@ and the [authored networks](docs/networks.md) are generated from the code.
   `scale_clamp`, fp32/fp64 Jacobian accumulation, fast `InferenceCache`
   KV-cached and exact prefix-fallback `.inverse()` sampling, `const`
   conditioning, `prepare_for_export`, and standalone PyTorch codegen with
-  both `forward` and `.inverse()`), and structured higher-order explicit
+  both `forward` and `.inverse()`), structured higher-order explicit
   input-gradient / energy-based blocks `input_grad(fn_macro, x, ...)` /
   `ops.input_grad(...)` (`grad_block@1` / `GradBlockModule`, returning
   `(out, grad_x)` for arbitrary rank-2–5 subgraphs with `const` conditioning,
   `create_graph="auto"|"always"|"never"`, `SDPBackend.MATH` double-backward
   and activation-checkpoint recomputation safety, `loop()` composition,
   Torch-free 3× FLOP and conditional-tie profiling, `prepare_for_export`, and
-  standalone zero-HNDL `_GradBlock` codegen).
+  standalone zero-HNDL `_GradBlock` codegen), and structured higher-order
+  forward-mode Jacobian-vector product blocks `jvp(fn_macro, primals, tangents, ...)` /
+  `ops.jvp(...)` (`jvp_block@1` / `JVPBlockModule`, returning `(out, dout)` for
+  1–8 paired `(primals, tangents)` plus `const` conditioning across ranks 2–5,
+  `stop_tangent_grad=True` single-pass `forward_ad.dual_level()` and
+  `stop_tangent_grad=False` differentiable `torch.func.jvp`, CUDA fp16/bf16
+  dual-tangent alignment, `checkpoint=True` parity, Torch-free 3× FLOP and
+  conditional-tie profiling, `prepare_for_export`, and standalone zero-HNDL
+  `_JVPBlock` codegen).
 - Bidirectional inference for widths, reshape products, convolution and pooling
   arithmetic, split/concat extents, sequence lengths, and the exact `up2` and
   `down2` policies. Contradictions fail; the resolver does not choose arbitrary
