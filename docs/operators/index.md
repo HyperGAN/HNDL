@@ -138,7 +138,7 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`pos_embed`](pos_embed.md) | Add a learned position vector to every position of a sequence. |
 | [`query_merge`](query_merge.md) | Content-dependent softmax attention pooling across equal-shape branch or depth tensors. |
 | [`rope`](rope.md) | Standalone rotary position embedding supporting 1D, N-D axial, RoPE-ViT Mixed, and ComRoPE Lie-group modes. |
-| [`sdpa`](sdpa.md) | Standalone scaled dot-product attention on pre-projected Q, K, V sequences with optional bias and causal log-decay. |
+| [`sdpa`](sdpa.md) | Standalone scaled dot-product attention on pre-projected Q, K, V sequences with optional bias, causal log-decay, and PaTH Householder transitions. |
 | [`shift`](shift.md) | Causal right-shift (lag) along a non-batch axis by steps positions, zero-padding the leading entries. |
 | [`sinusoidal_embed`](sinusoidal_embed.md) | Deterministic log-spaced sinusoidal timestep embeddings. |
 | [`swiglu`](swiglu.md) | SwiGLU feed-forward block: a SiLU-gated projection folded back to the input width. |
