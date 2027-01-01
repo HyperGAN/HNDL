@@ -1,0 +1,67 @@
+# Tiny PaTH-FoX (arXiv:2505.16381 + arXiv:2503.02130) causal language model.
+# 2-layer NoPE Transformer pairing PaTH Attention (data-dependent per-KV-head
+# Householder transitions H_t = I - beta_t w_t w_t^T with unit-norm w_t and
+# beta_t = 2 * sigmoid(...)) with Forgetting Transformer (FoX) per-head causal
+# log-decay, per-head QK-RMSNorm, input-dependent output gating, and SwiGLU.
+
+VOCAB = 128
+D = 64
+HEADS = 4
+KV_HEADS = 2
+KV_DIM = 32
+FFN = 192
+
+def per_head_rms_norm_4(x):
+    h0, h1, h2, h3 = chunk(x, 4, dim=2)
+    n0 = rms_norm(h0, name="head_norm")
+    n1 = rms_norm(h1, tie="head_norm")
+    n2 = rms_norm(h2, tie="head_norm")
+    n3 = rms_norm(h3, tie="head_norm")
+    return concat(n0, n1, n2, n3, axis=2)
+
+def per_head_rms_norm_2(x):
+    h0, h1 = chunk(x, 2, dim=2)
+    n0 = rms_norm(h0, name="head_norm")
+    n1 = rms_norm(h1, tie="head_norm")
+    return concat(n0, n1, axis=2)
+
+def per_head_l2_norm_2(x):
+    h0, h1 = chunk(x, 2, dim=2)
+    return concat(l2_norm(h0, dim=-1), l2_norm(h1, dim=-1), axis=2)
+
+def path_fox_block(x):
+    h = rms_norm(x, name="attn_norm")
+    q = per_head_rms_norm_4(linear(h, D, bias=False, name="q_proj"), name="q_norm")
+    k = per_head_rms_norm_2(linear(h, KV_DIM, bias=False, name="k_proj"), name="k_norm")
+    v = linear(h, KV_DIM, bias=False, name="v_proj")
+    # PaTH Householder parameters: unit w_t per KV head and beta_t in (0, 2)
+    w = per_head_l2_norm_2(linear(h, KV_DIM, bias=False, name="w_proj"))
+    beta = scale(sigmoid(linear(h, KV_HEADS, bias=True, name="beta_proj")), 2.0)
+    # FoX log-sigmoid forget gate: log(sigmoid(u)) = -softplus(-u)
+    f_logits = linear(h, HEADS, bias=True, name="f_proj")
+    log_f = scale(softplus(scale(f_logits, -1.0)), -1.0)
+    y = sdpa(
+        q,
+        k,
+        v,
+        HEADS,
+        kv_heads=KV_HEADS,
+        log_decay=log_f,
+        path_w=w,
+        path_beta=beta,
+        causal=True,
+        name="attn",
+    )
+    # Input-dependent output gate before o_proj
+    g = sigmoid(linear(h, D, bias=False, name="gate_proj"))
+    o = linear(mul(y, g), D, bias=False, name="o_proj")
+    x = add(x, o)
+    return add(x, swiglu(rms_norm(x, name="ffn_norm"), FFN, bias=False, name="ffn"))
+
+x = embedding(VOCAB, D, name="tok_emb")
+
+for _ in range(2):
+    x = path_fox_block(x, name="block")
+
+rms_norm(x, name="final_norm")
+linear(bias=False, name="lm_head")

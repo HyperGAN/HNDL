@@ -213,6 +213,8 @@ def _axes_info(model, *, input_axes=None):
                 raise HNDLError("E_UNSUPPORTED", f"incremental sdpa {node.id!r} requires rank-3 sequence inputs")
             if not getattr(layer, "causal", False):
                 raise HNDLError("E_UNSUPPORTED", f"incremental sdpa {node.id!r} requires causal=True")
+            if ("path_w" in node.inputs) != ("path_beta" in node.inputs):
+                raise HNDLError("E_ARGUMENT", f"incremental sdpa {node.id!r} requires path_w and path_beta together")
             if "attn_bias" in node.inputs:
                 raise HNDLError("E_UNSUPPORTED", f"incremental sdpa {node.id!r} does not support explicit attn_bias")
             if set(streaming) != set(node.inputs):
