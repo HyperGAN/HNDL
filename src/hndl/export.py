@@ -38,6 +38,7 @@ from .operators.embedding import Embedding
 from .operators.feed_forward import FeedForward
 from .operators.latent_attention import LatentAttention
 from .operators.linear import Linear
+from .operators.mesa_scan import MesaScan, _strict_tril_mask as _mesa_strict_tril_mask
 from .operators.moe import MixtureOfExperts
 from .operators.resblock import ResBlock
 from .operators.rope import RoPE, _resolve_rotary_dim, _static_nd_coords, compute_rope_tables
@@ -779,6 +780,17 @@ def _freeze_leaf_caches(
                     module.register_buffer("_frozen_attn_mask", mask.detach().clone())
         module._mask_cache.clear()
         module._causal_cache.clear()
+        return
+    if isinstance(module, MesaScan):
+        q_shape = input_shapes.get("q") if input_shapes else None
+        q_len = q_shape[1] if (q_shape is not None and len(q_shape) >= 2 and isinstance(q_shape[1], int)) else None
+        if q_len is not None and q_len > 1:
+            dev, _ = _infer_module_device_dtype(module, device, dtype)
+            eff_c = min(module.chunk_size, q_len)
+            with torch.no_grad():
+                mask = _mesa_strict_tril_mask(eff_c, dev)
+            module.register_buffer("_frozen_strict_tril", mask.detach().clone())
+        module._strict_tril_cache.clear()
         return
     if isinstance(module, BlockSparseAttention):
         q_shape = input_shapes.get("q") if input_shapes else None

@@ -765,6 +765,12 @@ def _compute_node_parameters(
             return params, params
         return 0, 0
 
+    if alias == "mesa_scan":
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (in_shapes["q"][2] // heads))
+        params = heads * head_dim
+        return params, params
+
     return 0, 0
 
 
@@ -978,6 +984,35 @@ def _compute_node_flops(
         attn_v_matmul = 2 * b * heads * t * t_kv * v_head_dim
         bias_flops = (b * heads * t * t_kv) if ("attn_bias" in in_shapes or "log_decay" in in_shapes) else 0
         return qk_matmul + softmax_flops + attn_v_matmul + bias_flops
+
+    if alias == "log_linear_scan":
+        b, t, dq = in_shapes["q"]
+        dv = in_shapes["v"][2]
+        dl = in_shapes["lam"][2]
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (dq // heads))
+        v_head_dim = int(args.get("v_head_dim", 0) or (dv // heads))
+        levels = int(args.get("max_levels", 0) or (dl // heads))
+        normalize = bool(args.get("normalize", False))
+        active_levels = min(levels, max(1, math.ceil(math.log2(max(2, t)))))
+        diag_flops = b * heads * t * (2 * head_dim + 2 * v_head_dim)
+        dyadic_flops = active_levels * 2 * b * heads * t * head_dim * v_head_dim
+        norm_flops = (active_levels * 2 * b * heads * t * head_dim + b * heads * t * v_head_dim) if normalize else 0
+        decay_flops = (3 * active_levels * b * heads * t) if "log_decay" in in_shapes else 0
+        return diag_flops + dyadic_flops + norm_flops + decay_flops
+
+    if alias == "mesa_scan":
+        b, t, dq = in_shapes["q"]
+        dv = in_shapes["v"][2]
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (dq // heads))
+        v_head_dim = int(args.get("v_head_dim", 0) or (dv // heads))
+        cg_steps = int(args.get("cg_steps", 4))
+        chunk_size = min(t, int(args.get("chunk_size", 64))) if t > 0 else 1
+        gram_flops = 2 * b * heads * t * (head_dim * head_dim + v_head_dim * head_dim)
+        per_cg = 2 * b * heads * t * (head_dim * head_dim + 2 * chunk_size * head_dim + 3 * head_dim)
+        readout = 2 * b * heads * t * (head_dim * v_head_dim + chunk_size * (head_dim + v_head_dim))
+        return gram_flops + cg_steps * per_cg + readout
 
     if alias == "block_sparse_attention":
         b, t, dq = in_shapes["q"]
@@ -1530,6 +1565,28 @@ def _compute_kv_cache_bytes(
             kv_bytes += batch * heads * (positions + 1) * calc_size
         return kv_bytes
 
+    if alias == "log_linear_scan":
+        batch, _, dq = in_shapes["q"]
+        dv = in_shapes["v"][2]
+        dl = in_shapes["lam"][2]
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (dq // heads))
+        v_head_dim = int(args.get("v_head_dim", 0) or (dv // heads))
+        levels = int(args.get("max_levels", 0) or (dl // heads))
+        calc_size = 8 if dtype_size == 8 else 4
+        s_bytes = batch * heads * levels * head_dim * v_head_dim * calc_size
+        z_bytes = (batch * heads * levels * head_dim * calc_size) if args.get("normalize", False) else 0
+        return s_bytes + z_bytes
+
+    if alias == "mesa_scan":
+        batch, _, dq = in_shapes["q"]
+        dv = in_shapes["v"][2]
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (dq // heads))
+        v_head_dim = int(args.get("v_head_dim", 0) or (dv // heads))
+        calc_size = 8 if dtype_size == 8 else 4
+        return batch * heads * (head_dim * head_dim + v_head_dim * head_dim) * calc_size
+
     if alias == "cumsum":
         x_shape = in_shapes["x"]
         rank = len(x_shape)
@@ -1914,6 +1971,15 @@ def _static_node_state(
     if alias == "quantize":
         if str(args.get("mode", "bsq")) == "vq":
             params["codebooks"] = (int(args.get("stages", 1)), int(args.get("num_codes", 256)), in_shapes["x"][-1])
+        return params, buffers
+
+    if alias == "log_linear_scan":
+        return params, buffers
+
+    if alias == "mesa_scan":
+        heads = int(args["heads"])
+        head_dim = int(args.get("head_dim", 0) or (in_shapes["q"][2] // heads))
+        params["lambda_raw"] = (heads, head_dim)
         return params, buffers
 
     if alias == "rope":

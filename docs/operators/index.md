@@ -126,9 +126,11 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`joint_attention`](joint_attention.md) | Dual-stream MMDiT joint self-attention across image and context streams. |
 | [`latent_attention`](latent_attention.md) | Multi-Head Latent Attention (MLA) with compressed KV cache and decoupled RoPE. |
 | [`linear_attention`](linear_attention.md) | Associative O(N) kernelized linear self-attention over a [B, T, D] sequence. |
+| [`log_linear_scan`](log_linear_scan.md) | Log-Linear Attention (arXiv:2506.04761) causal Fenwick-tree multi-scale linear scan. |
 | [`mamba2`](mamba2.md) | State Space Duality (SSD) block from Mamba-2. |
 | [`mamba3`](mamba3.md) | Mamba-3 SSM with exponential-trapezoidal discretization, 2x2 rotational state, and rank-R MIMO updates. |
 | [`masked_attention`](masked_attention.md) | Multi-head self-attention with an explicit per-example [B, T] or pairwise [B, T, T] boolean mask. |
+| [`mesa_scan`](mesa_scan.md) | MesaNet (arXiv:2506.05233) causal exponentially-weighted ridge regression scan solved via Conjugate Gradient. |
 | [`moe`](moe.md) | Sparse mixture of experts: route every token to its top-k feed-forward experts. |
 | [`ngram_hash`](ngram_hash.md) | Causal deterministic multi-head suffix N-gram hashing over integer token IDs. |
 | [`pool_tokens`](pool_tokens.md) | Reduce a [B, T, D] sequence to one [B, D] vector per example. |

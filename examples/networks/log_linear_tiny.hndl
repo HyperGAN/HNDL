@@ -1,0 +1,23 @@
+# Log-Linear Attention (arXiv:2506.04761) causal language model combining
+# hierarchical Fenwick-tree multi-scale linear scans with per-level data-dependent
+# weights, causal log-decay, output gating, and SwiGLU feed-forward blocks
+# (exact O(T log T) parallel forward and O(log T) InferenceCache streaming).
+
+def log_linear_block(h):
+    u = rms_norm(h, name="attn_norm")
+    q = silu(linear(u, 64, bias=False, name="q_proj"))
+    k = silu(linear(u, 64, bias=False, name="k_proj"))
+    v = linear(u, 64, bias=False, name="v_proj")
+    lam = sigmoid(linear(u, 16, name="lam_proj"))
+    log_decay = scale(softplus(linear(u, 4, name="decay_proj")), -1.0)
+    y = log_linear_scan(q, k, v, lam, 4, log_decay=log_decay, max_levels=4, name="scan")
+    y = mul(rms_norm(y, name="out_norm"), silu(linear(u, 64, bias=False, name="gate_proj")))
+    h = add(h, linear(y, 64, bias=False, name="o_proj"))
+    h = add(h, swiglu(rms_norm(h, name="ffn_norm"), 192, bias=False, name="ffn"))
+    return h
+
+h = embedding(128, 64, name="tok_emb")
+for _ in range(2):
+    h = log_linear_block(h)
+rms_norm(h, name="final_norm")
+linear(bias=False, name="lm_head")

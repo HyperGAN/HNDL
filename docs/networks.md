@@ -3977,6 +3977,92 @@ lm_head     linear     x=node:final_norm/out:[B, 64, 128]                       
 
 Parameters: 918,656. Architecture follows Touvron et al. 2023, "LLaMA: Open and Efficient Foundation Language Models" (arXiv:2302.13971) and Touvron et al. 2023, "Llama 2: Open Foundation and Fine-Tuned Chat Models" (arXiv:2307.09288); parameter count checked against plain PyTorch: embedding 256·128 = 32,768, 4 layers with (RMSNorm 128 + 4·(128·128) attention + RMSNorm 128 + 3·(128·384) SwiGLU) = 4·213,248 = 852,992, final RMSNorm 128, head 128·256 = 32,768; total 32,768 + 852,992 + 128 + 32,768 = 918,656.
 
+## Tiny Log-Linear Attention Language Model
+
+A 16-token causal Log-Linear Attention language model: token embeddings followed by 2 pre-RMSNorm Fenwick-tree multi-scale linear-attention blocks (4 heads, 4 dyadic levels, per-level sigmoid scale weights, causal log-decay, SiLU-gated RMSNorm output, and SwiGLU FFNs), final RMSNorm, and a linear LM head. Supports O(log T) Fenwick-bucket InferenceCache streaming.
+
+`examples/networks/log_linear_tiny.hndl`
+
+```python
+# Log-Linear Attention (arXiv:2506.04761) causal language model combining
+# hierarchical Fenwick-tree multi-scale linear scans with per-level data-dependent
+# weights, causal log-decay, output gating, and SwiGLU feed-forward blocks
+# (exact O(T log T) parallel forward and O(log T) InferenceCache streaming).
+
+def log_linear_block(h):
+    u = rms_norm(h, name="attn_norm")
+    q = silu(linear(u, 64, bias=False, name="q_proj"))
+    k = silu(linear(u, 64, bias=False, name="k_proj"))
+    v = linear(u, 64, bias=False, name="v_proj")
+    lam = sigmoid(linear(u, 16, name="lam_proj"))
+    log_decay = scale(softplus(linear(u, 4, name="decay_proj")), -1.0)
+    y = log_linear_scan(q, k, v, lam, 4, log_decay=log_decay, max_levels=4, name="scan")
+    y = mul(rms_norm(y, name="out_norm"), silu(linear(u, 64, bias=False, name="gate_proj")))
+    h = add(h, linear(y, 64, bias=False, name="o_proj"))
+    h = add(h, swiglu(rms_norm(h, name="ffn_norm"), 192, bias=False, name="ffn"))
+    return h
+
+h = embedding(128, 64, name="tok_emb")
+for _ in range(2):
+    h = log_linear_block(h)
+rms_norm(h, name="final_norm")
+linear(bias=False, name="lm_head")
+```
+
+Input `['B', 16]` (`input_dtype="int64"`) → output `['B', 16, 128]`.
+
+```text
+Network: [B, 16] -> [B, 16, 128]  dtype=float32  input_dtype=int64
+name                            operation        input shapes                                                                                                                                                                                                                                            output shapes
+tok_emb                         embedding        ids=input:x:[B, 16]                                                                                                                                                                                                                                     out=[B, 16, 64]
+log_linear_block_0_attn_norm0   rms_norm         x=node:tok_emb/out:[B, 16, 64]                                                                                                                                                                                                                          out=[B, 16, 64]
+log_linear_block_0_q_proj0      linear           x=node:log_linear_block_0_attn_norm0/out:[B, 16, 64]                                                                                                                                                                                                    out=[B, 16, 64]
+log_linear_block_0_n3           silu             x=node:log_linear_block_0_q_proj0/out:[B, 16, 64]                                                                                                                                                                                                       out=[B, 16, 64]
+log_linear_block_0_k_proj0      linear           x=node:log_linear_block_0_attn_norm0/out:[B, 16, 64]                                                                                                                                                                                                    out=[B, 16, 64]
+log_linear_block_0_n5           silu             x=node:log_linear_block_0_k_proj0/out:[B, 16, 64]                                                                                                                                                                                                       out=[B, 16, 64]
+log_linear_block_0_v_proj0      linear           x=node:log_linear_block_0_attn_norm0/out:[B, 16, 64]                                                                                                                                                                                                    out=[B, 16, 64]
+log_linear_block_0_lam_proj0    linear           x=node:log_linear_block_0_attn_norm0/out:[B, 16, 64]                                                                                                                                                                                                    out=[B, 16, 16]
+log_linear_block_0_n8           sigmoid          x=node:log_linear_block_0_lam_proj0/out:[B, 16, 16]                                                                                                                                                                                                     out=[B, 16, 16]
+log_linear_block_0_decay_proj0  linear           x=node:log_linear_block_0_attn_norm0/out:[B, 16, 64]                                                                                                                                                                                                    out=[B, 16, 4]
+log_linear_block_0_n10          softplus         x=node:log_linear_block_0_decay_proj0/out:[B, 16, 4]                                                                                                                                                                                                    out=[B, 16, 4]
+log_linear_block_0_n11          scale            x=node:log_linear_block_0_n10/out:[B, 16, 4]                                                                                                                                                                                                            out=[B, 16, 4]
+log_linear_block_0_scan0        log_linear_scan  q=node:log_linear_block_0_n3/out:[B, 16, 64], k=node:log_linear_block_0_n5/out:[B, 16, 64], v=node:log_linear_block_0_v_proj0/out:[B, 16, 64], lam=node:log_linear_block_0_n8/out:[B, 16, 16], log_decay=node:log_linear_block_0_n11/out:[B, 16, 4]     out=[B, 16, 64]
+log_linear_block_0_out_norm0    rms_norm         x=node:log_linear_block_0_scan0/out:[B, 16, 64]                                                                                                                                                                                                         out=[B, 16, 64]
+log_linear_block_0_gate_proj0   linear           x=node:log_linear_block_0_attn_norm0/out:[B, 16, 64]                                                                                                                                                                                                    out=[B, 16, 64]
+log_linear_block_0_n15          silu             x=node:log_linear_block_0_gate_proj0/out:[B, 16, 64]                                                                                                                                                                                                    out=[B, 16, 64]
+log_linear_block_0_n16          mul              a=node:log_linear_block_0_out_norm0/out:[B, 16, 64], b=node:log_linear_block_0_n15/out:[B, 16, 64]                                                                                                                                                      out=[B, 16, 64]
+log_linear_block_0_o_proj0      linear           x=node:log_linear_block_0_n16/out:[B, 16, 64]                                                                                                                                                                                                           out=[B, 16, 64]
+log_linear_block_0_n18          add              a=node:tok_emb/out:[B, 16, 64], b=node:log_linear_block_0_o_proj0/out:[B, 16, 64]                                                                                                                                                                       out=[B, 16, 64]
+log_linear_block_0_ffn_norm0    rms_norm         x=node:log_linear_block_0_n18/out:[B, 16, 64]                                                                                                                                                                                                           out=[B, 16, 64]
+log_linear_block_0_ffn0         swiglu           x=node:log_linear_block_0_ffn_norm0/out:[B, 16, 64]                                                                                                                                                                                                     out=[B, 16, 64]
+log_linear_block_0_n21          add              a=node:log_linear_block_0_n18/out:[B, 16, 64], b=node:log_linear_block_0_ffn0/out:[B, 16, 64]                                                                                                                                                           out=[B, 16, 64]
+log_linear_block_1_attn_norm1   rms_norm         x=node:log_linear_block_0_n21/out:[B, 16, 64]                                                                                                                                                                                                           out=[B, 16, 64]
+log_linear_block_1_q_proj1      linear           x=node:log_linear_block_1_attn_norm1/out:[B, 16, 64]                                                                                                                                                                                                    out=[B, 16, 64]
+log_linear_block_1_n24          silu             x=node:log_linear_block_1_q_proj1/out:[B, 16, 64]                                                                                                                                                                                                       out=[B, 16, 64]
+log_linear_block_1_k_proj1      linear           x=node:log_linear_block_1_attn_norm1/out:[B, 16, 64]                                                                                                                                                                                                    out=[B, 16, 64]
+log_linear_block_1_n26          silu             x=node:log_linear_block_1_k_proj1/out:[B, 16, 64]                                                                                                                                                                                                       out=[B, 16, 64]
+log_linear_block_1_v_proj1      linear           x=node:log_linear_block_1_attn_norm1/out:[B, 16, 64]                                                                                                                                                                                                    out=[B, 16, 64]
+log_linear_block_1_lam_proj1    linear           x=node:log_linear_block_1_attn_norm1/out:[B, 16, 64]                                                                                                                                                                                                    out=[B, 16, 16]
+log_linear_block_1_n29          sigmoid          x=node:log_linear_block_1_lam_proj1/out:[B, 16, 16]                                                                                                                                                                                                     out=[B, 16, 16]
+log_linear_block_1_decay_proj1  linear           x=node:log_linear_block_1_attn_norm1/out:[B, 16, 64]                                                                                                                                                                                                    out=[B, 16, 4]
+log_linear_block_1_n31          softplus         x=node:log_linear_block_1_decay_proj1/out:[B, 16, 4]                                                                                                                                                                                                    out=[B, 16, 4]
+log_linear_block_1_n32          scale            x=node:log_linear_block_1_n31/out:[B, 16, 4]                                                                                                                                                                                                            out=[B, 16, 4]
+log_linear_block_1_scan1        log_linear_scan  q=node:log_linear_block_1_n24/out:[B, 16, 64], k=node:log_linear_block_1_n26/out:[B, 16, 64], v=node:log_linear_block_1_v_proj1/out:[B, 16, 64], lam=node:log_linear_block_1_n29/out:[B, 16, 16], log_decay=node:log_linear_block_1_n32/out:[B, 16, 4]  out=[B, 16, 64]
+log_linear_block_1_out_norm1    rms_norm         x=node:log_linear_block_1_scan1/out:[B, 16, 64]                                                                                                                                                                                                         out=[B, 16, 64]
+log_linear_block_1_gate_proj1   linear           x=node:log_linear_block_1_attn_norm1/out:[B, 16, 64]                                                                                                                                                                                                    out=[B, 16, 64]
+log_linear_block_1_n36          silu             x=node:log_linear_block_1_gate_proj1/out:[B, 16, 64]                                                                                                                                                                                                    out=[B, 16, 64]
+log_linear_block_1_n37          mul              a=node:log_linear_block_1_out_norm1/out:[B, 16, 64], b=node:log_linear_block_1_n36/out:[B, 16, 64]                                                                                                                                                      out=[B, 16, 64]
+log_linear_block_1_o_proj1      linear           x=node:log_linear_block_1_n37/out:[B, 16, 64]                                                                                                                                                                                                           out=[B, 16, 64]
+log_linear_block_1_n39          add              a=node:log_linear_block_0_n21/out:[B, 16, 64], b=node:log_linear_block_1_o_proj1/out:[B, 16, 64]                                                                                                                                                        out=[B, 16, 64]
+log_linear_block_1_ffn_norm1    rms_norm         x=node:log_linear_block_1_n39/out:[B, 16, 64]                                                                                                                                                                                                           out=[B, 16, 64]
+log_linear_block_1_ffn1         swiglu           x=node:log_linear_block_1_ffn_norm1/out:[B, 16, 64]                                                                                                                                                                                                     out=[B, 16, 64]
+log_linear_block_1_n42          add              a=node:log_linear_block_1_n39/out:[B, 16, 64], b=node:log_linear_block_1_ffn1/out:[B, 16, 64]                                                                                                                                                           out=[B, 16, 64]
+final_norm                      rms_norm         x=node:log_linear_block_1_n42/out:[B, 16, 64]                                                                                                                                                                                                           out=[B, 16, 64]
+lm_head                         linear           x=node:final_norm/out:[B, 16, 64]                                                                                                                                                                                                                       out=[B, 16, 128]
+```
+
+Parameters: 134,120. Architecture follows Guo, Yang, Goel, Xing, Dao, and Kim 2025, "Log-Linear Attention" (arXiv:2506.04761); parameter count checked against plain PyTorch: tok_emb 128·64 = 8,192, 2 blocks each (attn_norm 64 + q/k/v/gate/o_proj 5·4,096 + lam_proj 1,040 + decay_proj 260 + out_norm 64 + ffn_norm 64 + SwiGLU 36,864 = 58,836) = 117,672, final_norm 64, lm_head 64·128 = 8,192; total 8,192 + 117,672 + 64 + 8,192 = 134,120.
+
 ## Tiny LoopNet (Masked Looped Transformer for Chains)
 
 David Louapre's LoopNet architecture from the looped-transformers interactive study: 1-block prelude, 2-block weight-shared core looped 6 times via loop() with zero-initialized carried state and additive prelude injection, 1-block coda, LayerNorm, last-token query pooling, and linear classification head. Uses masked_attention with a per-example boolean key mask.
@@ -4142,6 +4228,98 @@ lm_head                   linear     x=node:final_norm/out:[B, 64, 64]          
 ```
 
 Parameters: 389,376. Architecture follows Lahoti, Li, Chen, Wang, Bick, Kolter, Dao, and Gu 2026, "Mamba-3: Improved Sequence Modeling using State Space Principles" (arXiv:2603.15569); parameter count checked against plain PyTorch: tok_emb 256·64 = 16,384, 4 blocks each (ssm_norm 64 + mamba3 52,144 + ffn_norm 64 + SwiGLU 36,864 = 89,136) = 356,544, final_norm 64, lm_head 64·256 = 16,384; total 16,384 + 356,544 + 64 + 16,384 = 389,376.
+
+## Tiny MesaNet Locally Optimal Test-Time Training Language Model
+
+A 16-token causal MesaNet language model: token embeddings followed by 2 pre-RMSNorm Mesa blocks (short causal depthwise conv1d + SiLU + L2-norm on Q/K, 4-head exponentially-weighted ridge regression solved via 4-step chunked Conjugate Gradient with learned per-head diagonal regularization, SiLU-gated RMSNorm output, and SwiGLU FFNs), final RMSNorm, and a linear LM head. Supports O(1) recurrent InferenceCache streaming and runtime-tunable cg_steps.
+
+`examples/networks/mesanet_tiny.hndl`
+
+```python
+# MesaNet (arXiv:2506.05233) causal language model combining short causal depthwise
+# conv1d + L2-normalized Q/K projections, exponentially-weighted ridge regression
+# solved via chunkwise Conjugate Gradient (mesa_scan), SiLU output gating, and
+# SwiGLU feed-forward blocks with O(1) recurrent InferenceCache streaming.
+
+def mesa_block(h):
+    u = rms_norm(h, name="mesa_norm")
+    q = l2_norm(silu(conv1d(linear(u, 32, bias=False, name="q_proj"), 32, 4, groups="depthwise", causal=True, channels_last=True, name="conv_q")))
+    k = l2_norm(silu(conv1d(linear(u, 32, bias=False, name="k_proj"), 32, 4, groups="depthwise", causal=True, channels_last=True, name="conv_k")))
+    v = linear(u, 32, bias=False, name="v_proj")
+    forget = sigmoid(linear(u, 4, name="forget_proj"))
+    beta = sigmoid(linear(u, 4, name="beta_proj"))
+    y = mesa_scan(q, k, v, forget, beta, 4, cg_steps=4, chunk_size=8, name="mesa")
+    y = mul(rms_norm(y, name="out_norm"), silu(linear(u, 32, bias=False, name="gate_proj")))
+    h = add(h, linear(y, 32, bias=False, name="o_proj"))
+    h = add(h, swiglu(rms_norm(h, name="ffn_norm"), 96, bias=False, name="ffn"))
+    return h
+
+h = embedding(128, 32, name="tok_emb")
+for _ in range(2):
+    h = mesa_block(h)
+rms_norm(h, name="final_norm")
+linear(bias=False, name="lm_head")
+```
+
+Input `['B', 16]` (`input_dtype="int64"`) → output `['B', 16, 128]`.
+
+```text
+Network: [B, 16] -> [B, 16, 128]  dtype=float32  input_dtype=int64
+name                       operation  input shapes                                                                                                                                                                                                           output shapes
+tok_emb                    embedding  ids=input:x:[B, 16]                                                                                                                                                                                                    out=[B, 16, 32]
+mesa_block_0_mesa_norm0    rms_norm   x=node:tok_emb/out:[B, 16, 32]                                                                                                                                                                                         out=[B, 16, 32]
+mesa_block_0_q_proj0       linear     x=node:mesa_block_0_mesa_norm0/out:[B, 16, 32]                                                                                                                                                                         out=[B, 16, 32]
+mesa_block_0_conv_q0       conv1d     x=node:mesa_block_0_q_proj0/out:[B, 16, 32]                                                                                                                                                                            out=[B, 16, 32]
+mesa_block_0_n4            silu       x=node:mesa_block_0_conv_q0/out:[B, 16, 32]                                                                                                                                                                            out=[B, 16, 32]
+mesa_block_0_n5            l2_norm    x=node:mesa_block_0_n4/out:[B, 16, 32]                                                                                                                                                                                 out=[B, 16, 32]
+mesa_block_0_k_proj0       linear     x=node:mesa_block_0_mesa_norm0/out:[B, 16, 32]                                                                                                                                                                         out=[B, 16, 32]
+mesa_block_0_conv_k0       conv1d     x=node:mesa_block_0_k_proj0/out:[B, 16, 32]                                                                                                                                                                            out=[B, 16, 32]
+mesa_block_0_n8            silu       x=node:mesa_block_0_conv_k0/out:[B, 16, 32]                                                                                                                                                                            out=[B, 16, 32]
+mesa_block_0_n9            l2_norm    x=node:mesa_block_0_n8/out:[B, 16, 32]                                                                                                                                                                                 out=[B, 16, 32]
+mesa_block_0_v_proj0       linear     x=node:mesa_block_0_mesa_norm0/out:[B, 16, 32]                                                                                                                                                                         out=[B, 16, 32]
+mesa_block_0_forget_proj0  linear     x=node:mesa_block_0_mesa_norm0/out:[B, 16, 32]                                                                                                                                                                         out=[B, 16, 4]
+mesa_block_0_n12           sigmoid    x=node:mesa_block_0_forget_proj0/out:[B, 16, 4]                                                                                                                                                                        out=[B, 16, 4]
+mesa_block_0_beta_proj0    linear     x=node:mesa_block_0_mesa_norm0/out:[B, 16, 32]                                                                                                                                                                         out=[B, 16, 4]
+mesa_block_0_n14           sigmoid    x=node:mesa_block_0_beta_proj0/out:[B, 16, 4]                                                                                                                                                                          out=[B, 16, 4]
+mesa_block_0_mesa0         mesa_scan  q=node:mesa_block_0_n5/out:[B, 16, 32], k=node:mesa_block_0_n9/out:[B, 16, 32], v=node:mesa_block_0_v_proj0/out:[B, 16, 32], forget=node:mesa_block_0_n12/out:[B, 16, 4], beta=node:mesa_block_0_n14/out:[B, 16, 4]    out=[B, 16, 32]
+mesa_block_0_out_norm0     rms_norm   x=node:mesa_block_0_mesa0/out:[B, 16, 32]                                                                                                                                                                              out=[B, 16, 32]
+mesa_block_0_gate_proj0    linear     x=node:mesa_block_0_mesa_norm0/out:[B, 16, 32]                                                                                                                                                                         out=[B, 16, 32]
+mesa_block_0_n18           silu       x=node:mesa_block_0_gate_proj0/out:[B, 16, 32]                                                                                                                                                                         out=[B, 16, 32]
+mesa_block_0_n19           mul        a=node:mesa_block_0_out_norm0/out:[B, 16, 32], b=node:mesa_block_0_n18/out:[B, 16, 32]                                                                                                                                 out=[B, 16, 32]
+mesa_block_0_o_proj0       linear     x=node:mesa_block_0_n19/out:[B, 16, 32]                                                                                                                                                                                out=[B, 16, 32]
+mesa_block_0_n21           add        a=node:tok_emb/out:[B, 16, 32], b=node:mesa_block_0_o_proj0/out:[B, 16, 32]                                                                                                                                            out=[B, 16, 32]
+mesa_block_0_ffn_norm0     rms_norm   x=node:mesa_block_0_n21/out:[B, 16, 32]                                                                                                                                                                                out=[B, 16, 32]
+mesa_block_0_ffn0          swiglu     x=node:mesa_block_0_ffn_norm0/out:[B, 16, 32]                                                                                                                                                                          out=[B, 16, 32]
+mesa_block_0_n24           add        a=node:mesa_block_0_n21/out:[B, 16, 32], b=node:mesa_block_0_ffn0/out:[B, 16, 32]                                                                                                                                      out=[B, 16, 32]
+mesa_block_1_mesa_norm1    rms_norm   x=node:mesa_block_0_n24/out:[B, 16, 32]                                                                                                                                                                                out=[B, 16, 32]
+mesa_block_1_q_proj1       linear     x=node:mesa_block_1_mesa_norm1/out:[B, 16, 32]                                                                                                                                                                         out=[B, 16, 32]
+mesa_block_1_conv_q1       conv1d     x=node:mesa_block_1_q_proj1/out:[B, 16, 32]                                                                                                                                                                            out=[B, 16, 32]
+mesa_block_1_n28           silu       x=node:mesa_block_1_conv_q1/out:[B, 16, 32]                                                                                                                                                                            out=[B, 16, 32]
+mesa_block_1_n29           l2_norm    x=node:mesa_block_1_n28/out:[B, 16, 32]                                                                                                                                                                                out=[B, 16, 32]
+mesa_block_1_k_proj1       linear     x=node:mesa_block_1_mesa_norm1/out:[B, 16, 32]                                                                                                                                                                         out=[B, 16, 32]
+mesa_block_1_conv_k1       conv1d     x=node:mesa_block_1_k_proj1/out:[B, 16, 32]                                                                                                                                                                            out=[B, 16, 32]
+mesa_block_1_n32           silu       x=node:mesa_block_1_conv_k1/out:[B, 16, 32]                                                                                                                                                                            out=[B, 16, 32]
+mesa_block_1_n33           l2_norm    x=node:mesa_block_1_n32/out:[B, 16, 32]                                                                                                                                                                                out=[B, 16, 32]
+mesa_block_1_v_proj1       linear     x=node:mesa_block_1_mesa_norm1/out:[B, 16, 32]                                                                                                                                                                         out=[B, 16, 32]
+mesa_block_1_forget_proj1  linear     x=node:mesa_block_1_mesa_norm1/out:[B, 16, 32]                                                                                                                                                                         out=[B, 16, 4]
+mesa_block_1_n36           sigmoid    x=node:mesa_block_1_forget_proj1/out:[B, 16, 4]                                                                                                                                                                        out=[B, 16, 4]
+mesa_block_1_beta_proj1    linear     x=node:mesa_block_1_mesa_norm1/out:[B, 16, 32]                                                                                                                                                                         out=[B, 16, 4]
+mesa_block_1_n38           sigmoid    x=node:mesa_block_1_beta_proj1/out:[B, 16, 4]                                                                                                                                                                          out=[B, 16, 4]
+mesa_block_1_mesa1         mesa_scan  q=node:mesa_block_1_n29/out:[B, 16, 32], k=node:mesa_block_1_n33/out:[B, 16, 32], v=node:mesa_block_1_v_proj1/out:[B, 16, 32], forget=node:mesa_block_1_n36/out:[B, 16, 4], beta=node:mesa_block_1_n38/out:[B, 16, 4]  out=[B, 16, 32]
+mesa_block_1_out_norm1     rms_norm   x=node:mesa_block_1_mesa1/out:[B, 16, 32]                                                                                                                                                                              out=[B, 16, 32]
+mesa_block_1_gate_proj1    linear     x=node:mesa_block_1_mesa_norm1/out:[B, 16, 32]                                                                                                                                                                         out=[B, 16, 32]
+mesa_block_1_n42           silu       x=node:mesa_block_1_gate_proj1/out:[B, 16, 32]                                                                                                                                                                         out=[B, 16, 32]
+mesa_block_1_n43           mul        a=node:mesa_block_1_out_norm1/out:[B, 16, 32], b=node:mesa_block_1_n42/out:[B, 16, 32]                                                                                                                                 out=[B, 16, 32]
+mesa_block_1_o_proj1       linear     x=node:mesa_block_1_n43/out:[B, 16, 32]                                                                                                                                                                                out=[B, 16, 32]
+mesa_block_1_n45           add        a=node:mesa_block_0_n24/out:[B, 16, 32], b=node:mesa_block_1_o_proj1/out:[B, 16, 32]                                                                                                                                   out=[B, 16, 32]
+mesa_block_1_ffn_norm1     rms_norm   x=node:mesa_block_1_n45/out:[B, 16, 32]                                                                                                                                                                                out=[B, 16, 32]
+mesa_block_1_ffn1          swiglu     x=node:mesa_block_1_ffn_norm1/out:[B, 16, 32]                                                                                                                                                                          out=[B, 16, 32]
+mesa_block_1_n48           add        a=node:mesa_block_1_n45/out:[B, 16, 32], b=node:mesa_block_1_ffn1/out:[B, 16, 32]                                                                                                                                      out=[B, 16, 32]
+final_norm                 rms_norm   x=node:mesa_block_1_n48/out:[B, 16, 32]                                                                                                                                                                                out=[B, 16, 32]
+lm_head                    linear     x=node:final_norm/out:[B, 16, 32]                                                                                                                                                                                      out=[B, 16, 128]
+```
+
+Parameters: 38,320. Architecture follows von Oswald, Scherrer, Kobayashi, Versari, Yang, Mittal, Pascanu, Agüera y Arcas, and Sacramento 2025/2026, "MesaNet: Sequence Modeling by Locally Optimal Test-Time Training" (arXiv:2506.05233); parameter count checked against plain PyTorch: tok_emb 128·32 = 4,096, 2 blocks each (mesa_norm 32 + q/k/v/gate/o_proj 5·1,024 + depthwise conv_q/conv_k 2·160 + forget/beta_proj 2·132 + mesa lambda_raw 32 + out_norm 32 + ffn_norm 32 + SwiGLU 9,216 = 15,048) = 30,096, final_norm 32, lm_head 32·128 = 4,096; total 4,096 + 30,096 + 32 + 4,096 = 38,320.
 
 ## Tiny DeepSeek mHC Causal Decoder
 

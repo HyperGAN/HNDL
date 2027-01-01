@@ -1,0 +1,23 @@
+# MesaNet (arXiv:2506.05233) causal language model combining short causal depthwise
+# conv1d + L2-normalized Q/K projections, exponentially-weighted ridge regression
+# solved via chunkwise Conjugate Gradient (mesa_scan), SiLU output gating, and
+# SwiGLU feed-forward blocks with O(1) recurrent InferenceCache streaming.
+
+def mesa_block(h):
+    u = rms_norm(h, name="mesa_norm")
+    q = l2_norm(silu(conv1d(linear(u, 32, bias=False, name="q_proj"), 32, 4, groups="depthwise", causal=True, channels_last=True, name="conv_q")))
+    k = l2_norm(silu(conv1d(linear(u, 32, bias=False, name="k_proj"), 32, 4, groups="depthwise", causal=True, channels_last=True, name="conv_k")))
+    v = linear(u, 32, bias=False, name="v_proj")
+    forget = sigmoid(linear(u, 4, name="forget_proj"))
+    beta = sigmoid(linear(u, 4, name="beta_proj"))
+    y = mesa_scan(q, k, v, forget, beta, 4, cg_steps=4, chunk_size=8, name="mesa")
+    y = mul(rms_norm(y, name="out_norm"), silu(linear(u, 32, bias=False, name="gate_proj")))
+    h = add(h, linear(y, 32, bias=False, name="o_proj"))
+    h = add(h, swiglu(rms_norm(h, name="ffn_norm"), 96, bias=False, name="ffn"))
+    return h
+
+h = embedding(128, 32, name="tok_emb")
+for _ in range(2):
+    h = mesa_block(h)
+rms_norm(h, name="final_norm")
+linear(bias=False, name="lm_head")
