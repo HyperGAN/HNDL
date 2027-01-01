@@ -10,12 +10,13 @@ from .errors import HNDLError
 _get_tracing_state = torch._C._get_tracing_state
 
 _TOKENWISE = frozenset({
-    "embedding", "int_remap", "linear", "relu", "gelu", "silu", "sigmoid", "tanh", "elu",
+    "embedding", "int_remap", "linear", "relu", "gelu", "silu", "sigmoid", "tanh", "elu", "erf",
     "leaky_relu", "quick_gelu", "hardswish", "mish", "softplus", "clamp",
     "identity", "dropout", "drop_path",
     "layer_norm", "rms_norm", "l2_norm", "softmax", "sinkhorn", "dy_tanh", "learned_scale",
     "scale", "cast", "add", "sub", "mul", "broadcast_mul", "broadcast_add", "broadcast_sub", "broadcast_div", "where",
     "zeros_like", "stop_grad", "birkhoff_mix", "matmul", "einsum", "transpose", "repeat", "sum", "mean",
+    "sqrt", "log", "floor", "parameter", "slice",
     "swiglu", "feed_forward", "moe", "product_key_experts", "adaptive_norm", "adaln_zero", "split",
     "chunk", "concat", "stack", "flip", "rfft", "irfft", "query_merge", "quantize", "sinusoidal_embed", "cumsum", "shift",
     "upsample",
@@ -185,6 +186,9 @@ def _axes_info(model, *, input_axes=None):
                 or getattr(layer, "_hndl_streaming_safe", False)):
             raise HNDLError("E_UNSUPPORTED", f"{alias} {node.id!r} has no verified incremental sequence contract")
         streaming = [port for port, ref in node.inputs.items() if ref in axes]
+        if alias == "parameter":
+            # Parameter emits a static [B, *shape] tensor independent of streaming chunk length.
+            continue
         if not streaming:
             if cached:
                 raise HNDLError("E_UNSUPPORTED", f"cached node {node.id!r} must consume a sequence")
@@ -206,9 +210,9 @@ def _axes_info(model, *, input_axes=None):
         elif alias in {"cumsum", "shift"}:
             if not cached and (layer.dim % len(input_shape)) in {0, stream_axis}:
                 raise HNDLError("E_UNSUPPORTED", f"incremental {alias} cannot mix the batch or sequence axis")
-        elif alias == "flip":
+        elif alias in {"flip", "slice"}:
             if (layer.dim % len(input_shape)) in {0, stream_axis}:
-                raise HNDLError("E_UNSUPPORTED", "incremental flip cannot mix the batch or sequence axis")
+                raise HNDLError("E_UNSUPPORTED", f"incremental {alias} cannot mix the batch or sequence axis")
         elif alias == "repeat":
             if (layer.dim % len(input_shape)) in {0, stream_axis}:
                 raise HNDLError("E_UNSUPPORTED", "incremental repeat cannot mix the batch or sequence axis")
@@ -231,6 +235,8 @@ def _axes_info(model, *, input_axes=None):
                 stream_axis != 1
                 or getattr(layer, "spatial_shape", (0, 0)) != (0, 0)
                 or getattr(layer, "grid_shape", ())
+                or getattr(layer, "axes_dims", ())
+                or getattr(layer, "skip_prefix", 0) > 0
                 or getattr(layer, "mode", "axial") != "axial"
                 or getattr(layer, "rope_scaling", "none") == "yarn"
                 or "coords" in node.inputs

@@ -40,7 +40,7 @@ from .operators.latent_attention import LatentAttention
 from .operators.linear import Linear
 from .operators.moe import MixtureOfExperts
 from .operators.resblock import ResBlock
-from .operators.rope import RoPE, _static_nd_coords, compute_rope_tables
+from .operators.rope import RoPE, _resolve_rotary_dim, _static_nd_coords, compute_rope_tables
 from .operators.sdpa import (
     SDPA,
     _causal_bias as _sdpa_causal_bias,
@@ -804,21 +804,26 @@ def _freeze_leaf_caches(
         if module._has_coords:
             module._cache.clear()
             return
+        rot_len = seq_len - int(getattr(module, "skip_prefix", 0))
+        if rot_len <= 0:
+            module._cache.clear()
+            return
         if module.mode != "axial":
             dev, dt = _infer_module_device_dtype(module, device, dtype)
             calc_dtype = torch.float64 if dt == torch.float64 else torch.float32
             with torch.no_grad():
-                coords = _static_nd_coords(seq_len, module.spatial_shape, module.grid_shape, dev, calc_dtype)
+                coords = _static_nd_coords(rot_len, module.spatial_shape, module.grid_shape, dev, calc_dtype)
             module.register_buffer("_frozen_rope_coords", coords.detach().clone())
             module._cache.clear()
             return
         head_dim = x_shape[3] if len(x_shape) == 4 else (x_shape[2] // module.heads)
         if not isinstance(head_dim, int):
             return
+        rotary_dim = _resolve_rotary_dim(head_dim, float(getattr(module, "partial_rotary_factor", 1.0)))
         with torch.no_grad():
             cos, sin = compute_rope_tables(
-                seq_len,
-                head_dim,
+                rot_len,
+                rotary_dim,
                 device,
                 dtype,
                 theta=module.theta,
@@ -826,6 +831,7 @@ def _freeze_leaf_caches(
                 rope_scale=module.rope_scale,
                 spatial_shape=module.spatial_shape,
                 grid_shape=module.grid_shape,
+                axes_dims=getattr(module, "axes_dims", ()),
             )
         module.register_buffer("_frozen_rope_cos", cos.detach().clone())
         module.register_buffer("_frozen_rope_sin", sin.detach().clone())

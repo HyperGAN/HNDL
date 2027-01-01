@@ -42,8 +42,10 @@ _ALWAYS_STATELESS_OPS: frozenset[str] = frozenset({
     "dropout@1",
     "einsum@1",
     "elu@1",
+    "erf@1",
     "flatten@1",
     "flip@1",
+    "floor@1",
     "fold_batch@1",
     "gather_token@1",
     "gelu@1",
@@ -56,6 +58,7 @@ _ALWAYS_STATELESS_OPS: frozenset[str] = frozenset({
     "irfft@1",
     "l2_norm@1",
     "leaky_relu@1",
+    "log@1",
     "matmul@1",
     "max_pool2d@1",
     "mean@1",
@@ -67,6 +70,7 @@ _ALWAYS_STATELESS_OPS: frozenset[str] = frozenset({
     "patch_unfold@1",
     "permute@1",
     "pixel_shuffle@1",
+    "pixel_unshuffle@1",
     "pool_tokens@1",
     "quick_gelu@1",
     "relu@1",
@@ -79,9 +83,11 @@ _ALWAYS_STATELESS_OPS: frozenset[str] = frozenset({
     "sigmoid@1",
     "silu@1",
     "sinkhorn@1",
+    "slice@1",
     "softmax@1",
     "softplus@1",
     "split@1",
+    "sqrt@1",
     "stack@1",
     "stochastic_depth@1",
     "stop_grad@1",
@@ -236,11 +242,17 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
         dim = int(in_s["x"][-1])
         return (op, max_len, dim)
 
+    if op == "parameter@1":
+        shape = tuple(int(d) for d in (args.get("shape") or out_s["out"][1:]))
+        return (op, shape)
+
     if op == "rope@1":
         mode = str(args.get("mode", "axial"))
         x_s = in_s["x"]
         heads = int(args.get("heads", 1))
         head_dim = int(x_s[3]) if len(x_s) == 4 else (int(x_s[2]) // heads)
+        partial = float(args.get("partial_rotary_factor", 1.0))
+        rotary_dim = head_dim if partial == 1.0 else int(head_dim * partial + 1e-9)
         if "coords" in in_s:
             coord_dim = int(in_s["coords"][2])
         elif args.get("grid_shape"):
@@ -250,7 +262,7 @@ def _param_shape_signature(node: ResolvedNode) -> tuple[Any, ...]:
         else:
             coord_dim = 1
         block_size = int(args.get("block_size", 2))
-        return (op, mode, heads, head_dim, coord_dim, block_size)
+        return (op, mode, heads, rotary_dim, coord_dim, block_size)
 
     if op == "cls_token@1":
         return (op, int(in_s["x"][-1]))

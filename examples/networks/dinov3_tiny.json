@@ -1,0 +1,11 @@
+{
+  "title": "Tiny DINOv3 Vision Transformer with Register Tokens and Gram Matrix",
+  "description": "A 32×32 DINOv3 Vision Transformer: 8×8 patch embedding, learnable [CLS] plus 4 register prefix tokens via parameter(), 2 Transformer blocks with 2D Axial RoPE skipping the 5 prefix tokens (skip_prefix=5), bias-free key projections, per-channel LayerScale, and SwiGLU FFNs, emitting both the [CLS] representation and the L2-normalized patch Gram matrix.",
+  "input_shape": ["B", 3, 32, 32],
+  "output_shape": {
+    "cls": ["B", 64],
+    "gram": ["B", 16, 16]
+  },
+  "parameters": 96512,
+  "reference": "Architecture follows Siméoni et al. 2025, \"DINOv3\" (arXiv:2508.10104, transformers modeling_dinov3_vit.py); parameter count checked against plain PyTorch: patch_embed 64·3·8·8+64 = 12,352, prefix_tokens 5·64 = 320, 2 DINOv3 blocks each (norm1 128, q_proj 4,160, k_proj 4,096, v_proj 4,160, o_proj 4,160, ls1 64, norm2 128, SwiGLU 24,896, ls2 64; block total 41,856) = 83,712, final_norm 128; total = 96,512."
+}

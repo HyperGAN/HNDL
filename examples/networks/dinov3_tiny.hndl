@@ -1,0 +1,33 @@
+# DINOv3 Vision Transformer (arXiv:2508.10104 / modeling_dinov3_vit.py) at tiny
+# 32x32 scale (8x8 patches -> 16 patch tokens): learnable [CLS] + R=4 register
+# prefix tokens via parameter(), 2D Axial RoPE with skip_prefix=5 keeping prefix
+# tokens unrotated, per-channel LayerScale, SwiGLU FFN, and L2-normalized patch
+# Gram matrix readout for Gram anchoring.
+
+def dinov3_block(h):
+    n1 = layer_norm(h, name="norm1")
+    q = linear(n1, 64, bias=True, name="q_proj")
+    k = linear(n1, 64, bias=False, name="k_proj")
+    v = linear(n1, 64, bias=True, name="v_proj")
+    qr = rope(q, 4, spatial_shape=(4, 4), skip_prefix=5, name="rope_q")
+    kr = rope(k, 4, spatial_shape=(4, 4), skip_prefix=5, name="rope_k")
+    a = linear(sdpa(qr, kr, v, 4, name="sdpa"), 64, bias=True, name="o_proj")
+    h = add(h, learned_scale(a, per_channel=True, init_value=0.1, name="ls1"), name="attn_res")
+
+    n2 = layer_norm(h, name="norm2")
+    f = swiglu(n2, 128, bias=True, name="ffn")
+    return add(h, learned_scale(f, per_channel=True, init_value=0.1, name="ls2"), name="ffn_res")
+
+
+patches = patch_embed(x, 64, 8, name="patch_embed")
+prefix = parameter(x, 5, 64, init_std=0.02, role="embedding", name="prefix_tokens")
+h = concat(prefix, patches, axis=1, name="prepend_prefix")
+
+h = dinov3_block(h, name="block_0")
+h = dinov3_block(h, name="block_1")
+
+h = layer_norm(h, name="final_norm")
+cls = reshape(slice(h, 1, 0, 1, name="cls_slice"), 64, name="cls_squeeze")
+patch_out = slice(h, 1, 5, 0, name="patch_slice")
+patch_norm = l2_norm(patch_out, dim=-1, name="patch_l2")
+gram = matmul(patch_norm, transpose(patch_norm, 1, 2, name="patch_t"), name="gram_matrix")

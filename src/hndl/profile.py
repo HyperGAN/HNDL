@@ -231,6 +231,11 @@ def _compute_node_parameters(
         params = num_emb * emb_dim
         return params, params
 
+    if alias == "parameter":
+        shape = args.get("shape") or out_shapes["out"][1:]
+        count = math.prod(shape)
+        return count, count
+
     if alias == "cls_token":
         dim = in_shapes["x"][-1]
         return dim, dim
@@ -248,6 +253,8 @@ def _compute_node_parameters(
         x_s = in_shapes["x"]
         heads = int(args.get("heads", 1))
         head_dim = x_s[3] if len(x_s) == 4 else (x_s[2] // heads)
+        partial = float(args.get("partial_rotary_factor", 1.0))
+        rotary_dim = head_dim if partial == 1.0 else int(head_dim * partial + 1e-9)
         if "coords" in in_shapes:
             coord_dim = in_shapes["coords"][2]
         elif args.get("grid_shape"):
@@ -257,10 +264,10 @@ def _compute_node_parameters(
         else:
             coord_dim = 1
         if mode == "mixed":
-            params = heads * (head_dim // 2) * coord_dim
+            params = heads * (rotary_dim // 2) * coord_dim
             return params, params
         block_size = int(args.get("block_size", 2))
-        num_blocks = head_dim // block_size
+        num_blocks = rotary_dim // block_size
         if mode == "commuting_ap":
             params = heads * num_blocks * block_size * block_size
             return params, params
@@ -308,7 +315,8 @@ def _compute_node_parameters(
     if alias == "dy_tanh":
         dim = args.get("dim") or in_shapes["x"][-1]
         affine = args.get("affine", True)
-        params = 1 + (2 * dim if affine else 0)
+        learn_shift = bool(args.get("learn_shift", False))
+        params = 1 + (1 if learn_shift else 0) + (2 * dim if affine else 0)
         return params, params
 
     if alias == "snake":
@@ -1381,16 +1389,21 @@ def _compute_node_flops(
 
     if alias == "rope":
         mode = str(args.get("mode", "axial"))
-        if mode == "axial":
-            return 2 * out_elements
         x_s = in_shapes["x"]
         heads = int(args.get("heads", 1))
+        skip_prefix = int(args.get("skip_prefix", 0))
+        partial = float(args.get("partial_rotary_factor", 1.0))
         if len(x_s) == 4:
             b, h_eff, t, head_dim = x_s
         else:
             b, t, d = x_s
             h_eff = heads
             head_dim = d // heads
+        rot_t = max(0, t - skip_prefix)
+        rotary_dim = head_dim if partial == 1.0 else int(head_dim * partial + 1e-9)
+        rot_elems = b * h_eff * rot_t * rotary_dim
+        if mode == "axial":
+            return 2 * rot_elems
         if "coords" in in_shapes:
             coord_dim = in_shapes["coords"][2]
             b_c = b
@@ -1404,17 +1417,20 @@ def _compute_node_flops(
             coord_dim = 1
             b_c = 1
         if mode == "mixed":
-            angle_flops = 2 * b_c * heads * t * (head_dim // 2) * coord_dim
-            return angle_flops + 4 * out_elements
+            angle_flops = 2 * b_c * heads * rot_t * (rotary_dim // 2) * coord_dim
+            return angle_flops + 4 * rot_elems
         block_size = int(args.get("block_size", 2))
-        num_blocks = head_dim // block_size
+        num_blocks = rotary_dim // block_size
         # Matrix exponential per block (~20 * b^3) + block matmul (2 * b^2 per token-block)
-        gen_flops = (2 * b_c * heads * t * num_blocks * coord_dim) if mode == "commuting_ld" else 0
-        exp_flops = b_c * heads * t * num_blocks * (20 * block_size**3)
-        apply_flops = 2 * b * h_eff * t * num_blocks * block_size * block_size
+        gen_flops = (2 * b_c * heads * rot_t * num_blocks * coord_dim) if mode == "commuting_ld" else 0
+        exp_flops = b_c * heads * rot_t * num_blocks * (20 * block_size**3)
+        apply_flops = 2 * b * h_eff * rot_t * num_blocks * block_size * block_size
         return gen_flops + exp_flops + apply_flops
 
-    if alias in ("stop_grad", "shift", "patch_unfold", "patch_fold", "fold_batch", "unfold_batch", "flip", "repeat"):
+    if alias in (
+        "stop_grad", "shift", "patch_unfold", "patch_fold", "fold_batch", "unfold_batch",
+        "flip", "repeat", "parameter", "slice", "pixel_unshuffle",
+    ):
         return 0
 
     if alias in ("zeros_like", "cumsum"):
@@ -1426,10 +1442,16 @@ def _compute_node_flops(
     if alias in ("layer_norm", "group_norm", "batch_norm", "instance_norm", "adaptive_norm"):
         return 8 * out_elements
 
-    if alias in ("gelu", "silu", "mish", "dy_tanh"):
+    if alias in ("gelu", "silu", "mish", "dy_tanh", "erf"):
         return 8 * out_elements
 
-    if alias in ("relu", "clamp", "where"):
+    if alias == "log":
+        return 4 * out_elements
+
+    if alias == "sqrt":
+        return 2 * out_elements
+
+    if alias in ("relu", "clamp", "where", "floor"):
         return 1 * out_elements
 
     if alias in ("add", "sub", "mul", "broadcast_add", "broadcast_mul", "broadcast_sub"):
@@ -1800,6 +1822,8 @@ def _static_node_state(
     if alias == "dy_tanh":
         dim = int(args.get("dim") or in_shapes["x"][-1])
         params["alpha"] = ()
+        if args.get("learn_shift", False):
+            params["shift"] = ()
         if args.get("affine", True):
             params["gamma"] = (dim,)
             params["beta"] = (dim,)
@@ -1820,6 +1844,11 @@ def _static_node_state(
             params["gamma"] = tuple(width if i == axis else 1 for i, width in enumerate(x_s))
         else:
             params["gamma"] = (1,)
+        return params, buffers
+
+    if alias == "parameter":
+        shape = tuple(int(d) for d in (args.get("shape") or out_shapes["out"][1:]))
+        params["weight"] = (1, *shape)
         return params, buffers
 
     if alias == "cls_token":
@@ -1851,6 +1880,8 @@ def _static_node_state(
         x_s = in_shapes["x"]
         heads = int(args.get("heads", 1))
         head_dim = x_s[3] if len(x_s) == 4 else (x_s[2] // heads)
+        partial = float(args.get("partial_rotary_factor", 1.0))
+        rotary_dim = head_dim if partial == 1.0 else int(head_dim * partial + 1e-9)
         if "coords" in in_shapes:
             coord_dim = in_shapes["coords"][2]
         elif args.get("grid_shape"):
@@ -1860,10 +1891,10 @@ def _static_node_state(
         else:
             coord_dim = 1
         if mode == "mixed":
-            params["freqs"] = (heads, head_dim // 2, coord_dim)
+            params["freqs"] = (heads, rotary_dim // 2, coord_dim)
             return params, buffers
         block_size = int(args.get("block_size", 2))
-        num_blocks = head_dim // block_size
+        num_blocks = rotary_dim // block_size
         params["skew_bases"] = (heads, num_blocks, block_size, block_size)
         if mode == "commuting_ld":
             params["axis_scales"] = (heads, num_blocks, coord_dim)

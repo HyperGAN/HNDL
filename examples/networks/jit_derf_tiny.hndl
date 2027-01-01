@@ -1,0 +1,58 @@
+# Just Image Transformer (JiT, arXiv:2511.13720) with Dynamic Erf normalization
+# (Derf, arXiv:2512.10938) at 32x32 raw-pixel scale: VAE-free patch_unfold(8) ->
+# low-rank bottleneck patch embedding (192 -> 16 -> 64), 4 learnable in-context
+# class tokens via parameter() + concat() + slice(), Derf pointwise norm
+# dy_tanh(fn="erf", learn_shift=True), AdaLN modulation with scale(bias=1.0),
+# QK-RMSNorm, 2D Axial RoPE with skip_prefix=4, SwiGLU, and direct clean-pixel
+# patch_fold reconstruction.
+
+def jit_derf_block(h, c):
+    mod = linear(silu(c, name="mod_act"), 384, name="mod_proj")
+    shift_a, scale_a, gate_a, shift_m, scale_m, gate_m = chunk(mod, 6, dim=1)
+
+    d_a = dy_tanh(h, init_alpha=0.5, fn="erf", learn_shift=True, name="derf_attn")
+    h_a = broadcast_add(
+        broadcast_mul(d_a, reshape(scale(scale_a, 1.0, bias=1.0), 1, 64)),
+        reshape(shift_a, 1, 64),
+    )
+    q = linear(h_a, 64, bias=True, name="q_proj")
+    k = linear(h_a, 64, bias=True, name="k_proj")
+    v = linear(h_a, 64, bias=True, name="v_proj")
+    q = reshape(rms_norm(reshape(q, 20, 4, 16), name="q_norm"), 20, 64)
+    k = reshape(rms_norm(reshape(k, 20, 4, 16), name="k_norm"), 20, 64)
+    qr = rope(q, 4, spatial_shape=(4, 4), skip_prefix=4, name="rope_q")
+    kr = rope(k, 4, spatial_shape=(4, 4), skip_prefix=4, name="rope_k")
+    a = linear(sdpa(qr, kr, v, 4, name="sdpa"), 64, bias=True, name="o_proj")
+    h = add(h, broadcast_mul(a, reshape(gate_a, 1, 64)), name="attn_res")
+
+    d_m = dy_tanh(h, init_alpha=0.5, fn="erf", learn_shift=True, name="derf_ffn")
+    h_m = broadcast_add(
+        broadcast_mul(d_m, reshape(scale(scale_m, 1.0, bias=1.0), 1, 64)),
+        reshape(shift_m, 1, 64),
+    )
+    f = swiglu(h_m, 128, bias=False, name="ffn")
+    return add(h, broadcast_mul(f, reshape(gate_m, 1, 64)), name="ffn_res")
+
+
+raw_patches = patch_unfold(x, 8, name="patch_unfold")
+p_low = linear(raw_patches, 16, bias=False, name="bottleneck_down")
+patches = linear(p_low, 64, bias=True, name="bottleneck_up")
+
+ic_base = parameter(x, 4, 64, init_std=0.02, role="embedding", name="ic_tokens")
+ic_cond = reshape(linear(cond, 64, name="ic_cond_proj"), 1, 64, name="ic_cond_unsq")
+ic_tok = broadcast_add(ic_base, ic_cond, name="ic_fuse")
+h = concat(ic_tok, patches, axis=1, name="prepend_ic")
+
+h = jit_derf_block(h, cond, name="block_0")
+h = jit_derf_block(h, cond, name="block_1")
+
+h_patch = slice(h, 1, 4, 0, name="drop_ic")
+f_mod = linear(silu(cond, name="final_mod_act"), 128, name="final_mod_proj")
+f_shift, f_scale = chunk(f_mod, 2, dim=1)
+h_out = dy_tanh(h_patch, init_alpha=0.5, fn="erf", learn_shift=True, name="final_derf")
+h_out = broadcast_add(
+    broadcast_mul(h_out, reshape(scale(f_scale, 1.0, bias=1.0), 1, 64)),
+    reshape(f_shift, 1, 64),
+)
+pred_patches = linear(h_out, 192, name="head")
+patch_fold(pred_patches, 8, spatial_shape=(32, 32), name="to_pixels")

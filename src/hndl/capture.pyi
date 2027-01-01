@@ -1729,17 +1729,23 @@ float16, or bfloat16); nothing is upcast.
         """
         ...
     @overload
-    def dy_tanh(self, x: Symbol, dim: int | None = None, *, init_alpha: float = 1.0, affine: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
-        """Dynamic Tanh activation with learned scalar alpha and affine scaling.
+    def dy_tanh(self, x: Symbol, dim: int | None = None, *, init_alpha: float = 1.0, affine: bool = True, fn: str = "tanh", learn_shift: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Dynamic Tanh / Dynamic Erf (Derf) pointwise normalization with learned alpha, optional shift, and affine scaling.
 
-        Dynamic Tanh activation layer: y = gamma * tanh(alpha * x) + beta.
+        Dynamic Tanh / Dynamic Erf (Derf) activation layer:
+``y = gamma * fn(alpha * x + s) + beta`` where ``fn`` is ``tanh`` (DyT) or
+``erf`` (Derf, arXiv:2512.10938) and optional learned scalar shift ``s`` is
+enabled via ``learn_shift=True``.
         """
         ...
     @overload
-    def dy_tanh(self, dim: int | None = None, *, init_alpha: float = 1.0, affine: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
-        """Dynamic Tanh activation with learned scalar alpha and affine scaling.
+    def dy_tanh(self, dim: int | None = None, *, init_alpha: float = 1.0, affine: bool = True, fn: str = "tanh", learn_shift: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Dynamic Tanh / Dynamic Erf (Derf) pointwise normalization with learned alpha, optional shift, and affine scaling.
 
-        Dynamic Tanh activation layer: y = gamma * tanh(alpha * x) + beta.
+        Dynamic Tanh / Dynamic Erf (Derf) activation layer:
+``y = gamma * fn(alpha * x + s) + beta`` where ``fn`` is ``tanh`` (DyT) or
+``erf`` (Derf, arXiv:2512.10938) and optional learned scalar shift ``s`` is
+enabled via ``learn_shift=True``.
         """
         ...
     def einsum(self, a: Symbol, b: Symbol, equation: str, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
@@ -1843,6 +1849,28 @@ initialized from the standard normal distribution. With
 stability) so all embeddings lie on the unit hypersphere without renaming
 ``weight`` or requiring a custom optimizer hook. Train and eval behave
 identically.
+        """
+        ...
+    @overload
+    def erf(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Gauss error function, smoothly squashing values into (-1, 1).
+
+        Elementwise Gauss error function ``out = erf(x)``.
+
+Shape-, rank-, and dtype-preserving with no parameters and identical train
+and eval behavior. Supports ranks 2 through 5, forward-mode AD (``fwAD``),
+and tokenwise incremental streaming.
+        """
+        ...
+    @overload
+    def erf(self, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Gauss error function, smoothly squashing values into (-1, 1).
+
+        Elementwise Gauss error function ``out = erf(x)``.
+
+Shape-, rank-, and dtype-preserving with no parameters and identical train
+and eval behavior. Supports ranks 2 through 5, forward-mode AD (``fwAD``),
+and tokenwise incremental streaming.
         """
         ...
     @overload
@@ -1979,6 +2007,30 @@ Composes with ``permute``, ``reshape``, ``concat(axis=0)``, ``mamba2``, and
 ``chunk(dim=0)`` to express multi-directional 2D cross-scans (VMamba,
 Vision-LSTM) and alternating scan reversals (TarFlow / STARFlow) without
 monolithic scan operators.
+        """
+        ...
+    @overload
+    def floor(self, x: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Elementwise largest integer less than or equal to each element.
+
+        Elementwise ``out = floor(x)``, computed via ``torch.floor(x)``.
+
+Shape-, rank-, and dtype-preserving with no parameters and identical train
+and eval behavior. The piecewise-constant floor function has zero gradient
+almost everywhere, matching ``torch.floor``. Supports ranks 2 through 5,
+``fwAD``, and tokenwise incremental streaming.
+        """
+        ...
+    @overload
+    def floor(self, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Elementwise largest integer less than or equal to each element.
+
+        Elementwise ``out = floor(x)``, computed via ``torch.floor(x)``.
+
+Shape-, rank-, and dtype-preserving with no parameters and identical train
+and eval behavior. The piecewise-constant floor function has zero gradient
+almost everywhere, matching ``torch.floor``. Supports ranks 2 through 5,
+``fwAD``, and tokenwise incremental streaming.
         """
         ...
     @overload
@@ -3067,6 +3119,42 @@ stores constant-size running ``S[B, kv_heads, head_dim, head_dim]`` and
         """
         ...
     @overload
+    def log(self, x: Symbol, *, mode: str = "log", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Elementwise natural logarithm: ln(x) or numerically stable ln(1 + x).
+
+        Elementwise natural logarithm ``ln(x)`` (``mode="log"``) or ``ln(1 + x)``
+(``mode="log1p"``).
+
+On all normal in-domain values (``x >= finfo(dtype).tiny`` for ``"log"`` and
+``x >= -1 + finfo(dtype).eps`` for ``"log1p"``), the output and derivatives
+are bit-for-bit identical to ``torch.log(x)`` and ``torch.log1p(x)``. Inputs
+below the domain boundary are clamped to the smallest normal representable
+floor so out-of-domain elements stay finite with zero gradient.
+
+Shape-, rank-, and dtype-preserving with no parameters and identical train
+and eval behavior. Supports ranks 2 through 5, ``fwAD``, and tokenwise
+incremental streaming.
+        """
+        ...
+    @overload
+    def log(self, *, mode: str = "log", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Elementwise natural logarithm: ln(x) or numerically stable ln(1 + x).
+
+        Elementwise natural logarithm ``ln(x)`` (``mode="log"``) or ``ln(1 + x)``
+(``mode="log1p"``).
+
+On all normal in-domain values (``x >= finfo(dtype).tiny`` for ``"log"`` and
+``x >= -1 + finfo(dtype).eps`` for ``"log1p"``), the output and derivatives
+are bit-for-bit identical to ``torch.log(x)`` and ``torch.log1p(x)``. Inputs
+below the domain boundary are clamped to the smallest normal representable
+floor so out-of-domain elements stay finite with zero gradient.
+
+Shape-, rank-, and dtype-preserving with no parameters and identical train
+and eval behavior. Supports ranks 2 through 5, ``fwAD``, and tokenwise
+incremental streaming.
+        """
+        ...
+    @overload
     def mamba2(self, x: Symbol, d_model: int | None = None, *, d_state: int = 64, d_conv: int = 4, expand: int = 2, heads: int = 8, head_dim: int = 64, chunk_size: int = 64, bias: bool = False, conv_bias: bool = True, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """State Space Duality (SSD) block from Mamba-2.
 
@@ -3515,6 +3603,48 @@ source positions (``reflect``, ``replicate``).
         """
         ...
     @overload
+    def parameter(self, x: Symbol, shape: int | Sequence[int] = (), *, init_std: float = 0.02, init_kind: str = "normal", init_value: float = 0.0, role: str = "embedding", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Emit a learnable tensor of fixed non-batch shape broadcast across the batch.
+
+        Learnable parameter tensor of shape ``[1, *shape]`` broadcast over batch ``B``.
+
+```text
+out = weight.expand(B, *shape)
+```
+
+Give the non-batch dimensions positionally (``parameter(5, 64)``) or as
+``shape=(5, 64)``, or omit them to infer from downstream contracts. The
+incoming tensor ``x`` supplies only the runtime batch size and device (any
+rank and dtype are accepted, including integer token ids). Gradients flow
+into ``weight`` while ``x`` receives no gradient from this node.
+
+Useful for learnable ``[CLS]`` + register tokens (DINOv3, ViT-5), in-context
+conditioning tokens (JiT, iMF), attentive pooler / Perceiver / DETR queries
+(V-JEPA 2), and general learned basis or bias tensors.
+        """
+        ...
+    @overload
+    def parameter(self, shape: int | Sequence[int] = (), *, init_std: float = 0.02, init_kind: str = "normal", init_value: float = 0.0, role: str = "embedding", name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Emit a learnable tensor of fixed non-batch shape broadcast across the batch.
+
+        Learnable parameter tensor of shape ``[1, *shape]`` broadcast over batch ``B``.
+
+```text
+out = weight.expand(B, *shape)
+```
+
+Give the non-batch dimensions positionally (``parameter(5, 64)``) or as
+``shape=(5, 64)``, or omit them to infer from downstream contracts. The
+incoming tensor ``x`` supplies only the runtime batch size and device (any
+rank and dtype are accepted, including integer token ids). Gradients flow
+into ``weight`` while ``x`` receives no gradient from this node.
+
+Useful for learnable ``[CLS]`` + register tokens (DINOv3, ViT-5), in-context
+conditioning tokens (JiT, iMF), attentive pooler / Perceiver / DETR queries
+(V-JEPA 2), and general learned basis or bias tensors.
+        """
+        ...
+    @overload
     def patch_embed(self, x: Symbol, dim: int | None = None, patch_size: int = ..., *, in_channels: int | None = None, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Cut an image into non-overlapping patches and embed each one as a token.
 
@@ -3796,6 +3926,44 @@ Input channels must be divisible by ``upscale_factor**2`` and a known
 output extent must be divisible by ``upscale_factor``; otherwise
 ``E_CONSTRAINT`` is reported. Resolution runs in both directions, so the
 channel width of the producing layer can be left to the solver.
+        """
+        ...
+    @overload
+    def pixel_unshuffle(self, x: Symbol, downscale_factor: int, *, temporal_factor: int = 1, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Trade spatial (or spatiotemporal) resolution for channels: exact inverse of pixel_shuffle.
+
+        Exact inverse of ``pixel_shuffle`` (and its 5D spatiotemporal extension).
+
+- **4D image tensor** (``temporal_factor=1``): rearranges
+  ``[B, C, H*r, W*r]`` into ``[B, C*r^2, H, W]`` using
+  ``F.pixel_unshuffle(x, r)`` so that
+  ``out[b, c*r^2 + i*r + j, h, w] == x[b, c, h*r + i, w*r + j]``.
+- **5D video tensor**: rearranges ``[B, C, T*tf, H*r, W*r]`` into
+  ``[B, C*tf*r^2, T, H, W]`` so that
+  ``out[b, c*tf*r^2 + k*r^2 + i*r + j, t, h, w] == x[b, c, t*tf + k, h*r + i, w*r + j]``.
+
+Pure view/permutation with zero parameters and zero FLOPs; preserves dtype,
+supports bidirectional shape inference, forward-mode AD (``fwAD``),
+``torch.compile(fullgraph=True)``, and static ``torch.export``.
+        """
+        ...
+    @overload
+    def pixel_unshuffle(self, downscale_factor: int, *, temporal_factor: int = 1, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Trade spatial (or spatiotemporal) resolution for channels: exact inverse of pixel_shuffle.
+
+        Exact inverse of ``pixel_shuffle`` (and its 5D spatiotemporal extension).
+
+- **4D image tensor** (``temporal_factor=1``): rearranges
+  ``[B, C, H*r, W*r]`` into ``[B, C*r^2, H, W]`` using
+  ``F.pixel_unshuffle(x, r)`` so that
+  ``out[b, c*r^2 + i*r + j, h, w] == x[b, c, h*r + i, w*r + j]``.
+- **5D video tensor**: rearranges ``[B, C, T*tf, H*r, W*r]`` into
+  ``[B, C*tf*r^2, T, H, W]`` so that
+  ``out[b, c*tf*r^2 + k*r^2 + i*r + j, t, h, w] == x[b, c, t*tf + k, h*r + i, w*r + j]``.
+
+Pure view/permutation with zero parameters and zero FLOPs; preserves dtype,
+supports bidirectional shape inference, forward-mode AD (``fwAD``),
+``torch.compile(fullgraph=True)``, and static ``torch.export``.
         """
         ...
     @overload
@@ -4632,7 +4800,7 @@ are no running statistics, so train and eval behave identically.
         """
         ...
     @overload
-    def rope(self, x: Symbol, heads: int = 1, *, theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, spatial_shape: int | tuple[int, int] = (0, 0), grid_shape: int | Sequence[int] = (), mode: str = "axial", block_size: int = 2, coords: Symbol | None = None, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def rope(self, x: Symbol, heads: int = 1, *, theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, spatial_shape: int | tuple[int, int] = (0, 0), grid_shape: int | Sequence[int] = (), mode: str = "axial", block_size: int = 2, axes_dims: int | Sequence[int] = (), partial_rotary_factor: float = 1.0, skip_prefix: int = 0, coords: Symbol | None = None, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Standalone rotary position embedding supporting 1D, N-D axial, RoPE-ViT Mixed, and ComRoPE Lie-group modes.
 
         Standalone rotary position embedding (RoPE) for ``[B, T, D]`` or
@@ -4660,7 +4828,7 @@ float64 inputs) and cast back to the compute dtype.
         """
         ...
     @overload
-    def rope(self, heads: int = 1, *, theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, spatial_shape: int | tuple[int, int] = (0, 0), grid_shape: int | Sequence[int] = (), mode: str = "axial", block_size: int = 2, coords: Symbol | None = None, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+    def rope(self, heads: int = 1, *, theta: float = 10000.0, rope_scaling: str = "none", rope_scale: float = 1.0, spatial_shape: int | tuple[int, int] = (0, 0), grid_shape: int | Sequence[int] = (), mode: str = "axial", block_size: int = 2, axes_dims: int | Sequence[int] = (), partial_rotary_factor: float = 1.0, skip_prefix: int = 0, coords: Symbol | None = None, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Standalone rotary position embedding supporting 1D, N-D axial, RoPE-ViT Mixed, and ComRoPE Lie-group modes.
 
         Standalone rotary position embedding (RoPE) for ``[B, T, D]`` or
@@ -4688,27 +4856,31 @@ float64 inputs) and cast back to the compute dtype.
         """
         ...
     @overload
-    def scale(self, x: Symbol, factor: float, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
-        """Multiply a tensor by a fixed scalar.
+    def scale(self, x: Symbol, factor: float, *, bias: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Multiply a tensor by a fixed scalar with an optional fixed scalar bias.
 
-        ``out = factor * x``: a shape-, rank-, and dtype-preserving constant
-gain with no parameters and no buffers. ``factor`` is a plan constant, not
-a learned value, so the gradient is ``factor * grad_out`` and the behavior
-is identical in train and eval mode. The multiplication happens in the
-input dtype; a large ``factor`` can overflow float16, so keep the product
-inside the representable range for the plan's compute dtype.
+        ``out = factor * x + bias``: a shape-, rank-, and dtype-preserving
+constant affine scalar transform with no parameters and no buffers. Both
+``factor`` and ``bias`` are plan constants, not learned values, so the
+gradient is ``factor * grad_out`` and behavior is identical in train and
+eval mode. With the default ``bias=0.0``, this reduces to ``factor * x``;
+with ``factor=1.0, bias=c`` it implements ``add_scalar``; and
+``scale(relu(scale(x, -1.0, bias=c)), -1.0, bias=c)`` gives exact
+one-sided upper clipping ``min(x, c)``.
         """
         ...
     @overload
-    def scale(self, factor: float, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
-        """Multiply a tensor by a fixed scalar.
+    def scale(self, factor: float, *, bias: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Multiply a tensor by a fixed scalar with an optional fixed scalar bias.
 
-        ``out = factor * x``: a shape-, rank-, and dtype-preserving constant
-gain with no parameters and no buffers. ``factor`` is a plan constant, not
-a learned value, so the gradient is ``factor * grad_out`` and the behavior
-is identical in train and eval mode. The multiplication happens in the
-input dtype; a large ``factor`` can overflow float16, so keep the product
-inside the representable range for the plan's compute dtype.
+        ``out = factor * x + bias``: a shape-, rank-, and dtype-preserving
+constant affine scalar transform with no parameters and no buffers. Both
+``factor`` and ``bias`` are plan constants, not learned values, so the
+gradient is ``factor * grad_out`` and behavior is identical in train and
+eval mode. With the default ``bias=0.0``, this reduces to ``factor * x``;
+with ``factor=1.0, bias=c`` it implements ``add_scalar``; and
+``scale(relu(scale(x, -1.0, bias=c)), -1.0, bias=c)`` gives exact
+one-sided upper clipping ``min(x, c)``.
         """
         ...
     def sdpa(self, q: Symbol, k: Symbol, v: Symbol, heads: int, *, attn_bias: Symbol | None = None, log_decay: Symbol | None = None, kv_heads: int = 0, head_dim: int = 0, v_head_dim: int = 0, causal: bool = False, window_size: int = 0, qk_scale: float = 0.0, logit_softcap: float = 0.0, dropout: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
@@ -4965,6 +5137,50 @@ mapping inputs into interleaved or concatenated sine and cosine components:
         """
         ...
     @overload
+    def slice(self, x: Symbol, dim: int, start: int = 0, end: int = 0, step: int = 1, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Slice a contiguous or strided range along one non-batch axis.
+
+        Slices a non-batch axis ``dim`` over ``[start:end:step]`` with ``end=0``
+denoting the end of the axis (equivalent to Python's ``None`` stop).
+
+```text
+out = x[..., start : (extent if end == 0 else end) : step, ...]
+```
+
+Supports ranks 2 through 5 and negative indexing for ``dim``, ``start``, and
+``end``, while rejecting the batch axis (``dim=0`` or a negative ``dim``
+resolving to axis 0). Stateless with zero parameters and zero FLOPs; returns
+a view sharing autograd with the input and preserves compute/index dtypes.
+
+Shape inference propagates bidirectionally on all non-sliced axes and along
+``dim`` whenever the input extent is uniquely determined (e.g. ``start >= 0``
+with ``end <= 0`` and ``step == 1``). Tokenwise streaming-safe whenever
+``dim`` does not select the sequence axis 1.
+        """
+        ...
+    @overload
+    def slice(self, dim: int, start: int = 0, end: int = 0, step: int = 1, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Slice a contiguous or strided range along one non-batch axis.
+
+        Slices a non-batch axis ``dim`` over ``[start:end:step]`` with ``end=0``
+denoting the end of the axis (equivalent to Python's ``None`` stop).
+
+```text
+out = x[..., start : (extent if end == 0 else end) : step, ...]
+```
+
+Supports ranks 2 through 5 and negative indexing for ``dim``, ``start``, and
+``end``, while rejecting the batch axis (``dim=0`` or a negative ``dim``
+resolving to axis 0). Stateless with zero parameters and zero FLOPs; returns
+a view sharing autograd with the input and preserves compute/index dtypes.
+
+Shape inference propagates bidirectionally on all non-sliced axes and along
+``dim`` whenever the input extent is uniquely determined (e.g. ``start >= 0``
+with ``end <= 0`` and ``step == 1``). Tokenwise streaming-safe whenever
+``dim`` does not select the sequence axis 1.
+        """
+        ...
+    @overload
     def snake(self, x: Symbol, channels: int = 0, *, dim: int = 0, alpha: float = 1.0, eps: float = 1e-09, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Periodic activation: x + (1 / (alpha + eps)) * sin^2(alpha * x).
 
@@ -5204,6 +5420,40 @@ the next operation must name its input.
 with the input. Exactly two non-empty sections are produced; this is not
 a repeated chunking. After ``split`` there is no single current tensor, so
 the next operation must name its input.
+        """
+        ...
+    @overload
+    def sqrt(self, x: Symbol, *, eps: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Elementwise square root with optional non-negative stability epsilon.
+
+        Elementwise square root ``out = sqrt(max(x + eps, 0))``.
+
+On non-negative inputs (``x >= 0``), this is exact ``torch.sqrt(x + eps)``
+with exact forward and backward derivatives (including finite gradient
+``0.5 / sqrt(eps)`` at ``x = 0`` when ``eps > 0``). Clamping ``x + eps`` at
+``0.0`` guards against tiny negative cancellation errors in variance or
+distance computations while keeping gradients zero outside the domain.
+
+Shape-, rank-, and dtype-preserving with no parameters and identical train
+and eval behavior. Supports ranks 2 through 5, ``fwAD``, and tokenwise
+incremental streaming.
+        """
+        ...
+    @overload
+    def sqrt(self, *, eps: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Elementwise square root with optional non-negative stability epsilon.
+
+        Elementwise square root ``out = sqrt(max(x + eps, 0))``.
+
+On non-negative inputs (``x >= 0``), this is exact ``torch.sqrt(x + eps)``
+with exact forward and backward derivatives (including finite gradient
+``0.5 / sqrt(eps)`` at ``x = 0`` when ``eps > 0``). Clamping ``x + eps`` at
+``0.0`` guards against tiny negative cancellation errors in variance or
+distance computations while keeping gradients zero outside the domain.
+
+Shape-, rank-, and dtype-preserving with no parameters and identical train
+and eval behavior. Supports ranks 2 through 5, ``fwAD``, and tokenwise
+incremental streaming.
         """
         ...
     def stack(self, *x: Symbol, input_count: int = ..., axis: int = -2, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
