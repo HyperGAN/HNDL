@@ -560,6 +560,134 @@ idwt3d         haar_idwt  x=node:dec_out/out:[B, 24, 2, 8, 8]                   
 
 Parameters: 82,668. Architecture follows Agarwal et al. 2025, "Cosmos World Foundation Model Platform for Physical AI" (Cosmos Tokenizer, arXiv:2501.03575); parameter count checked against plain PyTorch: encoder (enc_in 16·24·27+16 = 10,384, enc_b1 2·(16 + 16·16·27+16) = 13,888, enc_down 24·16·27+24 = 10,392, enc_out_norm 24, enc_to_fsq 4·24·27+4 = 2,596) + decoder (dec_in 24·4·27+24 = 2,616, dec_up_norm 24, dec_up 24·16·48+16 = 18,448, dec_b1 13,888, dec_out_norm 16, dec_out 24·16·27+24 = 10,392); total = 82,668.
 
+## Tiny Deep Compression Autoencoder (DC-AE / DC-AE 1.5)
+
+A 32×32 f8c32 Deep Compression Autoencoder with non-parametric residual space-to-channel pixel_unshuffle + channel-group-mean encoder shortcuts, DC-AE 1.5 structured coarse latent prefix slicing (coarse_latent), and symmetric channel-duplicating pixel_shuffle decoder shortcuts.
+
+`examples/networks/dcae_tiny.hndl`
+
+```python
+# Deep Compression Autoencoder (DC-AE, arXiv:2410.10733 / DC-AE 1.5,
+# arXiv:2508.00413) at 32x32 f8c32 scale: 3 residual space-to-channel
+# pixel_unshuffle + channel-group-mean encoder stages, structured latent prefix
+# slice (coarse_latent), and 3 symmetric residual channel-duplicating
+# pixel_shuffle decoder stages.
+
+h = conv(x, 16, kernel_size=3, padding=1, name="enc_stem")
+
+# Encoder stage 1: [B, 16, 32, 32] -> [B, 32, 16, 16]
+b1 = conv(silu(h), 32, kernel_size=3, stride=2, padding=1, name="enc1_conv1")
+b1 = conv(silu(group_norm(b1, 4, name="enc1_gn")), 32, kernel_size=3, padding=1, name="enc1_conv2")
+sc1 = mean(reshape(pixel_unshuffle(h, 2, name="enc1_unshuffle"), 32, 2, 16, 16), 2, name="enc1_sc")
+h = add(b1, sc1, name="enc1_add")
+
+# Encoder stage 2: [B, 32, 16, 16] -> [B, 64, 8, 8]
+b2 = conv(silu(h), 64, kernel_size=3, stride=2, padding=1, name="enc2_conv1")
+b2 = conv(silu(group_norm(b2, 4, name="enc2_gn")), 64, kernel_size=3, padding=1, name="enc2_conv2")
+sc2 = mean(reshape(pixel_unshuffle(h, 2, name="enc2_unshuffle"), 64, 2, 8, 8), 2, name="enc2_sc")
+h = add(b2, sc2, name="enc2_add")
+
+# Encoder stage 3 (latent): [B, 64, 8, 8] -> [B, 32, 4, 4]
+b3 = conv(silu(h), 32, kernel_size=3, stride=2, padding=1, name="enc3_conv1")
+b3 = conv(silu(group_norm(b3, 4, name="enc3_gn")), 32, kernel_size=3, padding=1, name="enc3_conv2")
+sc3 = mean(reshape(pixel_unshuffle(h, 2, name="enc3_unshuffle"), 32, 8, 4, 4), 2, name="enc3_sc")
+latent = add(b3, sc3, name="latent_add")
+
+# DC-AE 1.5 structured latent prefix slice: first 16 coarse channels
+coarse_latent = slice(latent, 1, 0, 16, name="coarse_slice")
+
+# Decoder stage 1: [B, 32, 4, 4] -> [B, 64, 8, 8]
+db1 = conv(upsample(latent, 2, name="dec1_up"), 64, kernel_size=3, padding=1, name="dec1_conv1")
+db1 = conv(silu(group_norm(db1, 4, name="dec1_gn")), 64, kernel_size=3, padding=1, name="dec1_conv2")
+dup1 = reshape(stack(latent, latent, latent, latent, latent, latent, latent, latent, axis=2), 256, 4, 4)
+sc_d1 = pixel_shuffle(dup1, 2, name="dec1_shuffle")
+d = add(db1, sc_d1, name="dec1_add")
+
+# Decoder stage 2: [B, 64, 8, 8] -> [B, 32, 16, 16]
+db2 = conv(upsample(d, 2, name="dec2_up"), 32, kernel_size=3, padding=1, name="dec2_conv1")
+db2 = conv(silu(group_norm(db2, 4, name="dec2_gn")), 32, kernel_size=3, padding=1, name="dec2_conv2")
+dup2 = reshape(stack(d, d, axis=2), 128, 8, 8)
+sc_d2 = pixel_shuffle(dup2, 2, name="dec2_shuffle")
+d = add(db2, sc_d2, name="dec2_add")
+
+# Decoder stage 3: [B, 32, 16, 16] -> [B, 16, 32, 32]
+db3 = conv(upsample(d, 2, name="dec3_up"), 16, kernel_size=3, padding=1, name="dec3_conv1")
+db3 = conv(silu(group_norm(db3, 4, name="dec3_gn")), 16, kernel_size=3, padding=1, name="dec3_conv2")
+dup3 = reshape(stack(d, d, axis=2), 64, 16, 16)
+sc_d3 = pixel_shuffle(dup3, 2, name="dec3_shuffle")
+d = add(db3, sc_d3, name="dec3_add")
+
+recon = conv(silu(group_norm(d, 4, name="dec_out_gn")), 3, kernel_size=3, padding=1, name="dec_head")
+```
+
+Input `['B', 3, 32, 32]` → output `recon=['B', 3, 32, 32]`, `coarse_latent=['B', 16, 4, 4]`.
+
+```text
+Network: [B, 3, 32, 32] -> recon=[B, 3, 32, 32], coarse_latent=[B, 16, 4, 4]  dtype=float32
+name            operation        input shapes                                                                                                                                                                                                                                                                                                    output shapes
+enc_stem        conv             x=input:x:[B, 3, 32, 32]                                                                                                                                                                                                                                                                                        out=[B, 16, 32, 32]
+n1              silu             x=node:enc_stem/out:[B, 16, 32, 32]                                                                                                                                                                                                                                                                             out=[B, 16, 32, 32]
+enc1_conv1      conv             x=node:n1/out:[B, 16, 32, 32]                                                                                                                                                                                                                                                                                   out=[B, 32, 16, 16]
+enc1_gn         group_norm       x=node:enc1_conv1/out:[B, 32, 16, 16]                                                                                                                                                                                                                                                                           out=[B, 32, 16, 16]
+n4              silu             x=node:enc1_gn/out:[B, 32, 16, 16]                                                                                                                                                                                                                                                                              out=[B, 32, 16, 16]
+enc1_conv2      conv             x=node:n4/out:[B, 32, 16, 16]                                                                                                                                                                                                                                                                                   out=[B, 32, 16, 16]
+enc1_unshuffle  pixel_unshuffle  x=node:enc_stem/out:[B, 16, 32, 32]                                                                                                                                                                                                                                                                             out=[B, 64, 16, 16]
+n7              reshape          x=node:enc1_unshuffle/out:[B, 64, 16, 16]                                                                                                                                                                                                                                                                       out=[B, 32, 2, 16, 16]
+enc1_sc         mean             x=node:n7/out:[B, 32, 2, 16, 16]                                                                                                                                                                                                                                                                                out=[B, 32, 16, 16]
+enc1_add        add              a=node:enc1_conv2/out:[B, 32, 16, 16], b=node:enc1_sc/out:[B, 32, 16, 16]                                                                                                                                                                                                                                       out=[B, 32, 16, 16]
+n10             silu             x=node:enc1_add/out:[B, 32, 16, 16]                                                                                                                                                                                                                                                                             out=[B, 32, 16, 16]
+enc2_conv1      conv             x=node:n10/out:[B, 32, 16, 16]                                                                                                                                                                                                                                                                                  out=[B, 64, 8, 8]
+enc2_gn         group_norm       x=node:enc2_conv1/out:[B, 64, 8, 8]                                                                                                                                                                                                                                                                             out=[B, 64, 8, 8]
+n13             silu             x=node:enc2_gn/out:[B, 64, 8, 8]                                                                                                                                                                                                                                                                                out=[B, 64, 8, 8]
+enc2_conv2      conv             x=node:n13/out:[B, 64, 8, 8]                                                                                                                                                                                                                                                                                    out=[B, 64, 8, 8]
+enc2_unshuffle  pixel_unshuffle  x=node:enc1_add/out:[B, 32, 16, 16]                                                                                                                                                                                                                                                                             out=[B, 128, 8, 8]
+n16             reshape          x=node:enc2_unshuffle/out:[B, 128, 8, 8]                                                                                                                                                                                                                                                                        out=[B, 64, 2, 8, 8]
+enc2_sc         mean             x=node:n16/out:[B, 64, 2, 8, 8]                                                                                                                                                                                                                                                                                 out=[B, 64, 8, 8]
+enc2_add        add              a=node:enc2_conv2/out:[B, 64, 8, 8], b=node:enc2_sc/out:[B, 64, 8, 8]                                                                                                                                                                                                                                           out=[B, 64, 8, 8]
+n19             silu             x=node:enc2_add/out:[B, 64, 8, 8]                                                                                                                                                                                                                                                                               out=[B, 64, 8, 8]
+enc3_conv1      conv             x=node:n19/out:[B, 64, 8, 8]                                                                                                                                                                                                                                                                                    out=[B, 32, 4, 4]
+enc3_gn         group_norm       x=node:enc3_conv1/out:[B, 32, 4, 4]                                                                                                                                                                                                                                                                             out=[B, 32, 4, 4]
+n22             silu             x=node:enc3_gn/out:[B, 32, 4, 4]                                                                                                                                                                                                                                                                                out=[B, 32, 4, 4]
+enc3_conv2      conv             x=node:n22/out:[B, 32, 4, 4]                                                                                                                                                                                                                                                                                    out=[B, 32, 4, 4]
+enc3_unshuffle  pixel_unshuffle  x=node:enc2_add/out:[B, 64, 8, 8]                                                                                                                                                                                                                                                                               out=[B, 256, 4, 4]
+n25             reshape          x=node:enc3_unshuffle/out:[B, 256, 4, 4]                                                                                                                                                                                                                                                                        out=[B, 32, 8, 4, 4]
+enc3_sc         mean             x=node:n25/out:[B, 32, 8, 4, 4]                                                                                                                                                                                                                                                                                 out=[B, 32, 4, 4]
+latent_add      add              a=node:enc3_conv2/out:[B, 32, 4, 4], b=node:enc3_sc/out:[B, 32, 4, 4]                                                                                                                                                                                                                                           out=[B, 32, 4, 4]
+coarse_slice    slice            x=node:latent_add/out:[B, 32, 4, 4]                                                                                                                                                                                                                                                                             out=[B, 16, 4, 4]
+dec1_up         upsample         x=node:latent_add/out:[B, 32, 4, 4]                                                                                                                                                                                                                                                                             out=[B, 32, 8, 8]
+dec1_conv1      conv             x=node:dec1_up/out:[B, 32, 8, 8]                                                                                                                                                                                                                                                                                out=[B, 64, 8, 8]
+dec1_gn         group_norm       x=node:dec1_conv1/out:[B, 64, 8, 8]                                                                                                                                                                                                                                                                             out=[B, 64, 8, 8]
+n32             silu             x=node:dec1_gn/out:[B, 64, 8, 8]                                                                                                                                                                                                                                                                                out=[B, 64, 8, 8]
+dec1_conv2      conv             x=node:n32/out:[B, 64, 8, 8]                                                                                                                                                                                                                                                                                    out=[B, 64, 8, 8]
+n34             stack            x0=node:latent_add/out:[B, 32, 4, 4], x1=node:latent_add/out:[B, 32, 4, 4], x2=node:latent_add/out:[B, 32, 4, 4], x3=node:latent_add/out:[B, 32, 4, 4], x4=node:latent_add/out:[B, 32, 4, 4], x5=node:latent_add/out:[B, 32, 4, 4], x6=node:latent_add/out:[B, 32, 4, 4], x7=node:latent_add/out:[B, 32, 4, 4]  out=[B, 32, 8, 4, 4]
+n35             reshape          x=node:n34/out:[B, 32, 8, 4, 4]                                                                                                                                                                                                                                                                                 out=[B, 256, 4, 4]
+dec1_shuffle    pixel_shuffle    x=node:n35/out:[B, 256, 4, 4]                                                                                                                                                                                                                                                                                   out=[B, 64, 8, 8]
+dec1_add        add              a=node:dec1_conv2/out:[B, 64, 8, 8], b=node:dec1_shuffle/out:[B, 64, 8, 8]                                                                                                                                                                                                                                      out=[B, 64, 8, 8]
+dec2_up         upsample         x=node:dec1_add/out:[B, 64, 8, 8]                                                                                                                                                                                                                                                                               out=[B, 64, 16, 16]
+dec2_conv1      conv             x=node:dec2_up/out:[B, 64, 16, 16]                                                                                                                                                                                                                                                                              out=[B, 32, 16, 16]
+dec2_gn         group_norm       x=node:dec2_conv1/out:[B, 32, 16, 16]                                                                                                                                                                                                                                                                           out=[B, 32, 16, 16]
+n41             silu             x=node:dec2_gn/out:[B, 32, 16, 16]                                                                                                                                                                                                                                                                              out=[B, 32, 16, 16]
+dec2_conv2      conv             x=node:n41/out:[B, 32, 16, 16]                                                                                                                                                                                                                                                                                  out=[B, 32, 16, 16]
+n43             stack            x0=node:dec1_add/out:[B, 64, 8, 8], x1=node:dec1_add/out:[B, 64, 8, 8]                                                                                                                                                                                                                                          out=[B, 64, 2, 8, 8]
+n44             reshape          x=node:n43/out:[B, 64, 2, 8, 8]                                                                                                                                                                                                                                                                                 out=[B, 128, 8, 8]
+dec2_shuffle    pixel_shuffle    x=node:n44/out:[B, 128, 8, 8]                                                                                                                                                                                                                                                                                   out=[B, 32, 16, 16]
+dec2_add        add              a=node:dec2_conv2/out:[B, 32, 16, 16], b=node:dec2_shuffle/out:[B, 32, 16, 16]                                                                                                                                                                                                                                  out=[B, 32, 16, 16]
+dec3_up         upsample         x=node:dec2_add/out:[B, 32, 16, 16]                                                                                                                                                                                                                                                                             out=[B, 32, 32, 32]
+dec3_conv1      conv             x=node:dec3_up/out:[B, 32, 32, 32]                                                                                                                                                                                                                                                                              out=[B, 16, 32, 32]
+dec3_gn         group_norm       x=node:dec3_conv1/out:[B, 16, 32, 32]                                                                                                                                                                                                                                                                           out=[B, 16, 32, 32]
+n50             silu             x=node:dec3_gn/out:[B, 16, 32, 32]                                                                                                                                                                                                                                                                              out=[B, 16, 32, 32]
+dec3_conv2      conv             x=node:n50/out:[B, 16, 32, 32]                                                                                                                                                                                                                                                                                  out=[B, 16, 32, 32]
+n52             stack            x0=node:dec2_add/out:[B, 32, 16, 16], x1=node:dec2_add/out:[B, 32, 16, 16]                                                                                                                                                                                                                                      out=[B, 32, 2, 16, 16]
+n53             reshape          x=node:n52/out:[B, 32, 2, 16, 16]                                                                                                                                                                                                                                                                               out=[B, 64, 16, 16]
+dec3_shuffle    pixel_shuffle    x=node:n53/out:[B, 64, 16, 16]                                                                                                                                                                                                                                                                                  out=[B, 16, 32, 32]
+dec3_add        add              a=node:dec3_conv2/out:[B, 16, 32, 32], b=node:dec3_shuffle/out:[B, 16, 32, 32]                                                                                                                                                                                                                                  out=[B, 16, 32, 32]
+dec_out_gn      group_norm       x=node:dec3_add/out:[B, 16, 32, 32]                                                                                                                                                                                                                                                                             out=[B, 16, 32, 32]
+n57             silu             x=node:dec_out_gn/out:[B, 16, 32, 32]                                                                                                                                                                                                                                                                           out=[B, 16, 32, 32]
+dec_head        conv             x=node:n57/out:[B, 16, 32, 32]                                                                                                                                                                                                                                                                                  out=[B, 3, 32, 32]
+```
+
+Parameters: 188,499. Architecture follows Chen et al. 2024, "Deep Compression Autoencoder for Efficient High-Resolution Diffusion Models" (DC-AE, ICLR 2025, arXiv:2410.10733) and Chen et al. 2025, "DC-AE 1.5" (ICCV 2025, arXiv:2508.00413); parameter count checked against plain PyTorch: enc_stem 448, enc1 13,952, enc2 55,552, enc3 27,776, dec1 55,552, dec2 27,776, dec3 6,976, dec_out_gn+head 467; total = 188,499.
+
 ## DCGAN discriminator
 
 The DCGAN discriminator for 64×64 RGB images: four "down2" convolutions with leaky ReLU, batch-normalized after the first stage, reduce the image to a 512×4×4 map that is flattened and projected to a single logit. The output is a raw score — apply a sigmoid, or use BCEWithLogitsLoss, in the loss rather than in the network.
@@ -1192,6 +1320,95 @@ lm_head            linear         x=node:final_norm/out:[B, 64, 128]            
 ```
 
 Parameters: 920,704. Architecture follows Ye, Dong, Sun & Wei (Microsoft Research, Jan 2026), "Differential Transformer V2" (huggingface.co/blog/microsoft/diff-attn-v2); parameter count checked against plain PyTorch: tok_emb 256·128 = 32,768, 4 blocks with (attn_norm 128 + q_proj 128·256 = 32,768 + k_proj 128·64 = 8,192 + v_proj 128·64 = 8,192 + lam_proj 128·4 = 512 + o_proj 128·128 = 16,384 + ffn_norm 128 + SwiGLU 3·128·384 = 147,456) = 4·213,760 = 855,040, final RMSNorm 128, lm_head 32,768; total 920,704.
+
+## Tiny DINOv3 Vision Transformer with Register Tokens and Gram Matrix
+
+A 32×32 DINOv3 Vision Transformer: 8×8 patch embedding, learnable [CLS] plus 4 register prefix tokens via parameter(), 2 Transformer blocks with 2D Axial RoPE skipping the 5 prefix tokens (skip_prefix=5), bias-free key projections, per-channel LayerScale, and SwiGLU FFNs, emitting both the [CLS] representation and the L2-normalized patch Gram matrix.
+
+`examples/networks/dinov3_tiny.hndl`
+
+```python
+# DINOv3 Vision Transformer (arXiv:2508.10104 / modeling_dinov3_vit.py) at tiny
+# 32x32 scale (8x8 patches -> 16 patch tokens): learnable [CLS] + R=4 register
+# prefix tokens via parameter(), 2D Axial RoPE with skip_prefix=5 keeping prefix
+# tokens unrotated, per-channel LayerScale, SwiGLU FFN, and L2-normalized patch
+# Gram matrix readout for Gram anchoring.
+
+def dinov3_block(h):
+    n1 = layer_norm(h, name="norm1")
+    q = linear(n1, 64, bias=True, name="q_proj")
+    k = linear(n1, 64, bias=False, name="k_proj")
+    v = linear(n1, 64, bias=True, name="v_proj")
+    qr = rope(q, 4, spatial_shape=(4, 4), skip_prefix=5, name="rope_q")
+    kr = rope(k, 4, spatial_shape=(4, 4), skip_prefix=5, name="rope_k")
+    a = linear(sdpa(qr, kr, v, 4, name="sdpa"), 64, bias=True, name="o_proj")
+    h = add(h, learned_scale(a, per_channel=True, init_value=0.1, name="ls1"), name="attn_res")
+
+    n2 = layer_norm(h, name="norm2")
+    f = swiglu(n2, 128, bias=True, name="ffn")
+    return add(h, learned_scale(f, per_channel=True, init_value=0.1, name="ls2"), name="ffn_res")
+
+
+patches = patch_embed(x, 64, 8, name="patch_embed")
+prefix = parameter(x, 5, 64, init_std=0.02, role="embedding", name="prefix_tokens")
+h = concat(prefix, patches, axis=1, name="prepend_prefix")
+
+h = dinov3_block(h, name="block_0")
+h = dinov3_block(h, name="block_1")
+
+h = layer_norm(h, name="final_norm")
+cls = reshape(slice(h, 1, 0, 1, name="cls_slice"), 64, name="cls_squeeze")
+patch_out = slice(h, 1, 5, 0, name="patch_slice")
+patch_norm = l2_norm(patch_out, dim=-1, name="patch_l2")
+gram = matmul(patch_norm, transpose(patch_norm, 1, 2, name="patch_t"), name="gram_matrix")
+```
+
+Input `['B', 3, 32, 32]` → output `cls=['B', 64]`, `gram=['B', 16, 16]`.
+
+```text
+Network: [B, 3, 32, 32] -> cls=[B, 64], gram=[B, 16, 16]  dtype=float32
+name              operation      input shapes                                                                                                         output shapes
+patch_embed       patch_embed    x=input:x:[B, 3, 32, 32]                                                                                             out=[B, 16, 64]
+prefix_tokens     parameter      x=input:x:[B, 3, 32, 32]                                                                                             out=[B, 5, 64]
+prepend_prefix    concat         x0=node:prefix_tokens/out:[B, 5, 64], x1=node:patch_embed/out:[B, 16, 64]                                            out=[B, 21, 64]
+block_0_norm1     layer_norm     x=node:prepend_prefix/out:[B, 21, 64]                                                                                out=[B, 21, 64]
+block_0_q_proj    linear         x=node:block_0_norm1/out:[B, 21, 64]                                                                                 out=[B, 21, 64]
+block_0_k_proj    linear         x=node:block_0_norm1/out:[B, 21, 64]                                                                                 out=[B, 21, 64]
+block_0_v_proj    linear         x=node:block_0_norm1/out:[B, 21, 64]                                                                                 out=[B, 21, 64]
+block_0_rope_q    rope           x=node:block_0_q_proj/out:[B, 21, 64]                                                                                out=[B, 21, 64]
+block_0_rope_k    rope           x=node:block_0_k_proj/out:[B, 21, 64]                                                                                out=[B, 21, 64]
+block_0_sdpa      sdpa           q=node:block_0_rope_q/out:[B, 21, 64], k=node:block_0_rope_k/out:[B, 21, 64], v=node:block_0_v_proj/out:[B, 21, 64]  out=[B, 21, 64]
+block_0_o_proj    linear         x=node:block_0_sdpa/out:[B, 21, 64]                                                                                  out=[B, 21, 64]
+block_0_ls1       learned_scale  x=node:block_0_o_proj/out:[B, 21, 64]                                                                                out=[B, 21, 64]
+block_0_attn_res  add            a=node:prepend_prefix/out:[B, 21, 64], b=node:block_0_ls1/out:[B, 21, 64]                                            out=[B, 21, 64]
+block_0_norm2     layer_norm     x=node:block_0_attn_res/out:[B, 21, 64]                                                                              out=[B, 21, 64]
+block_0_ffn       swiglu         x=node:block_0_norm2/out:[B, 21, 64]                                                                                 out=[B, 21, 64]
+block_0_ls2       learned_scale  x=node:block_0_ffn/out:[B, 21, 64]                                                                                   out=[B, 21, 64]
+block_0_ffn_res   add            a=node:block_0_attn_res/out:[B, 21, 64], b=node:block_0_ls2/out:[B, 21, 64]                                          out=[B, 21, 64]
+block_1_norm1     layer_norm     x=node:block_0_ffn_res/out:[B, 21, 64]                                                                               out=[B, 21, 64]
+block_1_q_proj    linear         x=node:block_1_norm1/out:[B, 21, 64]                                                                                 out=[B, 21, 64]
+block_1_k_proj    linear         x=node:block_1_norm1/out:[B, 21, 64]                                                                                 out=[B, 21, 64]
+block_1_v_proj    linear         x=node:block_1_norm1/out:[B, 21, 64]                                                                                 out=[B, 21, 64]
+block_1_rope_q    rope           x=node:block_1_q_proj/out:[B, 21, 64]                                                                                out=[B, 21, 64]
+block_1_rope_k    rope           x=node:block_1_k_proj/out:[B, 21, 64]                                                                                out=[B, 21, 64]
+block_1_sdpa      sdpa           q=node:block_1_rope_q/out:[B, 21, 64], k=node:block_1_rope_k/out:[B, 21, 64], v=node:block_1_v_proj/out:[B, 21, 64]  out=[B, 21, 64]
+block_1_o_proj    linear         x=node:block_1_sdpa/out:[B, 21, 64]                                                                                  out=[B, 21, 64]
+block_1_ls1       learned_scale  x=node:block_1_o_proj/out:[B, 21, 64]                                                                                out=[B, 21, 64]
+block_1_attn_res  add            a=node:block_0_ffn_res/out:[B, 21, 64], b=node:block_1_ls1/out:[B, 21, 64]                                           out=[B, 21, 64]
+block_1_norm2     layer_norm     x=node:block_1_attn_res/out:[B, 21, 64]                                                                              out=[B, 21, 64]
+block_1_ffn       swiglu         x=node:block_1_norm2/out:[B, 21, 64]                                                                                 out=[B, 21, 64]
+block_1_ls2       learned_scale  x=node:block_1_ffn/out:[B, 21, 64]                                                                                   out=[B, 21, 64]
+block_1_ffn_res   add            a=node:block_1_attn_res/out:[B, 21, 64], b=node:block_1_ls2/out:[B, 21, 64]                                          out=[B, 21, 64]
+final_norm        layer_norm     x=node:block_1_ffn_res/out:[B, 21, 64]                                                                               out=[B, 21, 64]
+cls_slice         slice          x=node:final_norm/out:[B, 21, 64]                                                                                    out=[B, 1, 64]
+cls_squeeze       reshape        x=node:cls_slice/out:[B, 1, 64]                                                                                      out=[B, 64]
+patch_slice       slice          x=node:final_norm/out:[B, 21, 64]                                                                                    out=[B, 16, 64]
+patch_l2          l2_norm        x=node:patch_slice/out:[B, 16, 64]                                                                                   out=[B, 16, 64]
+patch_t           transpose      x=node:patch_l2/out:[B, 16, 64]                                                                                      out=[B, 64, 16]
+gram_matrix       matmul         a=node:patch_l2/out:[B, 16, 64], b=node:patch_t/out:[B, 64, 16]                                                      out=[B, 16, 16]
+```
+
+Parameters: 96,512. Architecture follows Siméoni et al. 2025, "DINOv3" (arXiv:2508.10104, transformers modeling_dinov3_vit.py); parameter count checked against plain PyTorch: patch_embed 64·3·8·8+64 = 12,352, prefix_tokens 5·64 = 320, 2 DINOv3 blocks each (norm1 128, q_proj 4,160, k_proj 4,096, v_proj 4,160, o_proj 4,160, ls1 64, norm2 128, SwiGLU 24,896, ls2 64; block total 41,856) = 83,712, final_norm 128; total = 96,512.
 
 ## Tiny Diffusion Transformer (DiT)
 
@@ -2007,6 +2224,323 @@ block_1_final_norm  layer_norm    x=node:block_1_ff2_res/out:[B, 16, 64]        
 
 Parameters: 204,608. Architecture follows Rekesh et al. 2023, "Fast Conformer with Linearly Scalable Attention for Efficient Speech Recognition" (arXiv:2305.05084; NVIDIA Parakeet-TDT encoder backbone) building on Gulati et al. 2020 (Conformer, arXiv:2005.08100); parameter count checked against plain PyTorch: 8x dw_striding stem (sub_conv0 320 + sub_dw1 320 + sub_pw1 1,056 + sub_dw2 320 + sub_pw2 1,056 + sub_out 8,256 = 11,328) + 2 Conformer blocks each (ff1_norm 128 + ff1 33,088 + attn_norm 128 + windowed RoPE attn 16,640 + conv_norm 128 + conv_pw1 8,320 + conv_dw 576 + conv_bn 128 + conv_pw2 4,160 + ff2_norm 128 + ff2 33,088 + final_norm 128 = 96,640) = 193,280; total 204,608.
 
+## Tiny FLUX.2 Multimodal Diffusion Transformer
+
+A tiny FLUX.2 transformer combining shared global Flux2Modulation (AdaLN-Single) computed once from conditioning, 2 double-stream MMDiT blocks, and 2 fused parallel single-stream blocks ([Q, K, V, g, u] parallel SDPA + SwiGLU), with non-uniform 4D [T, H, W, L] RoPE via rope(coords=coords, axes_dims=(2, 6, 6, 2)).
+
+`examples/networks/flux2_tiny.hndl`
+
+```python
+# FLUX.2 (black-forest-labs/FLUX.2-dev / diffusers Flux2Transformer2DModel) at
+# tiny scale: shared global Flux2Modulation (AdaLN-Single) broadcast across
+# 2 double-stream MMDiT blocks and 2 fused parallel single-stream blocks
+# ([Q, K, V, g, u] parallel SDPA + SwiGLU) with non-uniform 4D [T, H, W, L]
+# RoPE via rope(coords=coords, axes_dims=(2, 6, 6, 2)).
+
+def double_block(
+    img, txt, coords,
+    i_sh1, i_sc1, i_g1, i_sh2, i_sc2, i_g2,
+    t_sh1, t_sc1, t_g1, t_sh2, t_sc2, t_g2,
+):
+    img_n = broadcast_add(broadcast_mul(layer_norm(img, affine=False), scale(i_sc1, 1.0, bias=1.0)), i_sh1)
+    txt_n = broadcast_add(broadcast_mul(layer_norm(txt, affine=False), scale(t_sc1, 1.0, bias=1.0)), t_sh1)
+
+    iq = reshape(rms_norm(reshape(linear(img_n, 64, bias=False, name="img_q"), 16, 4, 16), name="img_q_norm"), 16, 64)
+    ik = reshape(rms_norm(reshape(linear(img_n, 64, bias=False, name="img_k"), 16, 4, 16), name="img_k_norm"), 16, 64)
+    iv = linear(img_n, 64, bias=False, name="img_v")
+
+    tq = reshape(rms_norm(reshape(linear(txt_n, 64, bias=False, name="txt_q"), 8, 4, 16), name="txt_q_norm"), 8, 64)
+    tk = reshape(rms_norm(reshape(linear(txt_n, 64, bias=False, name="txt_k"), 8, 4, 16), name="txt_k_norm"), 8, 64)
+    tv = linear(txt_n, 64, bias=False, name="txt_v")
+
+    q_all = rope(concat(tq, iq, axis=1), 4, coords=coords, axes_dims=(2, 6, 6, 2), name="rope_q")
+    k_all = rope(concat(tk, ik, axis=1), 4, coords=coords, axes_dims=(2, 6, 6, 2), name="rope_k")
+    v_all = concat(tv, iv, axis=1)
+
+    attn_all = sdpa(q_all, k_all, v_all, 4, name="sdpa")
+    t_attn = linear(slice(attn_all, 1, 0, 8), 64, bias=False, name="txt_out")
+    i_attn = linear(slice(attn_all, 1, 8, 0), 64, bias=False, name="img_out")
+
+    txt = add(txt, broadcast_mul(t_attn, t_g1), name="txt_attn_res")
+    img = add(img, broadcast_mul(i_attn, i_g1), name="img_attn_res")
+
+    txt_m = broadcast_add(broadcast_mul(layer_norm(txt, affine=False), scale(t_sc2, 1.0, bias=1.0)), t_sh2)
+    img_m = broadcast_add(broadcast_mul(layer_norm(img, affine=False), scale(i_sc2, 1.0, bias=1.0)), i_sh2)
+
+    txt = add(txt, broadcast_mul(swiglu(txt_m, 128, bias=False, name="txt_ffn"), t_g2), name="txt_ffn_res")
+    img = add(img, broadcast_mul(swiglu(img_m, 128, bias=False, name="img_ffn"), i_g2), name="img_ffn_res")
+    return img, txt
+
+
+def single_block(x, coords, s_sh, s_sc, s_g):
+    x_n = broadcast_add(broadcast_mul(layer_norm(x, affine=False), scale(s_sc, 1.0, bias=1.0)), s_sh)
+    proj = linear(x_n, 448, bias=False, name="to_qkv_mlp")
+    q = slice(proj, 2, 0, 64)
+    k = slice(proj, 2, 64, 128)
+    v = slice(proj, 2, 128, 192)
+    g = slice(proj, 2, 192, 320)
+    u = slice(proj, 2, 320, 448)
+
+    q = reshape(rms_norm(reshape(q, 24, 4, 16), name="q_norm"), 24, 64)
+    k = reshape(rms_norm(reshape(k, 24, 4, 16), name="k_norm"), 24, 64)
+    qr = rope(q, 4, coords=coords, axes_dims=(2, 6, 6, 2), name="rope_q")
+    kr = rope(k, 4, coords=coords, axes_dims=(2, 6, 6, 2), name="rope_k")
+    attn_out = sdpa(qr, kr, v, 4, name="sdpa")
+    mlp_out = mul(silu(g), u)
+    fused = linear(concat(attn_out, mlp_out, axis=2), 64, bias=False, name="to_out")
+    return add(x, broadcast_mul(fused, s_g), name="single_res")
+
+
+# Shared global Flux2Modulation (computed once and reused across all blocks)
+c = silu(cond, name="mod_act")
+i_sh1, i_sc1, i_g1, i_sh2, i_sc2, i_g2 = chunk(linear(c, 384, bias=False, name="double_img_mod"), 6, dim=1)
+t_sh1, t_sc1, t_g1, t_sh2, t_sc2, t_g2 = chunk(linear(c, 384, bias=False, name="double_txt_mod"), 6, dim=1)
+s_sh, s_sc, s_g = chunk(linear(c, 192, bias=False, name="single_mod"), 3, dim=1)
+f_sh, f_sc = chunk(linear(c, 128, bias=False, name="final_mod"), 2, dim=1)
+
+i_sh1 = reshape(i_sh1, 1, 64)
+i_sc1 = reshape(i_sc1, 1, 64)
+i_g1 = reshape(i_g1, 1, 64)
+i_sh2 = reshape(i_sh2, 1, 64)
+i_sc2 = reshape(i_sc2, 1, 64)
+i_g2 = reshape(i_g2, 1, 64)
+
+t_sh1 = reshape(t_sh1, 1, 64)
+t_sc1 = reshape(t_sc1, 1, 64)
+t_g1 = reshape(t_g1, 1, 64)
+t_sh2 = reshape(t_sh2, 1, 64)
+t_sc2 = reshape(t_sc2, 1, 64)
+t_g2 = reshape(t_g2, 1, 64)
+
+s_sh = reshape(s_sh, 1, 64)
+s_sc = reshape(s_sc, 1, 64)
+s_g = reshape(s_g, 1, 64)
+
+img, txt = double_block(
+    img, txt, coords,
+    i_sh1, i_sc1, i_g1, i_sh2, i_sc2, i_g2,
+    t_sh1, t_sc1, t_g1, t_sh2, t_sc2, t_g2,
+    name="double_0",
+)
+img, txt = double_block(
+    img, txt, coords,
+    i_sh1, i_sc1, i_g1, i_sh2, i_sc2, i_g2,
+    t_sh1, t_sc1, t_g1, t_sh2, t_sc2, t_g2,
+    name="double_1",
+)
+
+x_all = concat(txt, img, axis=1, name="merge_streams")
+x_all = single_block(x_all, coords, s_sh, s_sc, s_g, name="single_0")
+x_all = single_block(x_all, coords, s_sh, s_sc, s_g, name="single_1")
+
+img_out = slice(x_all, 1, 8, 0, name="extract_img")
+img_out = broadcast_add(
+    broadcast_mul(layer_norm(img_out, affine=False), reshape(scale(f_sc, 1.0, bias=1.0), 1, 64)),
+    reshape(f_sh, 1, 64),
+)
+linear(img_out, 64, bias=False, name="proj_out")
+```
+
+Input `img=['B', 16, 64]`, `txt=['B', 8, 64]`, `cond=['B', 64]`, `coords=['B', 24, 4]` → output `['B', 16, 64]`.
+
+```text
+Network: img=[B, 16, 64], txt=[B, 8, 64], cond=[B, 64], coords=[B, 24, 4] -> [B, 16, 64]  dtype=float32
+name                   operation      input shapes                                                                                                          output shapes
+mod_act                silu           x=input:cond:[B, 64]                                                                                                  out=[B, 64]
+double_img_mod         linear         x=node:mod_act/out:[B, 64]                                                                                            out=[B, 384]
+n2                     chunk          x=node:double_img_mod/out:[B, 384]                                                                                    out0=[B, 64], out1=[B, 64], out2=[B, 64], out3=[B, 64], out4=[B, 64], out5=[B, 64]
+double_txt_mod         linear         x=node:mod_act/out:[B, 64]                                                                                            out=[B, 384]
+n4                     chunk          x=node:double_txt_mod/out:[B, 384]                                                                                    out0=[B, 64], out1=[B, 64], out2=[B, 64], out3=[B, 64], out4=[B, 64], out5=[B, 64]
+single_mod             linear         x=node:mod_act/out:[B, 64]                                                                                            out=[B, 192]
+n6                     chunk          x=node:single_mod/out:[B, 192]                                                                                        out0=[B, 64], out1=[B, 64], out2=[B, 64]
+final_mod              linear         x=node:mod_act/out:[B, 64]                                                                                            out=[B, 128]
+n8                     chunk          x=node:final_mod/out:[B, 128]                                                                                         out0=[B, 64], out1=[B, 64]
+n9                     reshape        x=node:n2/out0:[B, 64]                                                                                                out=[B, 1, 64]
+n10                    reshape        x=node:n2/out1:[B, 64]                                                                                                out=[B, 1, 64]
+n11                    reshape        x=node:n2/out2:[B, 64]                                                                                                out=[B, 1, 64]
+n12                    reshape        x=node:n2/out3:[B, 64]                                                                                                out=[B, 1, 64]
+n13                    reshape        x=node:n2/out4:[B, 64]                                                                                                out=[B, 1, 64]
+n14                    reshape        x=node:n2/out5:[B, 64]                                                                                                out=[B, 1, 64]
+n15                    reshape        x=node:n4/out0:[B, 64]                                                                                                out=[B, 1, 64]
+n16                    reshape        x=node:n4/out1:[B, 64]                                                                                                out=[B, 1, 64]
+n17                    reshape        x=node:n4/out2:[B, 64]                                                                                                out=[B, 1, 64]
+n18                    reshape        x=node:n4/out3:[B, 64]                                                                                                out=[B, 1, 64]
+n19                    reshape        x=node:n4/out4:[B, 64]                                                                                                out=[B, 1, 64]
+n20                    reshape        x=node:n4/out5:[B, 64]                                                                                                out=[B, 1, 64]
+n21                    reshape        x=node:n6/out0:[B, 64]                                                                                                out=[B, 1, 64]
+n22                    reshape        x=node:n6/out1:[B, 64]                                                                                                out=[B, 1, 64]
+n23                    reshape        x=node:n6/out2:[B, 64]                                                                                                out=[B, 1, 64]
+double_0_n24           layer_norm     x=input:img:[B, 16, 64]                                                                                               out=[B, 16, 64]
+double_0_n25           scale          x=node:n10/out:[B, 1, 64]                                                                                             out=[B, 1, 64]
+double_0_n26           broadcast_mul  a=node:double_0_n24/out:[B, 16, 64], b=node:double_0_n25/out:[B, 1, 64]                                               out=[B, 16, 64]
+double_0_n27           broadcast_add  a=node:double_0_n26/out:[B, 16, 64], b=node:n9/out:[B, 1, 64]                                                         out=[B, 16, 64]
+double_0_n28           layer_norm     x=input:txt:[B, 8, 64]                                                                                                out=[B, 8, 64]
+double_0_n29           scale          x=node:n16/out:[B, 1, 64]                                                                                             out=[B, 1, 64]
+double_0_n30           broadcast_mul  a=node:double_0_n28/out:[B, 8, 64], b=node:double_0_n29/out:[B, 1, 64]                                                out=[B, 8, 64]
+double_0_n31           broadcast_add  a=node:double_0_n30/out:[B, 8, 64], b=node:n15/out:[B, 1, 64]                                                         out=[B, 8, 64]
+double_0_img_q         linear         x=node:double_0_n27/out:[B, 16, 64]                                                                                   out=[B, 16, 64]
+double_0_n33           reshape        x=node:double_0_img_q/out:[B, 16, 64]                                                                                 out=[B, 16, 4, 16]
+double_0_img_q_norm    rms_norm       x=node:double_0_n33/out:[B, 16, 4, 16]                                                                                out=[B, 16, 4, 16]
+double_0_n35           reshape        x=node:double_0_img_q_norm/out:[B, 16, 4, 16]                                                                         out=[B, 16, 64]
+double_0_img_k         linear         x=node:double_0_n27/out:[B, 16, 64]                                                                                   out=[B, 16, 64]
+double_0_n37           reshape        x=node:double_0_img_k/out:[B, 16, 64]                                                                                 out=[B, 16, 4, 16]
+double_0_img_k_norm    rms_norm       x=node:double_0_n37/out:[B, 16, 4, 16]                                                                                out=[B, 16, 4, 16]
+double_0_n39           reshape        x=node:double_0_img_k_norm/out:[B, 16, 4, 16]                                                                         out=[B, 16, 64]
+double_0_img_v         linear         x=node:double_0_n27/out:[B, 16, 64]                                                                                   out=[B, 16, 64]
+double_0_txt_q         linear         x=node:double_0_n31/out:[B, 8, 64]                                                                                    out=[B, 8, 64]
+double_0_n42           reshape        x=node:double_0_txt_q/out:[B, 8, 64]                                                                                  out=[B, 8, 4, 16]
+double_0_txt_q_norm    rms_norm       x=node:double_0_n42/out:[B, 8, 4, 16]                                                                                 out=[B, 8, 4, 16]
+double_0_n44           reshape        x=node:double_0_txt_q_norm/out:[B, 8, 4, 16]                                                                          out=[B, 8, 64]
+double_0_txt_k         linear         x=node:double_0_n31/out:[B, 8, 64]                                                                                    out=[B, 8, 64]
+double_0_n46           reshape        x=node:double_0_txt_k/out:[B, 8, 64]                                                                                  out=[B, 8, 4, 16]
+double_0_txt_k_norm    rms_norm       x=node:double_0_n46/out:[B, 8, 4, 16]                                                                                 out=[B, 8, 4, 16]
+double_0_n48           reshape        x=node:double_0_txt_k_norm/out:[B, 8, 4, 16]                                                                          out=[B, 8, 64]
+double_0_txt_v         linear         x=node:double_0_n31/out:[B, 8, 64]                                                                                    out=[B, 8, 64]
+double_0_n50           concat         x0=node:double_0_n44/out:[B, 8, 64], x1=node:double_0_n35/out:[B, 16, 64]                                             out=[B, 24, 64]
+double_0_rope_q        rope           x=node:double_0_n50/out:[B, 24, 64], coords=input:coords:[B, 24, 4]                                                   out=[B, 24, 64]
+double_0_n52           concat         x0=node:double_0_n48/out:[B, 8, 64], x1=node:double_0_n39/out:[B, 16, 64]                                             out=[B, 24, 64]
+double_0_rope_k        rope           x=node:double_0_n52/out:[B, 24, 64], coords=input:coords:[B, 24, 4]                                                   out=[B, 24, 64]
+double_0_n54           concat         x0=node:double_0_txt_v/out:[B, 8, 64], x1=node:double_0_img_v/out:[B, 16, 64]                                         out=[B, 24, 64]
+double_0_sdpa          sdpa           q=node:double_0_rope_q/out:[B, 24, 64], k=node:double_0_rope_k/out:[B, 24, 64], v=node:double_0_n54/out:[B, 24, 64]   out=[B, 24, 64]
+double_0_n56           slice          x=node:double_0_sdpa/out:[B, 24, 64]                                                                                  out=[B, 8, 64]
+double_0_txt_out       linear         x=node:double_0_n56/out:[B, 8, 64]                                                                                    out=[B, 8, 64]
+double_0_n58           slice          x=node:double_0_sdpa/out:[B, 24, 64]                                                                                  out=[B, 16, 64]
+double_0_img_out       linear         x=node:double_0_n58/out:[B, 16, 64]                                                                                   out=[B, 16, 64]
+double_0_n60           broadcast_mul  a=node:double_0_txt_out/out:[B, 8, 64], b=node:n17/out:[B, 1, 64]                                                     out=[B, 8, 64]
+double_0_txt_attn_res  add            a=input:txt:[B, 8, 64], b=node:double_0_n60/out:[B, 8, 64]                                                            out=[B, 8, 64]
+double_0_n62           broadcast_mul  a=node:double_0_img_out/out:[B, 16, 64], b=node:n11/out:[B, 1, 64]                                                    out=[B, 16, 64]
+double_0_img_attn_res  add            a=input:img:[B, 16, 64], b=node:double_0_n62/out:[B, 16, 64]                                                          out=[B, 16, 64]
+double_0_n64           layer_norm     x=node:double_0_txt_attn_res/out:[B, 8, 64]                                                                           out=[B, 8, 64]
+double_0_n65           scale          x=node:n19/out:[B, 1, 64]                                                                                             out=[B, 1, 64]
+double_0_n66           broadcast_mul  a=node:double_0_n64/out:[B, 8, 64], b=node:double_0_n65/out:[B, 1, 64]                                                out=[B, 8, 64]
+double_0_n67           broadcast_add  a=node:double_0_n66/out:[B, 8, 64], b=node:n18/out:[B, 1, 64]                                                         out=[B, 8, 64]
+double_0_n68           layer_norm     x=node:double_0_img_attn_res/out:[B, 16, 64]                                                                          out=[B, 16, 64]
+double_0_n69           scale          x=node:n13/out:[B, 1, 64]                                                                                             out=[B, 1, 64]
+double_0_n70           broadcast_mul  a=node:double_0_n68/out:[B, 16, 64], b=node:double_0_n69/out:[B, 1, 64]                                               out=[B, 16, 64]
+double_0_n71           broadcast_add  a=node:double_0_n70/out:[B, 16, 64], b=node:n12/out:[B, 1, 64]                                                        out=[B, 16, 64]
+double_0_txt_ffn       swiglu         x=node:double_0_n67/out:[B, 8, 64]                                                                                    out=[B, 8, 64]
+double_0_n73           broadcast_mul  a=node:double_0_txt_ffn/out:[B, 8, 64], b=node:n20/out:[B, 1, 64]                                                     out=[B, 8, 64]
+double_0_txt_ffn_res   add            a=node:double_0_txt_attn_res/out:[B, 8, 64], b=node:double_0_n73/out:[B, 8, 64]                                       out=[B, 8, 64]
+double_0_img_ffn       swiglu         x=node:double_0_n71/out:[B, 16, 64]                                                                                   out=[B, 16, 64]
+double_0_n76           broadcast_mul  a=node:double_0_img_ffn/out:[B, 16, 64], b=node:n14/out:[B, 1, 64]                                                    out=[B, 16, 64]
+double_0_img_ffn_res   add            a=node:double_0_img_attn_res/out:[B, 16, 64], b=node:double_0_n76/out:[B, 16, 64]                                     out=[B, 16, 64]
+double_1_n78           layer_norm     x=node:double_0_img_ffn_res/out:[B, 16, 64]                                                                           out=[B, 16, 64]
+double_1_n79           scale          x=node:n10/out:[B, 1, 64]                                                                                             out=[B, 1, 64]
+double_1_n80           broadcast_mul  a=node:double_1_n78/out:[B, 16, 64], b=node:double_1_n79/out:[B, 1, 64]                                               out=[B, 16, 64]
+double_1_n81           broadcast_add  a=node:double_1_n80/out:[B, 16, 64], b=node:n9/out:[B, 1, 64]                                                         out=[B, 16, 64]
+double_1_n82           layer_norm     x=node:double_0_txt_ffn_res/out:[B, 8, 64]                                                                            out=[B, 8, 64]
+double_1_n83           scale          x=node:n16/out:[B, 1, 64]                                                                                             out=[B, 1, 64]
+double_1_n84           broadcast_mul  a=node:double_1_n82/out:[B, 8, 64], b=node:double_1_n83/out:[B, 1, 64]                                                out=[B, 8, 64]
+double_1_n85           broadcast_add  a=node:double_1_n84/out:[B, 8, 64], b=node:n15/out:[B, 1, 64]                                                         out=[B, 8, 64]
+double_1_img_q         linear         x=node:double_1_n81/out:[B, 16, 64]                                                                                   out=[B, 16, 64]
+double_1_n87           reshape        x=node:double_1_img_q/out:[B, 16, 64]                                                                                 out=[B, 16, 4, 16]
+double_1_img_q_norm    rms_norm       x=node:double_1_n87/out:[B, 16, 4, 16]                                                                                out=[B, 16, 4, 16]
+double_1_n89           reshape        x=node:double_1_img_q_norm/out:[B, 16, 4, 16]                                                                         out=[B, 16, 64]
+double_1_img_k         linear         x=node:double_1_n81/out:[B, 16, 64]                                                                                   out=[B, 16, 64]
+double_1_n91           reshape        x=node:double_1_img_k/out:[B, 16, 64]                                                                                 out=[B, 16, 4, 16]
+double_1_img_k_norm    rms_norm       x=node:double_1_n91/out:[B, 16, 4, 16]                                                                                out=[B, 16, 4, 16]
+double_1_n93           reshape        x=node:double_1_img_k_norm/out:[B, 16, 4, 16]                                                                         out=[B, 16, 64]
+double_1_img_v         linear         x=node:double_1_n81/out:[B, 16, 64]                                                                                   out=[B, 16, 64]
+double_1_txt_q         linear         x=node:double_1_n85/out:[B, 8, 64]                                                                                    out=[B, 8, 64]
+double_1_n96           reshape        x=node:double_1_txt_q/out:[B, 8, 64]                                                                                  out=[B, 8, 4, 16]
+double_1_txt_q_norm    rms_norm       x=node:double_1_n96/out:[B, 8, 4, 16]                                                                                 out=[B, 8, 4, 16]
+double_1_n98           reshape        x=node:double_1_txt_q_norm/out:[B, 8, 4, 16]                                                                          out=[B, 8, 64]
+double_1_txt_k         linear         x=node:double_1_n85/out:[B, 8, 64]                                                                                    out=[B, 8, 64]
+double_1_n100          reshape        x=node:double_1_txt_k/out:[B, 8, 64]                                                                                  out=[B, 8, 4, 16]
+double_1_txt_k_norm    rms_norm       x=node:double_1_n100/out:[B, 8, 4, 16]                                                                                out=[B, 8, 4, 16]
+double_1_n102          reshape        x=node:double_1_txt_k_norm/out:[B, 8, 4, 16]                                                                          out=[B, 8, 64]
+double_1_txt_v         linear         x=node:double_1_n85/out:[B, 8, 64]                                                                                    out=[B, 8, 64]
+double_1_n104          concat         x0=node:double_1_n98/out:[B, 8, 64], x1=node:double_1_n89/out:[B, 16, 64]                                             out=[B, 24, 64]
+double_1_rope_q        rope           x=node:double_1_n104/out:[B, 24, 64], coords=input:coords:[B, 24, 4]                                                  out=[B, 24, 64]
+double_1_n106          concat         x0=node:double_1_n102/out:[B, 8, 64], x1=node:double_1_n93/out:[B, 16, 64]                                            out=[B, 24, 64]
+double_1_rope_k        rope           x=node:double_1_n106/out:[B, 24, 64], coords=input:coords:[B, 24, 4]                                                  out=[B, 24, 64]
+double_1_n108          concat         x0=node:double_1_txt_v/out:[B, 8, 64], x1=node:double_1_img_v/out:[B, 16, 64]                                         out=[B, 24, 64]
+double_1_sdpa          sdpa           q=node:double_1_rope_q/out:[B, 24, 64], k=node:double_1_rope_k/out:[B, 24, 64], v=node:double_1_n108/out:[B, 24, 64]  out=[B, 24, 64]
+double_1_n110          slice          x=node:double_1_sdpa/out:[B, 24, 64]                                                                                  out=[B, 8, 64]
+double_1_txt_out       linear         x=node:double_1_n110/out:[B, 8, 64]                                                                                   out=[B, 8, 64]
+double_1_n112          slice          x=node:double_1_sdpa/out:[B, 24, 64]                                                                                  out=[B, 16, 64]
+double_1_img_out       linear         x=node:double_1_n112/out:[B, 16, 64]                                                                                  out=[B, 16, 64]
+double_1_n114          broadcast_mul  a=node:double_1_txt_out/out:[B, 8, 64], b=node:n17/out:[B, 1, 64]                                                     out=[B, 8, 64]
+double_1_txt_attn_res  add            a=node:double_0_txt_ffn_res/out:[B, 8, 64], b=node:double_1_n114/out:[B, 8, 64]                                       out=[B, 8, 64]
+double_1_n116          broadcast_mul  a=node:double_1_img_out/out:[B, 16, 64], b=node:n11/out:[B, 1, 64]                                                    out=[B, 16, 64]
+double_1_img_attn_res  add            a=node:double_0_img_ffn_res/out:[B, 16, 64], b=node:double_1_n116/out:[B, 16, 64]                                     out=[B, 16, 64]
+double_1_n118          layer_norm     x=node:double_1_txt_attn_res/out:[B, 8, 64]                                                                           out=[B, 8, 64]
+double_1_n119          scale          x=node:n19/out:[B, 1, 64]                                                                                             out=[B, 1, 64]
+double_1_n120          broadcast_mul  a=node:double_1_n118/out:[B, 8, 64], b=node:double_1_n119/out:[B, 1, 64]                                              out=[B, 8, 64]
+double_1_n121          broadcast_add  a=node:double_1_n120/out:[B, 8, 64], b=node:n18/out:[B, 1, 64]                                                        out=[B, 8, 64]
+double_1_n122          layer_norm     x=node:double_1_img_attn_res/out:[B, 16, 64]                                                                          out=[B, 16, 64]
+double_1_n123          scale          x=node:n13/out:[B, 1, 64]                                                                                             out=[B, 1, 64]
+double_1_n124          broadcast_mul  a=node:double_1_n122/out:[B, 16, 64], b=node:double_1_n123/out:[B, 1, 64]                                             out=[B, 16, 64]
+double_1_n125          broadcast_add  a=node:double_1_n124/out:[B, 16, 64], b=node:n12/out:[B, 1, 64]                                                       out=[B, 16, 64]
+double_1_txt_ffn       swiglu         x=node:double_1_n121/out:[B, 8, 64]                                                                                   out=[B, 8, 64]
+double_1_n127          broadcast_mul  a=node:double_1_txt_ffn/out:[B, 8, 64], b=node:n20/out:[B, 1, 64]                                                     out=[B, 8, 64]
+double_1_txt_ffn_res   add            a=node:double_1_txt_attn_res/out:[B, 8, 64], b=node:double_1_n127/out:[B, 8, 64]                                      out=[B, 8, 64]
+double_1_img_ffn       swiglu         x=node:double_1_n125/out:[B, 16, 64]                                                                                  out=[B, 16, 64]
+double_1_n130          broadcast_mul  a=node:double_1_img_ffn/out:[B, 16, 64], b=node:n14/out:[B, 1, 64]                                                    out=[B, 16, 64]
+double_1_img_ffn_res   add            a=node:double_1_img_attn_res/out:[B, 16, 64], b=node:double_1_n130/out:[B, 16, 64]                                    out=[B, 16, 64]
+merge_streams          concat         x0=node:double_1_txt_ffn_res/out:[B, 8, 64], x1=node:double_1_img_ffn_res/out:[B, 16, 64]                             out=[B, 24, 64]
+single_0_n133          layer_norm     x=node:merge_streams/out:[B, 24, 64]                                                                                  out=[B, 24, 64]
+single_0_n134          scale          x=node:n22/out:[B, 1, 64]                                                                                             out=[B, 1, 64]
+single_0_n135          broadcast_mul  a=node:single_0_n133/out:[B, 24, 64], b=node:single_0_n134/out:[B, 1, 64]                                             out=[B, 24, 64]
+single_0_n136          broadcast_add  a=node:single_0_n135/out:[B, 24, 64], b=node:n21/out:[B, 1, 64]                                                       out=[B, 24, 64]
+single_0_to_qkv_mlp    linear         x=node:single_0_n136/out:[B, 24, 64]                                                                                  out=[B, 24, 448]
+single_0_n138          slice          x=node:single_0_to_qkv_mlp/out:[B, 24, 448]                                                                           out=[B, 24, 64]
+single_0_n139          slice          x=node:single_0_to_qkv_mlp/out:[B, 24, 448]                                                                           out=[B, 24, 64]
+single_0_n140          slice          x=node:single_0_to_qkv_mlp/out:[B, 24, 448]                                                                           out=[B, 24, 64]
+single_0_n141          slice          x=node:single_0_to_qkv_mlp/out:[B, 24, 448]                                                                           out=[B, 24, 128]
+single_0_n142          slice          x=node:single_0_to_qkv_mlp/out:[B, 24, 448]                                                                           out=[B, 24, 128]
+single_0_n143          reshape        x=node:single_0_n138/out:[B, 24, 64]                                                                                  out=[B, 24, 4, 16]
+single_0_q_norm        rms_norm       x=node:single_0_n143/out:[B, 24, 4, 16]                                                                               out=[B, 24, 4, 16]
+single_0_n145          reshape        x=node:single_0_q_norm/out:[B, 24, 4, 16]                                                                             out=[B, 24, 64]
+single_0_n146          reshape        x=node:single_0_n139/out:[B, 24, 64]                                                                                  out=[B, 24, 4, 16]
+single_0_k_norm        rms_norm       x=node:single_0_n146/out:[B, 24, 4, 16]                                                                               out=[B, 24, 4, 16]
+single_0_n148          reshape        x=node:single_0_k_norm/out:[B, 24, 4, 16]                                                                             out=[B, 24, 64]
+single_0_rope_q        rope           x=node:single_0_n145/out:[B, 24, 64], coords=input:coords:[B, 24, 4]                                                  out=[B, 24, 64]
+single_0_rope_k        rope           x=node:single_0_n148/out:[B, 24, 64], coords=input:coords:[B, 24, 4]                                                  out=[B, 24, 64]
+single_0_sdpa          sdpa           q=node:single_0_rope_q/out:[B, 24, 64], k=node:single_0_rope_k/out:[B, 24, 64], v=node:single_0_n140/out:[B, 24, 64]  out=[B, 24, 64]
+single_0_n152          silu           x=node:single_0_n141/out:[B, 24, 128]                                                                                 out=[B, 24, 128]
+single_0_n153          mul            a=node:single_0_n152/out:[B, 24, 128], b=node:single_0_n142/out:[B, 24, 128]                                          out=[B, 24, 128]
+single_0_n154          concat         x0=node:single_0_sdpa/out:[B, 24, 64], x1=node:single_0_n153/out:[B, 24, 128]                                         out=[B, 24, 192]
+single_0_to_out        linear         x=node:single_0_n154/out:[B, 24, 192]                                                                                 out=[B, 24, 64]
+single_0_n156          broadcast_mul  a=node:single_0_to_out/out:[B, 24, 64], b=node:n23/out:[B, 1, 64]                                                     out=[B, 24, 64]
+single_0_single_res    add            a=node:merge_streams/out:[B, 24, 64], b=node:single_0_n156/out:[B, 24, 64]                                            out=[B, 24, 64]
+single_1_n158          layer_norm     x=node:single_0_single_res/out:[B, 24, 64]                                                                            out=[B, 24, 64]
+single_1_n159          scale          x=node:n22/out:[B, 1, 64]                                                                                             out=[B, 1, 64]
+single_1_n160          broadcast_mul  a=node:single_1_n158/out:[B, 24, 64], b=node:single_1_n159/out:[B, 1, 64]                                             out=[B, 24, 64]
+single_1_n161          broadcast_add  a=node:single_1_n160/out:[B, 24, 64], b=node:n21/out:[B, 1, 64]                                                       out=[B, 24, 64]
+single_1_to_qkv_mlp    linear         x=node:single_1_n161/out:[B, 24, 64]                                                                                  out=[B, 24, 448]
+single_1_n163          slice          x=node:single_1_to_qkv_mlp/out:[B, 24, 448]                                                                           out=[B, 24, 64]
+single_1_n164          slice          x=node:single_1_to_qkv_mlp/out:[B, 24, 448]                                                                           out=[B, 24, 64]
+single_1_n165          slice          x=node:single_1_to_qkv_mlp/out:[B, 24, 448]                                                                           out=[B, 24, 64]
+single_1_n166          slice          x=node:single_1_to_qkv_mlp/out:[B, 24, 448]                                                                           out=[B, 24, 128]
+single_1_n167          slice          x=node:single_1_to_qkv_mlp/out:[B, 24, 448]                                                                           out=[B, 24, 128]
+single_1_n168          reshape        x=node:single_1_n163/out:[B, 24, 64]                                                                                  out=[B, 24, 4, 16]
+single_1_q_norm        rms_norm       x=node:single_1_n168/out:[B, 24, 4, 16]                                                                               out=[B, 24, 4, 16]
+single_1_n170          reshape        x=node:single_1_q_norm/out:[B, 24, 4, 16]                                                                             out=[B, 24, 64]
+single_1_n171          reshape        x=node:single_1_n164/out:[B, 24, 64]                                                                                  out=[B, 24, 4, 16]
+single_1_k_norm        rms_norm       x=node:single_1_n171/out:[B, 24, 4, 16]                                                                               out=[B, 24, 4, 16]
+single_1_n173          reshape        x=node:single_1_k_norm/out:[B, 24, 4, 16]                                                                             out=[B, 24, 64]
+single_1_rope_q        rope           x=node:single_1_n170/out:[B, 24, 64], coords=input:coords:[B, 24, 4]                                                  out=[B, 24, 64]
+single_1_rope_k        rope           x=node:single_1_n173/out:[B, 24, 64], coords=input:coords:[B, 24, 4]                                                  out=[B, 24, 64]
+single_1_sdpa          sdpa           q=node:single_1_rope_q/out:[B, 24, 64], k=node:single_1_rope_k/out:[B, 24, 64], v=node:single_1_n165/out:[B, 24, 64]  out=[B, 24, 64]
+single_1_n177          silu           x=node:single_1_n166/out:[B, 24, 128]                                                                                 out=[B, 24, 128]
+single_1_n178          mul            a=node:single_1_n177/out:[B, 24, 128], b=node:single_1_n167/out:[B, 24, 128]                                          out=[B, 24, 128]
+single_1_n179          concat         x0=node:single_1_sdpa/out:[B, 24, 64], x1=node:single_1_n178/out:[B, 24, 128]                                         out=[B, 24, 192]
+single_1_to_out        linear         x=node:single_1_n179/out:[B, 24, 192]                                                                                 out=[B, 24, 64]
+single_1_n181          broadcast_mul  a=node:single_1_to_out/out:[B, 24, 64], b=node:n23/out:[B, 1, 64]                                                     out=[B, 24, 64]
+single_1_single_res    add            a=node:single_0_single_res/out:[B, 24, 64], b=node:single_1_n181/out:[B, 24, 64]                                      out=[B, 24, 64]
+extract_img            slice          x=node:single_1_single_res/out:[B, 24, 64]                                                                            out=[B, 16, 64]
+n184                   layer_norm     x=node:extract_img/out:[B, 16, 64]                                                                                    out=[B, 16, 64]
+n185                   scale          x=node:n8/out1:[B, 64]                                                                                                out=[B, 64]
+n186                   reshape        x=node:n185/out:[B, 64]                                                                                               out=[B, 1, 64]
+n187                   broadcast_mul  a=node:n184/out:[B, 16, 64], b=node:n186/out:[B, 1, 64]                                                               out=[B, 16, 64]
+n188                   reshape        x=node:n8/out0:[B, 64]                                                                                                out=[B, 1, 64]
+n189                   broadcast_add  a=node:n187/out:[B, 16, 64], b=node:n188/out:[B, 1, 64]                                                               out=[B, 16, 64]
+proj_out               linear         x=node:n189/out:[B, 16, 64]                                                                                           out=[B, 16, 64]
+```
+
+Parameters: 319,680. Architecture follows Black Forest Labs FLUX.2 (black-forest-labs/FLUX.2-dev, diffusers Flux2Transformer2DModel / Flux2Modulation / Flux2SingleTransformerBlock); parameter count checked against plain PyTorch: shared global modulations 69,632, 2 double-stream blocks (2·81,984 = 163,968), 2 parallel single-stream blocks (2·40,992 = 81,984), proj_out 4,096; total = 319,680.
+
 ## Tiny 2D Fourier Neural Operator (FNO-2D)
 
 A 2D Fourier Neural Operator (FNO-2D) for discretization-invariant PDE surrogate modeling: 1×1 lifting convolution (3 → 16), 2 spectral Fourier layers using real-valued rfft with low-frequency truncation (8 vertical modes = 4 positive + 4 negative, 4 horizontal non-negative modes), per-mode complex channel mixing (W_re R - W_im I, W_im R + W_re I) via grouped 1×1 conv1d(groups=32), zero-padded irfft, pointwise 1×1 residual convolution, and GELU, followed by a 2-layer 1×1 projection head (16 → 32 → 1).
@@ -2230,6 +2764,423 @@ lm_head            linear     x=node:final_norm/out:[B, 64, 128]                
 
 Parameters: 920,720. Architecture combines Lin et al. 2025, "Forgetting Transformer: Softmax Attention with a Forget Gate" (FoX, arXiv:2503.02130) and Qiu et al. 2025, "Gated Attention for Large Language Models: Non-linearity, Sparsity, and Attention-Sink-Free" (arXiv:2505.06708); parameter count checked against plain PyTorch: embedding 256·128 = 32,768, 4 blocks with (attn_norm 128 + q_proj 16,384 + k_proj 8,192 + v_proj 8,192 + f_proj 128·4+4 = 516 + gate_proj 16,384 + o_proj 16,384 + ffn_norm 128 + SwiGLU 3·128·384 = 147,456) = 4·213,764 = 855,056, final RMSNorm 128, lm_head 32,768; total 920,720.
 
+## Tiny Gemma 3n Multi-Stream AltUp + LAuReL + PLE Transformer
+
+A 4-layer tiny Gemma 3n decoder combining K=4 AltUp predict/correct multi-stream state routing (slice + scale(bias=1.0)), LAuReL low-rank residual augmentation, Per-Layer Embeddings (PLE), alternating sliding-window (window=4) and full causal GQA with QK-RMSNorm, unweighted V-norm, and cross-layer KV sharing via sdpa (layers 2–3 reuse KV from layers 0–1), plus Gaussian top-k sparse GeGLU on early layers.
+
+`examples/networks/gemma3n_tiny.hndl`
+
+```python
+# Gemma 3n (google/gemma-3n-E4B-it / modeling_gemma3n.py) at tiny 4-layer scale:
+# AltUp K=4 multi-stream predict/correct (slice + scale(bias=1.0)), LAuReL
+# low-rank residual, Per-Layer Embeddings (PLE), alternating sliding-window /
+# full causal GQA with QK-RMSNorm + unweighted V-norm + cross-layer KV sharing
+# via sdpa (layers 2-3 reuse KV from layers 0-1), and Gaussian top-k sparse
+# GeGLU on early layers (mean + broadcast_add(u, scale(mu, -1.0)) + sqrt + relu).
+
+def altup_predict(H):
+    h_act = sum(slice(H, 2, 0, 1), 2)
+    m_in = scale(rms_norm(h_act, affine=False, eps=1e-6), 0.03125)
+    m = tanh(linear(m_in, 4, bias=False, name="router"))
+    c_p = reshape(linear(m, 16, bias=False, name="pred_coefs"), 8, 4, 4)
+    mixed = transpose(matmul(transpose(H, 2, 3), c_p), 2, 3)
+    H_hat = add(H, mixed)
+    h_hat_act = sum(slice(H_hat, 2, 0, 1), 2)
+    return H_hat, h_hat_act
+
+
+def laurel(u):
+    low = linear(u, 8, bias=False, name="w_l")
+    up = linear(low, 32, bias=False, name="w_r")
+    return add(u, rms_norm(up, zero_centered=True, eps=1e-6, name="norm"))
+
+
+def sparse_geglu(u):
+    x_n = rms_norm(u, zero_centered=True, eps=1e-6, name="ffn_norm")
+    gate = linear(x_n, 64, bias=False, name="gate_proj")
+    up = linear(x_n, 64, bias=False, name="up_proj")
+    # Gaussian top-k sparsity (p=0.75 -> z_p = sqrt(2) * erfinv(0.5) = 0.6744897501960817)
+    mu = mean(gate, 2, keepdim=True)
+    diff = broadcast_add(gate, scale(mu, -1.0))
+    var = mean(mul(diff, diff), 2, keepdim=True)
+    sigma = sqrt(var, eps=1e-6)
+    thresh = add(mu, scale(sigma, 0.6744897501960817))
+    g_sparse = relu(broadcast_add(gate, scale(thresh, -1.0)))
+    ffn_out = linear(mul(gelu(g_sparse, approximate="tanh"), up), 32, bias=False, name="down_proj")
+    return add(u, rms_norm(ffn_out, zero_centered=True, eps=1e-6, name="post_ffn_norm"))
+
+
+def dense_geglu(u):
+    x_n = rms_norm(u, zero_centered=True, eps=1e-6, name="ffn_norm")
+    gate = linear(x_n, 64, bias=False, name="gate_proj")
+    up = linear(x_n, 64, bias=False, name="up_proj")
+    ffn_out = linear(mul(gelu(gate, approximate="tanh"), up), 32, bias=False, name="down_proj")
+    return add(u, rms_norm(ffn_out, zero_centered=True, eps=1e-6, name="post_ffn_norm"))
+
+
+def altup_correct_and_ple(H_hat, h_hat_act, y_act, e_l):
+    delta = sub(y_act, h_hat_act)
+    m_in = scale(rms_norm(y_act, affine=False, eps=1e-6), 0.03125)
+    m_corr = tanh(linear(m_in, 4, bias=False, name="corr_router"))
+    coefs = scale(linear(m_corr, 4, bias=False, name="corr_coefs"), 1.0, bias=1.0)
+    H_upd = add(H_hat, broadcast_mul(reshape(coefs, 8, 4, 1), reshape(delta, 8, 1, 32)))
+    h0 = learned_scale(sum(slice(H_upd, 2, 0, 1), 2), per_channel=True, init_value=1.0, name="corr_scale")
+    ple_gate = gelu(linear(h0, 16, bias=False, name="ple_gate"), approximate="tanh")
+    ple_upd = rms_norm(linear(mul(ple_gate, e_l), 32, bias=False, name="ple_out"), zero_centered=True, eps=1e-6, name="ple_norm")
+    h0 = add(h0, ple_upd)
+    return concat(reshape(h0, 8, 1, 32), slice(H_upd, 2, 1, 0), axis=2)
+
+
+# Project single input stream into K=4 AltUp streams [B, T=8, K=4, D=32]
+s1 = linear(x, 32, bias=False, name="altup_in_1")
+s2 = linear(x, 32, bias=False, name="altup_in_2")
+s3 = linear(x, 32, bias=False, name="altup_in_3")
+H = stack(x, s1, s2, s3, axis=2, name="altup_init")
+
+# Layer 0: local sliding-window (window=4), fresh KV, sparse GeGLU
+H_hat0, x0 = altup_predict(H, name="l0_pred")
+hl0 = laurel(x0, name="l0_laurel")
+xn0 = rms_norm(x0, zero_centered=True, eps=1e-6, name="l0_attn_norm")
+q0 = rope(reshape(rms_norm(reshape(linear(xn0, 32, bias=False, name="l0_q"), 8, 4, 8), zero_centered=True, eps=1e-6, name="l0_q_norm"), 8, 32), 4, name="l0_rope_q")
+k_local = rope(reshape(rms_norm(reshape(linear(xn0, 16, bias=False, name="l0_k"), 8, 2, 8), zero_centered=True, eps=1e-6, name="l0_k_norm"), 8, 16), 2, name="l0_rope_k")
+v_local = reshape(rms_norm(reshape(linear(xn0, 16, bias=False, name="l0_v"), 8, 2, 8), affine=False, eps=1e-6, name="l0_v_norm"), 8, 16)
+a0 = linear(sdpa(q0, k_local, v_local, 4, kv_heads=2, causal=True, window_size=4, name="l0_sdpa"), 32, bias=False, name="l0_o")
+u0 = add(hl0, rms_norm(a0, zero_centered=True, eps=1e-6, name="l0_post_attn_norm"))
+y0 = sparse_geglu(u0, name="l0_ffn")
+H = altup_correct_and_ple(H_hat0, x0, y0, slice(ple, 2, 0, 16), name="l0_corr")
+
+# Layer 1: global full causal, fresh KV, sparse GeGLU
+H_hat1, x1 = altup_predict(H, name="l1_pred")
+hl1 = laurel(x1, name="l1_laurel")
+xn1 = rms_norm(x1, zero_centered=True, eps=1e-6, name="l1_attn_norm")
+q1 = rope(reshape(rms_norm(reshape(linear(xn1, 32, bias=False, name="l1_q"), 8, 4, 8), zero_centered=True, eps=1e-6, name="l1_q_norm"), 8, 32), 4, name="l1_rope_q")
+k_global = rope(reshape(rms_norm(reshape(linear(xn1, 16, bias=False, name="l1_k"), 8, 2, 8), zero_centered=True, eps=1e-6, name="l1_k_norm"), 8, 16), 2, name="l1_rope_k")
+v_global = reshape(rms_norm(reshape(linear(xn1, 16, bias=False, name="l1_v"), 8, 2, 8), affine=False, eps=1e-6, name="l1_v_norm"), 8, 16)
+a1 = linear(sdpa(q1, k_global, v_global, 4, kv_heads=2, causal=True, name="l1_sdpa"), 32, bias=False, name="l1_o")
+u1 = add(hl1, rms_norm(a1, zero_centered=True, eps=1e-6, name="l1_post_attn_norm"))
+y1 = sparse_geglu(u1, name="l1_ffn")
+H = altup_correct_and_ple(H_hat1, x1, y1, slice(ple, 2, 16, 32), name="l1_corr")
+
+# Layer 2: local sliding-window (window=4), shares (k_local, v_local) from layer 0, dense GeGLU
+H_hat2, x2 = altup_predict(H, name="l2_pred")
+hl2 = laurel(x2, name="l2_laurel")
+xn2 = rms_norm(x2, zero_centered=True, eps=1e-6, name="l2_attn_norm")
+q2 = rope(reshape(rms_norm(reshape(linear(xn2, 32, bias=False, name="l2_q"), 8, 4, 8), zero_centered=True, eps=1e-6, name="l2_q_norm"), 8, 32), 4, name="l2_rope_q")
+a2 = linear(sdpa(q2, k_local, v_local, 4, kv_heads=2, causal=True, window_size=4, name="l2_sdpa"), 32, bias=False, name="l2_o")
+u2 = add(hl2, rms_norm(a2, zero_centered=True, eps=1e-6, name="l2_post_attn_norm"))
+y2 = dense_geglu(u2, name="l2_ffn")
+H = altup_correct_and_ple(H_hat2, x2, y2, slice(ple, 2, 32, 48), name="l2_corr")
+
+# Layer 3: global full causal, shares (k_global, v_global) from layer 1, dense GeGLU
+H_hat3, x3 = altup_predict(H, name="l3_pred")
+hl3 = laurel(x3, name="l3_laurel")
+xn3 = rms_norm(x3, zero_centered=True, eps=1e-6, name="l3_attn_norm")
+q3 = rope(reshape(rms_norm(reshape(linear(xn3, 32, bias=False, name="l3_q"), 8, 4, 8), zero_centered=True, eps=1e-6, name="l3_q_norm"), 8, 32), 4, name="l3_rope_q")
+a3 = linear(sdpa(q3, k_global, v_global, 4, kv_heads=2, causal=True, name="l3_sdpa"), 32, bias=False, name="l3_o")
+u3 = add(hl3, rms_norm(a3, zero_centered=True, eps=1e-6, name="l3_post_attn_norm"))
+y3 = dense_geglu(u3, name="l3_ffn")
+H = altup_correct_and_ple(H_hat3, x3, y3, slice(ple, 2, 48, 64), name="l3_corr")
+
+pooled = mean(H, 2, name="altup_pool")
+linear(rms_norm(pooled, zero_centered=True, eps=1e-6, name="final_norm"), 32, bias=False, name="out_proj")
+```
+
+Input `x=['B', 8, 32]`, `ple=['B', 8, 64]` → output `['B', 8, 32]`.
+
+```text
+Network: x=[B, 8, 32], ple=[B, 8, 64] -> [B, 8, 32]  dtype=float32
+name                  operation      input shapes                                                                                                                    output shapes
+altup_in_1            linear         x=input:x:[B, 8, 32]                                                                                                            out=[B, 8, 32]
+altup_in_2            linear         x=input:x:[B, 8, 32]                                                                                                            out=[B, 8, 32]
+altup_in_3            linear         x=input:x:[B, 8, 32]                                                                                                            out=[B, 8, 32]
+altup_init            stack          x0=input:x:[B, 8, 32], x1=node:altup_in_1/out:[B, 8, 32], x2=node:altup_in_2/out:[B, 8, 32], x3=node:altup_in_3/out:[B, 8, 32]  out=[B, 8, 4, 32]
+l0_pred_n4            slice          x=node:altup_init/out:[B, 8, 4, 32]                                                                                             out=[B, 8, 1, 32]
+l0_pred_n5            sum            x=node:l0_pred_n4/out:[B, 8, 1, 32]                                                                                             out=[B, 8, 32]
+l0_pred_n6            rms_norm       x=node:l0_pred_n5/out:[B, 8, 32]                                                                                                out=[B, 8, 32]
+l0_pred_n7            scale          x=node:l0_pred_n6/out:[B, 8, 32]                                                                                                out=[B, 8, 32]
+l0_pred_router        linear         x=node:l0_pred_n7/out:[B, 8, 32]                                                                                                out=[B, 8, 4]
+l0_pred_n9            tanh           x=node:l0_pred_router/out:[B, 8, 4]                                                                                             out=[B, 8, 4]
+l0_pred_pred_coefs    linear         x=node:l0_pred_n9/out:[B, 8, 4]                                                                                                 out=[B, 8, 16]
+l0_pred_n11           reshape        x=node:l0_pred_pred_coefs/out:[B, 8, 16]                                                                                        out=[B, 8, 4, 4]
+l0_pred_n12           transpose      x=node:altup_init/out:[B, 8, 4, 32]                                                                                             out=[B, 8, 32, 4]
+l0_pred_n13           matmul         a=node:l0_pred_n12/out:[B, 8, 32, 4], b=node:l0_pred_n11/out:[B, 8, 4, 4]                                                       out=[B, 8, 32, 4]
+l0_pred_n14           transpose      x=node:l0_pred_n13/out:[B, 8, 32, 4]                                                                                            out=[B, 8, 4, 32]
+l0_pred_n15           add            a=node:altup_init/out:[B, 8, 4, 32], b=node:l0_pred_n14/out:[B, 8, 4, 32]                                                       out=[B, 8, 4, 32]
+l0_pred_n16           slice          x=node:l0_pred_n15/out:[B, 8, 4, 32]                                                                                            out=[B, 8, 1, 32]
+l0_pred_n17           sum            x=node:l0_pred_n16/out:[B, 8, 1, 32]                                                                                            out=[B, 8, 32]
+l0_laurel_w_l         linear         x=node:l0_pred_n17/out:[B, 8, 32]                                                                                               out=[B, 8, 8]
+l0_laurel_w_r         linear         x=node:l0_laurel_w_l/out:[B, 8, 8]                                                                                              out=[B, 8, 32]
+l0_laurel_norm        rms_norm       x=node:l0_laurel_w_r/out:[B, 8, 32]                                                                                             out=[B, 8, 32]
+l0_laurel_n21         add            a=node:l0_pred_n17/out:[B, 8, 32], b=node:l0_laurel_norm/out:[B, 8, 32]                                                         out=[B, 8, 32]
+l0_attn_norm          rms_norm       x=node:l0_pred_n17/out:[B, 8, 32]                                                                                               out=[B, 8, 32]
+l0_q                  linear         x=node:l0_attn_norm/out:[B, 8, 32]                                                                                              out=[B, 8, 32]
+n24                   reshape        x=node:l0_q/out:[B, 8, 32]                                                                                                      out=[B, 8, 4, 8]
+l0_q_norm             rms_norm       x=node:n24/out:[B, 8, 4, 8]                                                                                                     out=[B, 8, 4, 8]
+n26                   reshape        x=node:l0_q_norm/out:[B, 8, 4, 8]                                                                                               out=[B, 8, 32]
+l0_rope_q             rope           x=node:n26/out:[B, 8, 32]                                                                                                       out=[B, 8, 32]
+l0_k                  linear         x=node:l0_attn_norm/out:[B, 8, 32]                                                                                              out=[B, 8, 16]
+n29                   reshape        x=node:l0_k/out:[B, 8, 16]                                                                                                      out=[B, 8, 2, 8]
+l0_k_norm             rms_norm       x=node:n29/out:[B, 8, 2, 8]                                                                                                     out=[B, 8, 2, 8]
+n31                   reshape        x=node:l0_k_norm/out:[B, 8, 2, 8]                                                                                               out=[B, 8, 16]
+l0_rope_k             rope           x=node:n31/out:[B, 8, 16]                                                                                                       out=[B, 8, 16]
+l0_v                  linear         x=node:l0_attn_norm/out:[B, 8, 32]                                                                                              out=[B, 8, 16]
+n34                   reshape        x=node:l0_v/out:[B, 8, 16]                                                                                                      out=[B, 8, 2, 8]
+l0_v_norm             rms_norm       x=node:n34/out:[B, 8, 2, 8]                                                                                                     out=[B, 8, 2, 8]
+n36                   reshape        x=node:l0_v_norm/out:[B, 8, 2, 8]                                                                                               out=[B, 8, 16]
+l0_sdpa               sdpa           q=node:l0_rope_q/out:[B, 8, 32], k=node:l0_rope_k/out:[B, 8, 16], v=node:n36/out:[B, 8, 16]                                     out=[B, 8, 32]
+l0_o                  linear         x=node:l0_sdpa/out:[B, 8, 32]                                                                                                   out=[B, 8, 32]
+l0_post_attn_norm     rms_norm       x=node:l0_o/out:[B, 8, 32]                                                                                                      out=[B, 8, 32]
+n40                   add            a=node:l0_laurel_n21/out:[B, 8, 32], b=node:l0_post_attn_norm/out:[B, 8, 32]                                                    out=[B, 8, 32]
+l0_ffn_ffn_norm       rms_norm       x=node:n40/out:[B, 8, 32]                                                                                                       out=[B, 8, 32]
+l0_ffn_gate_proj      linear         x=node:l0_ffn_ffn_norm/out:[B, 8, 32]                                                                                           out=[B, 8, 64]
+l0_ffn_up_proj        linear         x=node:l0_ffn_ffn_norm/out:[B, 8, 32]                                                                                           out=[B, 8, 64]
+l0_ffn_n44            mean           x=node:l0_ffn_gate_proj/out:[B, 8, 64]                                                                                          out=[B, 8, 1]
+l0_ffn_n45            scale          x=node:l0_ffn_n44/out:[B, 8, 1]                                                                                                 out=[B, 8, 1]
+l0_ffn_n46            broadcast_add  a=node:l0_ffn_gate_proj/out:[B, 8, 64], b=node:l0_ffn_n45/out:[B, 8, 1]                                                         out=[B, 8, 64]
+l0_ffn_n47            mul            a=node:l0_ffn_n46/out:[B, 8, 64], b=node:l0_ffn_n46/out:[B, 8, 64]                                                              out=[B, 8, 64]
+l0_ffn_n48            mean           x=node:l0_ffn_n47/out:[B, 8, 64]                                                                                                out=[B, 8, 1]
+l0_ffn_n49            sqrt           x=node:l0_ffn_n48/out:[B, 8, 1]                                                                                                 out=[B, 8, 1]
+l0_ffn_n50            scale          x=node:l0_ffn_n49/out:[B, 8, 1]                                                                                                 out=[B, 8, 1]
+l0_ffn_n51            add            a=node:l0_ffn_n44/out:[B, 8, 1], b=node:l0_ffn_n50/out:[B, 8, 1]                                                                out=[B, 8, 1]
+l0_ffn_n52            scale          x=node:l0_ffn_n51/out:[B, 8, 1]                                                                                                 out=[B, 8, 1]
+l0_ffn_n53            broadcast_add  a=node:l0_ffn_gate_proj/out:[B, 8, 64], b=node:l0_ffn_n52/out:[B, 8, 1]                                                         out=[B, 8, 64]
+l0_ffn_n54            relu           x=node:l0_ffn_n53/out:[B, 8, 64]                                                                                                out=[B, 8, 64]
+l0_ffn_n55            gelu           x=node:l0_ffn_n54/out:[B, 8, 64]                                                                                                out=[B, 8, 64]
+l0_ffn_n56            mul            a=node:l0_ffn_n55/out:[B, 8, 64], b=node:l0_ffn_up_proj/out:[B, 8, 64]                                                          out=[B, 8, 64]
+l0_ffn_down_proj      linear         x=node:l0_ffn_n56/out:[B, 8, 64]                                                                                                out=[B, 8, 32]
+l0_ffn_post_ffn_norm  rms_norm       x=node:l0_ffn_down_proj/out:[B, 8, 32]                                                                                          out=[B, 8, 32]
+l0_ffn_n59            add            a=node:n40/out:[B, 8, 32], b=node:l0_ffn_post_ffn_norm/out:[B, 8, 32]                                                           out=[B, 8, 32]
+n60                   slice          x=input:ple:[B, 8, 64]                                                                                                          out=[B, 8, 16]
+l0_corr_n61           sub            a=node:l0_ffn_n59/out:[B, 8, 32], b=node:l0_pred_n17/out:[B, 8, 32]                                                             out=[B, 8, 32]
+l0_corr_n62           rms_norm       x=node:l0_ffn_n59/out:[B, 8, 32]                                                                                                out=[B, 8, 32]
+l0_corr_n63           scale          x=node:l0_corr_n62/out:[B, 8, 32]                                                                                               out=[B, 8, 32]
+l0_corr_corr_router   linear         x=node:l0_corr_n63/out:[B, 8, 32]                                                                                               out=[B, 8, 4]
+l0_corr_n65           tanh           x=node:l0_corr_corr_router/out:[B, 8, 4]                                                                                        out=[B, 8, 4]
+l0_corr_corr_coefs    linear         x=node:l0_corr_n65/out:[B, 8, 4]                                                                                                out=[B, 8, 4]
+l0_corr_n67           scale          x=node:l0_corr_corr_coefs/out:[B, 8, 4]                                                                                         out=[B, 8, 4]
+l0_corr_n68           reshape        x=node:l0_corr_n67/out:[B, 8, 4]                                                                                                out=[B, 8, 4, 1]
+l0_corr_n69           reshape        x=node:l0_corr_n61/out:[B, 8, 32]                                                                                               out=[B, 8, 1, 32]
+l0_corr_n70           broadcast_mul  a=node:l0_corr_n68/out:[B, 8, 4, 1], b=node:l0_corr_n69/out:[B, 8, 1, 32]                                                       out=[B, 8, 4, 32]
+l0_corr_n71           add            a=node:l0_pred_n15/out:[B, 8, 4, 32], b=node:l0_corr_n70/out:[B, 8, 4, 32]                                                      out=[B, 8, 4, 32]
+l0_corr_n72           slice          x=node:l0_corr_n71/out:[B, 8, 4, 32]                                                                                            out=[B, 8, 1, 32]
+l0_corr_n73           sum            x=node:l0_corr_n72/out:[B, 8, 1, 32]                                                                                            out=[B, 8, 32]
+l0_corr_corr_scale    learned_scale  x=node:l0_corr_n73/out:[B, 8, 32]                                                                                               out=[B, 8, 32]
+l0_corr_ple_gate      linear         x=node:l0_corr_corr_scale/out:[B, 8, 32]                                                                                        out=[B, 8, 16]
+l0_corr_n76           gelu           x=node:l0_corr_ple_gate/out:[B, 8, 16]                                                                                          out=[B, 8, 16]
+l0_corr_n77           mul            a=node:l0_corr_n76/out:[B, 8, 16], b=node:n60/out:[B, 8, 16]                                                                    out=[B, 8, 16]
+l0_corr_ple_out       linear         x=node:l0_corr_n77/out:[B, 8, 16]                                                                                               out=[B, 8, 32]
+l0_corr_ple_norm      rms_norm       x=node:l0_corr_ple_out/out:[B, 8, 32]                                                                                           out=[B, 8, 32]
+l0_corr_n80           add            a=node:l0_corr_corr_scale/out:[B, 8, 32], b=node:l0_corr_ple_norm/out:[B, 8, 32]                                                out=[B, 8, 32]
+l0_corr_n81           reshape        x=node:l0_corr_n80/out:[B, 8, 32]                                                                                               out=[B, 8, 1, 32]
+l0_corr_n82           slice          x=node:l0_corr_n71/out:[B, 8, 4, 32]                                                                                            out=[B, 8, 3, 32]
+l0_corr_n83           concat         x0=node:l0_corr_n81/out:[B, 8, 1, 32], x1=node:l0_corr_n82/out:[B, 8, 3, 32]                                                    out=[B, 8, 4, 32]
+l1_pred_n84           slice          x=node:l0_corr_n83/out:[B, 8, 4, 32]                                                                                            out=[B, 8, 1, 32]
+l1_pred_n85           sum            x=node:l1_pred_n84/out:[B, 8, 1, 32]                                                                                            out=[B, 8, 32]
+l1_pred_n86           rms_norm       x=node:l1_pred_n85/out:[B, 8, 32]                                                                                               out=[B, 8, 32]
+l1_pred_n87           scale          x=node:l1_pred_n86/out:[B, 8, 32]                                                                                               out=[B, 8, 32]
+l1_pred_router        linear         x=node:l1_pred_n87/out:[B, 8, 32]                                                                                               out=[B, 8, 4]
+l1_pred_n89           tanh           x=node:l1_pred_router/out:[B, 8, 4]                                                                                             out=[B, 8, 4]
+l1_pred_pred_coefs    linear         x=node:l1_pred_n89/out:[B, 8, 4]                                                                                                out=[B, 8, 16]
+l1_pred_n91           reshape        x=node:l1_pred_pred_coefs/out:[B, 8, 16]                                                                                        out=[B, 8, 4, 4]
+l1_pred_n92           transpose      x=node:l0_corr_n83/out:[B, 8, 4, 32]                                                                                            out=[B, 8, 32, 4]
+l1_pred_n93           matmul         a=node:l1_pred_n92/out:[B, 8, 32, 4], b=node:l1_pred_n91/out:[B, 8, 4, 4]                                                       out=[B, 8, 32, 4]
+l1_pred_n94           transpose      x=node:l1_pred_n93/out:[B, 8, 32, 4]                                                                                            out=[B, 8, 4, 32]
+l1_pred_n95           add            a=node:l0_corr_n83/out:[B, 8, 4, 32], b=node:l1_pred_n94/out:[B, 8, 4, 32]                                                      out=[B, 8, 4, 32]
+l1_pred_n96           slice          x=node:l1_pred_n95/out:[B, 8, 4, 32]                                                                                            out=[B, 8, 1, 32]
+l1_pred_n97           sum            x=node:l1_pred_n96/out:[B, 8, 1, 32]                                                                                            out=[B, 8, 32]
+l1_laurel_w_l         linear         x=node:l1_pred_n97/out:[B, 8, 32]                                                                                               out=[B, 8, 8]
+l1_laurel_w_r         linear         x=node:l1_laurel_w_l/out:[B, 8, 8]                                                                                              out=[B, 8, 32]
+l1_laurel_norm        rms_norm       x=node:l1_laurel_w_r/out:[B, 8, 32]                                                                                             out=[B, 8, 32]
+l1_laurel_n101        add            a=node:l1_pred_n97/out:[B, 8, 32], b=node:l1_laurel_norm/out:[B, 8, 32]                                                         out=[B, 8, 32]
+l1_attn_norm          rms_norm       x=node:l1_pred_n97/out:[B, 8, 32]                                                                                               out=[B, 8, 32]
+l1_q                  linear         x=node:l1_attn_norm/out:[B, 8, 32]                                                                                              out=[B, 8, 32]
+n104                  reshape        x=node:l1_q/out:[B, 8, 32]                                                                                                      out=[B, 8, 4, 8]
+l1_q_norm             rms_norm       x=node:n104/out:[B, 8, 4, 8]                                                                                                    out=[B, 8, 4, 8]
+n106                  reshape        x=node:l1_q_norm/out:[B, 8, 4, 8]                                                                                               out=[B, 8, 32]
+l1_rope_q             rope           x=node:n106/out:[B, 8, 32]                                                                                                      out=[B, 8, 32]
+l1_k                  linear         x=node:l1_attn_norm/out:[B, 8, 32]                                                                                              out=[B, 8, 16]
+n109                  reshape        x=node:l1_k/out:[B, 8, 16]                                                                                                      out=[B, 8, 2, 8]
+l1_k_norm             rms_norm       x=node:n109/out:[B, 8, 2, 8]                                                                                                    out=[B, 8, 2, 8]
+n111                  reshape        x=node:l1_k_norm/out:[B, 8, 2, 8]                                                                                               out=[B, 8, 16]
+l1_rope_k             rope           x=node:n111/out:[B, 8, 16]                                                                                                      out=[B, 8, 16]
+l1_v                  linear         x=node:l1_attn_norm/out:[B, 8, 32]                                                                                              out=[B, 8, 16]
+n114                  reshape        x=node:l1_v/out:[B, 8, 16]                                                                                                      out=[B, 8, 2, 8]
+l1_v_norm             rms_norm       x=node:n114/out:[B, 8, 2, 8]                                                                                                    out=[B, 8, 2, 8]
+n116                  reshape        x=node:l1_v_norm/out:[B, 8, 2, 8]                                                                                               out=[B, 8, 16]
+l1_sdpa               sdpa           q=node:l1_rope_q/out:[B, 8, 32], k=node:l1_rope_k/out:[B, 8, 16], v=node:n116/out:[B, 8, 16]                                    out=[B, 8, 32]
+l1_o                  linear         x=node:l1_sdpa/out:[B, 8, 32]                                                                                                   out=[B, 8, 32]
+l1_post_attn_norm     rms_norm       x=node:l1_o/out:[B, 8, 32]                                                                                                      out=[B, 8, 32]
+n120                  add            a=node:l1_laurel_n101/out:[B, 8, 32], b=node:l1_post_attn_norm/out:[B, 8, 32]                                                   out=[B, 8, 32]
+l1_ffn_ffn_norm       rms_norm       x=node:n120/out:[B, 8, 32]                                                                                                      out=[B, 8, 32]
+l1_ffn_gate_proj      linear         x=node:l1_ffn_ffn_norm/out:[B, 8, 32]                                                                                           out=[B, 8, 64]
+l1_ffn_up_proj        linear         x=node:l1_ffn_ffn_norm/out:[B, 8, 32]                                                                                           out=[B, 8, 64]
+l1_ffn_n124           mean           x=node:l1_ffn_gate_proj/out:[B, 8, 64]                                                                                          out=[B, 8, 1]
+l1_ffn_n125           scale          x=node:l1_ffn_n124/out:[B, 8, 1]                                                                                                out=[B, 8, 1]
+l1_ffn_n126           broadcast_add  a=node:l1_ffn_gate_proj/out:[B, 8, 64], b=node:l1_ffn_n125/out:[B, 8, 1]                                                        out=[B, 8, 64]
+l1_ffn_n127           mul            a=node:l1_ffn_n126/out:[B, 8, 64], b=node:l1_ffn_n126/out:[B, 8, 64]                                                            out=[B, 8, 64]
+l1_ffn_n128           mean           x=node:l1_ffn_n127/out:[B, 8, 64]                                                                                               out=[B, 8, 1]
+l1_ffn_n129           sqrt           x=node:l1_ffn_n128/out:[B, 8, 1]                                                                                                out=[B, 8, 1]
+l1_ffn_n130           scale          x=node:l1_ffn_n129/out:[B, 8, 1]                                                                                                out=[B, 8, 1]
+l1_ffn_n131           add            a=node:l1_ffn_n124/out:[B, 8, 1], b=node:l1_ffn_n130/out:[B, 8, 1]                                                              out=[B, 8, 1]
+l1_ffn_n132           scale          x=node:l1_ffn_n131/out:[B, 8, 1]                                                                                                out=[B, 8, 1]
+l1_ffn_n133           broadcast_add  a=node:l1_ffn_gate_proj/out:[B, 8, 64], b=node:l1_ffn_n132/out:[B, 8, 1]                                                        out=[B, 8, 64]
+l1_ffn_n134           relu           x=node:l1_ffn_n133/out:[B, 8, 64]                                                                                               out=[B, 8, 64]
+l1_ffn_n135           gelu           x=node:l1_ffn_n134/out:[B, 8, 64]                                                                                               out=[B, 8, 64]
+l1_ffn_n136           mul            a=node:l1_ffn_n135/out:[B, 8, 64], b=node:l1_ffn_up_proj/out:[B, 8, 64]                                                         out=[B, 8, 64]
+l1_ffn_down_proj      linear         x=node:l1_ffn_n136/out:[B, 8, 64]                                                                                               out=[B, 8, 32]
+l1_ffn_post_ffn_norm  rms_norm       x=node:l1_ffn_down_proj/out:[B, 8, 32]                                                                                          out=[B, 8, 32]
+l1_ffn_n139           add            a=node:n120/out:[B, 8, 32], b=node:l1_ffn_post_ffn_norm/out:[B, 8, 32]                                                          out=[B, 8, 32]
+n140                  slice          x=input:ple:[B, 8, 64]                                                                                                          out=[B, 8, 16]
+l1_corr_n141          sub            a=node:l1_ffn_n139/out:[B, 8, 32], b=node:l1_pred_n97/out:[B, 8, 32]                                                            out=[B, 8, 32]
+l1_corr_n142          rms_norm       x=node:l1_ffn_n139/out:[B, 8, 32]                                                                                               out=[B, 8, 32]
+l1_corr_n143          scale          x=node:l1_corr_n142/out:[B, 8, 32]                                                                                              out=[B, 8, 32]
+l1_corr_corr_router   linear         x=node:l1_corr_n143/out:[B, 8, 32]                                                                                              out=[B, 8, 4]
+l1_corr_n145          tanh           x=node:l1_corr_corr_router/out:[B, 8, 4]                                                                                        out=[B, 8, 4]
+l1_corr_corr_coefs    linear         x=node:l1_corr_n145/out:[B, 8, 4]                                                                                               out=[B, 8, 4]
+l1_corr_n147          scale          x=node:l1_corr_corr_coefs/out:[B, 8, 4]                                                                                         out=[B, 8, 4]
+l1_corr_n148          reshape        x=node:l1_corr_n147/out:[B, 8, 4]                                                                                               out=[B, 8, 4, 1]
+l1_corr_n149          reshape        x=node:l1_corr_n141/out:[B, 8, 32]                                                                                              out=[B, 8, 1, 32]
+l1_corr_n150          broadcast_mul  a=node:l1_corr_n148/out:[B, 8, 4, 1], b=node:l1_corr_n149/out:[B, 8, 1, 32]                                                     out=[B, 8, 4, 32]
+l1_corr_n151          add            a=node:l1_pred_n95/out:[B, 8, 4, 32], b=node:l1_corr_n150/out:[B, 8, 4, 32]                                                     out=[B, 8, 4, 32]
+l1_corr_n152          slice          x=node:l1_corr_n151/out:[B, 8, 4, 32]                                                                                           out=[B, 8, 1, 32]
+l1_corr_n153          sum            x=node:l1_corr_n152/out:[B, 8, 1, 32]                                                                                           out=[B, 8, 32]
+l1_corr_corr_scale    learned_scale  x=node:l1_corr_n153/out:[B, 8, 32]                                                                                              out=[B, 8, 32]
+l1_corr_ple_gate      linear         x=node:l1_corr_corr_scale/out:[B, 8, 32]                                                                                        out=[B, 8, 16]
+l1_corr_n156          gelu           x=node:l1_corr_ple_gate/out:[B, 8, 16]                                                                                          out=[B, 8, 16]
+l1_corr_n157          mul            a=node:l1_corr_n156/out:[B, 8, 16], b=node:n140/out:[B, 8, 16]                                                                  out=[B, 8, 16]
+l1_corr_ple_out       linear         x=node:l1_corr_n157/out:[B, 8, 16]                                                                                              out=[B, 8, 32]
+l1_corr_ple_norm      rms_norm       x=node:l1_corr_ple_out/out:[B, 8, 32]                                                                                           out=[B, 8, 32]
+l1_corr_n160          add            a=node:l1_corr_corr_scale/out:[B, 8, 32], b=node:l1_corr_ple_norm/out:[B, 8, 32]                                                out=[B, 8, 32]
+l1_corr_n161          reshape        x=node:l1_corr_n160/out:[B, 8, 32]                                                                                              out=[B, 8, 1, 32]
+l1_corr_n162          slice          x=node:l1_corr_n151/out:[B, 8, 4, 32]                                                                                           out=[B, 8, 3, 32]
+l1_corr_n163          concat         x0=node:l1_corr_n161/out:[B, 8, 1, 32], x1=node:l1_corr_n162/out:[B, 8, 3, 32]                                                  out=[B, 8, 4, 32]
+l2_pred_n164          slice          x=node:l1_corr_n163/out:[B, 8, 4, 32]                                                                                           out=[B, 8, 1, 32]
+l2_pred_n165          sum            x=node:l2_pred_n164/out:[B, 8, 1, 32]                                                                                           out=[B, 8, 32]
+l2_pred_n166          rms_norm       x=node:l2_pred_n165/out:[B, 8, 32]                                                                                              out=[B, 8, 32]
+l2_pred_n167          scale          x=node:l2_pred_n166/out:[B, 8, 32]                                                                                              out=[B, 8, 32]
+l2_pred_router        linear         x=node:l2_pred_n167/out:[B, 8, 32]                                                                                              out=[B, 8, 4]
+l2_pred_n169          tanh           x=node:l2_pred_router/out:[B, 8, 4]                                                                                             out=[B, 8, 4]
+l2_pred_pred_coefs    linear         x=node:l2_pred_n169/out:[B, 8, 4]                                                                                               out=[B, 8, 16]
+l2_pred_n171          reshape        x=node:l2_pred_pred_coefs/out:[B, 8, 16]                                                                                        out=[B, 8, 4, 4]
+l2_pred_n172          transpose      x=node:l1_corr_n163/out:[B, 8, 4, 32]                                                                                           out=[B, 8, 32, 4]
+l2_pred_n173          matmul         a=node:l2_pred_n172/out:[B, 8, 32, 4], b=node:l2_pred_n171/out:[B, 8, 4, 4]                                                     out=[B, 8, 32, 4]
+l2_pred_n174          transpose      x=node:l2_pred_n173/out:[B, 8, 32, 4]                                                                                           out=[B, 8, 4, 32]
+l2_pred_n175          add            a=node:l1_corr_n163/out:[B, 8, 4, 32], b=node:l2_pred_n174/out:[B, 8, 4, 32]                                                    out=[B, 8, 4, 32]
+l2_pred_n176          slice          x=node:l2_pred_n175/out:[B, 8, 4, 32]                                                                                           out=[B, 8, 1, 32]
+l2_pred_n177          sum            x=node:l2_pred_n176/out:[B, 8, 1, 32]                                                                                           out=[B, 8, 32]
+l2_laurel_w_l         linear         x=node:l2_pred_n177/out:[B, 8, 32]                                                                                              out=[B, 8, 8]
+l2_laurel_w_r         linear         x=node:l2_laurel_w_l/out:[B, 8, 8]                                                                                              out=[B, 8, 32]
+l2_laurel_norm        rms_norm       x=node:l2_laurel_w_r/out:[B, 8, 32]                                                                                             out=[B, 8, 32]
+l2_laurel_n181        add            a=node:l2_pred_n177/out:[B, 8, 32], b=node:l2_laurel_norm/out:[B, 8, 32]                                                        out=[B, 8, 32]
+l2_attn_norm          rms_norm       x=node:l2_pred_n177/out:[B, 8, 32]                                                                                              out=[B, 8, 32]
+l2_q                  linear         x=node:l2_attn_norm/out:[B, 8, 32]                                                                                              out=[B, 8, 32]
+n184                  reshape        x=node:l2_q/out:[B, 8, 32]                                                                                                      out=[B, 8, 4, 8]
+l2_q_norm             rms_norm       x=node:n184/out:[B, 8, 4, 8]                                                                                                    out=[B, 8, 4, 8]
+n186                  reshape        x=node:l2_q_norm/out:[B, 8, 4, 8]                                                                                               out=[B, 8, 32]
+l2_rope_q             rope           x=node:n186/out:[B, 8, 32]                                                                                                      out=[B, 8, 32]
+l2_sdpa               sdpa           q=node:l2_rope_q/out:[B, 8, 32], k=node:l0_rope_k/out:[B, 8, 16], v=node:n36/out:[B, 8, 16]                                     out=[B, 8, 32]
+l2_o                  linear         x=node:l2_sdpa/out:[B, 8, 32]                                                                                                   out=[B, 8, 32]
+l2_post_attn_norm     rms_norm       x=node:l2_o/out:[B, 8, 32]                                                                                                      out=[B, 8, 32]
+n191                  add            a=node:l2_laurel_n181/out:[B, 8, 32], b=node:l2_post_attn_norm/out:[B, 8, 32]                                                   out=[B, 8, 32]
+l2_ffn_ffn_norm       rms_norm       x=node:n191/out:[B, 8, 32]                                                                                                      out=[B, 8, 32]
+l2_ffn_gate_proj      linear         x=node:l2_ffn_ffn_norm/out:[B, 8, 32]                                                                                           out=[B, 8, 64]
+l2_ffn_up_proj        linear         x=node:l2_ffn_ffn_norm/out:[B, 8, 32]                                                                                           out=[B, 8, 64]
+l2_ffn_n195           gelu           x=node:l2_ffn_gate_proj/out:[B, 8, 64]                                                                                          out=[B, 8, 64]
+l2_ffn_n196           mul            a=node:l2_ffn_n195/out:[B, 8, 64], b=node:l2_ffn_up_proj/out:[B, 8, 64]                                                         out=[B, 8, 64]
+l2_ffn_down_proj      linear         x=node:l2_ffn_n196/out:[B, 8, 64]                                                                                               out=[B, 8, 32]
+l2_ffn_post_ffn_norm  rms_norm       x=node:l2_ffn_down_proj/out:[B, 8, 32]                                                                                          out=[B, 8, 32]
+l2_ffn_n199           add            a=node:n191/out:[B, 8, 32], b=node:l2_ffn_post_ffn_norm/out:[B, 8, 32]                                                          out=[B, 8, 32]
+n200                  slice          x=input:ple:[B, 8, 64]                                                                                                          out=[B, 8, 16]
+l2_corr_n201          sub            a=node:l2_ffn_n199/out:[B, 8, 32], b=node:l2_pred_n177/out:[B, 8, 32]                                                           out=[B, 8, 32]
+l2_corr_n202          rms_norm       x=node:l2_ffn_n199/out:[B, 8, 32]                                                                                               out=[B, 8, 32]
+l2_corr_n203          scale          x=node:l2_corr_n202/out:[B, 8, 32]                                                                                              out=[B, 8, 32]
+l2_corr_corr_router   linear         x=node:l2_corr_n203/out:[B, 8, 32]                                                                                              out=[B, 8, 4]
+l2_corr_n205          tanh           x=node:l2_corr_corr_router/out:[B, 8, 4]                                                                                        out=[B, 8, 4]
+l2_corr_corr_coefs    linear         x=node:l2_corr_n205/out:[B, 8, 4]                                                                                               out=[B, 8, 4]
+l2_corr_n207          scale          x=node:l2_corr_corr_coefs/out:[B, 8, 4]                                                                                         out=[B, 8, 4]
+l2_corr_n208          reshape        x=node:l2_corr_n207/out:[B, 8, 4]                                                                                               out=[B, 8, 4, 1]
+l2_corr_n209          reshape        x=node:l2_corr_n201/out:[B, 8, 32]                                                                                              out=[B, 8, 1, 32]
+l2_corr_n210          broadcast_mul  a=node:l2_corr_n208/out:[B, 8, 4, 1], b=node:l2_corr_n209/out:[B, 8, 1, 32]                                                     out=[B, 8, 4, 32]
+l2_corr_n211          add            a=node:l2_pred_n175/out:[B, 8, 4, 32], b=node:l2_corr_n210/out:[B, 8, 4, 32]                                                    out=[B, 8, 4, 32]
+l2_corr_n212          slice          x=node:l2_corr_n211/out:[B, 8, 4, 32]                                                                                           out=[B, 8, 1, 32]
+l2_corr_n213          sum            x=node:l2_corr_n212/out:[B, 8, 1, 32]                                                                                           out=[B, 8, 32]
+l2_corr_corr_scale    learned_scale  x=node:l2_corr_n213/out:[B, 8, 32]                                                                                              out=[B, 8, 32]
+l2_corr_ple_gate      linear         x=node:l2_corr_corr_scale/out:[B, 8, 32]                                                                                        out=[B, 8, 16]
+l2_corr_n216          gelu           x=node:l2_corr_ple_gate/out:[B, 8, 16]                                                                                          out=[B, 8, 16]
+l2_corr_n217          mul            a=node:l2_corr_n216/out:[B, 8, 16], b=node:n200/out:[B, 8, 16]                                                                  out=[B, 8, 16]
+l2_corr_ple_out       linear         x=node:l2_corr_n217/out:[B, 8, 16]                                                                                              out=[B, 8, 32]
+l2_corr_ple_norm      rms_norm       x=node:l2_corr_ple_out/out:[B, 8, 32]                                                                                           out=[B, 8, 32]
+l2_corr_n220          add            a=node:l2_corr_corr_scale/out:[B, 8, 32], b=node:l2_corr_ple_norm/out:[B, 8, 32]                                                out=[B, 8, 32]
+l2_corr_n221          reshape        x=node:l2_corr_n220/out:[B, 8, 32]                                                                                              out=[B, 8, 1, 32]
+l2_corr_n222          slice          x=node:l2_corr_n211/out:[B, 8, 4, 32]                                                                                           out=[B, 8, 3, 32]
+l2_corr_n223          concat         x0=node:l2_corr_n221/out:[B, 8, 1, 32], x1=node:l2_corr_n222/out:[B, 8, 3, 32]                                                  out=[B, 8, 4, 32]
+l3_pred_n224          slice          x=node:l2_corr_n223/out:[B, 8, 4, 32]                                                                                           out=[B, 8, 1, 32]
+l3_pred_n225          sum            x=node:l3_pred_n224/out:[B, 8, 1, 32]                                                                                           out=[B, 8, 32]
+l3_pred_n226          rms_norm       x=node:l3_pred_n225/out:[B, 8, 32]                                                                                              out=[B, 8, 32]
+l3_pred_n227          scale          x=node:l3_pred_n226/out:[B, 8, 32]                                                                                              out=[B, 8, 32]
+l3_pred_router        linear         x=node:l3_pred_n227/out:[B, 8, 32]                                                                                              out=[B, 8, 4]
+l3_pred_n229          tanh           x=node:l3_pred_router/out:[B, 8, 4]                                                                                             out=[B, 8, 4]
+l3_pred_pred_coefs    linear         x=node:l3_pred_n229/out:[B, 8, 4]                                                                                               out=[B, 8, 16]
+l3_pred_n231          reshape        x=node:l3_pred_pred_coefs/out:[B, 8, 16]                                                                                        out=[B, 8, 4, 4]
+l3_pred_n232          transpose      x=node:l2_corr_n223/out:[B, 8, 4, 32]                                                                                           out=[B, 8, 32, 4]
+l3_pred_n233          matmul         a=node:l3_pred_n232/out:[B, 8, 32, 4], b=node:l3_pred_n231/out:[B, 8, 4, 4]                                                     out=[B, 8, 32, 4]
+l3_pred_n234          transpose      x=node:l3_pred_n233/out:[B, 8, 32, 4]                                                                                           out=[B, 8, 4, 32]
+l3_pred_n235          add            a=node:l2_corr_n223/out:[B, 8, 4, 32], b=node:l3_pred_n234/out:[B, 8, 4, 32]                                                    out=[B, 8, 4, 32]
+l3_pred_n236          slice          x=node:l3_pred_n235/out:[B, 8, 4, 32]                                                                                           out=[B, 8, 1, 32]
+l3_pred_n237          sum            x=node:l3_pred_n236/out:[B, 8, 1, 32]                                                                                           out=[B, 8, 32]
+l3_laurel_w_l         linear         x=node:l3_pred_n237/out:[B, 8, 32]                                                                                              out=[B, 8, 8]
+l3_laurel_w_r         linear         x=node:l3_laurel_w_l/out:[B, 8, 8]                                                                                              out=[B, 8, 32]
+l3_laurel_norm        rms_norm       x=node:l3_laurel_w_r/out:[B, 8, 32]                                                                                             out=[B, 8, 32]
+l3_laurel_n241        add            a=node:l3_pred_n237/out:[B, 8, 32], b=node:l3_laurel_norm/out:[B, 8, 32]                                                        out=[B, 8, 32]
+l3_attn_norm          rms_norm       x=node:l3_pred_n237/out:[B, 8, 32]                                                                                              out=[B, 8, 32]
+l3_q                  linear         x=node:l3_attn_norm/out:[B, 8, 32]                                                                                              out=[B, 8, 32]
+n244                  reshape        x=node:l3_q/out:[B, 8, 32]                                                                                                      out=[B, 8, 4, 8]
+l3_q_norm             rms_norm       x=node:n244/out:[B, 8, 4, 8]                                                                                                    out=[B, 8, 4, 8]
+n246                  reshape        x=node:l3_q_norm/out:[B, 8, 4, 8]                                                                                               out=[B, 8, 32]
+l3_rope_q             rope           x=node:n246/out:[B, 8, 32]                                                                                                      out=[B, 8, 32]
+l3_sdpa               sdpa           q=node:l3_rope_q/out:[B, 8, 32], k=node:l1_rope_k/out:[B, 8, 16], v=node:n116/out:[B, 8, 16]                                    out=[B, 8, 32]
+l3_o                  linear         x=node:l3_sdpa/out:[B, 8, 32]                                                                                                   out=[B, 8, 32]
+l3_post_attn_norm     rms_norm       x=node:l3_o/out:[B, 8, 32]                                                                                                      out=[B, 8, 32]
+n251                  add            a=node:l3_laurel_n241/out:[B, 8, 32], b=node:l3_post_attn_norm/out:[B, 8, 32]                                                   out=[B, 8, 32]
+l3_ffn_ffn_norm       rms_norm       x=node:n251/out:[B, 8, 32]                                                                                                      out=[B, 8, 32]
+l3_ffn_gate_proj      linear         x=node:l3_ffn_ffn_norm/out:[B, 8, 32]                                                                                           out=[B, 8, 64]
+l3_ffn_up_proj        linear         x=node:l3_ffn_ffn_norm/out:[B, 8, 32]                                                                                           out=[B, 8, 64]
+l3_ffn_n255           gelu           x=node:l3_ffn_gate_proj/out:[B, 8, 64]                                                                                          out=[B, 8, 64]
+l3_ffn_n256           mul            a=node:l3_ffn_n255/out:[B, 8, 64], b=node:l3_ffn_up_proj/out:[B, 8, 64]                                                         out=[B, 8, 64]
+l3_ffn_down_proj      linear         x=node:l3_ffn_n256/out:[B, 8, 64]                                                                                               out=[B, 8, 32]
+l3_ffn_post_ffn_norm  rms_norm       x=node:l3_ffn_down_proj/out:[B, 8, 32]                                                                                          out=[B, 8, 32]
+l3_ffn_n259           add            a=node:n251/out:[B, 8, 32], b=node:l3_ffn_post_ffn_norm/out:[B, 8, 32]                                                          out=[B, 8, 32]
+n260                  slice          x=input:ple:[B, 8, 64]                                                                                                          out=[B, 8, 16]
+l3_corr_n261          sub            a=node:l3_ffn_n259/out:[B, 8, 32], b=node:l3_pred_n237/out:[B, 8, 32]                                                           out=[B, 8, 32]
+l3_corr_n262          rms_norm       x=node:l3_ffn_n259/out:[B, 8, 32]                                                                                               out=[B, 8, 32]
+l3_corr_n263          scale          x=node:l3_corr_n262/out:[B, 8, 32]                                                                                              out=[B, 8, 32]
+l3_corr_corr_router   linear         x=node:l3_corr_n263/out:[B, 8, 32]                                                                                              out=[B, 8, 4]
+l3_corr_n265          tanh           x=node:l3_corr_corr_router/out:[B, 8, 4]                                                                                        out=[B, 8, 4]
+l3_corr_corr_coefs    linear         x=node:l3_corr_n265/out:[B, 8, 4]                                                                                               out=[B, 8, 4]
+l3_corr_n267          scale          x=node:l3_corr_corr_coefs/out:[B, 8, 4]                                                                                         out=[B, 8, 4]
+l3_corr_n268          reshape        x=node:l3_corr_n267/out:[B, 8, 4]                                                                                               out=[B, 8, 4, 1]
+l3_corr_n269          reshape        x=node:l3_corr_n261/out:[B, 8, 32]                                                                                              out=[B, 8, 1, 32]
+l3_corr_n270          broadcast_mul  a=node:l3_corr_n268/out:[B, 8, 4, 1], b=node:l3_corr_n269/out:[B, 8, 1, 32]                                                     out=[B, 8, 4, 32]
+l3_corr_n271          add            a=node:l3_pred_n235/out:[B, 8, 4, 32], b=node:l3_corr_n270/out:[B, 8, 4, 32]                                                    out=[B, 8, 4, 32]
+l3_corr_n272          slice          x=node:l3_corr_n271/out:[B, 8, 4, 32]                                                                                           out=[B, 8, 1, 32]
+l3_corr_n273          sum            x=node:l3_corr_n272/out:[B, 8, 1, 32]                                                                                           out=[B, 8, 32]
+l3_corr_corr_scale    learned_scale  x=node:l3_corr_n273/out:[B, 8, 32]                                                                                              out=[B, 8, 32]
+l3_corr_ple_gate      linear         x=node:l3_corr_corr_scale/out:[B, 8, 32]                                                                                        out=[B, 8, 16]
+l3_corr_n276          gelu           x=node:l3_corr_ple_gate/out:[B, 8, 16]                                                                                          out=[B, 8, 16]
+l3_corr_n277          mul            a=node:l3_corr_n276/out:[B, 8, 16], b=node:n260/out:[B, 8, 16]                                                                  out=[B, 8, 16]
+l3_corr_ple_out       linear         x=node:l3_corr_n277/out:[B, 8, 16]                                                                                              out=[B, 8, 32]
+l3_corr_ple_norm      rms_norm       x=node:l3_corr_ple_out/out:[B, 8, 32]                                                                                           out=[B, 8, 32]
+l3_corr_n280          add            a=node:l3_corr_corr_scale/out:[B, 8, 32], b=node:l3_corr_ple_norm/out:[B, 8, 32]                                                out=[B, 8, 32]
+l3_corr_n281          reshape        x=node:l3_corr_n280/out:[B, 8, 32]                                                                                              out=[B, 8, 1, 32]
+l3_corr_n282          slice          x=node:l3_corr_n271/out:[B, 8, 4, 32]                                                                                           out=[B, 8, 3, 32]
+l3_corr_n283          concat         x0=node:l3_corr_n281/out:[B, 8, 1, 32], x1=node:l3_corr_n282/out:[B, 8, 3, 32]                                                  out=[B, 8, 4, 32]
+altup_pool            mean           x=node:l3_corr_n283/out:[B, 8, 4, 32]                                                                                           out=[B, 8, 32]
+final_norm            rms_norm       x=node:altup_pool/out:[B, 8, 32]                                                                                                out=[B, 8, 32]
+out_proj              linear         x=node:final_norm/out:[B, 8, 32]                                                                                                out=[B, 8, 32]
+```
+
+Parameters: 47,376. Architecture follows Google DeepMind Gemma 3n (google/gemma-3n-E4B-it, transformers modeling_gemma3n.py, combining AltUp arXiv:2301.13310, LAuReL arXiv:2411.07501, and Gaussian top-k sparse GeGLU); parameter count checked against plain PyTorch: altup_in_{1..3} 3,072, 2 fresh-KV layers (2·11,328 = 22,656), 2 shared-KV layers (2·10,296 = 20,592), final_norm+out_proj 1,056; total = 47,376.
+
 ## Tiny GPT
 
 A 64-token GPT-2-style decoder: learned token and position embeddings, four causal pre-norm transformer blocks with a tanh-approximated GELU feed-forward, a final layer norm, and an untied language-model head whose width is inferred from the output contract.
@@ -2310,6 +3261,172 @@ index  name    operation  input shape     output shape
 ```
 
 Parameters: 109,962. Hopfield layer of Ramsauer et al., "Hopfield Networks is All You Need" (2020), whose only parameter is the stored-pattern matrix; 784·128+128 + 64·128 + 128·10+10 = 109,962 parameters.
+
+## Tiny JiT-Derf Pixel Diffusion Transformer
+
+A 32×32 VAE-free Just Image Transformer (JiT) paired with Dynamic Erf (Derf) normalization: raw-pixel patch_unfold(8) into a low-rank bottleneck patch embedding (192→16→64), 4 learnable in-context class tokens prepended via parameter()+concat() and removed via slice(), 2 blocks using Derf dy_tanh(fn="erf", learn_shift=True), AdaLN modulation via scale(bias=1.0), QK-RMSNorm, 2D Axial RoPE with skip_prefix=4, and SwiGLU, predicting clean pixels directly via patch_fold(8).
+
+`examples/networks/jit_derf_tiny.hndl`
+
+```python
+# Just Image Transformer (JiT, arXiv:2511.13720) with Dynamic Erf normalization
+# (Derf, arXiv:2512.10938) at 32x32 raw-pixel scale: VAE-free patch_unfold(8) ->
+# low-rank bottleneck patch embedding (192 -> 16 -> 64), 4 learnable in-context
+# class tokens via parameter() + concat() + slice(), Derf pointwise norm
+# dy_tanh(fn="erf", learn_shift=True), AdaLN modulation with scale(bias=1.0),
+# QK-RMSNorm, 2D Axial RoPE with skip_prefix=4, SwiGLU, and direct clean-pixel
+# patch_fold reconstruction.
+
+def jit_derf_block(h, c):
+    mod = linear(silu(c, name="mod_act"), 384, name="mod_proj")
+    shift_a, scale_a, gate_a, shift_m, scale_m, gate_m = chunk(mod, 6, dim=1)
+
+    d_a = dy_tanh(h, init_alpha=0.5, fn="erf", learn_shift=True, name="derf_attn")
+    h_a = broadcast_add(
+        broadcast_mul(d_a, reshape(scale(scale_a, 1.0, bias=1.0), 1, 64)),
+        reshape(shift_a, 1, 64),
+    )
+    q = linear(h_a, 64, bias=True, name="q_proj")
+    k = linear(h_a, 64, bias=True, name="k_proj")
+    v = linear(h_a, 64, bias=True, name="v_proj")
+    q = reshape(rms_norm(reshape(q, 20, 4, 16), name="q_norm"), 20, 64)
+    k = reshape(rms_norm(reshape(k, 20, 4, 16), name="k_norm"), 20, 64)
+    qr = rope(q, 4, spatial_shape=(4, 4), skip_prefix=4, name="rope_q")
+    kr = rope(k, 4, spatial_shape=(4, 4), skip_prefix=4, name="rope_k")
+    a = linear(sdpa(qr, kr, v, 4, name="sdpa"), 64, bias=True, name="o_proj")
+    h = add(h, broadcast_mul(a, reshape(gate_a, 1, 64)), name="attn_res")
+
+    d_m = dy_tanh(h, init_alpha=0.5, fn="erf", learn_shift=True, name="derf_ffn")
+    h_m = broadcast_add(
+        broadcast_mul(d_m, reshape(scale(scale_m, 1.0, bias=1.0), 1, 64)),
+        reshape(shift_m, 1, 64),
+    )
+    f = swiglu(h_m, 128, bias=False, name="ffn")
+    return add(h, broadcast_mul(f, reshape(gate_m, 1, 64)), name="ffn_res")
+
+
+raw_patches = patch_unfold(x, 8, name="patch_unfold")
+p_low = linear(raw_patches, 16, bias=False, name="bottleneck_down")
+patches = linear(p_low, 64, bias=True, name="bottleneck_up")
+
+ic_base = parameter(x, 4, 64, init_std=0.02, role="embedding", name="ic_tokens")
+ic_cond = reshape(linear(cond, 64, name="ic_cond_proj"), 1, 64, name="ic_cond_unsq")
+ic_tok = broadcast_add(ic_base, ic_cond, name="ic_fuse")
+h = concat(ic_tok, patches, axis=1, name="prepend_ic")
+
+h = jit_derf_block(h, cond, name="block_0")
+h = jit_derf_block(h, cond, name="block_1")
+
+h_patch = slice(h, 1, 4, 0, name="drop_ic")
+f_mod = linear(silu(cond, name="final_mod_act"), 128, name="final_mod_proj")
+f_shift, f_scale = chunk(f_mod, 2, dim=1)
+h_out = dy_tanh(h_patch, init_alpha=0.5, fn="erf", learn_shift=True, name="final_derf")
+h_out = broadcast_add(
+    broadcast_mul(h_out, reshape(scale(f_scale, 1.0, bias=1.0), 1, 64)),
+    reshape(f_shift, 1, 64),
+)
+pred_patches = linear(h_out, 192, name="head")
+patch_fold(pred_patches, 8, spatial_shape=(32, 32), name="to_pixels")
+```
+
+Input `x=['B', 3, 32, 32]`, `cond=['B', 64]` → output `['B', 3, 32, 32]`.
+
+```text
+Network: x=[B, 3, 32, 32], cond=[B, 64] -> [B, 3, 32, 32]  dtype=float32
+name               operation      input shapes                                                                                                         output shapes
+patch_unfold       patch_unfold   x=input:x:[B, 3, 32, 32]                                                                                             out=[B, 16, 192]
+bottleneck_down    linear         x=node:patch_unfold/out:[B, 16, 192]                                                                                 out=[B, 16, 16]
+bottleneck_up      linear         x=node:bottleneck_down/out:[B, 16, 16]                                                                               out=[B, 16, 64]
+ic_tokens          parameter      x=input:x:[B, 3, 32, 32]                                                                                             out=[B, 4, 64]
+ic_cond_proj       linear         x=input:cond:[B, 64]                                                                                                 out=[B, 64]
+ic_cond_unsq       reshape        x=node:ic_cond_proj/out:[B, 64]                                                                                      out=[B, 1, 64]
+ic_fuse            broadcast_add  a=node:ic_tokens/out:[B, 4, 64], b=node:ic_cond_unsq/out:[B, 1, 64]                                                  out=[B, 4, 64]
+prepend_ic         concat         x0=node:ic_fuse/out:[B, 4, 64], x1=node:bottleneck_up/out:[B, 16, 64]                                                out=[B, 20, 64]
+block_0_mod_act    silu           x=input:cond:[B, 64]                                                                                                 out=[B, 64]
+block_0_mod_proj   linear         x=node:block_0_mod_act/out:[B, 64]                                                                                   out=[B, 384]
+block_0_n10        chunk          x=node:block_0_mod_proj/out:[B, 384]                                                                                 out0=[B, 64], out1=[B, 64], out2=[B, 64], out3=[B, 64], out4=[B, 64], out5=[B, 64]
+block_0_derf_attn  dy_tanh        x=node:prepend_ic/out:[B, 20, 64]                                                                                    out=[B, 20, 64]
+block_0_n12        scale          x=node:block_0_n10/out1:[B, 64]                                                                                      out=[B, 64]
+block_0_n13        reshape        x=node:block_0_n12/out:[B, 64]                                                                                       out=[B, 1, 64]
+block_0_n14        broadcast_mul  a=node:block_0_derf_attn/out:[B, 20, 64], b=node:block_0_n13/out:[B, 1, 64]                                          out=[B, 20, 64]
+block_0_n15        reshape        x=node:block_0_n10/out0:[B, 64]                                                                                      out=[B, 1, 64]
+block_0_n16        broadcast_add  a=node:block_0_n14/out:[B, 20, 64], b=node:block_0_n15/out:[B, 1, 64]                                                out=[B, 20, 64]
+block_0_q_proj     linear         x=node:block_0_n16/out:[B, 20, 64]                                                                                   out=[B, 20, 64]
+block_0_k_proj     linear         x=node:block_0_n16/out:[B, 20, 64]                                                                                   out=[B, 20, 64]
+block_0_v_proj     linear         x=node:block_0_n16/out:[B, 20, 64]                                                                                   out=[B, 20, 64]
+block_0_n20        reshape        x=node:block_0_q_proj/out:[B, 20, 64]                                                                                out=[B, 20, 4, 16]
+block_0_q_norm     rms_norm       x=node:block_0_n20/out:[B, 20, 4, 16]                                                                                out=[B, 20, 4, 16]
+block_0_n22        reshape        x=node:block_0_q_norm/out:[B, 20, 4, 16]                                                                             out=[B, 20, 64]
+block_0_n23        reshape        x=node:block_0_k_proj/out:[B, 20, 64]                                                                                out=[B, 20, 4, 16]
+block_0_k_norm     rms_norm       x=node:block_0_n23/out:[B, 20, 4, 16]                                                                                out=[B, 20, 4, 16]
+block_0_n25        reshape        x=node:block_0_k_norm/out:[B, 20, 4, 16]                                                                             out=[B, 20, 64]
+block_0_rope_q     rope           x=node:block_0_n22/out:[B, 20, 64]                                                                                   out=[B, 20, 64]
+block_0_rope_k     rope           x=node:block_0_n25/out:[B, 20, 64]                                                                                   out=[B, 20, 64]
+block_0_sdpa       sdpa           q=node:block_0_rope_q/out:[B, 20, 64], k=node:block_0_rope_k/out:[B, 20, 64], v=node:block_0_v_proj/out:[B, 20, 64]  out=[B, 20, 64]
+block_0_o_proj     linear         x=node:block_0_sdpa/out:[B, 20, 64]                                                                                  out=[B, 20, 64]
+block_0_n30        reshape        x=node:block_0_n10/out2:[B, 64]                                                                                      out=[B, 1, 64]
+block_0_n31        broadcast_mul  a=node:block_0_o_proj/out:[B, 20, 64], b=node:block_0_n30/out:[B, 1, 64]                                             out=[B, 20, 64]
+block_0_attn_res   add            a=node:prepend_ic/out:[B, 20, 64], b=node:block_0_n31/out:[B, 20, 64]                                                out=[B, 20, 64]
+block_0_derf_ffn   dy_tanh        x=node:block_0_attn_res/out:[B, 20, 64]                                                                              out=[B, 20, 64]
+block_0_n34        scale          x=node:block_0_n10/out4:[B, 64]                                                                                      out=[B, 64]
+block_0_n35        reshape        x=node:block_0_n34/out:[B, 64]                                                                                       out=[B, 1, 64]
+block_0_n36        broadcast_mul  a=node:block_0_derf_ffn/out:[B, 20, 64], b=node:block_0_n35/out:[B, 1, 64]                                           out=[B, 20, 64]
+block_0_n37        reshape        x=node:block_0_n10/out3:[B, 64]                                                                                      out=[B, 1, 64]
+block_0_n38        broadcast_add  a=node:block_0_n36/out:[B, 20, 64], b=node:block_0_n37/out:[B, 1, 64]                                                out=[B, 20, 64]
+block_0_ffn        swiglu         x=node:block_0_n38/out:[B, 20, 64]                                                                                   out=[B, 20, 64]
+block_0_n40        reshape        x=node:block_0_n10/out5:[B, 64]                                                                                      out=[B, 1, 64]
+block_0_n41        broadcast_mul  a=node:block_0_ffn/out:[B, 20, 64], b=node:block_0_n40/out:[B, 1, 64]                                                out=[B, 20, 64]
+block_0_ffn_res    add            a=node:block_0_attn_res/out:[B, 20, 64], b=node:block_0_n41/out:[B, 20, 64]                                          out=[B, 20, 64]
+block_1_mod_act    silu           x=input:cond:[B, 64]                                                                                                 out=[B, 64]
+block_1_mod_proj   linear         x=node:block_1_mod_act/out:[B, 64]                                                                                   out=[B, 384]
+block_1_n45        chunk          x=node:block_1_mod_proj/out:[B, 384]                                                                                 out0=[B, 64], out1=[B, 64], out2=[B, 64], out3=[B, 64], out4=[B, 64], out5=[B, 64]
+block_1_derf_attn  dy_tanh        x=node:block_0_ffn_res/out:[B, 20, 64]                                                                               out=[B, 20, 64]
+block_1_n47        scale          x=node:block_1_n45/out1:[B, 64]                                                                                      out=[B, 64]
+block_1_n48        reshape        x=node:block_1_n47/out:[B, 64]                                                                                       out=[B, 1, 64]
+block_1_n49        broadcast_mul  a=node:block_1_derf_attn/out:[B, 20, 64], b=node:block_1_n48/out:[B, 1, 64]                                          out=[B, 20, 64]
+block_1_n50        reshape        x=node:block_1_n45/out0:[B, 64]                                                                                      out=[B, 1, 64]
+block_1_n51        broadcast_add  a=node:block_1_n49/out:[B, 20, 64], b=node:block_1_n50/out:[B, 1, 64]                                                out=[B, 20, 64]
+block_1_q_proj     linear         x=node:block_1_n51/out:[B, 20, 64]                                                                                   out=[B, 20, 64]
+block_1_k_proj     linear         x=node:block_1_n51/out:[B, 20, 64]                                                                                   out=[B, 20, 64]
+block_1_v_proj     linear         x=node:block_1_n51/out:[B, 20, 64]                                                                                   out=[B, 20, 64]
+block_1_n55        reshape        x=node:block_1_q_proj/out:[B, 20, 64]                                                                                out=[B, 20, 4, 16]
+block_1_q_norm     rms_norm       x=node:block_1_n55/out:[B, 20, 4, 16]                                                                                out=[B, 20, 4, 16]
+block_1_n57        reshape        x=node:block_1_q_norm/out:[B, 20, 4, 16]                                                                             out=[B, 20, 64]
+block_1_n58        reshape        x=node:block_1_k_proj/out:[B, 20, 64]                                                                                out=[B, 20, 4, 16]
+block_1_k_norm     rms_norm       x=node:block_1_n58/out:[B, 20, 4, 16]                                                                                out=[B, 20, 4, 16]
+block_1_n60        reshape        x=node:block_1_k_norm/out:[B, 20, 4, 16]                                                                             out=[B, 20, 64]
+block_1_rope_q     rope           x=node:block_1_n57/out:[B, 20, 64]                                                                                   out=[B, 20, 64]
+block_1_rope_k     rope           x=node:block_1_n60/out:[B, 20, 64]                                                                                   out=[B, 20, 64]
+block_1_sdpa       sdpa           q=node:block_1_rope_q/out:[B, 20, 64], k=node:block_1_rope_k/out:[B, 20, 64], v=node:block_1_v_proj/out:[B, 20, 64]  out=[B, 20, 64]
+block_1_o_proj     linear         x=node:block_1_sdpa/out:[B, 20, 64]                                                                                  out=[B, 20, 64]
+block_1_n65        reshape        x=node:block_1_n45/out2:[B, 64]                                                                                      out=[B, 1, 64]
+block_1_n66        broadcast_mul  a=node:block_1_o_proj/out:[B, 20, 64], b=node:block_1_n65/out:[B, 1, 64]                                             out=[B, 20, 64]
+block_1_attn_res   add            a=node:block_0_ffn_res/out:[B, 20, 64], b=node:block_1_n66/out:[B, 20, 64]                                           out=[B, 20, 64]
+block_1_derf_ffn   dy_tanh        x=node:block_1_attn_res/out:[B, 20, 64]                                                                              out=[B, 20, 64]
+block_1_n69        scale          x=node:block_1_n45/out4:[B, 64]                                                                                      out=[B, 64]
+block_1_n70        reshape        x=node:block_1_n69/out:[B, 64]                                                                                       out=[B, 1, 64]
+block_1_n71        broadcast_mul  a=node:block_1_derf_ffn/out:[B, 20, 64], b=node:block_1_n70/out:[B, 1, 64]                                           out=[B, 20, 64]
+block_1_n72        reshape        x=node:block_1_n45/out3:[B, 64]                                                                                      out=[B, 1, 64]
+block_1_n73        broadcast_add  a=node:block_1_n71/out:[B, 20, 64], b=node:block_1_n72/out:[B, 1, 64]                                                out=[B, 20, 64]
+block_1_ffn        swiglu         x=node:block_1_n73/out:[B, 20, 64]                                                                                   out=[B, 20, 64]
+block_1_n75        reshape        x=node:block_1_n45/out5:[B, 64]                                                                                      out=[B, 1, 64]
+block_1_n76        broadcast_mul  a=node:block_1_ffn/out:[B, 20, 64], b=node:block_1_n75/out:[B, 1, 64]                                                out=[B, 20, 64]
+block_1_ffn_res    add            a=node:block_1_attn_res/out:[B, 20, 64], b=node:block_1_n76/out:[B, 20, 64]                                          out=[B, 20, 64]
+drop_ic            slice          x=node:block_1_ffn_res/out:[B, 20, 64]                                                                               out=[B, 16, 64]
+final_mod_act      silu           x=input:cond:[B, 64]                                                                                                 out=[B, 64]
+final_mod_proj     linear         x=node:final_mod_act/out:[B, 64]                                                                                     out=[B, 128]
+n81                chunk          x=node:final_mod_proj/out:[B, 128]                                                                                   out0=[B, 64], out1=[B, 64]
+final_derf         dy_tanh        x=node:drop_ic/out:[B, 16, 64]                                                                                       out=[B, 16, 64]
+n83                scale          x=node:n81/out1:[B, 64]                                                                                              out=[B, 64]
+n84                reshape        x=node:n83/out:[B, 64]                                                                                               out=[B, 1, 64]
+n85                broadcast_mul  a=node:final_derf/out:[B, 16, 64], b=node:n84/out:[B, 1, 64]                                                         out=[B, 16, 64]
+n86                reshape        x=node:n81/out0:[B, 64]                                                                                              out=[B, 1, 64]
+n87                broadcast_add  a=node:n85/out:[B, 16, 64], b=node:n86/out:[B, 1, 64]                                                                out=[B, 16, 64]
+head               linear         x=node:n87/out:[B, 16, 64]                                                                                           out=[B, 16, 192]
+to_pixels          patch_fold     x=node:head/out:[B, 16, 192]                                                                                         out=[B, 3, 32, 32]
+```
+
+Parameters: 162,442. Architecture combines Li & He 2025, "Back to Basics: Let Denoising Generative Models Denoise" (JiT, arXiv:2511.13720) and Chen et al. 2025, "Stronger Normalization-Free Transformers" (Derf, arXiv:2512.10938); parameter count checked against plain PyTorch: bottleneck_down 192·16 = 3,072, bottleneck_up 16·64+64 = 1,088, ic_tokens 4·64 = 256, ic_cond_proj 4,160, 2 JiT-Derf blocks each (mod_proj 24,960, 2·Derf 260, q/k/v/o 16,640, qk_norm 32, SwiGLU 24,576; block total 66,468) = 132,936, final_mod_proj 8,320, final_derf 130, head 12,480; total = 162,442.
 
 ## Tiny Kimi Linear Hybrid 3:1 Decoder
 

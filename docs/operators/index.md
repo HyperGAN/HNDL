@@ -7,8 +7,9 @@ are generated from those declarations by `python -m hndl.docs`.
 
 | Operator | Summary |
 | --- | --- |
-| [`dy_tanh`](dy_tanh.md) | Dynamic Tanh activation with learned scalar alpha and affine scaling. |
+| [`dy_tanh`](dy_tanh.md) | Dynamic Tanh / Dynamic Erf (Derf) pointwise normalization with learned alpha, optional shift, and affine scaling. |
 | [`elu`](elu.md) | Exponential linear unit: identity above zero, saturating below. |
+| [`erf`](erf.md) | Gauss error function, smoothly squashing values into (-1, 1). |
 | [`gelu`](gelu.md) | Gaussian error linear unit, x * Phi(x). |
 | [`hardswish`](hardswish.md) | Piecewise-linear approximation of swish, x * relu6(x + 3) / 6. |
 | [`identity`](identity.md) | Pass the tensor through unchanged, as a named node. |
@@ -37,10 +38,13 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`constant`](constant.md) | Emit a tensor of a fixed shape filled with one constant value. |
 | [`cumsum`](cumsum.md) | Cumulative sum along one non-batch axis, with streaming accumulator support along axis 1. |
 | [`einsum`](einsum.md) | Static two-input Einstein summation contraction across ranks 2--5. |
+| [`floor`](floor.md) | Elementwise largest integer less than or equal to each element. |
 | [`learned_scale`](learned_scale.md) | Multiply a tensor by a learned scalar or per-channel gain. |
+| [`log`](log.md) | Elementwise natural logarithm: ln(x) or numerically stable ln(1 + x). |
 | [`matmul`](matmul.md) | Batched matrix product of tensors with arbitrary leading batch dimensions. |
 | [`mul`](mul.md) | Elementwise product of two tensors with identical shapes. |
-| [`scale`](scale.md) | Multiply a tensor by a fixed scalar. |
+| [`scale`](scale.md) | Multiply a tensor by a fixed scalar with an optional fixed scalar bias. |
+| [`sqrt`](sqrt.md) | Elementwise square root with optional non-negative stability epsilon. |
 | [`sub`](sub.md) | Elementwise difference of two tensors with identical shapes. |
 | [`zeros_like`](zeros_like.md) | Emit a tensor of the same shape as the input filled with zeros (or a constant value). |
 
@@ -62,6 +66,7 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`cast`](cast.md) | Explicit dtype conversion across graph edges. |
 | [`int_remap`](int_remap.md) | Remap integer token IDs through a deterministic non-trainable lookup table. |
 | [`linear`](linear.md) | Fully connected layer: a learned affine map on the last axis. |
+| [`parameter`](parameter.md) | Emit a learnable tensor of fixed non-batch shape broadcast across the batch. |
 | [`quantize`](quantize.md) | Differentiable Straight-Through Estimator (STE) quantization supporting BSQ, LFQ, FSQ, and Residual VQ. |
 | [`stop_grad`](stop_grad.md) | Pass values through unchanged while stopping gradient flow (explicit detach for truncated BPTT). |
 | [`where`](where.md) | Ternary conditional selection: out = where(cond, a, b). |
@@ -149,6 +154,7 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`permute`](permute.md) | Reorder the non-batch axes, keeping the batch axis first. |
 | [`repeat`](repeat.md) | Repeat or tile a tensor along one axis, including the symbolic batch axis. |
 | [`reshape`](reshape.md) | View the tensor with new non-batch dimensions, preserving the element count. |
+| [`slice`](slice.md) | Slice a contiguous or strided range along one non-batch axis. |
 | [`split`](split.md) | Cut one axis into a first section and the remainder. |
 | [`stack`](stack.md) | Stack two or more equal-shape tensors along a new non-batch axis. |
 | [`sum`](sum.md) | Add up one non-batch axis. |
@@ -171,6 +177,7 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`patch_fold`](patch_fold.md) | Fold [B, T, C*p_h*p_w] patch tokens back into a [B, C, H, W] image. |
 | [`patch_unfold`](patch_unfold.md) | Unfold a [B, C, H, W] image into non-overlapping [B, T, C*p_h*p_w] patch tokens. |
 | [`pixel_shuffle`](pixel_shuffle.md) | Trade channels for resolution: rearrange C*r^2 channels into an r-times larger image. |
+| [`pixel_unshuffle`](pixel_unshuffle.md) | Trade spatial (or spatiotemporal) resolution for channels: exact inverse of pixel_shuffle. |
 | [`rfft`](rfft.md) | Real-valued N-D Fast Fourier Transform returning split (real, imag) tensors with optional low-frequency mode truncation. |
 | [`spatial_attention`](spatial_attention.md) | SAGAN self-attention over every position of a [B, C, H, W] feature map. |
 | [`upsample`](upsample.md) | Enlarge spatial or volumetric axes by integer factors with a fixed interpolation kernel. |

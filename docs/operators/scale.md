@@ -1,6 +1,6 @@
 # `scale`
 
-Multiply a tensor by a fixed scalar.
+Multiply a tensor by a fixed scalar with an optional fixed scalar bias.
 
 **Category:** arithmetic · **Identity:** `scale@1`
 
@@ -20,15 +20,18 @@ x[B, ...] -> out[B, ...]
 | Name | Type | Default | Constraints | Description |
 | --- | --- | --- | --- | --- |
 | `factor` (positional) | float | required | — | Constant every element is multiplied by; it is not learned. |
+| `bias` | float | `0.0` | — | Constant scalar added after multiplication: out = factor * x + bias. |
 
 ## Description
 
-``out = factor * x``: a shape-, rank-, and dtype-preserving constant
-gain with no parameters and no buffers. ``factor`` is a plan constant, not
-a learned value, so the gradient is ``factor * grad_out`` and the behavior
-is identical in train and eval mode. The multiplication happens in the
-input dtype; a large ``factor`` can overflow float16, so keep the product
-inside the representable range for the plan's compute dtype.
+``out = factor * x + bias``: a shape-, rank-, and dtype-preserving
+constant affine scalar transform with no parameters and no buffers. Both
+``factor`` and ``bias`` are plan constants, not learned values, so the
+gradient is ``factor * grad_out`` and behavior is identical in train and
+eval mode. With the default ``bias=0.0``, this reduces to ``factor * x``;
+with ``factor=1.0, bias=c`` it implements ``add_scalar``; and
+``scale(relu(scale(x, -1.0, bias=c)), -1.0, bias=c)`` gives exact
+one-sided upper clipping ``min(x, c)``.
 
 ## Examples
 
@@ -102,3 +105,21 @@ index  name  operation  input shape   output shape
 ```
 
 Parameters: 112
+
+### Example 4
+
+Add a fixed scalar offset of +1.0 (e.g. modulation scale 1 + gamma or AltUp correction + 1).
+
+```python
+scale(1.0, bias=1.0)
+```
+
+Input `['B', 4, 8]` → output `['B', 4, 8]`.
+
+```text
+Network: [B, 4, 8] -> [B, 4, 8]  dtype=float32
+index  name  operation  input shape  output shape
+0      n0    scale      [B, 4, 8]    [B, 4, 8]
+```
+
+Parameters: 0
