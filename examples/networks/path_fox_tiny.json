@@ -1,0 +1,9 @@
+{
+  "title": "Tiny PaTH-FoX (Householder Path Attention + Forgetting Transformer) Causal Decoder",
+  "description": "A 2-layer NoPE causal Transformer pairing PaTH Attention (data-dependent per-KV-head Householder transitions H_t = I - beta_t w_t w_t^T with per-head L2-normalized w_t and beta_t = 2*sigmoid(...) via sdpa's path_w/path_beta ports) with Forgetting Transformer (FoX) per-head causal log-decay, GQA (4 query heads, 2 KV heads, head_dim=16), shared per-head QK-RMSNorm, input-dependent sigmoid output gating, and bias-free SwiGLU blocks.",
+  "input_shape": ["B", 32],
+  "output_shape": ["B", 32, 128],
+  "input_dtype": "int64",
+  "parameters": 128140,
+  "reference": "Architecture combines Yang et al. 2025, \"PaTH Attention: Position Encoding via Accumulating Householder Transformations\" (arXiv:2505.16381, NeurIPS 2025) with Lin et al. 2025, \"Forgetting Transformer: Softmax Attention with a Forget Gate\" (FoX, arXiv:2503.02130) and gated attention output modulation; parameter count checked against plain PyTorch: tok_emb 128·64 = 8,192, 2 blocks with (attn_norm 64 + q_proj 4,096 + tied q_norm 16 + k_proj 2,048 + tied k_norm 16 + v_proj 2,048 + w_proj 2,048 + beta_proj 64·2+2 = 130 + f_proj 64·4+4 = 260 + gate_proj 4,096 + o_proj 4,096 + ffn_norm 64 + SwiGLU 3·64·192 = 36,864) = 2·55,846 = 111,692, final_norm 64, lm_head 8,192; total 128,140."
+}

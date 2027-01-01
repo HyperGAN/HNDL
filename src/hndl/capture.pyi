@@ -5233,8 +5233,8 @@ with ``factor=1.0, bias=c`` it implements ``add_scalar``; and
 one-sided upper clipping ``min(x, c)``.
         """
         ...
-    def sdpa(self, q: Symbol, k: Symbol, v: Symbol, heads: int, *, attn_bias: Symbol | None = None, log_decay: Symbol | None = None, kv_heads: int = 0, head_dim: int = 0, v_head_dim: int = 0, causal: bool = False, window_size: int = 0, qk_scale: float = 0.0, logit_softcap: float = 0.0, dropout: float = 0.0, attention_sinks: bool = False, chunk_size: int = 0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
-        """Standalone scaled dot-product attention on pre-projected Q, K, V sequences with optional bias and causal log-decay.
+    def sdpa(self, q: Symbol, k: Symbol, v: Symbol, heads: int, *, attn_bias: Symbol | None = None, log_decay: Symbol | None = None, path_w: Symbol | None = None, path_beta: Symbol | None = None, kv_heads: int = 0, head_dim: int = 0, v_head_dim: int = 0, causal: bool = False, window_size: int = 0, qk_scale: float = 0.0, logit_softcap: float = 0.0, dropout: float = 0.0, attention_sinks: bool = False, chunk_size: int = 0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Standalone scaled dot-product attention on pre-projected Q, K, V sequences with optional bias, causal log-decay, and PaTH Householder transitions.
 
         Standalone Scaled Dot-Product Attention on pre-projected sequences
 ``q[B, T, heads*head_dim]``, ``k[B, T_kv, kv_heads*head_dim]``, and
@@ -5244,7 +5244,9 @@ one-sided upper clipping ``min(x, c)``.
 Q -> [B, heads, T, head_dim]
 K -> [B, kv_heads, T_kv, head_dim]
 V -> [B, kv_heads, T_kv, v_head_dim]
-S = scale * (Q @ K^T)                                    # scale = qk_scale or 1/sqrt(head_dim)
+H_tau = I - beta_tau w_tau w_tau^T                       # when path_w, path_beta supplied
+P_{i<-j} = H_i H_{i-1} ... H_{j+1}  (P_{i<-i} = I)       # causal Householder path product
+S_{i,j} = scale * (q_i^T P_{i<-j} k_j)                   # or scale * (Q @ K^T) without PaTH
 S = C * tanh(S / C)                                      # when logit_softcap > 0
 S = S + attn_bias + D(log_decay) + mask
 out = (softmax(S, dim=-1) @ V) -> [B, T, heads*v_head_dim]
@@ -5253,6 +5255,16 @@ out = (softmax(S, dim=-1) @ V) -> [B, T, heads*v_head_dim]
 Decoupling SDPA from its surrounding projections unlocks composable
 attention architectures without specialized monoliths:
 
+- **PaTH Attention & PaTH-FoX (arXiv:2505.16381)**: connect per-KV-head
+  Householder vectors ``path_w[B, T, kv_heads*head_dim]`` and reflection
+  strengths ``path_beta[B, T, kv_heads]`` (both supplied together, with
+  ``causal=True`` and ``T_kv == T``) to transform each causal inner product
+  by the non-commutative path product ``P_{i<-j} = H_i ... H_{j+1}`` where
+  ``H_tau = I - beta_tau w_tau w_tau^T``. Evaluated via a differentiable
+  chunkwise WY/UT triangular-solve representation in ``float32`` (or
+  ``float64`` for ``float64`` inputs), composing seamlessly with
+  ``log_decay`` (PaTH-FoX), ``attention_sinks``, ``window_size``,
+  ``chunk_size``, ``logit_softcap``, GQA, and decoupled ``v_head_dim``.
 - **Gated Attention (arXiv:2505.06708)**: apply a learned sigmoid gate
   between ``sdpa`` and the output projection.
 - **Forgetting Transformer / FoX (arXiv:2503.02130)**: connect per-head
@@ -5271,7 +5283,9 @@ attention architectures without specialized monoliths:
 **Optional ports.** ``attn_bias`` adds an explicit additive logit bias of
 shape ``[B, T, T_kv]``, ``[B, 1, T, T_kv]``, or ``[B, heads, T, T_kv]``.
 ``log_decay`` requires ``causal=True`` and ``T_kv == T`` and accepts shape
-``[B, T, heads]``.
+``[B, T, heads]``. ``path_w[B, T, kv_heads*head_dim]`` and
+``path_beta[B, T, kv_heads]`` must be supplied together and require
+``causal=True`` and ``T_kv == T``.
 
 **Attention sinks & chunked local attention.** Setting
 ``attention_sinks=True`` (OpenAI ``gpt-oss``, arXiv:2508.10925) registers a
@@ -5286,7 +5300,11 @@ of length ``chunk_size`` (causal within each chunk when ``causal=True``).
 ``SDPA`` supports ``InferenceCache``, caching head-major ``(K, V)``
 (window-bounded when ``window_size > 0``, chunk-reset to ``O(chunk_size)``
 when ``chunk_size > 0``) plus the running scalar ``c_t[B, heads, 1]`` and
-per-key cumulative log-decay values when ``log_decay`` is connected.
+per-key cumulative log-decay values when ``log_decay`` is connected. When
+``path_w`` and ``path_beta`` are connected, each decode step applies the
+rank-1 Householder reflection ``k_s <- H_t k_s`` to all cached past keys
+before appending raw ``k_t`` (and chunked multi-token prefill uses the
+exact chunkwise WY update), requiring zero additional cache state tensors.
         """
         ...
     @overload

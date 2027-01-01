@@ -1020,7 +1020,19 @@ def _compute_node_flops(
         softmax_flops = 3 * b * heads * (pairs + (t if attention_sinks else 0))
         attn_v_matmul = 2 * b * heads * pairs * v_head_dim
         bias_flops = (b * heads * pairs) if ("attn_bias" in in_shapes or "log_decay" in in_shapes) else 0
-        return qk_matmul + softmax_flops + attn_v_matmul + bias_flops
+        path_flops = 0
+        if "path_w" in in_shapes and t > 0:
+            wy_c = min(32, t)
+            n_wy = (t + wy_c - 1) // wy_c
+            # Intra-chunk WY/UT Householder setup (U, L, triangular solve, Q_tilde, K_tilde)
+            intra_kv = b * kv_heads * t * (head_dim + 6 * wy_c * head_dim + wy_c * (head_dim + wy_c))
+            intra_q = b * heads * t * wy_c * (4 * head_dim + 2 * wy_c)
+            # Inter-chunk key propagation across chunks (k_hist <- k_hist @ H^(c)^T on kv_heads)
+            inter_kv = 0
+            for c_idx in range(1, n_wy - 1):
+                inter_kv += 4 * b * kv_heads * (c_idx * wy_c) * wy_c * head_dim
+            path_flops = intra_kv + intra_q + inter_kv
+        return qk_matmul + softmax_flops + attn_v_matmul + bias_flops + path_flops
 
     if alias == "log_linear_scan":
         b, t, dq = in_shapes["q"]
@@ -1651,6 +1663,7 @@ def _compute_kv_cache_bytes(
         head_dim = int(args.get("head_dim", 0) or (dq // heads))
         v_head_dim = int(args.get("v_head_dim", 0) or (dv // kv_heads))
         kv_bytes = batch * kv_heads * (head_dim + v_head_dim) * positions * dtype_size
+        # PaTH Attention (path_w/path_beta) reflects cached keys in-place with zero extra cache state.
         if "log_decay" in in_shapes:
             calc_size = 8 if dtype_size == 8 else 4
             kv_bytes += batch * heads * (positions + 1) * calc_size

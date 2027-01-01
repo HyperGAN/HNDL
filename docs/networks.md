@@ -7008,6 +7008,164 @@ single_ffn_n126             add           a=node:single_attn_n123/out:[B, 8, 32]
 
 Parameters: 20,448. Architecture follows Abramson et al. 2024, "Accurate structure prediction of biomolecular interactions with AlphaFold 3" (Nature 630, 493-500, Alg. 9, 11-14, 17, 24) and Passaro et al. 2025, "Boltz-2" (bioRxiv:2025.06.14.659707); parameter count checked against plain PyTorch: OuterProductMean 1,344 + TriMulOutgoing 1,600 + TriMulIncoming 1,600 + TriAttnStarting 1,392 + TriAttnEnding 1,392 + PairTransition 1,568 + SingleAttnPairBias 5,344 + SingleTransition 6,208 = 20,448.
 
+## Tiny PaTH-FoX (Householder Path Attention + Forgetting Transformer) Causal Decoder
+
+A 2-layer NoPE causal Transformer pairing PaTH Attention (data-dependent per-KV-head Householder transitions H_t = I - beta_t w_t w_t^T with per-head L2-normalized w_t and beta_t = 2*sigmoid(...) via sdpa's path_w/path_beta ports) with Forgetting Transformer (FoX) per-head causal log-decay, GQA (4 query heads, 2 KV heads, head_dim=16), shared per-head QK-RMSNorm, input-dependent sigmoid output gating, and bias-free SwiGLU blocks.
+
+`examples/networks/path_fox_tiny.hndl`
+
+```python
+# Tiny PaTH-FoX (arXiv:2505.16381 + arXiv:2503.02130) causal language model.
+# 2-layer NoPE Transformer pairing PaTH Attention (data-dependent per-KV-head
+# Householder transitions H_t = I - beta_t w_t w_t^T with unit-norm w_t and
+# beta_t = 2 * sigmoid(...)) with Forgetting Transformer (FoX) per-head causal
+# log-decay, per-head QK-RMSNorm, input-dependent output gating, and SwiGLU.
+
+VOCAB = 128
+D = 64
+HEADS = 4
+KV_HEADS = 2
+KV_DIM = 32
+FFN = 192
+
+def per_head_rms_norm_4(x):
+    h0, h1, h2, h3 = chunk(x, 4, dim=2)
+    n0 = rms_norm(h0, name="head_norm")
+    n1 = rms_norm(h1, tie="head_norm")
+    n2 = rms_norm(h2, tie="head_norm")
+    n3 = rms_norm(h3, tie="head_norm")
+    return concat(n0, n1, n2, n3, axis=2)
+
+def per_head_rms_norm_2(x):
+    h0, h1 = chunk(x, 2, dim=2)
+    n0 = rms_norm(h0, name="head_norm")
+    n1 = rms_norm(h1, tie="head_norm")
+    return concat(n0, n1, axis=2)
+
+def per_head_l2_norm_2(x):
+    h0, h1 = chunk(x, 2, dim=2)
+    return concat(l2_norm(h0, dim=-1), l2_norm(h1, dim=-1), axis=2)
+
+def path_fox_block(x):
+    h = rms_norm(x, name="attn_norm")
+    q = per_head_rms_norm_4(linear(h, D, bias=False, name="q_proj"), name="q_norm")
+    k = per_head_rms_norm_2(linear(h, KV_DIM, bias=False, name="k_proj"), name="k_norm")
+    v = linear(h, KV_DIM, bias=False, name="v_proj")
+    # PaTH Householder parameters: unit w_t per KV head and beta_t in (0, 2)
+    w = per_head_l2_norm_2(linear(h, KV_DIM, bias=False, name="w_proj"))
+    beta = scale(sigmoid(linear(h, KV_HEADS, bias=True, name="beta_proj")), 2.0)
+    # FoX log-sigmoid forget gate: log(sigmoid(u)) = -softplus(-u)
+    f_logits = linear(h, HEADS, bias=True, name="f_proj")
+    log_f = scale(softplus(scale(f_logits, -1.0)), -1.0)
+    y = sdpa(
+        q,
+        k,
+        v,
+        HEADS,
+        kv_heads=KV_HEADS,
+        log_decay=log_f,
+        path_w=w,
+        path_beta=beta,
+        causal=True,
+        name="attn",
+    )
+    # Input-dependent output gate before o_proj
+    g = sigmoid(linear(h, D, bias=False, name="gate_proj"))
+    o = linear(mul(y, g), D, bias=False, name="o_proj")
+    x = add(x, o)
+    return add(x, swiglu(rms_norm(x, name="ffn_norm"), FFN, bias=False, name="ffn"))
+
+x = embedding(VOCAB, D, name="tok_emb")
+
+for _ in range(2):
+    x = path_fox_block(x, name="block")
+
+rms_norm(x, name="final_norm")
+linear(bias=False, name="lm_head")
+```
+
+Input `['B', 32]` (`input_dtype="int64"`) → output `['B', 32, 128]`.
+
+```text
+Network: [B, 32] -> [B, 32, 128]  dtype=float32  input_dtype=int64
+name                              operation  input shapes                                                                                                                                                                                                                                                                     output shapes
+tok_emb                           embedding  ids=input:x:[B, 32]                                                                                                                                                                                                                                                              out=[B, 32, 64]
+block_0_attn_norm                 rms_norm   x=node:tok_emb/out:[B, 32, 64]                                                                                                                                                                                                                                                   out=[B, 32, 64]
+block_0_q_proj                    linear     x=node:block_0_attn_norm/out:[B, 32, 64]                                                                                                                                                                                                                                         out=[B, 32, 64]
+block_0_q_norm_n3                 chunk      x=node:block_0_q_proj/out:[B, 32, 64]                                                                                                                                                                                                                                            out0=[B, 32, 16], out1=[B, 32, 16], out2=[B, 32, 16], out3=[B, 32, 16]
+block_0_q_norm_head_norm          rms_norm   x=node:block_0_q_norm_n3/out0:[B, 32, 16]                                                                                                                                                                                                                                        out=[B, 32, 16]
+block_0_q_norm_n5                 rms_norm   x=node:block_0_q_norm_n3/out1:[B, 32, 16]                                                                                                                                                                                                                                        out=[B, 32, 16]
+block_0_q_norm_n6                 rms_norm   x=node:block_0_q_norm_n3/out2:[B, 32, 16]                                                                                                                                                                                                                                        out=[B, 32, 16]
+block_0_q_norm_n7                 rms_norm   x=node:block_0_q_norm_n3/out3:[B, 32, 16]                                                                                                                                                                                                                                        out=[B, 32, 16]
+block_0_q_norm_n8                 concat     x0=node:block_0_q_norm_head_norm/out:[B, 32, 16], x1=node:block_0_q_norm_n5/out:[B, 32, 16], x2=node:block_0_q_norm_n6/out:[B, 32, 16], x3=node:block_0_q_norm_n7/out:[B, 32, 16]                                                                                                out=[B, 32, 64]
+block_0_k_proj                    linear     x=node:block_0_attn_norm/out:[B, 32, 64]                                                                                                                                                                                                                                         out=[B, 32, 32]
+block_0_k_norm_n10                chunk      x=node:block_0_k_proj/out:[B, 32, 32]                                                                                                                                                                                                                                            out0=[B, 32, 16], out1=[B, 32, 16]
+block_0_k_norm_head_norm          rms_norm   x=node:block_0_k_norm_n10/out0:[B, 32, 16]                                                                                                                                                                                                                                       out=[B, 32, 16]
+block_0_k_norm_n12                rms_norm   x=node:block_0_k_norm_n10/out1:[B, 32, 16]                                                                                                                                                                                                                                       out=[B, 32, 16]
+block_0_k_norm_n13                concat     x0=node:block_0_k_norm_head_norm/out:[B, 32, 16], x1=node:block_0_k_norm_n12/out:[B, 32, 16]                                                                                                                                                                                     out=[B, 32, 32]
+block_0_v_proj                    linear     x=node:block_0_attn_norm/out:[B, 32, 64]                                                                                                                                                                                                                                         out=[B, 32, 32]
+block_0_w_proj                    linear     x=node:block_0_attn_norm/out:[B, 32, 64]                                                                                                                                                                                                                                         out=[B, 32, 32]
+block_0_per_head_l2_norm_2_0_n16  chunk      x=node:block_0_w_proj/out:[B, 32, 32]                                                                                                                                                                                                                                            out0=[B, 32, 16], out1=[B, 32, 16]
+block_0_per_head_l2_norm_2_0_n17  l2_norm    x=node:block_0_per_head_l2_norm_2_0_n16/out0:[B, 32, 16]                                                                                                                                                                                                                         out=[B, 32, 16]
+block_0_per_head_l2_norm_2_0_n18  l2_norm    x=node:block_0_per_head_l2_norm_2_0_n16/out1:[B, 32, 16]                                                                                                                                                                                                                         out=[B, 32, 16]
+block_0_per_head_l2_norm_2_0_n19  concat     x0=node:block_0_per_head_l2_norm_2_0_n17/out:[B, 32, 16], x1=node:block_0_per_head_l2_norm_2_0_n18/out:[B, 32, 16]                                                                                                                                                               out=[B, 32, 32]
+block_0_beta_proj                 linear     x=node:block_0_attn_norm/out:[B, 32, 64]                                                                                                                                                                                                                                         out=[B, 32, 2]
+block_0_n21                       sigmoid    x=node:block_0_beta_proj/out:[B, 32, 2]                                                                                                                                                                                                                                          out=[B, 32, 2]
+block_0_n22                       scale      x=node:block_0_n21/out:[B, 32, 2]                                                                                                                                                                                                                                                out=[B, 32, 2]
+block_0_f_proj                    linear     x=node:block_0_attn_norm/out:[B, 32, 64]                                                                                                                                                                                                                                         out=[B, 32, 4]
+block_0_n24                       scale      x=node:block_0_f_proj/out:[B, 32, 4]                                                                                                                                                                                                                                             out=[B, 32, 4]
+block_0_n25                       softplus   x=node:block_0_n24/out:[B, 32, 4]                                                                                                                                                                                                                                                out=[B, 32, 4]
+block_0_n26                       scale      x=node:block_0_n25/out:[B, 32, 4]                                                                                                                                                                                                                                                out=[B, 32, 4]
+block_0_attn                      sdpa       q=node:block_0_q_norm_n8/out:[B, 32, 64], k=node:block_0_k_norm_n13/out:[B, 32, 32], v=node:block_0_v_proj/out:[B, 32, 32], log_decay=node:block_0_n26/out:[B, 32, 4], path_w=node:block_0_per_head_l2_norm_2_0_n19/out:[B, 32, 32], path_beta=node:block_0_n22/out:[B, 32, 2]   out=[B, 32, 64]
+block_0_gate_proj                 linear     x=node:block_0_attn_norm/out:[B, 32, 64]                                                                                                                                                                                                                                         out=[B, 32, 64]
+block_0_n29                       sigmoid    x=node:block_0_gate_proj/out:[B, 32, 64]                                                                                                                                                                                                                                         out=[B, 32, 64]
+block_0_n30                       mul        a=node:block_0_attn/out:[B, 32, 64], b=node:block_0_n29/out:[B, 32, 64]                                                                                                                                                                                                          out=[B, 32, 64]
+block_0_o_proj                    linear     x=node:block_0_n30/out:[B, 32, 64]                                                                                                                                                                                                                                               out=[B, 32, 64]
+block_0_n32                       add        a=node:tok_emb/out:[B, 32, 64], b=node:block_0_o_proj/out:[B, 32, 64]                                                                                                                                                                                                            out=[B, 32, 64]
+block_0_ffn_norm                  rms_norm   x=node:block_0_n32/out:[B, 32, 64]                                                                                                                                                                                                                                               out=[B, 32, 64]
+block_0_ffn                       swiglu     x=node:block_0_ffn_norm/out:[B, 32, 64]                                                                                                                                                                                                                                          out=[B, 32, 64]
+block_0_n35                       add        a=node:block_0_n32/out:[B, 32, 64], b=node:block_0_ffn/out:[B, 32, 64]                                                                                                                                                                                                           out=[B, 32, 64]
+block_1_attn_norm                 rms_norm   x=node:block_0_n35/out:[B, 32, 64]                                                                                                                                                                                                                                               out=[B, 32, 64]
+block_1_q_proj                    linear     x=node:block_1_attn_norm/out:[B, 32, 64]                                                                                                                                                                                                                                         out=[B, 32, 64]
+block_1_q_norm_n38                chunk      x=node:block_1_q_proj/out:[B, 32, 64]                                                                                                                                                                                                                                            out0=[B, 32, 16], out1=[B, 32, 16], out2=[B, 32, 16], out3=[B, 32, 16]
+block_1_q_norm_head_norm          rms_norm   x=node:block_1_q_norm_n38/out0:[B, 32, 16]                                                                                                                                                                                                                                       out=[B, 32, 16]
+block_1_q_norm_n40                rms_norm   x=node:block_1_q_norm_n38/out1:[B, 32, 16]                                                                                                                                                                                                                                       out=[B, 32, 16]
+block_1_q_norm_n41                rms_norm   x=node:block_1_q_norm_n38/out2:[B, 32, 16]                                                                                                                                                                                                                                       out=[B, 32, 16]
+block_1_q_norm_n42                rms_norm   x=node:block_1_q_norm_n38/out3:[B, 32, 16]                                                                                                                                                                                                                                       out=[B, 32, 16]
+block_1_q_norm_n43                concat     x0=node:block_1_q_norm_head_norm/out:[B, 32, 16], x1=node:block_1_q_norm_n40/out:[B, 32, 16], x2=node:block_1_q_norm_n41/out:[B, 32, 16], x3=node:block_1_q_norm_n42/out:[B, 32, 16]                                                                                             out=[B, 32, 64]
+block_1_k_proj                    linear     x=node:block_1_attn_norm/out:[B, 32, 64]                                                                                                                                                                                                                                         out=[B, 32, 32]
+block_1_k_norm_n45                chunk      x=node:block_1_k_proj/out:[B, 32, 32]                                                                                                                                                                                                                                            out0=[B, 32, 16], out1=[B, 32, 16]
+block_1_k_norm_head_norm          rms_norm   x=node:block_1_k_norm_n45/out0:[B, 32, 16]                                                                                                                                                                                                                                       out=[B, 32, 16]
+block_1_k_norm_n47                rms_norm   x=node:block_1_k_norm_n45/out1:[B, 32, 16]                                                                                                                                                                                                                                       out=[B, 32, 16]
+block_1_k_norm_n48                concat     x0=node:block_1_k_norm_head_norm/out:[B, 32, 16], x1=node:block_1_k_norm_n47/out:[B, 32, 16]                                                                                                                                                                                     out=[B, 32, 32]
+block_1_v_proj                    linear     x=node:block_1_attn_norm/out:[B, 32, 64]                                                                                                                                                                                                                                         out=[B, 32, 32]
+block_1_w_proj                    linear     x=node:block_1_attn_norm/out:[B, 32, 64]                                                                                                                                                                                                                                         out=[B, 32, 32]
+block_1_per_head_l2_norm_2_1_n51  chunk      x=node:block_1_w_proj/out:[B, 32, 32]                                                                                                                                                                                                                                            out0=[B, 32, 16], out1=[B, 32, 16]
+block_1_per_head_l2_norm_2_1_n52  l2_norm    x=node:block_1_per_head_l2_norm_2_1_n51/out0:[B, 32, 16]                                                                                                                                                                                                                         out=[B, 32, 16]
+block_1_per_head_l2_norm_2_1_n53  l2_norm    x=node:block_1_per_head_l2_norm_2_1_n51/out1:[B, 32, 16]                                                                                                                                                                                                                         out=[B, 32, 16]
+block_1_per_head_l2_norm_2_1_n54  concat     x0=node:block_1_per_head_l2_norm_2_1_n52/out:[B, 32, 16], x1=node:block_1_per_head_l2_norm_2_1_n53/out:[B, 32, 16]                                                                                                                                                               out=[B, 32, 32]
+block_1_beta_proj                 linear     x=node:block_1_attn_norm/out:[B, 32, 64]                                                                                                                                                                                                                                         out=[B, 32, 2]
+block_1_n56                       sigmoid    x=node:block_1_beta_proj/out:[B, 32, 2]                                                                                                                                                                                                                                          out=[B, 32, 2]
+block_1_n57                       scale      x=node:block_1_n56/out:[B, 32, 2]                                                                                                                                                                                                                                                out=[B, 32, 2]
+block_1_f_proj                    linear     x=node:block_1_attn_norm/out:[B, 32, 64]                                                                                                                                                                                                                                         out=[B, 32, 4]
+block_1_n59                       scale      x=node:block_1_f_proj/out:[B, 32, 4]                                                                                                                                                                                                                                             out=[B, 32, 4]
+block_1_n60                       softplus   x=node:block_1_n59/out:[B, 32, 4]                                                                                                                                                                                                                                                out=[B, 32, 4]
+block_1_n61                       scale      x=node:block_1_n60/out:[B, 32, 4]                                                                                                                                                                                                                                                out=[B, 32, 4]
+block_1_attn                      sdpa       q=node:block_1_q_norm_n43/out:[B, 32, 64], k=node:block_1_k_norm_n48/out:[B, 32, 32], v=node:block_1_v_proj/out:[B, 32, 32], log_decay=node:block_1_n61/out:[B, 32, 4], path_w=node:block_1_per_head_l2_norm_2_1_n54/out:[B, 32, 32], path_beta=node:block_1_n57/out:[B, 32, 2]  out=[B, 32, 64]
+block_1_gate_proj                 linear     x=node:block_1_attn_norm/out:[B, 32, 64]                                                                                                                                                                                                                                         out=[B, 32, 64]
+block_1_n64                       sigmoid    x=node:block_1_gate_proj/out:[B, 32, 64]                                                                                                                                                                                                                                         out=[B, 32, 64]
+block_1_n65                       mul        a=node:block_1_attn/out:[B, 32, 64], b=node:block_1_n64/out:[B, 32, 64]                                                                                                                                                                                                          out=[B, 32, 64]
+block_1_o_proj                    linear     x=node:block_1_n65/out:[B, 32, 64]                                                                                                                                                                                                                                               out=[B, 32, 64]
+block_1_n67                       add        a=node:block_0_n35/out:[B, 32, 64], b=node:block_1_o_proj/out:[B, 32, 64]                                                                                                                                                                                                        out=[B, 32, 64]
+block_1_ffn_norm                  rms_norm   x=node:block_1_n67/out:[B, 32, 64]                                                                                                                                                                                                                                               out=[B, 32, 64]
+block_1_ffn                       swiglu     x=node:block_1_ffn_norm/out:[B, 32, 64]                                                                                                                                                                                                                                          out=[B, 32, 64]
+block_1_n70                       add        a=node:block_1_n67/out:[B, 32, 64], b=node:block_1_ffn/out:[B, 32, 64]                                                                                                                                                                                                           out=[B, 32, 64]
+final_norm                        rms_norm   x=node:block_1_n70/out:[B, 32, 64]                                                                                                                                                                                                                                               out=[B, 32, 64]
+lm_head                           linear     x=node:final_norm/out:[B, 32, 64]                                                                                                                                                                                                                                                out=[B, 32, 128]
+```
+
+Parameters: 128,140. Architecture combines Yang et al. 2025, "PaTH Attention: Position Encoding via Accumulating Householder Transformations" (arXiv:2505.16381, NeurIPS 2025) with Lin et al. 2025, "Forgetting Transformer: Softmax Attention with a Forget Gate" (FoX, arXiv:2503.02130) and gated attention output modulation; parameter count checked against plain PyTorch: tok_emb 128·64 = 8,192, 2 blocks with (attn_norm 64 + q_proj 4,096 + tied q_norm 16 + k_proj 2,048 + tied k_norm 16 + v_proj 2,048 + w_proj 2,048 + beta_proj 64·2+2 = 130 + f_proj 64·4+4 = 260 + gate_proj 4,096 + o_proj 4,096 + ffn_norm 64 + SwiGLU 3·64·192 = 36,864) = 2·55,846 = 111,692, final_norm 64, lm_head 8,192; total 128,140.
+
 ## Tiny DeepMind PEER Product-Key Expert Transformer
 
 A 2-layer causal RoPE Transformer replacing dense feed-forward blocks with DeepMind PEER product_key_experts memory layers (subkeys=32 yielding 1,024 singleton rank-1 experts per layer, heads=4, top_k=8, key_dim=32, LayerNorm queries, GELU experts) for O(sqrt(N)) product-key routing and sparse F.embedding evaluation with full InferenceCache tokenwise streaming support.
