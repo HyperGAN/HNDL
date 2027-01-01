@@ -1,0 +1,56 @@
+# TabPFN v2 (Hollmann et al., Nature 637, 319-326, Jan 2025) 2D alternating-axis
+# tabular foundation model over [B, R=16 (R_tr=12 + R_te=4), C=6, D=32].
+# Alternates Feature-wise Attention (across C columns per row via fold_batch(1))
+# and Sample-wise Attention (across R rows per column via transpose + fold_batch(1))
+# with exact train-only KV slicing so both train and test rows attend ONLY to
+# training rows (zero test-row leakage + row/column permutation equivariance).
+
+R = 16
+R_TR = 12
+C = 6
+D = 32
+HEADS = 4
+FFN = 64
+
+
+def lin4(t, out_dim, n0, bias=True):
+    h = fold_batch(t, 1)
+    h = linear(h, out_dim, bias=bias, name="proj")
+    return unfold_batch(h, n0, 1)
+
+
+def tabpfn_layer(h):
+    # 1. Feature-wise self-attention across C columns independently per row
+    hn = layer_norm(h, name="feat_norm")
+    h_row = fold_batch(hn, 1)
+    fq = linear(h_row, D, bias=False, name="feat_q")
+    fk = linear(h_row, D, bias=False, name="feat_k")
+    fv = linear(h_row, D, bias=False, name="feat_v")
+    fa = sdpa(fq, fk, fv, HEADS, name="feat_sdpa")
+    fo = linear(fa, D, bias=False, name="feat_o")
+    h = add(h, unfold_batch(fo, R, 1))
+
+    # 2. Sample-wise train-only attention across R rows independently per column
+    hn2 = layer_norm(h, name="samp_norm")
+    h_col = fold_batch(transpose(hn2, 1, 2), 1)
+    h_tr, h_te_unused = split(h_col, R_TR, dim=1)
+    sq = linear(h_col, D, bias=False, name="samp_q")
+    sk = linear(h_tr, D, bias=False, name="samp_k")
+    sv = linear(h_tr, D, bias=False, name="samp_v")
+    sa = sdpa(sq, sk, sv, HEADS, name="samp_sdpa")
+    so = linear(sa, D, bias=False, name="samp_o")
+    h = add(h, transpose(unfold_batch(so, C, 1), 1, 2))
+
+    # 3. Per-cell MLP with Pre-LayerNorm
+    hn3 = layer_norm(h, name="mlp_norm")
+    hf = fold_batch(hn3, 1)
+    m = linear(gelu(linear(hf, FFN, bias=True, name="mlp_fc1")), D, bias=True, name="mlp_fc2")
+    return add(h, unfold_batch(m, R, 1))
+
+
+h = x
+for _ in range(2):
+    h = tabpfn_layer(h, name="layer")
+
+h = layer_norm(h, name="final_norm")
+lin4(h, D, R, bias=True, name="head")

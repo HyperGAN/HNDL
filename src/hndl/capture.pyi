@@ -908,6 +908,29 @@ has no parameters and behaves identically in train and eval mode; the sum
 is computed in the plan compute dtype.
         """
         ...
+    def broadcast_div(self, a: Symbol, b: Symbol, *, eps: float = 0.0, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Elementwise quotient of two tensors of equal rank, broadcasting size-1 axes.
+
+        ``out = a / (b + eps)`` (or ``a / b`` when ``eps == 0.0``) with
+numpy-style broadcasting restricted to operands of **equal rank**.
+
+Designed for normalized soft pooling (e.g. Transolver physics slices or Slot
+Attention), adaptive temperature scaling (``logits / tau``), and per-channel
+rescaling where one operand holds size-1 broadcast axes. Both operands must
+share equal rank and batch extent; incompatible axes fail with
+``E_CONSTRAINT``.
+
+Shape inference is bidirectional wherever the result is uniquely determined:
+known inputs always fix the output, and a known output paired with one
+known operand fixes the other operand on any axis where the output is 1 or
+the known operand is 1.
+
+The operator has no parameters or buffers, behaves identically in train and
+eval mode, and executes in the plan's compute dtype. Setting a small
+positive ``eps`` (such as ``1e-5``) guards against zero denominators while
+remaining smooth for both reverse-mode and forward-mode differentiation.
+        """
+        ...
     def broadcast_mul(self, a: Symbol, b: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
         """Elementwise product of equal-rank tensors, broadcasting size-1 axes.
 
@@ -918,6 +941,30 @@ Both operands must have the same batch and rank; reshape style vectors
 explicitly. Gradients sum over broadcast axes, including for higher
 derivatives. No parameters or buffers; train and eval are identical.
 Use ``mul`` when broadcasting should be forbidden.
+        """
+        ...
+    def broadcast_sub(self, a: Symbol, b: Symbol, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Elementwise difference of two tensors of equal rank, broadcasting size-1 axes.
+
+        ``out = a - b`` with numpy-style broadcasting restricted to operands of
+**equal rank**. Use this for pairwise differences (such as ``[B, N, 1, 3] -
+[B, 1, N, 3] -> [B, N, N, 3]`` in geometric networks) or per-sample mean
+centering (``[B, T, D] - [B, 1, D]``); use `sub` when shapes must match
+without broadcasting.
+
+For every non-batch axis, the two extents must either match or one of them
+must be 1, and the output takes the larger extent. The batch axis is never
+broadcast and rank is never padded: operands of differing rank fail with
+``E_CONSTRAINT``.
+
+Shape inference is bidirectional wherever the answer is unique. A known pair
+of inputs fixes the output; going backward, a known output plus one known
+operand fixes the other operand on any axis where the output is 1 or where
+the known operand is 1.
+
+The operator is stateless with no parameters or buffers, behaves identically
+in train and eval mode, and computes in the plan's compute dtype. Backward
+gradients reduce over broadcast axes deterministically via ``sum_to_size``.
         """
         ...
     @overload
@@ -1615,6 +1662,32 @@ float16, or bfloat16); nothing is upcast.
         """Dynamic Tanh activation with learned scalar alpha and affine scaling.
 
         Dynamic Tanh activation layer: y = gamma * tanh(alpha * x) + beta.
+        """
+        ...
+    def einsum(self, a: Symbol, b: Symbol, equation: str, *, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Static two-input Einstein summation contraction across ranks 2--5.
+
+        Computes ``torch.einsum(equation, a, b)`` for a static, explicit
+two-operand Einstein summation across HNDL ranks 2 through 5.
+
+``equation`` must have the form ``"<a_sub>,<b_sub>-><out_sub>"`` where each
+subscript uses lowercase ASCII letters (``a-z``), has length in ``2..5``,
+shares the same leading batch symbol on axis 0 of ``a``, ``b``, and ``out``
+(never reused on any non-batch axis), has no duplicate output symbols, and
+only references input symbols in ``out_sub``.
+
+Every subscript letter acts as a bidirectional dimension symbol during plan
+resolution: a known extent on any operand or on the output propagates to
+every other axis bearing the same letter, and disagreements fail at
+resolution time with ``E_CONSTRAINT``.
+
+Unifies pairwise and relational contractions such as AlphaFold 3 / Boltz-2
+Triangle Multiplicative Updates (``"bikc,bjkc->bijc"``,
+``"bkic,bkjc->bijc"``), Outer Product Mean (``"bsic,bsjd->bijcd"``), and
+Transolver physics slice aggregation/deslicing (``"bhnm,bhnd->bhmd"``,
+``"bhnm,bhmd->bhnd"``). Stateless with zero parameters; analytical FLOPs are
+``2 * prod(unique_dims)``. Supports ``fwAD``, ``torch.compile(fullgraph=True)``,
+and standalone PyTorch export.
         """
         ...
     @overload
@@ -4070,6 +4143,54 @@ float16 and bfloat16 activations are never silently upcast.
         """Rectified linear unit, max(x, 0).
 
         Out-of-place ReLU; shared branches are never mutated.
+        """
+        ...
+    @overload
+    def repeat(self, x: Symbol, repeats: int, dim: int = 1, *, interleave: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Repeat or tile a tensor along one axis, including the symbolic batch axis.
+
+        Repeats a tensor ``repeats`` times along axis ``dim`` across ranks 2--5.
+
+When ``interleave=False`` (default), tiles the full axis blockwise via
+``x.repeat(...)`` (e.g. ``[a, b] -> [a, b, a, b]``). When
+``interleave=True``, repeats each slice consecutively via
+``x.repeat_interleave(repeats, dim=dim)`` (e.g. ``[a, b] -> [a, a, b, b]``).
+
+When ``dim`` resolves to axis 0 (the batch axis), the output carries the
+multiplied symbolic batch dimension ``(repeats * m)*B`` (matching
+`fold_batch`). In particular, ``repeat(bias, N, dim=0, interleave=True)``
+maps ``[B, H, N, N] -> [N*B, H, N, N]`` so sample ``b``'s bias aligns with
+every ``(b, i)`` slice produced by ``fold_batch(z, 1)``.
+
+Shape inference is fully bidirectional on every axis (including symbolic
+batch multiples): an output extent not divisible by ``repeats`` fails with
+``E_CONSTRAINT`` at resolution time. Stateless with zero parameters and
+zero FLOPs; supports ``torch.compile(fullgraph=True)``, ``torch.export``,
+and forward-mode AD.
+        """
+        ...
+    @overload
+    def repeat(self, repeats: int, dim: int = 1, *, interleave: bool = False, name: str | None = None, policy: str | None = None, init: Mapping[str, Any] | None = None, trainable: Mapping[str, bool] | bool | None = None, tie: Mapping[str, str] | str | None = None) -> Symbol:
+        """Repeat or tile a tensor along one axis, including the symbolic batch axis.
+
+        Repeats a tensor ``repeats`` times along axis ``dim`` across ranks 2--5.
+
+When ``interleave=False`` (default), tiles the full axis blockwise via
+``x.repeat(...)`` (e.g. ``[a, b] -> [a, b, a, b]``). When
+``interleave=True``, repeats each slice consecutively via
+``x.repeat_interleave(repeats, dim=dim)`` (e.g. ``[a, b] -> [a, a, b, b]``).
+
+When ``dim`` resolves to axis 0 (the batch axis), the output carries the
+multiplied symbolic batch dimension ``(repeats * m)*B`` (matching
+`fold_batch`). In particular, ``repeat(bias, N, dim=0, interleave=True)``
+maps ``[B, H, N, N] -> [N*B, H, N, N]`` so sample ``b``'s bias aligns with
+every ``(b, i)`` slice produced by ``fold_batch(z, 1)``.
+
+Shape inference is fully bidirectional on every axis (including symbolic
+batch multiples): an output extent not divisible by ``repeats`` fails with
+``E_CONSTRAINT`` at resolution time. Stateless with zero parameters and
+zero FLOPs; supports ``torch.compile(fullgraph=True)``, ``torch.export``,
+and forward-mode AD.
         """
         ...
     @overload

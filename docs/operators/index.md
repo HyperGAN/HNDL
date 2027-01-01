@@ -30,10 +30,13 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`add`](add.md) | Elementwise sum of two tensors with identical shapes. |
 | [`birkhoff_mix`](birkhoff_mix.md) | Map permutation logits to an exact doubly-stochastic matrix via Birkhoff-von Neumann mixing. |
 | [`broadcast_add`](broadcast_add.md) | Elementwise sum of two tensors of equal rank, broadcasting size-1 axes. |
+| [`broadcast_div`](broadcast_div.md) | Elementwise quotient of two tensors of equal rank, broadcasting size-1 axes. |
 | [`broadcast_mul`](broadcast_mul.md) | Elementwise product of equal-rank tensors, broadcasting size-1 axes. |
+| [`broadcast_sub`](broadcast_sub.md) | Elementwise difference of two tensors of equal rank, broadcasting size-1 axes. |
 | [`clamp`](clamp.md) | Saturate every element into the closed interval [min, max]. |
 | [`constant`](constant.md) | Emit a tensor of a fixed shape filled with one constant value. |
 | [`cumsum`](cumsum.md) | Cumulative sum along one non-batch axis, with streaming accumulator support along axis 1. |
+| [`einsum`](einsum.md) | Static two-input Einstein summation contraction across ranks 2--5. |
 | [`learned_scale`](learned_scale.md) | Multiply a tensor by a learned scalar or per-channel gain. |
 | [`matmul`](matmul.md) | Batched matrix product of tensors with arbitrary leading batch dimensions. |
 | [`mul`](mul.md) | Elementwise product of two tensors with identical shapes. |
@@ -142,6 +145,7 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`mean`](mean.md) | Average one non-batch axis away. |
 | [`pad`](pad.md) | Enlarge trailing axes with constant, reflected, or replicated borders. |
 | [`permute`](permute.md) | Reorder the non-batch axes, keeping the batch axis first. |
+| [`repeat`](repeat.md) | Repeat or tile a tensor along one axis, including the symbolic batch axis. |
 | [`reshape`](reshape.md) | View the tensor with new non-batch dimensions, preserving the element count. |
 | [`split`](split.md) | Cut one axis into a first section and the remainder. |
 | [`stack`](stack.md) | Stack two or more equal-shape tensors along a new non-batch axis. |

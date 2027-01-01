@@ -1,0 +1,8 @@
+{
+  "title": "Tiny Transolver / Transolver++ Physics-Attention PDE Transformer",
+  "description": "A 2-layer Transolver++ unstructured-mesh PDE transformer over [B, N=64, C=32] with H=4 heads and M=8 learned physical slices: adaptive temperature scaling via broadcast_div + softmax, weighted slice pooling via einsum(\"bhnm,bhnd->bhmd\") + broadcast_div(..., eps=1e-5), multi-head SDPA over physical slice tokens, and soft deslice back to mesh points via einsum(\"bhnm,bhmd->bhnd\").",
+  "input_shape": ["B", 64, 32],
+  "output_shape": ["B", 64, 32],
+  "parameters": 22440,
+  "reference": "Architecture follows Wu et al. 2024, \"Transolver: A Fast Transformer Solver for PDEs on General Geometries\" (ICML 2024, arXiv:2402.02366) and Luo et al. 2025, \"Transolver++\" (ICML 2025, arXiv:2502.02414); parameter count checked against plain PyTorch: 2 blocks each (attn_norm 64 + fx_proj 1,024 + slice_proj 1,056 + temp_proj 132 + slice_q/k/v 3,072 + out_proj 1,056 + ffn_norm 64 + ffn 4,192 = 10,660) = 21,320, final_norm 64, head 1,056; total = 22,440."
+}

@@ -1137,6 +1137,136 @@ to_pixels           pixel_shuffle  x=node:unpatchify/out:[B, 48, 8, 8]          
 
 Parameters: 678,960. Architecture follows Peebles & Xie 2023, "Scalable Diffusion Models with Transformers" (DiT, ICCV 2023, arXiv:2212.09748); parameter count checked against plain PyTorch: patch_stem 128·3·4·4+128 = 6,272, pos_emb 64·128 = 8,192, 2 DiT blocks each (attn_adaln 128·384+384 = 49,536, attn 4·(128·128+128)+64 = 66,112, ffn_adaln 128·384+384 = 49,536, SwiGLU 3·(128·384) = 147,456; block total 312,640) = 625,280, final_adaln 128·256+256 = 33,024, unpatchify 48·128·1·1+48 = 6,192, pixel_shuffle 0; total 6,272 + 8,192 + 625,280 + 33,024 + 6,192 = 678,960.
 
+## Tiny E(n)-Equivariant Graph Neural Network (EGNN)
+
+A 2-layer E(3)-equivariant pairwise geometric message-passing network over node features h[B, 12, 32] and 3D coordinates x[B, 12, 3]: exact pairwise differences via broadcast_sub, invariant squared distances, edge MLP via repeat + lin4, equivariant coordinate update, and invariant node update.
+
+`examples/networks/egnn_tiny.hndl`
+
+```python
+# E(n)-Equivariant Graph Neural Network (EGNN, Satorras et al., ICML 2021, arXiv:2102.09844)
+# over node features h[B, N=12, D=32] and 3D coordinates x[B, N=12, 3].
+# Computes exact E(3)-equivariant pairwise differences via broadcast_sub, invariant
+# squared distances d2_ij, edge MLP via repeat + lin4, equivariant coordinate update
+# x_i' = x_i + mean_j(dx_ij * phi_x(m_ij)), and invariant node update h_i' = h_i + phi_h([h_i, sum_j m_ij]).
+
+N = 12
+D = 32
+
+
+def lin4(t, out_dim, n0, bias=True):
+    f = fold_batch(t, 1)
+    f = linear(f, out_dim, bias=bias, name="proj")
+    return unfold_batch(f, n0, 1)
+
+
+def egnn_layer(h_in, x_in):
+    # Pairwise coordinate differences dx[b, i, j] = x[b, i] - x[b, j]
+    dx = broadcast_sub(reshape(x_in, N, 1, 3), reshape(x_in, 1, N, 3), name="coord_diff")
+    d2 = sum(mul(dx, dx), 3, keepdim=True, name="dist_sq")
+
+    # Edge messages m_ij = phi_e([h_i, h_j, ||x_i - x_j||^2])
+    h_i = repeat(reshape(h_in, N, 1, D), N, dim=2, name="rep_hi")
+    h_j = repeat(reshape(h_in, 1, N, D), N, dim=1, name="rep_hj")
+    edge_in = concat(h_i, h_j, d2, axis=3)
+    m = silu(lin4(edge_in, D, N, bias=True, name="edge_fc1"))
+    m = silu(lin4(m, D, N, bias=True, name="edge_fc2"))
+
+    # Equivariant coordinate update (dx_ii == 0 identically)
+    cw_h = silu(lin4(m, D, N, bias=True, name="coord_fc1"))
+    cw = lin4(cw_h, 1, N, bias=False, name="coord_fc2")
+    x_delta = mean(broadcast_mul(dx, cw), 2, name="coord_agg")
+    x_next = add(x_in, x_delta, name="coord_update")
+
+    # Invariant node update
+    m_agg = sum(m, 2, name="node_agg")
+    node_in = concat(h_in, m_agg, axis=2)
+    h_delta = linear(silu(linear(node_in, D, bias=True, name="node_fc1")), D, bias=True, name="node_fc2")
+    h_next = add(h_in, h_delta, name="node_update")
+    return h_next, x_next
+
+
+h, x = egnn_layer(h, x, name="layer0")
+h_out, x_out = egnn_layer(h, x, name="layer1")
+```
+
+Input `h=['B', 12, 32]`, `x=['B', 12, 3]` → output `h_out=['B', 12, 32]`, `x_out=['B', 12, 3]`.
+
+```text
+Network: h=[B, 12, 32], x=[B, 12, 3] -> h_out=[B, 12, 32], x_out=[B, 12, 3]  dtype=float32
+name                   operation      input shapes                                                                                                                     output shapes
+layer0_n0              reshape        x=input:x:[B, 12, 3]                                                                                                             out=[B, 12, 1, 3]
+layer0_n1              reshape        x=input:x:[B, 12, 3]                                                                                                             out=[B, 1, 12, 3]
+layer0_coord_diff      broadcast_sub  a=node:layer0_n0/out:[B, 12, 1, 3], b=node:layer0_n1/out:[B, 1, 12, 3]                                                           out=[B, 12, 12, 3]
+layer0_n3              mul            a=node:layer0_coord_diff/out:[B, 12, 12, 3], b=node:layer0_coord_diff/out:[B, 12, 12, 3]                                         out=[B, 12, 12, 3]
+layer0_dist_sq         sum            x=node:layer0_n3/out:[B, 12, 12, 3]                                                                                              out=[B, 12, 12, 1]
+layer0_n5              reshape        x=input:h:[B, 12, 32]                                                                                                            out=[B, 12, 1, 32]
+layer0_rep_hi          repeat         x=node:layer0_n5/out:[B, 12, 1, 32]                                                                                              out=[B, 12, 12, 32]
+layer0_n7              reshape        x=input:h:[B, 12, 32]                                                                                                            out=[B, 1, 12, 32]
+layer0_rep_hj          repeat         x=node:layer0_n7/out:[B, 1, 12, 32]                                                                                              out=[B, 12, 12, 32]
+layer0_n9              concat         x0=node:layer0_rep_hi/out:[B, 12, 12, 32], x1=node:layer0_rep_hj/out:[B, 12, 12, 32], x2=node:layer0_dist_sq/out:[B, 12, 12, 1]  out=[B, 12, 12, 65]
+layer0_edge_fc1_n10    fold_batch     x=node:layer0_n9/out:[B, 12, 12, 65]                                                                                             out=[12*B, 12, 65]
+layer0_edge_fc1_proj   linear         x=node:layer0_edge_fc1_n10/out:[12*B, 12, 65]                                                                                    out=[12*B, 12, 32]
+layer0_edge_fc1_n12    unfold_batch   x=node:layer0_edge_fc1_proj/out:[12*B, 12, 32]                                                                                   out=[B, 12, 12, 32]
+layer0_n13             silu           x=node:layer0_edge_fc1_n12/out:[B, 12, 12, 32]                                                                                   out=[B, 12, 12, 32]
+layer0_edge_fc2_n14    fold_batch     x=node:layer0_n13/out:[B, 12, 12, 32]                                                                                            out=[12*B, 12, 32]
+layer0_edge_fc2_proj   linear         x=node:layer0_edge_fc2_n14/out:[12*B, 12, 32]                                                                                    out=[12*B, 12, 32]
+layer0_edge_fc2_n16    unfold_batch   x=node:layer0_edge_fc2_proj/out:[12*B, 12, 32]                                                                                   out=[B, 12, 12, 32]
+layer0_n17             silu           x=node:layer0_edge_fc2_n16/out:[B, 12, 12, 32]                                                                                   out=[B, 12, 12, 32]
+layer0_coord_fc1_n18   fold_batch     x=node:layer0_n17/out:[B, 12, 12, 32]                                                                                            out=[12*B, 12, 32]
+layer0_coord_fc1_proj  linear         x=node:layer0_coord_fc1_n18/out:[12*B, 12, 32]                                                                                   out=[12*B, 12, 32]
+layer0_coord_fc1_n20   unfold_batch   x=node:layer0_coord_fc1_proj/out:[12*B, 12, 32]                                                                                  out=[B, 12, 12, 32]
+layer0_n21             silu           x=node:layer0_coord_fc1_n20/out:[B, 12, 12, 32]                                                                                  out=[B, 12, 12, 32]
+layer0_coord_fc2_n22   fold_batch     x=node:layer0_n21/out:[B, 12, 12, 32]                                                                                            out=[12*B, 12, 32]
+layer0_coord_fc2_proj  linear         x=node:layer0_coord_fc2_n22/out:[12*B, 12, 32]                                                                                   out=[12*B, 12, 1]
+layer0_coord_fc2_n24   unfold_batch   x=node:layer0_coord_fc2_proj/out:[12*B, 12, 1]                                                                                   out=[B, 12, 12, 1]
+layer0_n25             broadcast_mul  a=node:layer0_coord_diff/out:[B, 12, 12, 3], b=node:layer0_coord_fc2_n24/out:[B, 12, 12, 1]                                      out=[B, 12, 12, 3]
+layer0_coord_agg       mean           x=node:layer0_n25/out:[B, 12, 12, 3]                                                                                             out=[B, 12, 3]
+layer0_coord_update    add            a=input:x:[B, 12, 3], b=node:layer0_coord_agg/out:[B, 12, 3]                                                                     out=[B, 12, 3]
+layer0_node_agg        sum            x=node:layer0_n17/out:[B, 12, 12, 32]                                                                                            out=[B, 12, 32]
+layer0_n29             concat         x0=input:h:[B, 12, 32], x1=node:layer0_node_agg/out:[B, 12, 32]                                                                  out=[B, 12, 64]
+layer0_node_fc1        linear         x=node:layer0_n29/out:[B, 12, 64]                                                                                                out=[B, 12, 32]
+layer0_n31             silu           x=node:layer0_node_fc1/out:[B, 12, 32]                                                                                           out=[B, 12, 32]
+layer0_node_fc2        linear         x=node:layer0_n31/out:[B, 12, 32]                                                                                                out=[B, 12, 32]
+layer0_node_update     add            a=input:h:[B, 12, 32], b=node:layer0_node_fc2/out:[B, 12, 32]                                                                    out=[B, 12, 32]
+layer1_n34             reshape        x=node:layer0_coord_update/out:[B, 12, 3]                                                                                        out=[B, 12, 1, 3]
+layer1_n35             reshape        x=node:layer0_coord_update/out:[B, 12, 3]                                                                                        out=[B, 1, 12, 3]
+layer1_coord_diff      broadcast_sub  a=node:layer1_n34/out:[B, 12, 1, 3], b=node:layer1_n35/out:[B, 1, 12, 3]                                                         out=[B, 12, 12, 3]
+layer1_n37             mul            a=node:layer1_coord_diff/out:[B, 12, 12, 3], b=node:layer1_coord_diff/out:[B, 12, 12, 3]                                         out=[B, 12, 12, 3]
+layer1_dist_sq         sum            x=node:layer1_n37/out:[B, 12, 12, 3]                                                                                             out=[B, 12, 12, 1]
+layer1_n39             reshape        x=node:layer0_node_update/out:[B, 12, 32]                                                                                        out=[B, 12, 1, 32]
+layer1_rep_hi          repeat         x=node:layer1_n39/out:[B, 12, 1, 32]                                                                                             out=[B, 12, 12, 32]
+layer1_n41             reshape        x=node:layer0_node_update/out:[B, 12, 32]                                                                                        out=[B, 1, 12, 32]
+layer1_rep_hj          repeat         x=node:layer1_n41/out:[B, 1, 12, 32]                                                                                             out=[B, 12, 12, 32]
+layer1_n43             concat         x0=node:layer1_rep_hi/out:[B, 12, 12, 32], x1=node:layer1_rep_hj/out:[B, 12, 12, 32], x2=node:layer1_dist_sq/out:[B, 12, 12, 1]  out=[B, 12, 12, 65]
+layer1_edge_fc1_n44    fold_batch     x=node:layer1_n43/out:[B, 12, 12, 65]                                                                                            out=[12*B, 12, 65]
+layer1_edge_fc1_proj   linear         x=node:layer1_edge_fc1_n44/out:[12*B, 12, 65]                                                                                    out=[12*B, 12, 32]
+layer1_edge_fc1_n46    unfold_batch   x=node:layer1_edge_fc1_proj/out:[12*B, 12, 32]                                                                                   out=[B, 12, 12, 32]
+layer1_n47             silu           x=node:layer1_edge_fc1_n46/out:[B, 12, 12, 32]                                                                                   out=[B, 12, 12, 32]
+layer1_edge_fc2_n48    fold_batch     x=node:layer1_n47/out:[B, 12, 12, 32]                                                                                            out=[12*B, 12, 32]
+layer1_edge_fc2_proj   linear         x=node:layer1_edge_fc2_n48/out:[12*B, 12, 32]                                                                                    out=[12*B, 12, 32]
+layer1_edge_fc2_n50    unfold_batch   x=node:layer1_edge_fc2_proj/out:[12*B, 12, 32]                                                                                   out=[B, 12, 12, 32]
+layer1_n51             silu           x=node:layer1_edge_fc2_n50/out:[B, 12, 12, 32]                                                                                   out=[B, 12, 12, 32]
+layer1_coord_fc1_n52   fold_batch     x=node:layer1_n51/out:[B, 12, 12, 32]                                                                                            out=[12*B, 12, 32]
+layer1_coord_fc1_proj  linear         x=node:layer1_coord_fc1_n52/out:[12*B, 12, 32]                                                                                   out=[12*B, 12, 32]
+layer1_coord_fc1_n54   unfold_batch   x=node:layer1_coord_fc1_proj/out:[12*B, 12, 32]                                                                                  out=[B, 12, 12, 32]
+layer1_n55             silu           x=node:layer1_coord_fc1_n54/out:[B, 12, 12, 32]                                                                                  out=[B, 12, 12, 32]
+layer1_coord_fc2_n56   fold_batch     x=node:layer1_n55/out:[B, 12, 12, 32]                                                                                            out=[12*B, 12, 32]
+layer1_coord_fc2_proj  linear         x=node:layer1_coord_fc2_n56/out:[12*B, 12, 32]                                                                                   out=[12*B, 12, 1]
+layer1_coord_fc2_n58   unfold_batch   x=node:layer1_coord_fc2_proj/out:[12*B, 12, 1]                                                                                   out=[B, 12, 12, 1]
+layer1_n59             broadcast_mul  a=node:layer1_coord_diff/out:[B, 12, 12, 3], b=node:layer1_coord_fc2_n58/out:[B, 12, 12, 1]                                      out=[B, 12, 12, 3]
+layer1_coord_agg       mean           x=node:layer1_n59/out:[B, 12, 12, 3]                                                                                             out=[B, 12, 3]
+layer1_coord_update    add            a=node:layer0_coord_update/out:[B, 12, 3], b=node:layer1_coord_agg/out:[B, 12, 3]                                                out=[B, 12, 3]
+layer1_node_agg        sum            x=node:layer1_n51/out:[B, 12, 12, 32]                                                                                            out=[B, 12, 32]
+layer1_n63             concat         x0=node:layer0_node_update/out:[B, 12, 32], x1=node:layer1_node_agg/out:[B, 12, 32]                                              out=[B, 12, 64]
+layer1_node_fc1        linear         x=node:layer1_n63/out:[B, 12, 64]                                                                                                out=[B, 12, 32]
+layer1_n65             silu           x=node:layer1_node_fc1/out:[B, 12, 32]                                                                                           out=[B, 12, 32]
+layer1_node_fc2        linear         x=node:layer1_n65/out:[B, 12, 32]                                                                                                out=[B, 12, 32]
+layer1_node_update     add            a=node:layer0_node_update/out:[B, 12, 32], b=node:layer1_node_fc2/out:[B, 12, 32]                                                out=[B, 12, 32]
+```
+
+Parameters: 14,784. Architecture follows Satorras, Hoogeboom & Welling 2021, "E(n) Equivariant Graph Neural Networks" (ICML 2021, arXiv:2102.09844); parameter count checked against plain PyTorch: 2 EGNN layers each (edge_fc1 65*32+32=2,112 + edge_fc2 32*32+32=1,056 + coord_fc1 32*32+32=1,056 + coord_fc2 32*1=32 + node_fc1 64*32+32=2,080 + node_fc2 32*32+32=1,056 = 7,392); total = 14,784.
+
 ## Tiny EnCodec Neural Audio Autoencoder
 
 An audio compression autoencoder featuring strictly causal 1D strided convolutions, learned periodic Snake activations, and causal transposed 1D convolutions for exact-length waveform reconstruction.
@@ -3333,6 +3463,272 @@ lm_head            linear                  x=node:final_norm/out:[B, 32, 64]    
 
 Parameters: 148,166. Architecture follows Yuan et al. 2025, "Native Sparse Attention: Hardware-Aligned and Natively Trainable Sparse Attention" (DeepSeek-AI, arXiv:2502.11089, ACL 2025 Best Paper); parameter count checked against plain PyTorch: tok_emb 256·64 = 16,384, 2 blocks with (attn_norm 64 + q_proj 4,096 + k_proj 2,048 + v_proj 2,048 + k_cmp 4·32·32 = 4,096 + v_cmp 4·32·32 = 4,096 + gate_proj 64·3+3 = 195 + o_proj 4,096 + ffn_norm 64 + SwiGLU 3·64·192 = 36,864) = 2·57,667 = 115,334, final_norm 64, lm_head 16,384; total 148,166.
 
+## Tiny AlphaFold 3 / Boltz-2 Pairformer Block with Outer Product Mean
+
+Joint single-representation s[B, 8, 32], 2D pair-representation z[B, 8, 8, 16], and MSA m[B, 4, 8, 16] Pairformer block composed from general pairwise primitives: rank-5 einsum Outer Product Mean, Outgoing and Incoming Triangle Multiplicative Updates (einsum), Starting and Ending Triangle Self-Attention (fold_batch + repeat(dim=0, interleave=True) + sdpa(..., attn_bias=...)), Pair SwiGLU Transition, and Single Attention with Pair Bias.
+
+`examples/networks/pairformer_tiny.hndl`
+
+```python
+# AlphaFold 3 / Boltz-2 Pairformer block + Outer Product Mean
+# (Abramson et al., Nature 2024; Passaro et al., Boltz-2 bioRxiv 2025).
+# Joint single representation s[B, N=8, C_s=32], 2D pair representation
+# z[B, N=8, N=8, C_z=16], and MSA representation m[B, S=4, N=8, C_m=16]:
+# Outer Product Mean (rank-5 einsum), Triangle Multiplicative Updates
+# (Outgoing + Incoming via einsum), Triangle Self-Attention (Starting + Ending
+# via fold_batch + repeat(dim=0, interleave=True) + sdpa(..., attn_bias=...)),
+# Pair SwiGLU Transition, and Single Attention with Pair Bias + SwiGLU.
+
+N = 8
+S = 4
+CS = 32
+CZ = 16
+CH = 16
+COPM = 8
+HEADS = 4
+
+
+def lin4(t, out_dim, n0, bias=True):
+    h = fold_batch(t, 1)
+    h = linear(h, out_dim, bias=bias, name="proj")
+    return unfold_batch(h, n0, 1)
+
+
+def outer_product_mean(m_in):
+    mn = layer_norm(m_in, name="norm")
+    a = lin4(mn, COPM, S, bias=True, name="left")
+    b = lin4(mn, COPM, S, bias=True, name="right")
+    op = einsum(a, b, "bsic,bsjd->bijcd", name="contract")
+    op = scale(op, 0.25)
+    op = reshape(op, N, N, 64)
+    return lin4(op, CZ, N, bias=True, name="out")
+
+
+def tri_mul_outgoing(z_in):
+    zn = layer_norm(z_in, name="in_norm")
+    a = mul(sigmoid(lin4(zn, CH, N, bias=False, name="a_gate")), lin4(zn, CH, N, bias=False, name="a_proj"))
+    b = mul(sigmoid(lin4(zn, CH, N, bias=False, name="b_gate")), lin4(zn, CH, N, bias=False, name="b_proj"))
+    m_tri = einsum(a, b, "bikc,bjkc->bijc", name="contract")
+    m_norm = layer_norm(m_tri, name="mid_norm")
+    out_val = lin4(m_norm, CZ, N, bias=False, name="out_proj")
+    g = sigmoid(lin4(zn, CZ, N, bias=False, name="out_gate"))
+    return add(z_in, mul(g, out_val))
+
+
+def tri_mul_incoming(z_in):
+    zn = layer_norm(z_in, name="in_norm")
+    a = mul(sigmoid(lin4(zn, CH, N, bias=False, name="a_gate")), lin4(zn, CH, N, bias=False, name="a_proj"))
+    b = mul(sigmoid(lin4(zn, CH, N, bias=False, name="b_gate")), lin4(zn, CH, N, bias=False, name="b_proj"))
+    m_tri = einsum(a, b, "bkic,bkjc->bijc", name="contract")
+    m_norm = layer_norm(m_tri, name="mid_norm")
+    out_val = lin4(m_norm, CZ, N, bias=False, name="out_proj")
+    g = sigmoid(lin4(zn, CZ, N, bias=False, name="out_gate"))
+    return add(z_in, mul(g, out_val))
+
+
+def tri_attn_starting(z_in):
+    zn = layer_norm(z_in, name="norm")
+    b_raw = lin4(zn, HEADS, N, bias=False, name="bias_proj")
+    b_heads = permute(b_raw, 3, 1, 2)
+    b_tiled = repeat(b_heads, N, dim=0, interleave=True, name="tile_bias")
+    z_row = fold_batch(zn, 1)
+    q = linear(z_row, CZ, bias=False, name="q_proj")
+    k = linear(z_row, CZ, bias=False, name="k_proj")
+    v = linear(z_row, CZ, bias=False, name="v_proj")
+    g = sigmoid(linear(z_row, CZ, bias=True, name="g_proj"))
+    y = sdpa(q, k, v, HEADS, attn_bias=b_tiled, name="sdpa")
+    o = linear(mul(g, y), CZ, bias=False, name="o_proj")
+    return add(z_in, unfold_batch(o, N, 1))
+
+
+def tri_attn_ending(z_in):
+    zn = layer_norm(z_in, name="norm")
+    b_raw = lin4(zn, HEADS, N, bias=False, name="bias_proj")
+    # AF3 Alg. 14 Ending Node uses transposed pair bias b_ki for query i, key k
+    b_heads = permute(b_raw, 3, 2, 1)
+    b_tiled = repeat(b_heads, N, dim=0, interleave=True, name="tile_bias")
+    z_col = fold_batch(zn, 2)
+    q = linear(z_col, CZ, bias=False, name="q_proj")
+    k = linear(z_col, CZ, bias=False, name="k_proj")
+    v = linear(z_col, CZ, bias=False, name="v_proj")
+    g = sigmoid(linear(z_col, CZ, bias=True, name="g_proj"))
+    y = sdpa(q, k, v, HEADS, attn_bias=b_tiled, name="sdpa")
+    o = linear(mul(g, y), CZ, bias=False, name="o_proj")
+    return add(z_in, unfold_batch(o, N, 2))
+
+
+def pair_transition(z_in):
+    zn = layer_norm(z_in, name="norm")
+    zf = fold_batch(zn, 1)
+    out = swiglu(zf, 32, bias=False, name="ffn")
+    return add(z_in, unfold_batch(out, N, 1))
+
+
+def single_attn_pair_bias(s_in, z_in):
+    sn = layer_norm(s_in, name="s_norm")
+    zn = layer_norm(z_in, name="z_norm")
+    p_bias = permute(lin4(zn, HEADS, N, bias=False, name="pair_bias"), 3, 1, 2)
+    q = linear(sn, CS, bias=True, name="q_proj")
+    k = linear(sn, CS, bias=False, name="k_proj")
+    v = linear(sn, CS, bias=False, name="v_proj")
+    g = sigmoid(linear(sn, CS, bias=True, name="g_proj"))
+    y = sdpa(q, k, v, HEADS, attn_bias=p_bias, name="sdpa")
+    o = linear(mul(g, y), CS, bias=False, name="o_proj")
+    return add(s_in, o)
+
+
+def single_transition(s_in):
+    sn = layer_norm(s_in, name="norm")
+    return add(s_in, swiglu(sn, 64, bias=False, name="ffn"))
+
+
+z = add(z, outer_product_mean(m, name="opm"))
+z = tri_mul_outgoing(z, name="tri_out")
+z = tri_mul_incoming(z, name="tri_in")
+z = tri_attn_starting(z, name="tri_start")
+z = tri_attn_ending(z, name="tri_end")
+z_out = pair_transition(z, name="pair_ffn")
+
+s = single_attn_pair_bias(s, z_out, name="single_attn")
+s_out = single_transition(s, name="single_ffn")
+```
+
+Input `s=['B', 8, 32]`, `z=['B', 8, 8, 16]`, `m=['B', 4, 8, 16]` → output `s_out=['B', 8, 32]`, `z_out=['B', 8, 8, 16]`.
+
+```text
+Network: s=[B, 8, 32], z=[B, 8, 8, 16], m=[B, 4, 8, 16] -> s_out=[B, 8, 32], z_out=[B, 8, 8, 16]  dtype=float32
+name                        operation     input shapes                                                                                                                                                                         output shapes
+opm_norm                    layer_norm    x=input:m:[B, 4, 8, 16]                                                                                                                                                              out=[B, 4, 8, 16]
+opm_left_n1                 fold_batch    x=node:opm_norm/out:[B, 4, 8, 16]                                                                                                                                                    out=[4*B, 8, 16]
+opm_left_proj               linear        x=node:opm_left_n1/out:[4*B, 8, 16]                                                                                                                                                  out=[4*B, 8, 8]
+opm_left_n3                 unfold_batch  x=node:opm_left_proj/out:[4*B, 8, 8]                                                                                                                                                 out=[B, 4, 8, 8]
+opm_right_n4                fold_batch    x=node:opm_norm/out:[B, 4, 8, 16]                                                                                                                                                    out=[4*B, 8, 16]
+opm_right_proj              linear        x=node:opm_right_n4/out:[4*B, 8, 16]                                                                                                                                                 out=[4*B, 8, 8]
+opm_right_n6                unfold_batch  x=node:opm_right_proj/out:[4*B, 8, 8]                                                                                                                                                out=[B, 4, 8, 8]
+opm_contract                einsum        a=node:opm_left_n3/out:[B, 4, 8, 8], b=node:opm_right_n6/out:[B, 4, 8, 8]                                                                                                            out=[B, 8, 8, 8, 8]
+opm_n8                      scale         x=node:opm_contract/out:[B, 8, 8, 8, 8]                                                                                                                                              out=[B, 8, 8, 8, 8]
+opm_n9                      reshape       x=node:opm_n8/out:[B, 8, 8, 8, 8]                                                                                                                                                    out=[B, 8, 8, 64]
+opm_out_n10                 fold_batch    x=node:opm_n9/out:[B, 8, 8, 64]                                                                                                                                                      out=[8*B, 8, 64]
+opm_out_proj                linear        x=node:opm_out_n10/out:[8*B, 8, 64]                                                                                                                                                  out=[8*B, 8, 16]
+opm_out_n12                 unfold_batch  x=node:opm_out_proj/out:[8*B, 8, 16]                                                                                                                                                 out=[B, 8, 8, 16]
+n13                         add           a=input:z:[B, 8, 8, 16], b=node:opm_out_n12/out:[B, 8, 8, 16]                                                                                                                        out=[B, 8, 8, 16]
+tri_out_in_norm             layer_norm    x=node:n13/out:[B, 8, 8, 16]                                                                                                                                                         out=[B, 8, 8, 16]
+tri_out_a_gate_n15          fold_batch    x=node:tri_out_in_norm/out:[B, 8, 8, 16]                                                                                                                                             out=[8*B, 8, 16]
+tri_out_a_gate_proj         linear        x=node:tri_out_a_gate_n15/out:[8*B, 8, 16]                                                                                                                                           out=[8*B, 8, 16]
+tri_out_a_gate_n17          unfold_batch  x=node:tri_out_a_gate_proj/out:[8*B, 8, 16]                                                                                                                                          out=[B, 8, 8, 16]
+tri_out_n18                 sigmoid       x=node:tri_out_a_gate_n17/out:[B, 8, 8, 16]                                                                                                                                          out=[B, 8, 8, 16]
+tri_out_a_proj_n19          fold_batch    x=node:tri_out_in_norm/out:[B, 8, 8, 16]                                                                                                                                             out=[8*B, 8, 16]
+tri_out_a_proj_proj         linear        x=node:tri_out_a_proj_n19/out:[8*B, 8, 16]                                                                                                                                           out=[8*B, 8, 16]
+tri_out_a_proj_n21          unfold_batch  x=node:tri_out_a_proj_proj/out:[8*B, 8, 16]                                                                                                                                          out=[B, 8, 8, 16]
+tri_out_n22                 mul           a=node:tri_out_n18/out:[B, 8, 8, 16], b=node:tri_out_a_proj_n21/out:[B, 8, 8, 16]                                                                                                    out=[B, 8, 8, 16]
+tri_out_b_gate_n23          fold_batch    x=node:tri_out_in_norm/out:[B, 8, 8, 16]                                                                                                                                             out=[8*B, 8, 16]
+tri_out_b_gate_proj         linear        x=node:tri_out_b_gate_n23/out:[8*B, 8, 16]                                                                                                                                           out=[8*B, 8, 16]
+tri_out_b_gate_n25          unfold_batch  x=node:tri_out_b_gate_proj/out:[8*B, 8, 16]                                                                                                                                          out=[B, 8, 8, 16]
+tri_out_n26                 sigmoid       x=node:tri_out_b_gate_n25/out:[B, 8, 8, 16]                                                                                                                                          out=[B, 8, 8, 16]
+tri_out_b_proj_n27          fold_batch    x=node:tri_out_in_norm/out:[B, 8, 8, 16]                                                                                                                                             out=[8*B, 8, 16]
+tri_out_b_proj_proj         linear        x=node:tri_out_b_proj_n27/out:[8*B, 8, 16]                                                                                                                                           out=[8*B, 8, 16]
+tri_out_b_proj_n29          unfold_batch  x=node:tri_out_b_proj_proj/out:[8*B, 8, 16]                                                                                                                                          out=[B, 8, 8, 16]
+tri_out_n30                 mul           a=node:tri_out_n26/out:[B, 8, 8, 16], b=node:tri_out_b_proj_n29/out:[B, 8, 8, 16]                                                                                                    out=[B, 8, 8, 16]
+tri_out_contract            einsum        a=node:tri_out_n22/out:[B, 8, 8, 16], b=node:tri_out_n30/out:[B, 8, 8, 16]                                                                                                           out=[B, 8, 8, 16]
+tri_out_mid_norm            layer_norm    x=node:tri_out_contract/out:[B, 8, 8, 16]                                                                                                                                            out=[B, 8, 8, 16]
+tri_out_out_proj_n33        fold_batch    x=node:tri_out_mid_norm/out:[B, 8, 8, 16]                                                                                                                                            out=[8*B, 8, 16]
+tri_out_out_proj_proj       linear        x=node:tri_out_out_proj_n33/out:[8*B, 8, 16]                                                                                                                                         out=[8*B, 8, 16]
+tri_out_out_proj_n35        unfold_batch  x=node:tri_out_out_proj_proj/out:[8*B, 8, 16]                                                                                                                                        out=[B, 8, 8, 16]
+tri_out_out_gate_n36        fold_batch    x=node:tri_out_in_norm/out:[B, 8, 8, 16]                                                                                                                                             out=[8*B, 8, 16]
+tri_out_out_gate_proj       linear        x=node:tri_out_out_gate_n36/out:[8*B, 8, 16]                                                                                                                                         out=[8*B, 8, 16]
+tri_out_out_gate_n38        unfold_batch  x=node:tri_out_out_gate_proj/out:[8*B, 8, 16]                                                                                                                                        out=[B, 8, 8, 16]
+tri_out_n39                 sigmoid       x=node:tri_out_out_gate_n38/out:[B, 8, 8, 16]                                                                                                                                        out=[B, 8, 8, 16]
+tri_out_n40                 mul           a=node:tri_out_n39/out:[B, 8, 8, 16], b=node:tri_out_out_proj_n35/out:[B, 8, 8, 16]                                                                                                  out=[B, 8, 8, 16]
+tri_out_n41                 add           a=node:n13/out:[B, 8, 8, 16], b=node:tri_out_n40/out:[B, 8, 8, 16]                                                                                                                   out=[B, 8, 8, 16]
+tri_in_in_norm              layer_norm    x=node:tri_out_n41/out:[B, 8, 8, 16]                                                                                                                                                 out=[B, 8, 8, 16]
+tri_in_a_gate_n43           fold_batch    x=node:tri_in_in_norm/out:[B, 8, 8, 16]                                                                                                                                              out=[8*B, 8, 16]
+tri_in_a_gate_proj          linear        x=node:tri_in_a_gate_n43/out:[8*B, 8, 16]                                                                                                                                            out=[8*B, 8, 16]
+tri_in_a_gate_n45           unfold_batch  x=node:tri_in_a_gate_proj/out:[8*B, 8, 16]                                                                                                                                           out=[B, 8, 8, 16]
+tri_in_n46                  sigmoid       x=node:tri_in_a_gate_n45/out:[B, 8, 8, 16]                                                                                                                                           out=[B, 8, 8, 16]
+tri_in_a_proj_n47           fold_batch    x=node:tri_in_in_norm/out:[B, 8, 8, 16]                                                                                                                                              out=[8*B, 8, 16]
+tri_in_a_proj_proj          linear        x=node:tri_in_a_proj_n47/out:[8*B, 8, 16]                                                                                                                                            out=[8*B, 8, 16]
+tri_in_a_proj_n49           unfold_batch  x=node:tri_in_a_proj_proj/out:[8*B, 8, 16]                                                                                                                                           out=[B, 8, 8, 16]
+tri_in_n50                  mul           a=node:tri_in_n46/out:[B, 8, 8, 16], b=node:tri_in_a_proj_n49/out:[B, 8, 8, 16]                                                                                                      out=[B, 8, 8, 16]
+tri_in_b_gate_n51           fold_batch    x=node:tri_in_in_norm/out:[B, 8, 8, 16]                                                                                                                                              out=[8*B, 8, 16]
+tri_in_b_gate_proj          linear        x=node:tri_in_b_gate_n51/out:[8*B, 8, 16]                                                                                                                                            out=[8*B, 8, 16]
+tri_in_b_gate_n53           unfold_batch  x=node:tri_in_b_gate_proj/out:[8*B, 8, 16]                                                                                                                                           out=[B, 8, 8, 16]
+tri_in_n54                  sigmoid       x=node:tri_in_b_gate_n53/out:[B, 8, 8, 16]                                                                                                                                           out=[B, 8, 8, 16]
+tri_in_b_proj_n55           fold_batch    x=node:tri_in_in_norm/out:[B, 8, 8, 16]                                                                                                                                              out=[8*B, 8, 16]
+tri_in_b_proj_proj          linear        x=node:tri_in_b_proj_n55/out:[8*B, 8, 16]                                                                                                                                            out=[8*B, 8, 16]
+tri_in_b_proj_n57           unfold_batch  x=node:tri_in_b_proj_proj/out:[8*B, 8, 16]                                                                                                                                           out=[B, 8, 8, 16]
+tri_in_n58                  mul           a=node:tri_in_n54/out:[B, 8, 8, 16], b=node:tri_in_b_proj_n57/out:[B, 8, 8, 16]                                                                                                      out=[B, 8, 8, 16]
+tri_in_contract             einsum        a=node:tri_in_n50/out:[B, 8, 8, 16], b=node:tri_in_n58/out:[B, 8, 8, 16]                                                                                                             out=[B, 8, 8, 16]
+tri_in_mid_norm             layer_norm    x=node:tri_in_contract/out:[B, 8, 8, 16]                                                                                                                                             out=[B, 8, 8, 16]
+tri_in_out_proj_n61         fold_batch    x=node:tri_in_mid_norm/out:[B, 8, 8, 16]                                                                                                                                             out=[8*B, 8, 16]
+tri_in_out_proj_proj        linear        x=node:tri_in_out_proj_n61/out:[8*B, 8, 16]                                                                                                                                          out=[8*B, 8, 16]
+tri_in_out_proj_n63         unfold_batch  x=node:tri_in_out_proj_proj/out:[8*B, 8, 16]                                                                                                                                         out=[B, 8, 8, 16]
+tri_in_out_gate_n64         fold_batch    x=node:tri_in_in_norm/out:[B, 8, 8, 16]                                                                                                                                              out=[8*B, 8, 16]
+tri_in_out_gate_proj        linear        x=node:tri_in_out_gate_n64/out:[8*B, 8, 16]                                                                                                                                          out=[8*B, 8, 16]
+tri_in_out_gate_n66         unfold_batch  x=node:tri_in_out_gate_proj/out:[8*B, 8, 16]                                                                                                                                         out=[B, 8, 8, 16]
+tri_in_n67                  sigmoid       x=node:tri_in_out_gate_n66/out:[B, 8, 8, 16]                                                                                                                                         out=[B, 8, 8, 16]
+tri_in_n68                  mul           a=node:tri_in_n67/out:[B, 8, 8, 16], b=node:tri_in_out_proj_n63/out:[B, 8, 8, 16]                                                                                                    out=[B, 8, 8, 16]
+tri_in_n69                  add           a=node:tri_out_n41/out:[B, 8, 8, 16], b=node:tri_in_n68/out:[B, 8, 8, 16]                                                                                                            out=[B, 8, 8, 16]
+tri_start_norm              layer_norm    x=node:tri_in_n69/out:[B, 8, 8, 16]                                                                                                                                                  out=[B, 8, 8, 16]
+tri_start_bias_proj_n71     fold_batch    x=node:tri_start_norm/out:[B, 8, 8, 16]                                                                                                                                              out=[8*B, 8, 16]
+tri_start_bias_proj_proj    linear        x=node:tri_start_bias_proj_n71/out:[8*B, 8, 16]                                                                                                                                      out=[8*B, 8, 4]
+tri_start_bias_proj_n73     unfold_batch  x=node:tri_start_bias_proj_proj/out:[8*B, 8, 4]                                                                                                                                      out=[B, 8, 8, 4]
+tri_start_n74               permute       x=node:tri_start_bias_proj_n73/out:[B, 8, 8, 4]                                                                                                                                      out=[B, 4, 8, 8]
+tri_start_tile_bias         repeat        x=node:tri_start_n74/out:[B, 4, 8, 8]                                                                                                                                                out=[8*B, 4, 8, 8]
+tri_start_n76               fold_batch    x=node:tri_start_norm/out:[B, 8, 8, 16]                                                                                                                                              out=[8*B, 8, 16]
+tri_start_q_proj            linear        x=node:tri_start_n76/out:[8*B, 8, 16]                                                                                                                                                out=[8*B, 8, 16]
+tri_start_k_proj            linear        x=node:tri_start_n76/out:[8*B, 8, 16]                                                                                                                                                out=[8*B, 8, 16]
+tri_start_v_proj            linear        x=node:tri_start_n76/out:[8*B, 8, 16]                                                                                                                                                out=[8*B, 8, 16]
+tri_start_g_proj            linear        x=node:tri_start_n76/out:[8*B, 8, 16]                                                                                                                                                out=[8*B, 8, 16]
+tri_start_n81               sigmoid       x=node:tri_start_g_proj/out:[8*B, 8, 16]                                                                                                                                             out=[8*B, 8, 16]
+tri_start_sdpa              sdpa          q=node:tri_start_q_proj/out:[8*B, 8, 16], k=node:tri_start_k_proj/out:[8*B, 8, 16], v=node:tri_start_v_proj/out:[8*B, 8, 16], attn_bias=node:tri_start_tile_bias/out:[8*B, 4, 8, 8]  out=[8*B, 8, 16]
+tri_start_n83               mul           a=node:tri_start_n81/out:[8*B, 8, 16], b=node:tri_start_sdpa/out:[8*B, 8, 16]                                                                                                        out=[8*B, 8, 16]
+tri_start_o_proj            linear        x=node:tri_start_n83/out:[8*B, 8, 16]                                                                                                                                                out=[8*B, 8, 16]
+tri_start_n85               unfold_batch  x=node:tri_start_o_proj/out:[8*B, 8, 16]                                                                                                                                             out=[B, 8, 8, 16]
+tri_start_n86               add           a=node:tri_in_n69/out:[B, 8, 8, 16], b=node:tri_start_n85/out:[B, 8, 8, 16]                                                                                                          out=[B, 8, 8, 16]
+tri_end_norm                layer_norm    x=node:tri_start_n86/out:[B, 8, 8, 16]                                                                                                                                               out=[B, 8, 8, 16]
+tri_end_bias_proj_n88       fold_batch    x=node:tri_end_norm/out:[B, 8, 8, 16]                                                                                                                                                out=[8*B, 8, 16]
+tri_end_bias_proj_proj      linear        x=node:tri_end_bias_proj_n88/out:[8*B, 8, 16]                                                                                                                                        out=[8*B, 8, 4]
+tri_end_bias_proj_n90       unfold_batch  x=node:tri_end_bias_proj_proj/out:[8*B, 8, 4]                                                                                                                                        out=[B, 8, 8, 4]
+tri_end_n91                 permute       x=node:tri_end_bias_proj_n90/out:[B, 8, 8, 4]                                                                                                                                        out=[B, 4, 8, 8]
+tri_end_tile_bias           repeat        x=node:tri_end_n91/out:[B, 4, 8, 8]                                                                                                                                                  out=[8*B, 4, 8, 8]
+tri_end_n93                 fold_batch    x=node:tri_end_norm/out:[B, 8, 8, 16]                                                                                                                                                out=[8*B, 8, 16]
+tri_end_q_proj              linear        x=node:tri_end_n93/out:[8*B, 8, 16]                                                                                                                                                  out=[8*B, 8, 16]
+tri_end_k_proj              linear        x=node:tri_end_n93/out:[8*B, 8, 16]                                                                                                                                                  out=[8*B, 8, 16]
+tri_end_v_proj              linear        x=node:tri_end_n93/out:[8*B, 8, 16]                                                                                                                                                  out=[8*B, 8, 16]
+tri_end_g_proj              linear        x=node:tri_end_n93/out:[8*B, 8, 16]                                                                                                                                                  out=[8*B, 8, 16]
+tri_end_n98                 sigmoid       x=node:tri_end_g_proj/out:[8*B, 8, 16]                                                                                                                                               out=[8*B, 8, 16]
+tri_end_sdpa                sdpa          q=node:tri_end_q_proj/out:[8*B, 8, 16], k=node:tri_end_k_proj/out:[8*B, 8, 16], v=node:tri_end_v_proj/out:[8*B, 8, 16], attn_bias=node:tri_end_tile_bias/out:[8*B, 4, 8, 8]          out=[8*B, 8, 16]
+tri_end_n100                mul           a=node:tri_end_n98/out:[8*B, 8, 16], b=node:tri_end_sdpa/out:[8*B, 8, 16]                                                                                                            out=[8*B, 8, 16]
+tri_end_o_proj              linear        x=node:tri_end_n100/out:[8*B, 8, 16]                                                                                                                                                 out=[8*B, 8, 16]
+tri_end_n102                unfold_batch  x=node:tri_end_o_proj/out:[8*B, 8, 16]                                                                                                                                               out=[B, 8, 8, 16]
+tri_end_n103                add           a=node:tri_start_n86/out:[B, 8, 8, 16], b=node:tri_end_n102/out:[B, 8, 8, 16]                                                                                                        out=[B, 8, 8, 16]
+pair_ffn_norm               layer_norm    x=node:tri_end_n103/out:[B, 8, 8, 16]                                                                                                                                                out=[B, 8, 8, 16]
+pair_ffn_n105               fold_batch    x=node:pair_ffn_norm/out:[B, 8, 8, 16]                                                                                                                                               out=[8*B, 8, 16]
+pair_ffn_ffn                swiglu        x=node:pair_ffn_n105/out:[8*B, 8, 16]                                                                                                                                                out=[8*B, 8, 16]
+pair_ffn_n107               unfold_batch  x=node:pair_ffn_ffn/out:[8*B, 8, 16]                                                                                                                                                 out=[B, 8, 8, 16]
+pair_ffn_n108               add           a=node:tri_end_n103/out:[B, 8, 8, 16], b=node:pair_ffn_n107/out:[B, 8, 8, 16]                                                                                                        out=[B, 8, 8, 16]
+single_attn_s_norm          layer_norm    x=input:s:[B, 8, 32]                                                                                                                                                                 out=[B, 8, 32]
+single_attn_z_norm          layer_norm    x=node:pair_ffn_n108/out:[B, 8, 8, 16]                                                                                                                                               out=[B, 8, 8, 16]
+single_attn_pair_bias_n111  fold_batch    x=node:single_attn_z_norm/out:[B, 8, 8, 16]                                                                                                                                          out=[8*B, 8, 16]
+single_attn_pair_bias_proj  linear        x=node:single_attn_pair_bias_n111/out:[8*B, 8, 16]                                                                                                                                   out=[8*B, 8, 4]
+single_attn_pair_bias_n113  unfold_batch  x=node:single_attn_pair_bias_proj/out:[8*B, 8, 4]                                                                                                                                    out=[B, 8, 8, 4]
+single_attn_n114            permute       x=node:single_attn_pair_bias_n113/out:[B, 8, 8, 4]                                                                                                                                   out=[B, 4, 8, 8]
+single_attn_q_proj          linear        x=node:single_attn_s_norm/out:[B, 8, 32]                                                                                                                                             out=[B, 8, 32]
+single_attn_k_proj          linear        x=node:single_attn_s_norm/out:[B, 8, 32]                                                                                                                                             out=[B, 8, 32]
+single_attn_v_proj          linear        x=node:single_attn_s_norm/out:[B, 8, 32]                                                                                                                                             out=[B, 8, 32]
+single_attn_g_proj          linear        x=node:single_attn_s_norm/out:[B, 8, 32]                                                                                                                                             out=[B, 8, 32]
+single_attn_n119            sigmoid       x=node:single_attn_g_proj/out:[B, 8, 32]                                                                                                                                             out=[B, 8, 32]
+single_attn_sdpa            sdpa          q=node:single_attn_q_proj/out:[B, 8, 32], k=node:single_attn_k_proj/out:[B, 8, 32], v=node:single_attn_v_proj/out:[B, 8, 32], attn_bias=node:single_attn_n114/out:[B, 4, 8, 8]       out=[B, 8, 32]
+single_attn_n121            mul           a=node:single_attn_n119/out:[B, 8, 32], b=node:single_attn_sdpa/out:[B, 8, 32]                                                                                                       out=[B, 8, 32]
+single_attn_o_proj          linear        x=node:single_attn_n121/out:[B, 8, 32]                                                                                                                                               out=[B, 8, 32]
+single_attn_n123            add           a=input:s:[B, 8, 32], b=node:single_attn_o_proj/out:[B, 8, 32]                                                                                                                       out=[B, 8, 32]
+single_ffn_norm             layer_norm    x=node:single_attn_n123/out:[B, 8, 32]                                                                                                                                               out=[B, 8, 32]
+single_ffn_ffn              swiglu        x=node:single_ffn_norm/out:[B, 8, 32]                                                                                                                                                out=[B, 8, 32]
+single_ffn_n126             add           a=node:single_attn_n123/out:[B, 8, 32], b=node:single_ffn_ffn/out:[B, 8, 32]                                                                                                         out=[B, 8, 32]
+```
+
+Parameters: 20,448. Architecture follows Abramson et al. 2024, "Accurate structure prediction of biomolecular interactions with AlphaFold 3" (Nature 630, 493-500, Alg. 9, 11-14, 17, 24) and Passaro et al. 2025, "Boltz-2" (bioRxiv:2025.06.14.659707); parameter count checked against plain PyTorch: OuterProductMean 1,344 + TriMulOutgoing 1,600 + TriMulIncoming 1,600 + TriAttnStarting 1,392 + TriAttnEnding 1,392 + PairTransition 1,568 + SingleAttnPairBias 5,344 + SingleTransition 6,208 = 20,448.
+
 ## Tiny DeepMind PEER Product-Key Expert Transformer
 
 A 2-layer causal RoPE Transformer replacing dense feed-forward blocks with DeepMind PEER product_key_experts memory layers (subkeys=32 yielding 1,024 singleton rank-1 experts per layer, heads=4, top_k=8, key_dim=32, LayerNorm queries, GELU experts) for O(sqrt(N)) product-key routing and sparse F.embedding evaluation with full InferenceCache tokenwise streaming support.
@@ -4025,6 +4421,140 @@ action_out_proj      linear            x=node:exp_final_norm/out:[B, 8, 48]     
 
 Parameters: 221,096. Architecture follows Shukor et al. 2025, "SmolVLA: A Vision-Language-Action Model for Affordable and Efficient Robotics" (arXiv:2506.01844; Hugging Face lerobot/smolvla_base); parameter count checked against plain PyTorch: VLM stems (vision_patch 3,136 + vision_pos 1,024 + lang_emb 4,096 + state_proj 576 = 8,832) + 2 VLM GQA+SwiGLU blocks (2·49,280 = 98,560) + action/time stem (action_in_proj 432 + time_mlp 4,704 + action_time_mlp 4,704 = 9,840) + 4 interleaved Action Expert blocks (2 cross-attn blocks 2·26,272 = 52,544 + 2 causal self-attn blocks 2·25,440 = 50,880) + final RMSNorm 48 + action_out_proj 392; total 221,096.
 
+## Tiny TabPFN v2 Alternating-Axis Tabular Transformer
+
+A 2-layer TabPFN v2 tabular foundation model over [B, R=16 (12 train + 4 test), C=6, D=32] alternating Feature-wise Attention across columns per row (fold_batch(1)) and Sample-wise Attention across rows per column (transpose + fold_batch(1)) with exact train-only KV slicing so test rows attend strictly to training rows with zero test-row leakage and exact row/column permutation equivariance.
+
+`examples/networks/tabpfn_v2_tiny.hndl`
+
+```python
+# TabPFN v2 (Hollmann et al., Nature 637, 319-326, Jan 2025) 2D alternating-axis
+# tabular foundation model over [B, R=16 (R_tr=12 + R_te=4), C=6, D=32].
+# Alternates Feature-wise Attention (across C columns per row via fold_batch(1))
+# and Sample-wise Attention (across R rows per column via transpose + fold_batch(1))
+# with exact train-only KV slicing so both train and test rows attend ONLY to
+# training rows (zero test-row leakage + row/column permutation equivariance).
+
+R = 16
+R_TR = 12
+C = 6
+D = 32
+HEADS = 4
+FFN = 64
+
+
+def lin4(t, out_dim, n0, bias=True):
+    h = fold_batch(t, 1)
+    h = linear(h, out_dim, bias=bias, name="proj")
+    return unfold_batch(h, n0, 1)
+
+
+def tabpfn_layer(h):
+    # 1. Feature-wise self-attention across C columns independently per row
+    hn = layer_norm(h, name="feat_norm")
+    h_row = fold_batch(hn, 1)
+    fq = linear(h_row, D, bias=False, name="feat_q")
+    fk = linear(h_row, D, bias=False, name="feat_k")
+    fv = linear(h_row, D, bias=False, name="feat_v")
+    fa = sdpa(fq, fk, fv, HEADS, name="feat_sdpa")
+    fo = linear(fa, D, bias=False, name="feat_o")
+    h = add(h, unfold_batch(fo, R, 1))
+
+    # 2. Sample-wise train-only attention across R rows independently per column
+    hn2 = layer_norm(h, name="samp_norm")
+    h_col = fold_batch(transpose(hn2, 1, 2), 1)
+    h_tr, h_te_unused = split(h_col, R_TR, dim=1)
+    sq = linear(h_col, D, bias=False, name="samp_q")
+    sk = linear(h_tr, D, bias=False, name="samp_k")
+    sv = linear(h_tr, D, bias=False, name="samp_v")
+    sa = sdpa(sq, sk, sv, HEADS, name="samp_sdpa")
+    so = linear(sa, D, bias=False, name="samp_o")
+    h = add(h, transpose(unfold_batch(so, C, 1), 1, 2))
+
+    # 3. Per-cell MLP with Pre-LayerNorm
+    hn3 = layer_norm(h, name="mlp_norm")
+    hf = fold_batch(hn3, 1)
+    m = linear(gelu(linear(hf, FFN, bias=True, name="mlp_fc1")), D, bias=True, name="mlp_fc2")
+    return add(h, unfold_batch(m, R, 1))
+
+
+h = x
+for _ in range(2):
+    h = tabpfn_layer(h, name="layer")
+
+h = layer_norm(h, name="final_norm")
+lin4(h, D, R, bias=True, name="head")
+```
+
+Input `['B', 16, 6, 32]` → output `['B', 16, 6, 32]`.
+
+```text
+Network: [B, 16, 6, 32] -> [B, 16, 6, 32]  dtype=float32
+name               operation     input shapes                                                                                                               output shapes
+layer_0_feat_norm  layer_norm    x=input:x:[B, 16, 6, 32]                                                                                                   out=[B, 16, 6, 32]
+layer_0_n1         fold_batch    x=node:layer_0_feat_norm/out:[B, 16, 6, 32]                                                                                out=[16*B, 6, 32]
+layer_0_feat_q     linear        x=node:layer_0_n1/out:[16*B, 6, 32]                                                                                        out=[16*B, 6, 32]
+layer_0_feat_k     linear        x=node:layer_0_n1/out:[16*B, 6, 32]                                                                                        out=[16*B, 6, 32]
+layer_0_feat_v     linear        x=node:layer_0_n1/out:[16*B, 6, 32]                                                                                        out=[16*B, 6, 32]
+layer_0_feat_sdpa  sdpa          q=node:layer_0_feat_q/out:[16*B, 6, 32], k=node:layer_0_feat_k/out:[16*B, 6, 32], v=node:layer_0_feat_v/out:[16*B, 6, 32]  out=[16*B, 6, 32]
+layer_0_feat_o     linear        x=node:layer_0_feat_sdpa/out:[16*B, 6, 32]                                                                                 out=[16*B, 6, 32]
+layer_0_n7         unfold_batch  x=node:layer_0_feat_o/out:[16*B, 6, 32]                                                                                    out=[B, 16, 6, 32]
+layer_0_n8         add           a=input:x:[B, 16, 6, 32], b=node:layer_0_n7/out:[B, 16, 6, 32]                                                             out=[B, 16, 6, 32]
+layer_0_samp_norm  layer_norm    x=node:layer_0_n8/out:[B, 16, 6, 32]                                                                                       out=[B, 16, 6, 32]
+layer_0_n10        transpose     x=node:layer_0_samp_norm/out:[B, 16, 6, 32]                                                                                out=[B, 6, 16, 32]
+layer_0_n11        fold_batch    x=node:layer_0_n10/out:[B, 6, 16, 32]                                                                                      out=[6*B, 16, 32]
+layer_0_n12        split         x=node:layer_0_n11/out:[6*B, 16, 32]                                                                                       first=[6*B, 12, 32], rest=[6*B, 4, 32]
+layer_0_samp_q     linear        x=node:layer_0_n11/out:[6*B, 16, 32]                                                                                       out=[6*B, 16, 32]
+layer_0_samp_k     linear        x=node:layer_0_n12/first:[6*B, 12, 32]                                                                                     out=[6*B, 12, 32]
+layer_0_samp_v     linear        x=node:layer_0_n12/first:[6*B, 12, 32]                                                                                     out=[6*B, 12, 32]
+layer_0_samp_sdpa  sdpa          q=node:layer_0_samp_q/out:[6*B, 16, 32], k=node:layer_0_samp_k/out:[6*B, 12, 32], v=node:layer_0_samp_v/out:[6*B, 12, 32]  out=[6*B, 16, 32]
+layer_0_samp_o     linear        x=node:layer_0_samp_sdpa/out:[6*B, 16, 32]                                                                                 out=[6*B, 16, 32]
+layer_0_n18        unfold_batch  x=node:layer_0_samp_o/out:[6*B, 16, 32]                                                                                    out=[B, 6, 16, 32]
+layer_0_n19        transpose     x=node:layer_0_n18/out:[B, 6, 16, 32]                                                                                      out=[B, 16, 6, 32]
+layer_0_n20        add           a=node:layer_0_n8/out:[B, 16, 6, 32], b=node:layer_0_n19/out:[B, 16, 6, 32]                                                out=[B, 16, 6, 32]
+layer_0_mlp_norm   layer_norm    x=node:layer_0_n20/out:[B, 16, 6, 32]                                                                                      out=[B, 16, 6, 32]
+layer_0_n22        fold_batch    x=node:layer_0_mlp_norm/out:[B, 16, 6, 32]                                                                                 out=[16*B, 6, 32]
+layer_0_mlp_fc1    linear        x=node:layer_0_n22/out:[16*B, 6, 32]                                                                                       out=[16*B, 6, 64]
+layer_0_n24        gelu          x=node:layer_0_mlp_fc1/out:[16*B, 6, 64]                                                                                   out=[16*B, 6, 64]
+layer_0_mlp_fc2    linear        x=node:layer_0_n24/out:[16*B, 6, 64]                                                                                       out=[16*B, 6, 32]
+layer_0_n26        unfold_batch  x=node:layer_0_mlp_fc2/out:[16*B, 6, 32]                                                                                   out=[B, 16, 6, 32]
+layer_0_n27        add           a=node:layer_0_n20/out:[B, 16, 6, 32], b=node:layer_0_n26/out:[B, 16, 6, 32]                                               out=[B, 16, 6, 32]
+layer_1_feat_norm  layer_norm    x=node:layer_0_n27/out:[B, 16, 6, 32]                                                                                      out=[B, 16, 6, 32]
+layer_1_n29        fold_batch    x=node:layer_1_feat_norm/out:[B, 16, 6, 32]                                                                                out=[16*B, 6, 32]
+layer_1_feat_q     linear        x=node:layer_1_n29/out:[16*B, 6, 32]                                                                                       out=[16*B, 6, 32]
+layer_1_feat_k     linear        x=node:layer_1_n29/out:[16*B, 6, 32]                                                                                       out=[16*B, 6, 32]
+layer_1_feat_v     linear        x=node:layer_1_n29/out:[16*B, 6, 32]                                                                                       out=[16*B, 6, 32]
+layer_1_feat_sdpa  sdpa          q=node:layer_1_feat_q/out:[16*B, 6, 32], k=node:layer_1_feat_k/out:[16*B, 6, 32], v=node:layer_1_feat_v/out:[16*B, 6, 32]  out=[16*B, 6, 32]
+layer_1_feat_o     linear        x=node:layer_1_feat_sdpa/out:[16*B, 6, 32]                                                                                 out=[16*B, 6, 32]
+layer_1_n35        unfold_batch  x=node:layer_1_feat_o/out:[16*B, 6, 32]                                                                                    out=[B, 16, 6, 32]
+layer_1_n36        add           a=node:layer_0_n27/out:[B, 16, 6, 32], b=node:layer_1_n35/out:[B, 16, 6, 32]                                               out=[B, 16, 6, 32]
+layer_1_samp_norm  layer_norm    x=node:layer_1_n36/out:[B, 16, 6, 32]                                                                                      out=[B, 16, 6, 32]
+layer_1_n38        transpose     x=node:layer_1_samp_norm/out:[B, 16, 6, 32]                                                                                out=[B, 6, 16, 32]
+layer_1_n39        fold_batch    x=node:layer_1_n38/out:[B, 6, 16, 32]                                                                                      out=[6*B, 16, 32]
+layer_1_n40        split         x=node:layer_1_n39/out:[6*B, 16, 32]                                                                                       first=[6*B, 12, 32], rest=[6*B, 4, 32]
+layer_1_samp_q     linear        x=node:layer_1_n39/out:[6*B, 16, 32]                                                                                       out=[6*B, 16, 32]
+layer_1_samp_k     linear        x=node:layer_1_n40/first:[6*B, 12, 32]                                                                                     out=[6*B, 12, 32]
+layer_1_samp_v     linear        x=node:layer_1_n40/first:[6*B, 12, 32]                                                                                     out=[6*B, 12, 32]
+layer_1_samp_sdpa  sdpa          q=node:layer_1_samp_q/out:[6*B, 16, 32], k=node:layer_1_samp_k/out:[6*B, 12, 32], v=node:layer_1_samp_v/out:[6*B, 12, 32]  out=[6*B, 16, 32]
+layer_1_samp_o     linear        x=node:layer_1_samp_sdpa/out:[6*B, 16, 32]                                                                                 out=[6*B, 16, 32]
+layer_1_n46        unfold_batch  x=node:layer_1_samp_o/out:[6*B, 16, 32]                                                                                    out=[B, 6, 16, 32]
+layer_1_n47        transpose     x=node:layer_1_n46/out:[B, 6, 16, 32]                                                                                      out=[B, 16, 6, 32]
+layer_1_n48        add           a=node:layer_1_n36/out:[B, 16, 6, 32], b=node:layer_1_n47/out:[B, 16, 6, 32]                                               out=[B, 16, 6, 32]
+layer_1_mlp_norm   layer_norm    x=node:layer_1_n48/out:[B, 16, 6, 32]                                                                                      out=[B, 16, 6, 32]
+layer_1_n50        fold_batch    x=node:layer_1_mlp_norm/out:[B, 16, 6, 32]                                                                                 out=[16*B, 6, 32]
+layer_1_mlp_fc1    linear        x=node:layer_1_n50/out:[16*B, 6, 32]                                                                                       out=[16*B, 6, 64]
+layer_1_n52        gelu          x=node:layer_1_mlp_fc1/out:[16*B, 6, 64]                                                                                   out=[16*B, 6, 64]
+layer_1_mlp_fc2    linear        x=node:layer_1_n52/out:[16*B, 6, 64]                                                                                       out=[16*B, 6, 32]
+layer_1_n54        unfold_batch  x=node:layer_1_mlp_fc2/out:[16*B, 6, 32]                                                                                   out=[B, 16, 6, 32]
+layer_1_n55        add           a=node:layer_1_n48/out:[B, 16, 6, 32], b=node:layer_1_n54/out:[B, 16, 6, 32]                                               out=[B, 16, 6, 32]
+final_norm         layer_norm    x=node:layer_1_n55/out:[B, 16, 6, 32]                                                                                      out=[B, 16, 6, 32]
+head_n57           fold_batch    x=node:final_norm/out:[B, 16, 6, 32]                                                                                       out=[16*B, 6, 32]
+head_proj          linear        x=node:head_n57/out:[16*B, 6, 32]                                                                                          out=[16*B, 6, 32]
+head_n59           unfold_batch  x=node:head_proj/out:[16*B, 6, 32]                                                                                         out=[B, 16, 6, 32]
+```
+
+Parameters: 26,272. Architecture follows Hollmann et al. 2025, "Accurate predictions on small data with a tabular foundation model" (TabPFN v2, Nature 637, 319-326, DOI:10.1038/s41586-024-08328-6); parameter count checked against plain PyTorch: 2 layers each (feat_attn 64+4*1,024=4,160 + samp_attn 64+4*1,024=4,160 + cell_mlp 64+2,112+2,080=4,256 = 12,576) = 25,152, final_norm 64, head 1,056; total = 26,272.
+
 ## Tiny TarFlow / STARFlow Autoregressive Normalizing Flow
 
 A 4-block alternating-direction autoregressive normalizing flow following Apple TarFlow and STARFlow's deep-shallow pattern: one deep 2-layer causal AdaLN-Zero Transformer flow block (width 64) followed by three lightweight 1-layer shallow causal Transformer flow blocks (width 48), conditioned on class/context embeddings via const ports and accumulating exact log-determinants across all four blocks.
@@ -4505,6 +5035,152 @@ lm_head            linear     x=node:final_norm/out:[B, 64, 128]                
 ```
 
 Parameters: 869,504. Architecture follows Zhang et al. 2025 (NeurIPS 2025 Spotlight), "Tensor Product Attention Is All You Need" (TPA / T6, arXiv:2501.06425); parameter count checked against plain PyTorch: tok_emb 256·128 = 32,768, 4 blocks with (attn_norm 128 + w_aq 128·16 = 2,048 + w_bq 128·128 = 16,384 + w_ak 128·8 = 1,024 + w_bk 128·64 = 8,192 + w_av 128·8 = 1,024 + w_bv 128·64 = 8,192 + o_proj 128·128 = 16,384 + ffn_norm 128 + SwiGLU 3·128·384 = 147,456) = 4·200,960 = 803,840, final RMSNorm 128, lm_head 32,768; total 869,504.
+
+## Tiny Transolver / Transolver++ Physics-Attention PDE Transformer
+
+A 2-layer Transolver++ unstructured-mesh PDE transformer over [B, N=64, C=32] with H=4 heads and M=8 learned physical slices: adaptive temperature scaling via broadcast_div + softmax, weighted slice pooling via einsum("bhnm,bhnd->bhmd") + broadcast_div(..., eps=1e-5), multi-head SDPA over physical slice tokens, and soft deslice back to mesh points via einsum("bhnm,bhmd->bhnd").
+
+`examples/networks/transolver_tiny.hndl`
+
+```python
+# Transolver / Transolver++ Physics-Attention PDE Transformer
+# (Wu et al., ICML 2024 arXiv:2402.02366; Luo et al., ICML 2025 arXiv:2502.02414).
+# Unstructured mesh x[B, N=64, C=32] with H=4 heads (d=8) and M=8 physical slices:
+# Ada-Temp soft slice weights via broadcast_div + softmax, weighted slice pooling
+# via einsum("bhnm,bhnd->bhmd") + broadcast_div(..., eps=1e-5), O(M^2) multi-head
+# slice SDPA, and soft deslice back to mesh points via einsum("bhnm,bhmd->bhnd").
+
+N = 64
+C = 32
+HEADS = 4
+DH = 8
+M = 8
+FFN = 64
+
+
+def transolver_block(x):
+    h = layer_norm(x, name="attn_norm")
+    fx_flat = linear(h, C, bias=False, name="fx_proj")
+    fx = permute(reshape(fx_flat, N, HEADS, DH), 2, 1, 3)
+
+    # Learned slice logits [B, H, N, M] with Transolver++ adaptive temperature [B, H, N, 1]
+    logits_flat = linear(h, C, bias=True, name="slice_proj")
+    logits = permute(reshape(logits_flat, N, HEADS, M), 2, 1, 3)
+    tau_raw = linear(h, HEADS, bias=True, name="temp_proj")
+    tau_pos = add(softplus(tau_raw), constant(tau_raw, N, HEADS, value=0.5))
+    tau = permute(reshape(tau_pos, N, HEADS, 1), 2, 1, 3)
+    w = softmax(broadcast_div(logits, tau, eps=1e-5, name="temp_div"), dim=-1, name="slice_weights")
+
+    # Normalized soft slice aggregation: S = (W^T @ F) / (sum_N(W) + eps)
+    slice_num = einsum(w, fx, "bhnm,bhnd->bhmd", name="slice_agg")
+    slice_den = transpose(sum(w, 2, keepdim=True), 2, 3)
+    slices = broadcast_div(slice_num, slice_den, eps=1e-5, name="slice_norm")
+
+    # Multi-head self-attention over M=8 physical slice tokens
+    s_tok = reshape(permute(slices, 2, 1, 3), M, C)
+    q = linear(s_tok, C, bias=False, name="slice_q")
+    k = linear(s_tok, C, bias=False, name="slice_k")
+    v = linear(s_tok, C, bias=False, name="slice_v")
+    s_attn = sdpa(q, k, v, HEADS, name="slice_sdpa")
+    s_out = permute(reshape(s_attn, M, HEADS, DH), 2, 1, 3)
+
+    # Soft deslice back to N=64 mesh points
+    desliced = einsum(w, s_out, "bhnm,bhmd->bhnd", name="deslice")
+    out = reshape(permute(desliced, 2, 1, 3), N, C)
+    x = add(x, linear(out, C, bias=True, name="out_proj"))
+
+    h2 = layer_norm(x, name="ffn_norm")
+    return add(x, feed_forward(h2, FFN, activation="gelu", name="ffn"))
+
+
+h = x
+for _ in range(2):
+    h = transolver_block(h, name="block")
+
+h = layer_norm(h, name="final_norm")
+linear(h, C, bias=True, name="head")
+```
+
+Input `['B', 64, 32]` → output `['B', 64, 32]`.
+
+```text
+Network: [B, 64, 32] -> [B, 64, 32]  dtype=float32
+name                   operation      input shapes                                                                                                         output shapes
+block_0_attn_norm      layer_norm     x=input:x:[B, 64, 32]                                                                                                out=[B, 64, 32]
+block_0_fx_proj        linear         x=node:block_0_attn_norm/out:[B, 64, 32]                                                                             out=[B, 64, 32]
+block_0_n2             reshape        x=node:block_0_fx_proj/out:[B, 64, 32]                                                                               out=[B, 64, 4, 8]
+block_0_n3             permute        x=node:block_0_n2/out:[B, 64, 4, 8]                                                                                  out=[B, 4, 64, 8]
+block_0_slice_proj     linear         x=node:block_0_attn_norm/out:[B, 64, 32]                                                                             out=[B, 64, 32]
+block_0_n5             reshape        x=node:block_0_slice_proj/out:[B, 64, 32]                                                                            out=[B, 64, 4, 8]
+block_0_n6             permute        x=node:block_0_n5/out:[B, 64, 4, 8]                                                                                  out=[B, 4, 64, 8]
+block_0_temp_proj      linear         x=node:block_0_attn_norm/out:[B, 64, 32]                                                                             out=[B, 64, 4]
+block_0_n8             softplus       x=node:block_0_temp_proj/out:[B, 64, 4]                                                                              out=[B, 64, 4]
+block_0_n9             constant       x=node:block_0_temp_proj/out:[B, 64, 4]                                                                              out=[B, 64, 4]
+block_0_n10            add            a=node:block_0_n8/out:[B, 64, 4], b=node:block_0_n9/out:[B, 64, 4]                                                   out=[B, 64, 4]
+block_0_n11            reshape        x=node:block_0_n10/out:[B, 64, 4]                                                                                    out=[B, 64, 4, 1]
+block_0_n12            permute        x=node:block_0_n11/out:[B, 64, 4, 1]                                                                                 out=[B, 4, 64, 1]
+block_0_temp_div       broadcast_div  a=node:block_0_n6/out:[B, 4, 64, 8], b=node:block_0_n12/out:[B, 4, 64, 1]                                            out=[B, 4, 64, 8]
+block_0_slice_weights  softmax        x=node:block_0_temp_div/out:[B, 4, 64, 8]                                                                            out=[B, 4, 64, 8]
+block_0_slice_agg      einsum         a=node:block_0_slice_weights/out:[B, 4, 64, 8], b=node:block_0_n3/out:[B, 4, 64, 8]                                  out=[B, 4, 8, 8]
+block_0_n16            sum            x=node:block_0_slice_weights/out:[B, 4, 64, 8]                                                                       out=[B, 4, 1, 8]
+block_0_n17            transpose      x=node:block_0_n16/out:[B, 4, 1, 8]                                                                                  out=[B, 4, 8, 1]
+block_0_slice_norm     broadcast_div  a=node:block_0_slice_agg/out:[B, 4, 8, 8], b=node:block_0_n17/out:[B, 4, 8, 1]                                       out=[B, 4, 8, 8]
+block_0_n19            permute        x=node:block_0_slice_norm/out:[B, 4, 8, 8]                                                                           out=[B, 8, 4, 8]
+block_0_n20            reshape        x=node:block_0_n19/out:[B, 8, 4, 8]                                                                                  out=[B, 8, 32]
+block_0_slice_q        linear         x=node:block_0_n20/out:[B, 8, 32]                                                                                    out=[B, 8, 32]
+block_0_slice_k        linear         x=node:block_0_n20/out:[B, 8, 32]                                                                                    out=[B, 8, 32]
+block_0_slice_v        linear         x=node:block_0_n20/out:[B, 8, 32]                                                                                    out=[B, 8, 32]
+block_0_slice_sdpa     sdpa           q=node:block_0_slice_q/out:[B, 8, 32], k=node:block_0_slice_k/out:[B, 8, 32], v=node:block_0_slice_v/out:[B, 8, 32]  out=[B, 8, 32]
+block_0_n25            reshape        x=node:block_0_slice_sdpa/out:[B, 8, 32]                                                                             out=[B, 8, 4, 8]
+block_0_n26            permute        x=node:block_0_n25/out:[B, 8, 4, 8]                                                                                  out=[B, 4, 8, 8]
+block_0_deslice        einsum         a=node:block_0_slice_weights/out:[B, 4, 64, 8], b=node:block_0_n26/out:[B, 4, 8, 8]                                  out=[B, 4, 64, 8]
+block_0_n28            permute        x=node:block_0_deslice/out:[B, 4, 64, 8]                                                                             out=[B, 64, 4, 8]
+block_0_n29            reshape        x=node:block_0_n28/out:[B, 64, 4, 8]                                                                                 out=[B, 64, 32]
+block_0_out_proj       linear         x=node:block_0_n29/out:[B, 64, 32]                                                                                   out=[B, 64, 32]
+block_0_n31            add            a=input:x:[B, 64, 32], b=node:block_0_out_proj/out:[B, 64, 32]                                                       out=[B, 64, 32]
+block_0_ffn_norm       layer_norm     x=node:block_0_n31/out:[B, 64, 32]                                                                                   out=[B, 64, 32]
+block_0_ffn            feed_forward   x=node:block_0_ffn_norm/out:[B, 64, 32]                                                                              out=[B, 64, 32]
+block_0_n34            add            a=node:block_0_n31/out:[B, 64, 32], b=node:block_0_ffn/out:[B, 64, 32]                                               out=[B, 64, 32]
+block_1_attn_norm      layer_norm     x=node:block_0_n34/out:[B, 64, 32]                                                                                   out=[B, 64, 32]
+block_1_fx_proj        linear         x=node:block_1_attn_norm/out:[B, 64, 32]                                                                             out=[B, 64, 32]
+block_1_n37            reshape        x=node:block_1_fx_proj/out:[B, 64, 32]                                                                               out=[B, 64, 4, 8]
+block_1_n38            permute        x=node:block_1_n37/out:[B, 64, 4, 8]                                                                                 out=[B, 4, 64, 8]
+block_1_slice_proj     linear         x=node:block_1_attn_norm/out:[B, 64, 32]                                                                             out=[B, 64, 32]
+block_1_n40            reshape        x=node:block_1_slice_proj/out:[B, 64, 32]                                                                            out=[B, 64, 4, 8]
+block_1_n41            permute        x=node:block_1_n40/out:[B, 64, 4, 8]                                                                                 out=[B, 4, 64, 8]
+block_1_temp_proj      linear         x=node:block_1_attn_norm/out:[B, 64, 32]                                                                             out=[B, 64, 4]
+block_1_n43            softplus       x=node:block_1_temp_proj/out:[B, 64, 4]                                                                              out=[B, 64, 4]
+block_1_n44            constant       x=node:block_1_temp_proj/out:[B, 64, 4]                                                                              out=[B, 64, 4]
+block_1_n45            add            a=node:block_1_n43/out:[B, 64, 4], b=node:block_1_n44/out:[B, 64, 4]                                                 out=[B, 64, 4]
+block_1_n46            reshape        x=node:block_1_n45/out:[B, 64, 4]                                                                                    out=[B, 64, 4, 1]
+block_1_n47            permute        x=node:block_1_n46/out:[B, 64, 4, 1]                                                                                 out=[B, 4, 64, 1]
+block_1_temp_div       broadcast_div  a=node:block_1_n41/out:[B, 4, 64, 8], b=node:block_1_n47/out:[B, 4, 64, 1]                                           out=[B, 4, 64, 8]
+block_1_slice_weights  softmax        x=node:block_1_temp_div/out:[B, 4, 64, 8]                                                                            out=[B, 4, 64, 8]
+block_1_slice_agg      einsum         a=node:block_1_slice_weights/out:[B, 4, 64, 8], b=node:block_1_n38/out:[B, 4, 64, 8]                                 out=[B, 4, 8, 8]
+block_1_n51            sum            x=node:block_1_slice_weights/out:[B, 4, 64, 8]                                                                       out=[B, 4, 1, 8]
+block_1_n52            transpose      x=node:block_1_n51/out:[B, 4, 1, 8]                                                                                  out=[B, 4, 8, 1]
+block_1_slice_norm     broadcast_div  a=node:block_1_slice_agg/out:[B, 4, 8, 8], b=node:block_1_n52/out:[B, 4, 8, 1]                                       out=[B, 4, 8, 8]
+block_1_n54            permute        x=node:block_1_slice_norm/out:[B, 4, 8, 8]                                                                           out=[B, 8, 4, 8]
+block_1_n55            reshape        x=node:block_1_n54/out:[B, 8, 4, 8]                                                                                  out=[B, 8, 32]
+block_1_slice_q        linear         x=node:block_1_n55/out:[B, 8, 32]                                                                                    out=[B, 8, 32]
+block_1_slice_k        linear         x=node:block_1_n55/out:[B, 8, 32]                                                                                    out=[B, 8, 32]
+block_1_slice_v        linear         x=node:block_1_n55/out:[B, 8, 32]                                                                                    out=[B, 8, 32]
+block_1_slice_sdpa     sdpa           q=node:block_1_slice_q/out:[B, 8, 32], k=node:block_1_slice_k/out:[B, 8, 32], v=node:block_1_slice_v/out:[B, 8, 32]  out=[B, 8, 32]
+block_1_n60            reshape        x=node:block_1_slice_sdpa/out:[B, 8, 32]                                                                             out=[B, 8, 4, 8]
+block_1_n61            permute        x=node:block_1_n60/out:[B, 8, 4, 8]                                                                                  out=[B, 4, 8, 8]
+block_1_deslice        einsum         a=node:block_1_slice_weights/out:[B, 4, 64, 8], b=node:block_1_n61/out:[B, 4, 8, 8]                                  out=[B, 4, 64, 8]
+block_1_n63            permute        x=node:block_1_deslice/out:[B, 4, 64, 8]                                                                             out=[B, 64, 4, 8]
+block_1_n64            reshape        x=node:block_1_n63/out:[B, 64, 4, 8]                                                                                 out=[B, 64, 32]
+block_1_out_proj       linear         x=node:block_1_n64/out:[B, 64, 32]                                                                                   out=[B, 64, 32]
+block_1_n66            add            a=node:block_0_n34/out:[B, 64, 32], b=node:block_1_out_proj/out:[B, 64, 32]                                          out=[B, 64, 32]
+block_1_ffn_norm       layer_norm     x=node:block_1_n66/out:[B, 64, 32]                                                                                   out=[B, 64, 32]
+block_1_ffn            feed_forward   x=node:block_1_ffn_norm/out:[B, 64, 32]                                                                              out=[B, 64, 32]
+block_1_n69            add            a=node:block_1_n66/out:[B, 64, 32], b=node:block_1_ffn/out:[B, 64, 32]                                               out=[B, 64, 32]
+final_norm             layer_norm     x=node:block_1_n69/out:[B, 64, 32]                                                                                   out=[B, 64, 32]
+head                   linear         x=node:final_norm/out:[B, 64, 32]                                                                                    out=[B, 64, 32]
+```
+
+Parameters: 22,440. Architecture follows Wu et al. 2024, "Transolver: A Fast Transformer Solver for PDEs on General Geometries" (ICML 2024, arXiv:2402.02366) and Luo et al. 2025, "Transolver++" (ICML 2025, arXiv:2502.02414); parameter count checked against plain PyTorch: 2 blocks each (attn_norm 64 + fx_proj 1,024 + slice_proj 1,056 + temp_proj 132 + slice_q/k/v 3,072 + out_proj 1,056 + ffn_norm 64 + ffn 4,192 = 10,660) = 21,320, final_norm 64, head 1,056; total = 22,440.
 
 ## Small U-Net
 

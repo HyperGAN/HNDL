@@ -1,0 +1,14 @@
+{
+  "title": "Tiny E(n)-Equivariant Graph Neural Network (EGNN)",
+  "description": "A 2-layer E(3)-equivariant pairwise geometric message-passing network over node features h[B, 12, 32] and 3D coordinates x[B, 12, 3]: exact pairwise differences via broadcast_sub, invariant squared distances, edge MLP via repeat + lin4, equivariant coordinate update, and invariant node update.",
+  "input_shape": {
+    "h": ["B", 12, 32],
+    "x": ["B", 12, 3]
+  },
+  "output_shape": {
+    "h_out": ["B", 12, 32],
+    "x_out": ["B", 12, 3]
+  },
+  "parameters": 14784,
+  "reference": "Architecture follows Satorras, Hoogeboom & Welling 2021, \"E(n) Equivariant Graph Neural Networks\" (ICML 2021, arXiv:2102.09844); parameter count checked against plain PyTorch: 2 EGNN layers each (edge_fc1 65*32+32=2,112 + edge_fc2 32*32+32=1,056 + coord_fc1 32*32+32=1,056 + coord_fc2 32*1=32 + node_fc1 64*32+32=2,080 + node_fc2 32*32+32=1,056 = 7,392); total = 14,784."
+}

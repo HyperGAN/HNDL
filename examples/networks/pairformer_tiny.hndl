@@ -1,0 +1,121 @@
+# AlphaFold 3 / Boltz-2 Pairformer block + Outer Product Mean
+# (Abramson et al., Nature 2024; Passaro et al., Boltz-2 bioRxiv 2025).
+# Joint single representation s[B, N=8, C_s=32], 2D pair representation
+# z[B, N=8, N=8, C_z=16], and MSA representation m[B, S=4, N=8, C_m=16]:
+# Outer Product Mean (rank-5 einsum), Triangle Multiplicative Updates
+# (Outgoing + Incoming via einsum), Triangle Self-Attention (Starting + Ending
+# via fold_batch + repeat(dim=0, interleave=True) + sdpa(..., attn_bias=...)),
+# Pair SwiGLU Transition, and Single Attention with Pair Bias + SwiGLU.
+
+N = 8
+S = 4
+CS = 32
+CZ = 16
+CH = 16
+COPM = 8
+HEADS = 4
+
+
+def lin4(t, out_dim, n0, bias=True):
+    h = fold_batch(t, 1)
+    h = linear(h, out_dim, bias=bias, name="proj")
+    return unfold_batch(h, n0, 1)
+
+
+def outer_product_mean(m_in):
+    mn = layer_norm(m_in, name="norm")
+    a = lin4(mn, COPM, S, bias=True, name="left")
+    b = lin4(mn, COPM, S, bias=True, name="right")
+    op = einsum(a, b, "bsic,bsjd->bijcd", name="contract")
+    op = scale(op, 0.25)
+    op = reshape(op, N, N, 64)
+    return lin4(op, CZ, N, bias=True, name="out")
+
+
+def tri_mul_outgoing(z_in):
+    zn = layer_norm(z_in, name="in_norm")
+    a = mul(sigmoid(lin4(zn, CH, N, bias=False, name="a_gate")), lin4(zn, CH, N, bias=False, name="a_proj"))
+    b = mul(sigmoid(lin4(zn, CH, N, bias=False, name="b_gate")), lin4(zn, CH, N, bias=False, name="b_proj"))
+    m_tri = einsum(a, b, "bikc,bjkc->bijc", name="contract")
+    m_norm = layer_norm(m_tri, name="mid_norm")
+    out_val = lin4(m_norm, CZ, N, bias=False, name="out_proj")
+    g = sigmoid(lin4(zn, CZ, N, bias=False, name="out_gate"))
+    return add(z_in, mul(g, out_val))
+
+
+def tri_mul_incoming(z_in):
+    zn = layer_norm(z_in, name="in_norm")
+    a = mul(sigmoid(lin4(zn, CH, N, bias=False, name="a_gate")), lin4(zn, CH, N, bias=False, name="a_proj"))
+    b = mul(sigmoid(lin4(zn, CH, N, bias=False, name="b_gate")), lin4(zn, CH, N, bias=False, name="b_proj"))
+    m_tri = einsum(a, b, "bkic,bkjc->bijc", name="contract")
+    m_norm = layer_norm(m_tri, name="mid_norm")
+    out_val = lin4(m_norm, CZ, N, bias=False, name="out_proj")
+    g = sigmoid(lin4(zn, CZ, N, bias=False, name="out_gate"))
+    return add(z_in, mul(g, out_val))
+
+
+def tri_attn_starting(z_in):
+    zn = layer_norm(z_in, name="norm")
+    b_raw = lin4(zn, HEADS, N, bias=False, name="bias_proj")
+    b_heads = permute(b_raw, 3, 1, 2)
+    b_tiled = repeat(b_heads, N, dim=0, interleave=True, name="tile_bias")
+    z_row = fold_batch(zn, 1)
+    q = linear(z_row, CZ, bias=False, name="q_proj")
+    k = linear(z_row, CZ, bias=False, name="k_proj")
+    v = linear(z_row, CZ, bias=False, name="v_proj")
+    g = sigmoid(linear(z_row, CZ, bias=True, name="g_proj"))
+    y = sdpa(q, k, v, HEADS, attn_bias=b_tiled, name="sdpa")
+    o = linear(mul(g, y), CZ, bias=False, name="o_proj")
+    return add(z_in, unfold_batch(o, N, 1))
+
+
+def tri_attn_ending(z_in):
+    zn = layer_norm(z_in, name="norm")
+    b_raw = lin4(zn, HEADS, N, bias=False, name="bias_proj")
+    # AF3 Alg. 14 Ending Node uses transposed pair bias b_ki for query i, key k
+    b_heads = permute(b_raw, 3, 2, 1)
+    b_tiled = repeat(b_heads, N, dim=0, interleave=True, name="tile_bias")
+    z_col = fold_batch(zn, 2)
+    q = linear(z_col, CZ, bias=False, name="q_proj")
+    k = linear(z_col, CZ, bias=False, name="k_proj")
+    v = linear(z_col, CZ, bias=False, name="v_proj")
+    g = sigmoid(linear(z_col, CZ, bias=True, name="g_proj"))
+    y = sdpa(q, k, v, HEADS, attn_bias=b_tiled, name="sdpa")
+    o = linear(mul(g, y), CZ, bias=False, name="o_proj")
+    return add(z_in, unfold_batch(o, N, 2))
+
+
+def pair_transition(z_in):
+    zn = layer_norm(z_in, name="norm")
+    zf = fold_batch(zn, 1)
+    out = swiglu(zf, 32, bias=False, name="ffn")
+    return add(z_in, unfold_batch(out, N, 1))
+
+
+def single_attn_pair_bias(s_in, z_in):
+    sn = layer_norm(s_in, name="s_norm")
+    zn = layer_norm(z_in, name="z_norm")
+    p_bias = permute(lin4(zn, HEADS, N, bias=False, name="pair_bias"), 3, 1, 2)
+    q = linear(sn, CS, bias=True, name="q_proj")
+    k = linear(sn, CS, bias=False, name="k_proj")
+    v = linear(sn, CS, bias=False, name="v_proj")
+    g = sigmoid(linear(sn, CS, bias=True, name="g_proj"))
+    y = sdpa(q, k, v, HEADS, attn_bias=p_bias, name="sdpa")
+    o = linear(mul(g, y), CS, bias=False, name="o_proj")
+    return add(s_in, o)
+
+
+def single_transition(s_in):
+    sn = layer_norm(s_in, name="norm")
+    return add(s_in, swiglu(sn, 64, bias=False, name="ffn"))
+
+
+z = add(z, outer_product_mean(m, name="opm"))
+z = tri_mul_outgoing(z, name="tri_out")
+z = tri_mul_incoming(z, name="tri_in")
+z = tri_attn_starting(z, name="tri_start")
+z = tri_attn_ending(z, name="tri_end")
+z_out = pair_transition(z, name="pair_ffn")
+
+s = single_attn_pair_bias(s, z_out, name="single_attn")
+s_out = single_transition(s, name="single_ffn")

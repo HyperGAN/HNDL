@@ -1,0 +1,56 @@
+# Transolver / Transolver++ Physics-Attention PDE Transformer
+# (Wu et al., ICML 2024 arXiv:2402.02366; Luo et al., ICML 2025 arXiv:2502.02414).
+# Unstructured mesh x[B, N=64, C=32] with H=4 heads (d=8) and M=8 physical slices:
+# Ada-Temp soft slice weights via broadcast_div + softmax, weighted slice pooling
+# via einsum("bhnm,bhnd->bhmd") + broadcast_div(..., eps=1e-5), O(M^2) multi-head
+# slice SDPA, and soft deslice back to mesh points via einsum("bhnm,bhmd->bhnd").
+
+N = 64
+C = 32
+HEADS = 4
+DH = 8
+M = 8
+FFN = 64
+
+
+def transolver_block(x):
+    h = layer_norm(x, name="attn_norm")
+    fx_flat = linear(h, C, bias=False, name="fx_proj")
+    fx = permute(reshape(fx_flat, N, HEADS, DH), 2, 1, 3)
+
+    # Learned slice logits [B, H, N, M] with Transolver++ adaptive temperature [B, H, N, 1]
+    logits_flat = linear(h, C, bias=True, name="slice_proj")
+    logits = permute(reshape(logits_flat, N, HEADS, M), 2, 1, 3)
+    tau_raw = linear(h, HEADS, bias=True, name="temp_proj")
+    tau_pos = add(softplus(tau_raw), constant(tau_raw, N, HEADS, value=0.5))
+    tau = permute(reshape(tau_pos, N, HEADS, 1), 2, 1, 3)
+    w = softmax(broadcast_div(logits, tau, eps=1e-5, name="temp_div"), dim=-1, name="slice_weights")
+
+    # Normalized soft slice aggregation: S = (W^T @ F) / (sum_N(W) + eps)
+    slice_num = einsum(w, fx, "bhnm,bhnd->bhmd", name="slice_agg")
+    slice_den = transpose(sum(w, 2, keepdim=True), 2, 3)
+    slices = broadcast_div(slice_num, slice_den, eps=1e-5, name="slice_norm")
+
+    # Multi-head self-attention over M=8 physical slice tokens
+    s_tok = reshape(permute(slices, 2, 1, 3), M, C)
+    q = linear(s_tok, C, bias=False, name="slice_q")
+    k = linear(s_tok, C, bias=False, name="slice_k")
+    v = linear(s_tok, C, bias=False, name="slice_v")
+    s_attn = sdpa(q, k, v, HEADS, name="slice_sdpa")
+    s_out = permute(reshape(s_attn, M, HEADS, DH), 2, 1, 3)
+
+    # Soft deslice back to N=64 mesh points
+    desliced = einsum(w, s_out, "bhnm,bhmd->bhnd", name="deslice")
+    out = reshape(permute(desliced, 2, 1, 3), N, C)
+    x = add(x, linear(out, C, bias=True, name="out_proj"))
+
+    h2 = layer_norm(x, name="ffn_norm")
+    return add(x, feed_forward(h2, FFN, activation="gelu", name="ffn"))
+
+
+h = x
+for _ in range(2):
+    h = transolver_block(h, name="block")
+
+h = layer_norm(h, name="final_norm")
+linear(h, C, bias=True, name="head")
