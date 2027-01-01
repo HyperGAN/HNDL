@@ -1,0 +1,9 @@
+{
+  "title": "Tiny Liquid AI LFM2 Hybrid ShortConv + GQA Causal Decoder",
+  "description": "A 64-token, 4-layer hybrid causal decoder implementing Liquid AI's LFM2 architecture: three double-gated causal Lfm2ShortConv layers ([B, C, X_tilde] = chunk(in_proj(rms_norm(x)), 3) -> out_proj(C * causal_dw_conv1d(B * X_tilde, k=3))) interleaved 3:1 with a GQA attention layer (4 query heads, 2 KV heads, per-head QK-RMSNorm, RoPE), pre-RMSNorm, and bias-free SwiGLU blocks with full token-by-token InferenceCache streaming.",
+  "input_shape": ["B", 64],
+  "output_shape": ["B", 64, 256],
+  "input_dtype": "int64",
+  "parameters": 903488,
+  "reference": "Architecture follows Liquid AI 2025, \"LFM2 Technical Report\" (arXiv:2511.23404, HF LiquidAI/LFM2-2.6B, transformers/models/lfm2/modeling_lfm2.py); parameter count checked against plain PyTorch: tok_emb 256·128 = 32,768, 3 conv blocks each (operator_norm 128 + in_proj 128·384 = 49,152 + depthwise conv 128·3 = 384 + out_proj 128·128 = 16,384 + ffn_norm 128 + SwiGLU 3·128·384 = 147,456 = 213,632 -> 640,896), 1 GQA block (operator_norm 128 + q/o 2·16,384 + k/v 2·8,192 + qk_norm 2·32 + ffn_norm 128 + SwiGLU 147,456 = 196,928), final RMSNorm 128, lm_head 32,768; total 903,488."
+}

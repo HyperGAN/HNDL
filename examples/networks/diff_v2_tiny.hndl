@@ -1,0 +1,45 @@
+# Tiny Differential Transformer V2 (Microsoft Research, Jan 2026,
+# huggingface.co/blog/microsoft/diff-attn-v2) causal decoder composed purely
+# from existing HNDL primitives.
+# Uses 2*H GQA query heads sharing H_kv KV heads via a single fused causal
+# sdpa call (2 query heads per differential pair), combines paired outputs as
+# O_1 - sigmoid(W_lambda h) * O_2 with token-specific head-wise lambda(h) and
+# WITHOUT V1's per-head RMSNorm or (1 - lambda_init) rescaling, followed by
+# o_proj and bias-free SwiGLU FFN.
+
+D = 128
+HEADS = 4
+Q_HEADS = 2 * HEADS
+KV_HEADS = 2
+HEAD_DIM = D // HEADS
+Q_DIM = Q_HEADS * HEAD_DIM
+KV_DIM = KV_HEADS * HEAD_DIM
+FFN = 384
+
+def diff_v2_block(x):
+    h = rms_norm(x, name="attn_norm")
+    q = rope(linear(h, Q_DIM, bias=False, name="q_proj"), heads=Q_HEADS, name="rope_q")
+    k = rope(linear(h, KV_DIM, bias=False, name="k_proj"), heads=KV_HEADS, name="rope_k")
+    v = linear(h, KV_DIM, bias=False, name="v_proj")
+    attn = sdpa(q, k, v, Q_HEADS, kv_heads=KV_HEADS, causal=True, name="attn")
+
+    lam = sigmoid(linear(h, HEADS, bias=False, name="lam_proj"))
+    l0, l1, l2, l3 = chunk(lam, HEADS, dim=2)
+    a0_1, a0_2, a1_1, a1_2, a2_1, a2_2, a3_1, a3_2 = chunk(attn, Q_HEADS, dim=2)
+    d0 = sub(a0_1, broadcast_mul(l0, a0_2))
+    d1 = sub(a1_1, broadcast_mul(l1, a1_2))
+    d2 = sub(a2_1, broadcast_mul(l2, a2_2))
+    d3 = sub(a3_1, broadcast_mul(l3, a3_2))
+    o = linear(concat(d0, d1, d2, d3, axis=2), D, bias=False, name="o_proj")
+
+    x = add(x, o)
+    return add(x, swiglu(rms_norm(x, name="ffn_norm"), FFN, bias=False, name="ffn"))
+
+
+x = embedding(256, D, name="tok_emb")
+
+for _ in range(4):
+    x = diff_v2_block(x, name="block")
+
+rms_norm(x, name="final_norm")
+linear(bias=False, name="lm_head")

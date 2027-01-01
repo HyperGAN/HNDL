@@ -1,0 +1,9 @@
+{
+  "title": "Tiny Tensor Product Attention (TPA / T6) Causal Decoder",
+  "description": "A 64-token, 4-layer causal decoder implementing Tensor Product Attention (TPA / T6): each layer factorizes queries, keys, and values per token into contextual low-rank outer products (R_Q=4, R_K=2, R_V=2 over 4 heads of dim 32), applies RoPE directly to the B_Q and B_K rank factors before rank-4 matmul contraction and 1/R scaling, and follows with causal SDPA, output projection, pre-RMSNorm, and bias-free SwiGLU blocks.",
+  "input_shape": ["B", 64],
+  "output_shape": ["B", 64, 256],
+  "input_dtype": "int64",
+  "parameters": 869504,
+  "reference": "Architecture follows Zhang et al. 2025 (NeurIPS 2025 Spotlight), \"Tensor Product Attention Is All You Need\" (TPA / T6, arXiv:2501.06425); parameter count checked against plain PyTorch: tok_emb 256·128 = 32,768, 4 blocks with (attn_norm 128 + w_aq 128·16 = 2,048 + w_bq 128·128 = 16,384 + w_ak 128·8 = 1,024 + w_bk 128·64 = 8,192 + w_av 128·8 = 1,024 + w_bv 128·64 = 8,192 + o_proj 128·128 = 16,384 + ffn_norm 128 + SwiGLU 3·128·384 = 147,456) = 4·200,960 = 803,840, final RMSNorm 128, lm_head 32,768; total 869,504."
+}
