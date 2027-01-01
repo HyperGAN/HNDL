@@ -1,0 +1,44 @@
+# E(n)-Equivariant Graph Neural Network (EGNN, Satorras et al., ICML 2021, arXiv:2102.09844)
+# over node features h[B, N=12, D=32] and 3D coordinates x[B, N=12, 3].
+# Computes exact E(3)-equivariant pairwise differences via broadcast_sub, invariant
+# squared distances d2_ij, edge MLP via repeat + lin4, equivariant coordinate update
+# x_i' = x_i + mean_j(dx_ij * phi_x(m_ij)), and invariant node update h_i' = h_i + phi_h([h_i, sum_j m_ij]).
+
+N = 12
+D = 32
+
+
+def lin4(t, out_dim, n0, bias=True):
+    f = fold_batch(t, 1)
+    f = linear(f, out_dim, bias=bias, name="proj")
+    return unfold_batch(f, n0, 1)
+
+
+def egnn_layer(h_in, x_in):
+    # Pairwise coordinate differences dx[b, i, j] = x[b, i] - x[b, j]
+    dx = broadcast_sub(reshape(x_in, N, 1, 3), reshape(x_in, 1, N, 3), name="coord_diff")
+    d2 = sum(mul(dx, dx), 3, keepdim=True, name="dist_sq")
+
+    # Edge messages m_ij = phi_e([h_i, h_j, ||x_i - x_j||^2])
+    h_i = repeat(reshape(h_in, N, 1, D), N, dim=2, name="rep_hi")
+    h_j = repeat(reshape(h_in, 1, N, D), N, dim=1, name="rep_hj")
+    edge_in = concat(h_i, h_j, d2, axis=3)
+    m = silu(lin4(edge_in, D, N, bias=True, name="edge_fc1"))
+    m = silu(lin4(m, D, N, bias=True, name="edge_fc2"))
+
+    # Equivariant coordinate update (dx_ii == 0 identically)
+    cw_h = silu(lin4(m, D, N, bias=True, name="coord_fc1"))
+    cw = lin4(cw_h, 1, N, bias=False, name="coord_fc2")
+    x_delta = mean(broadcast_mul(dx, cw), 2, name="coord_agg")
+    x_next = add(x_in, x_delta, name="coord_update")
+
+    # Invariant node update
+    m_agg = sum(m, 2, name="node_agg")
+    node_in = concat(h_in, m_agg, axis=2)
+    h_delta = linear(silu(linear(node_in, D, bias=True, name="node_fc1")), D, bias=True, name="node_fc2")
+    h_next = add(h_in, h_delta, name="node_update")
+    return h_next, x_next
+
+
+h, x = egnn_layer(h, x, name="layer0")
+h_out, x_out = egnn_layer(h, x, name="layer1")

@@ -1,0 +1,15 @@
+{
+  "title": "Tiny AlphaFold 3 / Boltz-2 Pairformer Block with Outer Product Mean",
+  "description": "Joint single-representation s[B, 8, 32], 2D pair-representation z[B, 8, 8, 16], and MSA m[B, 4, 8, 16] Pairformer block composed from general pairwise primitives: rank-5 einsum Outer Product Mean, Outgoing and Incoming Triangle Multiplicative Updates (einsum), Starting and Ending Triangle Self-Attention (fold_batch + repeat(dim=0, interleave=True) + sdpa(..., attn_bias=...)), Pair SwiGLU Transition, and Single Attention with Pair Bias.",
+  "input_shape": {
+    "s": ["B", 8, 32],
+    "z": ["B", 8, 8, 16],
+    "m": ["B", 4, 8, 16]
+  },
+  "output_shape": {
+    "s_out": ["B", 8, 32],
+    "z_out": ["B", 8, 8, 16]
+  },
+  "parameters": 20448,
+  "reference": "Architecture follows Abramson et al. 2024, \"Accurate structure prediction of biomolecular interactions with AlphaFold 3\" (Nature 630, 493-500, Alg. 9, 11-14, 17, 24) and Passaro et al. 2025, \"Boltz-2\" (bioRxiv:2025.06.14.659707); parameter count checked against plain PyTorch: OuterProductMean 1,344 + TriMulOutgoing 1,600 + TriMulIncoming 1,600 + TriAttnStarting 1,392 + TriAttnEnding 1,392 + PairTransition 1,568 + SingleAttnPairBias 5,344 + SingleTransition 6,208 = 20,448."
+}

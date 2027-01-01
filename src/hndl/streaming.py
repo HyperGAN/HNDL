@@ -14,8 +14,8 @@ _TOKENWISE = frozenset({
     "leaky_relu", "quick_gelu", "hardswish", "mish", "softplus", "clamp",
     "identity", "dropout", "drop_path",
     "layer_norm", "rms_norm", "l2_norm", "softmax", "sinkhorn", "dy_tanh", "learned_scale",
-    "scale", "cast", "add", "sub", "mul", "broadcast_mul", "broadcast_add", "where",
-    "zeros_like", "stop_grad", "birkhoff_mix", "matmul", "transpose", "sum", "mean",
+    "scale", "cast", "add", "sub", "mul", "broadcast_mul", "broadcast_add", "broadcast_sub", "broadcast_div", "where",
+    "zeros_like", "stop_grad", "birkhoff_mix", "matmul", "einsum", "transpose", "repeat", "sum", "mean",
     "swiglu", "feed_forward", "moe", "product_key_experts", "adaptive_norm", "adaln_zero", "split",
     "chunk", "concat", "stack", "flip", "query_merge", "quantize", "sinusoidal_embed", "cumsum", "shift",
 })
@@ -194,6 +194,17 @@ def _axes_info(model, *, input_axes=None):
         elif alias == "flip":
             if (layer.dim % len(input_shape)) in {0, 1}:
                 raise HNDLError("E_UNSUPPORTED", "incremental flip cannot mix the batch or sequence axis")
+        elif alias == "repeat":
+            if (layer.dim % len(input_shape)) in {0, 1}:
+                raise HNDLError("E_UNSUPPORTED", "incremental repeat cannot mix the batch or sequence axis")
+        elif alias in {"broadcast_sub", "broadcast_div"}:
+            if len(streaming) == 1:
+                other = "b" if streaming[0] == "a" else "a"
+                if node.input_shapes[other][1] != 1:
+                    raise HNDLError(
+                        "E_UNSUPPORTED",
+                        f"incremental {alias} non-streaming operand must have extent 1 along the sequence axis",
+                    )
         elif alias == "rope":
             if (
                 getattr(layer, "spatial_shape", (0, 0)) != (0, 0)
@@ -232,6 +243,31 @@ def _axes_info(model, *, input_axes=None):
         elif alias == "matmul":
             if len(input_shape) < 4 or len(streaming) != len(node.inputs):
                 raise HNDLError("E_UNSUPPORTED", "incremental matmul cannot mix the batch or sequence axis")
+        elif alias == "einsum":
+            a_sub, b_sub, out_sub = layer._a_sub, layer._b_sub, layer._out_sub
+            if len(streaming) == 2:
+                seq_sym = a_sub[1]
+                valid_stream = (
+                    b_sub[1] == seq_sym
+                    and out_sub[1] == seq_sym
+                    and seq_sym not in a_sub[2:]
+                    and seq_sym not in b_sub[2:]
+                    and seq_sym not in out_sub[2:]
+                )
+            else:
+                s_sub, c_sub = (a_sub, b_sub) if streaming[0] == "a" else (b_sub, a_sub)
+                seq_sym = s_sub[1]
+                valid_stream = (
+                    out_sub[1] == seq_sym
+                    and seq_sym not in c_sub
+                    and seq_sym not in s_sub[2:]
+                    and seq_sym not in out_sub[2:]
+                )
+            if not valid_stream:
+                raise HNDLError(
+                    "E_UNSUPPORTED",
+                    f"incremental einsum {node.id!r} cannot contract or mix the batch or sequence axis",
+                )
         elif alias == "transpose":
             if layer.dim0 in {0, 1} or layer.dim1 in {0, 1}:
                 raise HNDLError("E_UNSUPPORTED", "incremental transpose cannot mix the batch or sequence axis")

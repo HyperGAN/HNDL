@@ -1,0 +1,8 @@
+{
+  "title": "Tiny TabPFN v2 Alternating-Axis Tabular Transformer",
+  "description": "A 2-layer TabPFN v2 tabular foundation model over [B, R=16 (12 train + 4 test), C=6, D=32] alternating Feature-wise Attention across columns per row (fold_batch(1)) and Sample-wise Attention across rows per column (transpose + fold_batch(1)) with exact train-only KV slicing so test rows attend strictly to training rows with zero test-row leakage and exact row/column permutation equivariance.",
+  "input_shape": ["B", 16, 6, 32],
+  "output_shape": ["B", 16, 6, 32],
+  "parameters": 26272,
+  "reference": "Architecture follows Hollmann et al. 2025, \"Accurate predictions on small data with a tabular foundation model\" (TabPFN v2, Nature 637, 319-326, DOI:10.1038/s41586-024-08328-6); parameter count checked against plain PyTorch: 2 layers each (feat_attn 64+4*1,024=4,160 + samp_attn 64+4*1,024=4,160 + cell_mlp 64+2,112+2,080=4,256 = 12,576) = 25,152, final_norm 64, head 1,056; total = 26,272."
+}

@@ -804,6 +804,16 @@ def _compute_node_flops(
         batch_elems = math.prod(out_s[:-2])
         return 2 * batch_elems * m * k_dim * n_dim
 
+    if alias == "einsum":
+        lhs, _ = args["equation"].split("->")
+        a_sub, b_sub = lhs.split(",")
+        dims: dict[str, int] = {}
+        for sym, ext in zip(a_sub, in_shapes["a"]):
+            dims[sym] = ext
+        for sym, ext in zip(b_sub, in_shapes["b"]):
+            dims[sym] = ext
+        return 2 * math.prod(dims.values())
+
     if alias == "feed_forward":
         din = in_shapes["x"][-1]
         hidden = int(args.get("hidden") or args.get("hidden_features") or (din * args.get("expansion", 4)))
@@ -1324,7 +1334,7 @@ def _compute_node_flops(
         apply_flops = 2 * b * h_eff * t * num_blocks * block_size * block_size
         return gen_flops + exp_flops + apply_flops
 
-    if alias in ("stop_grad", "shift", "patch_unfold", "patch_fold", "fold_batch", "unfold_batch", "flip"):
+    if alias in ("stop_grad", "shift", "patch_unfold", "patch_fold", "fold_batch", "unfold_batch", "flip", "repeat"):
         return 0
 
     if alias in ("zeros_like", "cumsum"):
@@ -1342,8 +1352,11 @@ def _compute_node_flops(
     if alias in ("relu", "clamp", "where"):
         return 1 * out_elements
 
-    if alias in ("add", "sub", "mul", "broadcast_add", "broadcast_mul"):
+    if alias in ("add", "sub", "mul", "broadcast_add", "broadcast_mul", "broadcast_sub"):
         return 1 * out_elements
+
+    if alias == "broadcast_div":
+        return (2 if args.get("eps", 0.0) != 0.0 else 1) * out_elements
 
     return 2 * out_elements
 
