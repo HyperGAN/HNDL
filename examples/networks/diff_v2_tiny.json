@@ -1,0 +1,9 @@
+{
+  "title": "Tiny Differential Transformer V2 Causal Decoder",
+  "description": "A 64-token, 4-layer causal decoder implementing Microsoft Research's Differential Transformer V2: 2*H=8 GQA query heads sharing H_kv=2 KV heads via a single fused causal sdpa call (adjacent pairs sharing the same KV head), combined via O_1 - sigmoid(W_lambda h) * O_2 with token-specific head-wise lambda(h) and without V1's per-head RMSNorm or (1 - lambda_init) rescaling, followed by o_proj, pre-RMSNorm, and bias-free SwiGLU blocks.",
+  "input_shape": ["B", 64],
+  "output_shape": ["B", 64, 256],
+  "input_dtype": "int64",
+  "parameters": 920704,
+  "reference": "Architecture follows Ye, Dong, Sun & Wei (Microsoft Research, Jan 2026), \"Differential Transformer V2\" (huggingface.co/blog/microsoft/diff-attn-v2); parameter count checked against plain PyTorch: tok_emb 256·128 = 32,768, 4 blocks with (attn_norm 128 + q_proj 128·256 = 32,768 + k_proj 128·64 = 8,192 + v_proj 128·64 = 8,192 + lam_proj 128·4 = 512 + o_proj 128·128 = 16,384 + ffn_norm 128 + SwiGLU 3·128·384 = 147,456) = 4·213,760 = 855,040, final RMSNorm 128, lm_head 32,768; total 920,704."
+}

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add bundled Wave 1 pure-composition LLM and hybrid sequence example network recipes `tpa_tiny` (Tensor Product Attention / T6, `arXiv:2501.06425`), `lfm2_tiny` (Liquid AI LFM2 3:1 `ShortConv`/GQA hybrid, `arXiv:2511.23404`), and `diff_v2_tiny` (Differential Transformer V2 single fused GQA `sdpa` with token-specific head-wise `lambda`), plus independent CPU/CUDA forward, backward, `InferenceCache` streaming, architectural invariant, `prepare_for_export`, and standalone PyTorch export parity tests (`tests/papers/test_tpa_lfm2_diffv2_papers.py`).
+
 ## 0.20.0 (2026-12-30)
 
 - Resolve flat built-in parameter ties statically in `hndl.profile` without importing `torch` (falling back to meta-device `hndl.torch` only for custom, `spectral_norm`, or structured-IR ties), restoring Torch-free cold CLI inspection (`hndl check examples/networks`) across all 49 bundled recipes, and update the [Architectural Breakthroughs & Emergent-Architecture Roadmap](reports/arxiv-architectural-breakthroughs-2026-12-28.md) to the final 24/24 Shipped & Verified scoreboard.
