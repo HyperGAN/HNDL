@@ -37,7 +37,7 @@ and the [authored networks](docs/networks.md) are generated from the code.
   L2/Huber associative losses, optional gradient clipping, surprise momentum and
   forgetting gates, exact chunk-aligned and token-by-token `InferenceCache`
   streaming, static fast-weight state profiling, IR alignment, and standalone
-  PyTorch codegen), and structured higher-order invertible autoregressive
+  PyTorch codegen), structured higher-order invertible autoregressive
   normalizing flows `affine_flow(cond_macro, x, ...)` / `ops.affine_flow(...)`
   (`flow_block@1` / `FlowBlockModule` / `invert_flow`, supporting arbitrary
   causal conditioner subgraphs with single `[B, T, 2*D]` or 2-output
@@ -45,7 +45,14 @@ and the [authored networks](docs/networks.md) are generated from the code.
   `scale_clamp`, fp32/fp64 Jacobian accumulation, fast `InferenceCache`
   KV-cached and exact prefix-fallback `.inverse()` sampling, `const`
   conditioning, `prepare_for_export`, and standalone PyTorch codegen with
-  both `forward` and `.inverse()`).
+  both `forward` and `.inverse()`), and structured higher-order explicit
+  input-gradient / energy-based blocks `input_grad(fn_macro, x, ...)` /
+  `ops.input_grad(...)` (`grad_block@1` / `GradBlockModule`, returning
+  `(out, grad_x)` for arbitrary rank-2–5 subgraphs with `const` conditioning,
+  `create_graph="auto"|"always"|"never"`, `SDPBackend.MATH` double-backward
+  and activation-checkpoint recomputation safety, `loop()` composition,
+  Torch-free 3× FLOP and conditional-tie profiling, `prepare_for_export`, and
+  standalone zero-HNDL `_GradBlock` codegen).
 - Bidirectional inference for widths, reshape products, convolution and pooling
   arithmetic, split/concat extents, sequence lengths, and the exact `up2` and
   `down2` policies. Contradictions fail; the resolver does not choose arbitrary

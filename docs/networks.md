@@ -2514,6 +2514,108 @@ head                     deconv        x=node:n69/out:[B, 32, 8, 8]             
 
 Parameters: 13,729. Architecture follows Hao et al. 2024, "DPOT: Auto-Regressive Denoising Operator Transformer for Large-Scale PDE Pre-Training" (arXiv:2403.03542, ICML 2024) and Guibas et al. 2022, "Adaptive Fourier Neural Operators: Efficient Token Mixers for Transformers" (arXiv:2111.13587, ICLR 2022); parameter count checked against plain PyTorch: patch_embed 32·3·2·2+32 = 416, 2 AFNO blocks each (norm1 64, fc1 complex block-diagonal 2·(4·16·8+64) = 1,152, fc2 complex block-diagonal 2·(4·8·16+32) = 1,088, norm2 64, mlp 32·64+64+64·32+32 = 4,192; block total 6,560) = 13,120, final_norm 64, head 32·1·2·2+1 = 129; total 416 + 13,120 + 64 + 129 = 13,729.
 
+## Tiny Energy-Based Transformer (EBT)
+
+Bi-level Energy-Based Transformer over context tokens x[B, 8, 32] and candidate tokens z[B, 8, 32]: wraps a 2-layer Pre-RMSNorm SwiGLU RoPE Transformer scalar compatibility energy inside input_grad() and iterates K=3 gradient-descent refinement steps inside loop() with full 2nd-order outer BPTT and runtime loop_steps test-time compute scaling.
+
+`examples/networks/ebt_tiny.hndl`
+
+```python
+# Energy-Based Transformer (EBT, Gladstone et al., 2025, arXiv:2507.02092)
+# Context sequence x[B, T=8, D=32] + candidate sequence z[B, T=8, D=32].
+# A 2-layer Pre-RMSNorm SwiGLU RoPE Transformer scores joint compatibility energy E_theta(x, z),
+# differentiated w.r.t. z via input_grad(...) and minimized over K=3 GD steps inside loop().
+
+def ebt_energy(z_cand, ctx):
+    h = concat(ctx, z_cand, axis=1, name="joint_seq")
+    h = transformer_block(
+        h, 4, norm="rms_norm", ffn_kind="swiglu", mlp_ratio=2, bias=False, rope=True, name="tf0"
+    )
+    h = transformer_block(
+        h, 4, norm="rms_norm", ffn_kind="swiglu", mlp_ratio=2, bias=False, rope=True, name="tf1"
+    )
+    h = rms_norm(h, name="final_norm")
+    pooled = mean(h, 1, name="pool")
+    return linear(pooled, 1, bias=False, name="energy_head")
+
+
+def ebt_step(z_cur, ctx):
+    _, g = input_grad(ebt_energy, z_cur, const={"ctx": ctx}, name="energy_grad")
+    return sub(z_cur, scale(g, 0.1, name="step_grad"), name="gd_update")
+
+
+out = loop(ebt_step, z, const={"ctx": x}, steps=3, name="ebt_loop")
+```
+
+Input `x=['B', 8, 32]`, `z=['B', 8, 32]` → output `['B', 8, 32]`.
+
+```text
+Network: x=[B, 8, 32], z=[B, 8, 32] -> [B, 8, 32]  dtype=float32
+name      operation  input shapes                                      output shapes
+ebt_loop  loop(x3)   z_cur=input:z:[B, 8, 32], ctx=input:x:[B, 8, 32]  z_cur=[B, 8, 32]
+```
+
+Parameters: 20,672. Architecture follows Gladstone et al. 2025, "Energy-Based Transformers are Scalable Learners and Thinkers" (arXiv:2507.02092); parameter count checked against plain PyTorch: 2 Transformer blocks each (norm1 32 + norm2 32 + q/k/v/o 4*32*32=4,096 + SwiGLU gate/up/down 3*32*64=6,144 = 10,304) + final_norm 32 + energy_head 32 = 20,672.
+
+## Tiny Conservative E(3)-Equivariant Force Field (EGNN + input_grad)
+
+Conservative molecular/atomic force field over node features h[B, 12, 32] and 3D coordinates coords[B, 12, 3]: wraps a 2-layer strictly E(3)-invariant pairwise EGNN potential energy subgraph inside input_grad() to emit energy[B, 1] and exact conservative forces force[B, 12, 3] = -grad_coords E_theta(h, coords) obeying SO(3)+translation equivariance and Newton's 3rd law.
+
+`examples/networks/egnn_force_tiny.hndl`
+
+```python
+# Conservative E(3)-Equivariant Molecular Force Field (EGNN + input_grad)
+# Wraps a 2-layer strictly E(3)-invariant EGNN potential energy subgraph E_theta(h, coords)
+# inside input_grad(egnn_energy, coords, const={"h": h}) to guarantee exact conservative
+# forces F = -grad_coords E_theta(h, coords), exact SO(3)+translation equivariance,
+# Newton's 3rd law (sum_i F_i = 0), zero net torque, and 2nd-order force-matching BPTT.
+
+N = 12
+D = 32
+
+
+def lin4(t, out_dim, n0, bias=True):
+    f = fold_batch(t, 1)
+    f = linear(f, out_dim, bias=bias, name="proj")
+    return unfold_batch(f, n0, 1)
+
+
+def inv_egnn_layer(h_in, d2):
+    h_i = repeat(reshape(h_in, N, 1, D), N, dim=2, name="rep_hi")
+    h_j = repeat(reshape(h_in, 1, N, D), N, dim=1, name="rep_hj")
+    edge_in = concat(h_i, h_j, d2, axis=3)
+    m = silu(lin4(edge_in, D, N, bias=True, name="edge_fc1"))
+    m = silu(lin4(m, D, N, bias=True, name="edge_fc2"))
+    m_agg = sum(m, 2, name="node_agg")
+    node_in = concat(h_in, m_agg, axis=2)
+    h_delta = linear(silu(linear(node_in, D, bias=True, name="node_fc1")), D, bias=True, name="node_fc2")
+    return add(h_in, h_delta, name="node_update")
+
+
+def egnn_energy(x_in, h):
+    dx = broadcast_sub(reshape(x_in, N, 1, 3), reshape(x_in, 1, N, 3), name="coord_diff")
+    d2 = sum(mul(dx, dx), 3, keepdim=True, name="dist_sq")
+    h1 = inv_egnn_layer(h, d2, name="layer0")
+    h2 = inv_egnn_layer(h1, d2, name="layer1")
+    node_e = linear(silu(linear(h2, D, bias=True, name="readout_fc1")), 1, bias=True, name="readout_fc2")
+    return sum(node_e, 1, name="total_energy")
+
+
+energy, neg_force = input_grad(egnn_energy, coords, const={"h": h}, name="conservative_force")
+force = scale(neg_force, -1.0, name="force_neg")
+```
+
+Input `h=['B', 12, 32]`, `coords=['B', 12, 3]` → output `energy=['B', 1]`, `force=['B', 12, 3]`.
+
+```text
+Network: h=[B, 12, 32], coords=[B, 12, 3] -> energy=[B, 1], force=[B, 12, 3]  dtype=float32
+name                operation                      input shapes                                      output shapes
+conservative_force  grad_block(create_graph=auto)  x=input:coords:[B, 12, 3], h=input:h:[B, 12, 32]  out=[B, 1], grad_x=[B, 12, 3]
+force_neg           scale                          x=node:conservative_force/grad_x:[B, 12, 3]       out=[B, 12, 3]
+```
+
+Parameters: 13,697. Combines Satorras, Hoogeboom & Welling 2021 (arXiv:2102.09844) invariant EGNN message passing with exact energy-conserving force differentiation F = -grad_x E_theta(h, x) via input_grad (as in eSEN / MACE / NequIP); parameter count checked against plain PyTorch: 2 invariant EGNN layers each (edge_fc1 65*32+32=2,112 + edge_fc2 32*32+32=1,056 + node_fc1 64*32+32=2,080 + node_fc2 32*32+32=1,056 = 6,304) + readout_fc1 1,056 + readout_fc2 33 = 13,697.
+
 ## Tiny E(n)-Equivariant Graph Neural Network (EGNN)
 
 A 2-layer E(3)-equivariant pairwise geometric message-passing network over node features h[B, 12, 32] and 3D coordinates x[B, 12, 3]: exact pairwise differences via broadcast_sub, invariant squared distances, edge MLP via repeat + lin4, equivariant coordinate update, and invariant node update.
@@ -2797,6 +2899,65 @@ lm_head                  linear         x=node:final_norm/out:[B, 32, 64]       
 ```
 
 Parameters: 156,800. Architecture follows Cheng et al. 2026 (DeepSeek-AI & Peking Univ.), "Conditional Memory via Scalable Lookup: A New Axis of Sparsity for Large Language Models" (arXiv:2601.07372); parameter count: tok_emb 256·64 = 16,384, 2 transformer layers (each 64 + 4·64·64 + 64 + 3·64·192 = 53,376 -> 106,752), Engram memory (2·131·16 + 2·137·16 + 2·64·64 + 3·64 + 64·4 = 17,216), final RMSNorm 64, lm_head 64·256 = 16,384; total 156,800.
+
+## Tiny Equilibrium Matching Explicit Energy (EqM-E)
+
+Time-free Equilibrium Matching explicit energy model over latent tokens z[B, 8, 32] and conditioning vector cond[B, 32]: computes dot-product explicit energy g_theta(z; cond) through an AdaLN-Zero modulated Transformer wrapped in input_grad(), iterated over K=3 Nesterov Accelerated Gradient Descent (NAGD) steps with gradient-norm adaptive halting inside loop().
+
+`examples/networks/eqm_energy_tiny.hndl`
+
+```python
+# Equilibrium Matching Explicit Energy (EqM-E, Wang & Du, 2025, arXiv:2510.02300)
+# Time-free explicit scalar energy g_theta(z; cond) over latent tokens z[B, T=8, D=32]
+# and class/conditioning vector cond[B, D=32], differentiated via input_grad(...) and
+# refined via K=3 Nesterov Accelerated Gradient Descent (NAGD) steps with adaptive halt_port inside loop().
+
+def eqm_energy(z_in, c):
+    h, gate = adaln_zero(z_in, c, name="adaln")
+    h = transformer_block(
+        h, 4, norm="rms_norm", ffn_kind="swiglu", mlp_ratio=2, bias=False, rope=True, name="tf0"
+    )
+    h = add(h, mul(z_in, gate, name="gate_skip"), name="mod_out")
+    h = rms_norm(h, name="final_norm")
+    phi = linear(h, 32, bias=False, name="energy_proj")
+    dot = mul(z_in, phi, name="energy_dot")
+    tok_e = mean(dot, 2, name="energy_dim_mean")
+    return mean(tok_e, 1, keepdim=True, name="energy_scalar")
+
+
+def eqm_nagd_step(z, v, c):
+    z_look = add(z, scale(v, 0.35, name="nagd_mom"), name="z_look")
+    _, g = input_grad(eqm_energy, z_look, const={"c": c}, name="energy_grad")
+    v_next = sub(scale(v, 0.35, name="v_decay"), scale(g, 0.1, name="step_grad"), name="v_update")
+    z_next = add(z, v_next, name="z_update")
+    g_sq = mean(mean(mul(g, g, name="g_sq"), 2), 1, keepdim=True, name="g_norm_sq")
+    halt = sigmoid(scale(g_sq, -5.0, bias=0.0, name="halt_logit"), name="halt_prob")
+    return {"z": z_next, "v": v_next, "halt": halt}
+
+
+v0 = zeros_like(z, name="v_init")
+out, _ = loop(
+    eqm_nagd_step,
+    {"z": z, "v": v0},
+    const={"c": cond},
+    steps=3,
+    halt_port="halt",
+    halt_mode="early_exit",
+    halt_threshold=0.95,
+    name="eqm_loop",
+)
+```
+
+Input `z=['B', 8, 32]`, `cond=['B', 32]` → output `['B', 8, 32]`.
+
+```text
+Network: z=[B, 8, 32], cond=[B, 32] -> [B, 8, 32]  dtype=float32
+name      operation   input shapes                                                              output shapes
+v_init    zeros_like  x=input:z:[B, 8, 32]                                                      out=[B, 8, 32]
+eqm_loop  loop(x3)    z=input:z:[B, 8, 32], v=node:v_init/out:[B, 8, 32], c=input:cond:[B, 32]  z=[B, 8, 32], v=[B, 8, 32]
+```
+
+Parameters: 14,528. Architecture follows Wang & Du 2025, "Equilibrium Matching: Generative Modeling with Implicit Energy-Based Models" (arXiv:2510.02300); parameter count checked against plain PyTorch: adaln_zero modulation (32*96+96=3,168) + Transformer block (norm1/2 64 + q/k/v/o 4,096 + SwiGLU 6,144 = 10,304) + final_norm 32 + energy_proj 32*32=1,024 = 14,528.
 
 ## ESPCN 2x Super-Resolution Network
 
