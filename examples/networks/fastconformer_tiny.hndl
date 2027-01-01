@@ -1,0 +1,56 @@
+# Tiny FastConformer (Rekesh et al., arXiv:2305.05084; NVIDIA Parakeet-TDT
+# encoder backbone) composed purely from built-in HNDL 0.20.0 operators:
+# 8x depthwise-separable 2D strided subsampling stem followed by 2 Conformer
+# blocks with Macaron half-step Swish FFNs (scale(0.5)), windowed 1D RoPE
+# MHSA, Conformer Convolution Module (LN -> PW(2D) -> GLU -> DWConv1D(k=9) ->
+# BatchNorm1d -> SiLU -> PW(D)), second half-step FFN, and final LayerNorm.
+
+SUB_C = 32
+D = 64
+HEADS = 4
+FFN_DIM = 256
+WINDOW = 4
+CONV_K = 9
+
+def fastconformer_block(x):
+    # 1. Macaron first half-step Swish FFN
+    ff1 = feed_forward(layer_norm(x, name="ff1_norm"), FFN_DIM, activation="silu", name="ff1")
+    x = add(x, scale(ff1, 0.5, name="ff1_scale"), name="ff1_res")
+
+    # 2. Windowed 1D RoPE Multi-Head Self-Attention
+    a = attention(layer_norm(x, name="attn_norm"), HEADS, rope=True, window_size=WINDOW, name="attn")
+    x = add(x, a, name="attn_res")
+
+    # 3. Conformer Convolution Module (LN -> PW(2D) -> GLU -> DWConv1D -> BN -> SiLU -> PW(D))
+    c = linear(layer_norm(x, name="conv_norm"), 2 * D, name="conv_pw1")
+    c_val, c_gate = chunk(c, 2, dim=2)
+    c = mul(c_val, sigmoid(c_gate))
+    c = transpose(c, 1, 2)
+    c = conv1d(c, D, kernel_size=CONV_K, padding=4, groups=D, bias=False, name="conv_dw")
+    c = silu(batch_norm(c, name="conv_bn"))
+    c = transpose(c, 1, 2)
+    c = linear(c, D, name="conv_pw2")
+    x = add(x, c, name="conv_res")
+
+    # 4. Macaron second half-step Swish FFN
+    ff2 = feed_forward(layer_norm(x, name="ff2_norm"), FFN_DIM, activation="silu", name="ff2")
+    x = add(x, scale(ff2, 0.5, name="ff2_scale"), name="ff2_res")
+
+    # 5. Post-block LayerNorm
+    return layer_norm(x, name="final_norm")
+
+# 8x depthwise-separable 2D strided acoustic subsampling (dw_striding)
+h = reshape(x, 1, -1, 32, name="add_channel")
+h = relu(conv(h, SUB_C, kernel_size=3, stride=2, padding=1, name="sub_conv0"))
+h = conv(h, SUB_C, kernel_size=3, stride=2, padding=1, groups="depthwise", name="sub_dw1")
+h = relu(conv(h, SUB_C, kernel_size=1, name="sub_pw1"))
+h = conv(h, SUB_C, kernel_size=3, stride=2, padding=1, groups="depthwise", name="sub_dw2")
+h = relu(conv(h, SUB_C, kernel_size=1, name="sub_pw2"))
+h = transpose(h, 1, 2, name="sub_to_time")
+h = reshape(h, -1, 128, name="sub_flatten")
+h = linear(h, D, name="sub_out")
+
+for _ in range(2):
+    h = fastconformer_block(h, name="block")
+
+out = h

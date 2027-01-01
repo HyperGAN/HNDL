@@ -1,0 +1,17 @@
+{
+  "title": "Tiny SmolVLA Flow-Matching Vision-Language-Action Model",
+  "description": "A compact SmolVLA policy composed purely from built-in HNDL operators: a 64-width VLM conditioning stream encoding 16x16 camera patches, language tokens, and proprioceptive robot state with 2 bidirectional RoPE GQA + SwiGLU layers, paired with a 0.75x-width (48-dim) Flow-Matching Action Expert conditioned via sinusoidal timestep embeddings and an action-time MLP, interleaving VLM cross-attention and causal self-attention over an 8-step action chunk to predict continuous action velocity.",
+  "input_shape": {
+    "image": ["B", 3, 16, 16],
+    "lang_ids": ["B", 8],
+    "robot_state": ["B", 8],
+    "noisy_actions": ["B", 8, 8],
+    "timestep": ["B", 1]
+  },
+  "output_shape": ["B", 8, 8],
+  "input_dtype": {
+    "lang_ids": "int64"
+  },
+  "parameters": 221096,
+  "reference": "Architecture follows Shukor et al. 2025, \"SmolVLA: A Vision-Language-Action Model for Affordable and Efficient Robotics\" (arXiv:2506.01844; Hugging Face lerobot/smolvla_base); parameter count checked against plain PyTorch: VLM stems (vision_patch 3,136 + vision_pos 1,024 + lang_emb 4,096 + state_proj 576 = 8,832) + 2 VLM GQA+SwiGLU blocks (2·49,280 = 98,560) + action/time stem (action_in_proj 432 + time_mlp 4,704 + action_time_mlp 4,704 = 9,840) + 4 interleaved Action Expert blocks (2 cross-attn blocks 2·26,272 = 52,544 + 2 causal self-attn blocks 2·25,440 = 50,880) + final RMSNorm 48 + action_out_proj 392; total 221,096."
+}
