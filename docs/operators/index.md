@@ -50,8 +50,10 @@ are generated from those declarations by `python -m hndl.docs`.
 | --- | --- |
 | [`conv`](conv.md) | Two-dimensional convolution over [B, C, H, W] images. |
 | [`conv1d`](conv1d.md) | One-dimensional convolution over [B, C, L] or [B, T, C] signals. |
+| [`conv3d`](conv3d.md) | Three-dimensional volumetric convolution over [B, C, T, H, W] video tensors with optional causal temporal padding. |
 | [`deconv`](deconv.md) | Transposed two-dimensional convolution, typically for upsampling. |
 | [`deconv1d`](deconv1d.md) | Transposed one-dimensional convolution for waveform synthesis and upsampling. |
+| [`deconv3d`](deconv3d.md) | Transposed three-dimensional convolution for volumetric upsampling with optional causal temporal cropping. |
 
 ## core
 
@@ -83,7 +85,7 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`instance_norm`](instance_norm.md) | Normalize every channel of every example over its own spatial positions. |
 | [`l2_norm`](l2_norm.md) | Parameter-free L2 normalization along a specified axis. |
 | [`layer_norm`](layer_norm.md) | Normalize the last axis of every position with a learned scale and bias. |
-| [`rms_norm`](rms_norm.md) | Scale the last axis by its root-mean-square, with a learned per-feature gain. |
+| [`rms_norm`](rms_norm.md) | Scale the last axis (or channel axis 1 when channel_first=True) by its root-mean-square, with a learned per-feature gain. |
 | [`sinkhorn`](sinkhorn.md) | Project square logit matrices onto the Birkhoff polytope of doubly-stochastic matrices. |
 
 ## pretrained
@@ -162,12 +164,14 @@ are generated from those declarations by `python -m hndl.docs`.
 | [`coordinate_grid`](coordinate_grid.md) | Emit a normalized 2D coordinate grid in (x, y) order. |
 | [`global_avg_pool`](global_avg_pool.md) | Average each channel over height and width, producing one value per channel. |
 | [`grid_sample`](grid_sample.md) | Sample an image using a per-example normalized coordinate grid. |
+| [`haar_dwt`](haar_dwt.md) | Orthonormal invertible 2D or 3D Haar discrete wavelet transform. |
+| [`haar_idwt`](haar_idwt.md) | Orthonormal inverse 2D or 3D Haar discrete wavelet transform. |
 | [`max_pool`](max_pool.md) | Two-dimensional max pooling over [B, C, H, W] images. |
 | [`patch_fold`](patch_fold.md) | Fold [B, T, C*p_h*p_w] patch tokens back into a [B, C, H, W] image. |
 | [`patch_unfold`](patch_unfold.md) | Unfold a [B, C, H, W] image into non-overlapping [B, T, C*p_h*p_w] patch tokens. |
 | [`pixel_shuffle`](pixel_shuffle.md) | Trade channels for resolution: rearrange C*r^2 channels into an r-times larger image. |
 | [`spatial_attention`](spatial_attention.md) | SAGAN self-attention over every position of a [B, C, H, W] feature map. |
-| [`upsample`](upsample.md) | Enlarge height and width by an integer factor with a fixed interpolation kernel. |
+| [`upsample`](upsample.md) | Enlarge spatial or volumetric axes by integer factors with a fixed interpolation kernel. |
 
 ## vision
 

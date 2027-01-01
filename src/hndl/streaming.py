@@ -210,12 +210,12 @@ def _axes_info(model, *, input_axes=None):
             if (layer.dim % len(input_shape)) in {0, stream_axis}:
                 raise HNDLError("E_UNSUPPORTED", "incremental flip cannot mix the batch or sequence axis")
         elif alias == "repeat":
-            if (layer.dim % len(input_shape)) in {0, 1}:
+            if (layer.dim % len(input_shape)) in {0, stream_axis}:
                 raise HNDLError("E_UNSUPPORTED", "incremental repeat cannot mix the batch or sequence axis")
         elif alias in {"broadcast_sub", "broadcast_div"}:
             if len(streaming) == 1:
                 other = "b" if streaming[0] == "a" else "a"
-                if node.input_shapes[other][1] != 1:
+                if node.input_shapes[other][stream_axis] != 1:
                     raise HNDLError(
                         "E_UNSUPPORTED",
                         f"incremental {alias} non-streaming operand must have extent 1 along the sequence axis",
@@ -262,22 +262,25 @@ def _axes_info(model, *, input_axes=None):
         elif alias == "einsum":
             a_sub, b_sub, out_sub = layer._a_sub, layer._b_sub, layer._out_sub
             if len(streaming) == 2:
-                seq_sym = a_sub[1]
                 valid_stream = (
-                    b_sub[1] == seq_sym
-                    and out_sub[1] == seq_sym
-                    and seq_sym not in a_sub[2:]
-                    and seq_sym not in b_sub[2:]
-                    and seq_sym not in out_sub[2:]
+                    len(a_sub) > stream_axis
+                    and len(b_sub) > stream_axis
+                    and len(out_sub) > stream_axis
+                    and b_sub[stream_axis] == a_sub[stream_axis]
+                    and out_sub[stream_axis] == a_sub[stream_axis]
+                    and a_sub.count(a_sub[stream_axis]) == 1
+                    and b_sub.count(a_sub[stream_axis]) == 1
+                    and out_sub.count(a_sub[stream_axis]) == 1
                 )
             else:
                 s_sub, c_sub = (a_sub, b_sub) if streaming[0] == "a" else (b_sub, a_sub)
-                seq_sym = s_sub[1]
                 valid_stream = (
-                    out_sub[1] == seq_sym
-                    and seq_sym not in c_sub
-                    and seq_sym not in s_sub[2:]
-                    and seq_sym not in out_sub[2:]
+                    len(s_sub) > stream_axis
+                    and len(out_sub) > stream_axis
+                    and out_sub[stream_axis] == s_sub[stream_axis]
+                    and s_sub[stream_axis] not in c_sub
+                    and s_sub.count(s_sub[stream_axis]) == 1
+                    and out_sub.count(s_sub[stream_axis]) == 1
                 )
             if not valid_stream:
                 raise HNDLError(
