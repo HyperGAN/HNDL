@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add bundled Wave 1 pure-composition speech and robotics/VLA example network recipes `f5_tts_tiny` (F5-TTS ConvNeXt V2 1D text encoder + ConvPosEmbed + DiT with U-ViT long skips, `arXiv:2410.06885`), `fastconformer_tiny` (FastConformer 8× depthwise-separable 2D subsampling + Macaron ½-step FFNs + windowed RoPE MHSA + GLU depthwise Conv module, `arXiv:2305.05084`), and `smolvla_tiny` (SmolVLA bidirectional RoPE GQA VLM prefix + 0.75× interleaved cross-attention/causal Flow-Matching Action Expert, `arXiv:2506.01844`), plus independent CPU/CUDA forward, backward, architectural invariant, `prepare_for_export`, `torch.export`, and standalone PyTorch export parity tests (`tests/papers/test_speech_and_vla_papers.py`).
 - Add bundled Wave 1 pure-composition LLM and hybrid sequence example network recipes `tpa_tiny` (Tensor Product Attention / T6, `arXiv:2501.06425`), `lfm2_tiny` (Liquid AI LFM2 3:1 `ShortConv`/GQA hybrid, `arXiv:2511.23404`), and `diff_v2_tiny` (Differential Transformer V2 single fused GQA `sdpa` with token-specific head-wise `lambda`), plus independent CPU/CUDA forward, backward, `InferenceCache` streaming, architectural invariant, `prepare_for_export`, and standalone PyTorch export parity tests (`tests/papers/test_tpa_lfm2_diffv2_papers.py`).
 
 ## 0.20.0 (2026-12-30)
