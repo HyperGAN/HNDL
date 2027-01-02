@@ -3724,3 +3724,2162 @@ def try_delta_scan(
         out_fp32=out_fp32,
     )
 
+
+# =============================================================================
+# 3. Mamba-3 Exponential-Trapezoidal + 2x2 Rotational + Rank-R MIMO Scan
+# =============================================================================
+
+if _TRITON_AVAILABLE:
+
+    @triton.jit
+    def _mamba3_chunk_prep_fwd_kernel(
+        log_a_ptr,
+        gamma_ptr,
+        b_prev_ptr,
+        g_ptr,
+        g_last_ptr,
+        w_off_ptr,
+        H,
+        T,
+        K,
+        sla_b,
+        sla_t,
+        sla_h,
+        sg_b,
+        sg_t,
+        sg_h,
+        sbp_b,
+        sbp_t,
+        sbp_h,
+        BLOCK_C: tl.constexpr,
+    ):
+        bh = tl.program_id(0)
+        k = tl.program_id(1)
+        b_idx = bh // H
+        h_idx = bh % H
+
+        offs_c = tl.arange(0, BLOCK_C)
+        offs_t = k * BLOCK_C + offs_c
+        mask_t = offs_t < T
+        mask_next = (offs_t + 1) < T
+
+        la = tl.load(
+            log_a_ptr + b_idx * sla_b + offs_t * sla_t + h_idx * sla_h,
+            mask=mask_t,
+            other=0.0,
+        ).to(tl.float32)
+        g = tl.cumsum(la, axis=0)
+        base = (bh * K + k) * BLOCK_C + offs_c
+        tl.store(g_ptr + base, g)
+        g_last = tl.sum(tl.where(offs_c == BLOCK_C - 1, g, 0.0), axis=0)
+        tl.store(g_last_ptr + bh * K + k, g_last)
+
+        gam = tl.load(
+            gamma_ptr + b_idx * sg_b + offs_t * sg_t + h_idx * sg_h,
+            mask=mask_t,
+            other=0.0,
+        ).to(tl.float32)
+        bp_next = tl.load(
+            b_prev_ptr + b_idx * sbp_b + (offs_t + 1) * sbp_t + h_idx * sbp_h,
+            mask=mask_next,
+            other=0.0,
+        ).to(tl.float32)
+        tl.store(w_off_ptr + base, tl.where(mask_t, gam + bp_next, 0.0))
+
+    @triton.jit
+    def _mamba3_chunk_state_fwd_kernel(
+        x_ptr,
+        b_ptr,
+        phi_ptr,
+        g_ptr,
+        g_last_ptr,
+        w_off_ptr,
+        states_ptr,
+        H,
+        T,
+        K,
+        P,
+        N,
+        M_half,
+        R,
+        sx_b,
+        sx_t,
+        sx_h,
+        sx_p,
+        sx_r,
+        sb_b,
+        sb_t,
+        sb_h,
+        sb_n,
+        sb_r,
+        sphi_b,
+        sphi_t,
+        sphi_h,
+        sphi_m,
+        ROTARY: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        BP: tl.constexpr,
+        BN: tl.constexpr,
+        DOT_PREC: tl.constexpr,
+    ):
+        bh = tl.program_id(0)
+        k = tl.program_id(1)
+        pid_pn = tl.program_id(2)
+        dim_n = M_half if ROTARY else N
+        num_n = tl.cdiv(dim_n, BN)
+        pid_p = pid_pn // num_n
+        pid_n = pid_pn % num_n
+
+        b_idx = bh // H
+        h_idx = bh % H
+
+        offs_c = tl.arange(0, BLOCK_C)
+        offs_t = k * BLOCK_C + offs_c
+        mask_t = offs_t < T
+        offs_p = pid_p * BP + tl.arange(0, BP)
+        mask_p = offs_p < P
+
+        g = tl.load(g_ptr + (bh * K + k) * BLOCK_C + offs_c)
+        g_end = tl.load(g_last_ptr + bh * K + k)
+        w_off = tl.load(w_off_ptr + (bh * K + k) * BLOCK_C + offs_c)
+        last_valid = tl.minimum(BLOCK_C - 1, T - 1 - k * BLOCK_C)
+        diff = tl.where(offs_c == last_valid, 0.0, tl.minimum(g_end - g, 0.0))
+        scale = tl.where(mask_t, tl.exp(diff) * w_off, 0.0)
+
+        st_base = (bh * K + k) * P * N
+
+        if ROTARY:
+            offs_m = pid_n * BN + tl.arange(0, BN)
+            mask_m = offs_m < M_half
+            phi = tl.load(
+                phi_ptr + b_idx * sphi_b + offs_t[:, None] * sphi_t + h_idx * sphi_h + offs_m[None, :] * sphi_m,
+                mask=mask_t[:, None] & mask_m[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            cs = tl.cos(phi)
+            sn = tl.sin(phi)
+            acc0 = tl.zeros([BP, BN], dtype=tl.float32)
+            acc1 = tl.zeros([BP, BN], dtype=tl.float32)
+            for r in range(R):
+                xt = tl.load(
+                    x_ptr + b_idx * sx_b + offs_t[:, None] * sx_t + h_idx * sx_h + offs_p[None, :] * sx_p + r * sx_r,
+                    mask=mask_t[:, None] & mask_p[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                xs = xt * scale[:, None]
+                b0 = tl.load(
+                    b_ptr
+                    + b_idx * sb_b
+                    + offs_t[:, None] * sb_t
+                    + h_idx * sb_h
+                    + (2 * offs_m[None, :]) * sb_n
+                    + r * sb_r,
+                    mask=mask_t[:, None] & mask_m[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                b1 = tl.load(
+                    b_ptr
+                    + b_idx * sb_b
+                    + offs_t[:, None] * sb_t
+                    + h_idx * sb_h
+                    + (2 * offs_m[None, :] + 1) * sb_n
+                    + r * sb_r,
+                    mask=mask_t[:, None] & mask_m[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                br0 = b0 * cs + b1 * sn
+                br1 = -b0 * sn + b1 * cs
+                acc0 += tl.dot(tl.trans(xs), br0, input_precision=DOT_PREC)
+                acc1 += tl.dot(tl.trans(xs), br1, input_precision=DOT_PREC)
+            # Store even half at [p, 0..M-1], odd half at [p, M..2M-1]
+            tl.store(
+                states_ptr + st_base + offs_p[:, None] * N + offs_m[None, :],
+                acc0,
+                mask=mask_p[:, None] & mask_m[None, :],
+            )
+            tl.store(
+                states_ptr + st_base + offs_p[:, None] * N + (M_half + offs_m[None, :]),
+                acc1,
+                mask=mask_p[:, None] & mask_m[None, :],
+            )
+        else:
+            offs_n = pid_n * BN + tl.arange(0, BN)
+            mask_n = offs_n < N
+            acc = tl.zeros([BP, BN], dtype=tl.float32)
+            for r in range(R):
+                xt = tl.load(
+                    x_ptr + b_idx * sx_b + offs_t[:, None] * sx_t + h_idx * sx_h + offs_p[None, :] * sx_p + r * sx_r,
+                    mask=mask_t[:, None] & mask_p[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                xs = xt * scale[:, None]
+                bt = tl.load(
+                    b_ptr + b_idx * sb_b + offs_t[:, None] * sb_t + h_idx * sb_h + offs_n[None, :] * sb_n + r * sb_r,
+                    mask=mask_t[:, None] & mask_n[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                acc += tl.dot(tl.trans(xs), bt, input_precision=DOT_PREC)
+            tl.store(
+                states_ptr + st_base + offs_p[:, None] * N + offs_n[None, :],
+                acc,
+                mask=mask_p[:, None] & mask_n[None, :],
+            )
+
+    @triton.jit
+    def _mamba3_chunk_scan_fwd_kernel(
+        x_ptr,
+        b_ptr,
+        c_ptr,
+        phi_ptr,
+        g_ptr,
+        gamma_ptr,
+        w_off_ptr,
+        states_ptr,
+        D_ptr,
+        mimo_ptr,
+        y_ptr,
+        H,
+        T,
+        K,
+        P,
+        N,
+        M_half,
+        R,
+        sx_b,
+        sx_t,
+        sx_h,
+        sx_p,
+        sx_r,
+        sb_b,
+        sb_t,
+        sb_h,
+        sb_n,
+        sb_r,
+        sc_b,
+        sc_t,
+        sc_h,
+        sc_n,
+        sc_r,
+        sphi_b,
+        sphi_t,
+        sphi_h,
+        sphi_m,
+        sg_b,
+        sg_t,
+        sg_h,
+        sm_h,
+        sm_p,
+        sm_r,
+        sy_b,
+        sy_t,
+        sy_h,
+        sy_p,
+        ROTARY: tl.constexpr,
+        HAS_MIMO: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        BP: tl.constexpr,
+        BN: tl.constexpr,
+        DOT_PREC: tl.constexpr,
+    ):
+        bh = tl.program_id(0)
+        k = tl.program_id(1)
+        pid_p = tl.program_id(2)
+        b_idx = bh // H
+        h_idx = bh % H
+
+        offs_c = tl.arange(0, BLOCK_C)
+        offs_t = k * BLOCK_C + offs_c
+        mask_t = offs_t < T
+        offs_p = pid_p * BP + tl.arange(0, BP)
+        mask_p = offs_p < P
+
+        g = tl.load(g_ptr + (bh * K + k) * BLOCK_C + offs_c)
+        w_off = tl.load(w_off_ptr + (bh * K + k) * BLOCK_C + offs_c)
+        gam = tl.load(
+            gamma_ptr + b_idx * sg_b + offs_t * sg_t + h_idx * sg_h,
+            mask=mask_t,
+            other=0.0,
+        ).to(tl.float32)
+        exp_g = tl.where(mask_t, tl.exp(tl.minimum(g, 0.0)), 0.0)
+
+        ci = offs_c[:, None]
+        cj = offs_c[None, :]
+        gt = (ci > cj) & mask_t[:, None] & mask_t[None, :]
+        eq = (ci == cj) & mask_t[:, None]
+        diff = tl.where(gt, tl.minimum(g[:, None] - g[None, :], 0.0), 0.0)
+        M_trap = tl.where(gt, tl.exp(diff) * w_off[None, :], tl.where(eq, gam[:, None], 0.0))
+
+        d_val = tl.load(D_ptr + h_idx).to(tl.float32)
+        st_base = (bh * K + k) * P * N
+        y_acc = tl.zeros([BLOCK_C, BP], dtype=tl.float32)
+
+        for r_c in range(R):
+            # Inter-chunk contribution for rank r_c
+            y_inter = tl.zeros([BLOCK_C, BP], dtype=tl.float32)
+            if ROTARY:
+                for m_start in range(0, M_half, BN):
+                    offs_m = m_start + tl.arange(0, BN)
+                    mask_m = offs_m < M_half
+                    phi = tl.load(
+                        phi_ptr + b_idx * sphi_b + offs_t[:, None] * sphi_t + h_idx * sphi_h + offs_m[None, :] * sphi_m,
+                        mask=mask_t[:, None] & mask_m[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    cs = tl.cos(phi)
+                    sn = tl.sin(phi)
+                    c0 = tl.load(
+                        c_ptr + b_idx * sc_b + offs_t[:, None] * sc_t + h_idx * sc_h + (2 * offs_m[None, :]) * sc_n + r_c * sc_r,
+                        mask=mask_t[:, None] & mask_m[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    c1 = tl.load(
+                        c_ptr + b_idx * sc_b + offs_t[:, None] * sc_t + h_idx * sc_h + (2 * offs_m[None, :] + 1) * sc_n + r_c * sc_r,
+                        mask=mask_t[:, None] & mask_m[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    cr0 = c0 * cs + c1 * sn
+                    cr1 = -c0 * sn + c1 * cs
+                    h0 = tl.load(
+                        states_ptr + st_base + offs_p[:, None] * N + offs_m[None, :],
+                        mask=mask_p[:, None] & mask_m[None, :],
+                        other=0.0,
+                    )
+                    h1 = tl.load(
+                        states_ptr + st_base + offs_p[:, None] * N + (M_half + offs_m[None, :]),
+                        mask=mask_p[:, None] & mask_m[None, :],
+                        other=0.0,
+                    )
+                    y_inter += tl.dot(cr0, tl.trans(h0), input_precision=DOT_PREC) + tl.dot(
+                        cr1, tl.trans(h1), input_precision=DOT_PREC
+                    )
+            else:
+                for n_start in range(0, N, BN):
+                    offs_n = n_start + tl.arange(0, BN)
+                    mask_n = offs_n < N
+                    ct = tl.load(
+                        c_ptr + b_idx * sc_b + offs_t[:, None] * sc_t + h_idx * sc_h + offs_n[None, :] * sc_n + r_c * sc_r,
+                        mask=mask_t[:, None] & mask_n[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    ht = tl.load(
+                        states_ptr + st_base + offs_p[:, None] * N + offs_n[None, :],
+                        mask=mask_p[:, None] & mask_n[None, :],
+                        other=0.0,
+                    )
+                    y_inter += tl.dot(ct, tl.trans(ht), input_precision=DOT_PREC)
+
+            x_rc = tl.load(
+                x_ptr + b_idx * sx_b + offs_t[:, None] * sx_t + h_idx * sx_h + offs_p[None, :] * sx_p + r_c * sx_r,
+                mask=mask_t[:, None] & mask_p[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            y_r = y_inter * exp_g[:, None] + x_rc * d_val
+
+            # Intra-chunk contribution summed over r_b
+            for r_b in range(R):
+                cb = tl.zeros([BLOCK_C, BLOCK_C], dtype=tl.float32)
+                if ROTARY:
+                    for m_start in range(0, M_half, BN):
+                        offs_m = m_start + tl.arange(0, BN)
+                        mask_m = offs_m < M_half
+                        phi = tl.load(
+                            phi_ptr + b_idx * sphi_b + offs_t[:, None] * sphi_t + h_idx * sphi_h + offs_m[None, :] * sphi_m,
+                            mask=mask_t[:, None] & mask_m[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        cs = tl.cos(phi)
+                        sn = tl.sin(phi)
+                        c0 = tl.load(
+                            c_ptr + b_idx * sc_b + offs_t[:, None] * sc_t + h_idx * sc_h + (2 * offs_m[None, :]) * sc_n + r_c * sc_r,
+                            mask=mask_t[:, None] & mask_m[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        c1 = tl.load(
+                            c_ptr + b_idx * sc_b + offs_t[:, None] * sc_t + h_idx * sc_h + (2 * offs_m[None, :] + 1) * sc_n + r_c * sc_r,
+                            mask=mask_t[:, None] & mask_m[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        b0 = tl.load(
+                            b_ptr + b_idx * sb_b + offs_t[:, None] * sb_t + h_idx * sb_h + (2 * offs_m[None, :]) * sb_n + r_b * sb_r,
+                            mask=mask_t[:, None] & mask_m[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        b1 = tl.load(
+                            b_ptr + b_idx * sb_b + offs_t[:, None] * sb_t + h_idx * sb_h + (2 * offs_m[None, :] + 1) * sb_n + r_b * sb_r,
+                            mask=mask_t[:, None] & mask_m[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        cr0 = c0 * cs + c1 * sn
+                        cr1 = -c0 * sn + c1 * cs
+                        br0 = b0 * cs + b1 * sn
+                        br1 = -b0 * sn + b1 * cs
+                        cb += tl.dot(cr0, tl.trans(br0), input_precision=DOT_PREC) + tl.dot(
+                            cr1, tl.trans(br1), input_precision=DOT_PREC
+                        )
+                else:
+                    for n_start in range(0, N, BN):
+                        offs_n = n_start + tl.arange(0, BN)
+                        mask_n = offs_n < N
+                        ct = tl.load(
+                            c_ptr + b_idx * sc_b + offs_t[:, None] * sc_t + h_idx * sc_h + offs_n[None, :] * sc_n + r_c * sc_r,
+                            mask=mask_t[:, None] & mask_n[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        bt = tl.load(
+                            b_ptr + b_idx * sb_b + offs_t[:, None] * sb_t + h_idx * sb_h + offs_n[None, :] * sb_n + r_b * sb_r,
+                            mask=mask_t[:, None] & mask_n[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        cb += tl.dot(ct, tl.trans(bt), input_precision=DOT_PREC)
+
+                x_rb = tl.load(
+                    x_ptr + b_idx * sx_b + offs_t[:, None] * sx_t + h_idx * sx_h + offs_p[None, :] * sx_p + r_b * sx_r,
+                    mask=mask_t[:, None] & mask_p[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                y_r += tl.dot(cb * M_trap, x_rb, input_precision=DOT_PREC)
+
+            if HAS_MIMO:
+                m_w = tl.load(
+                    mimo_ptr + h_idx * sm_h + offs_p * sm_p + r_c * sm_r,
+                    mask=mask_p,
+                    other=0.0,
+                ).to(tl.float32)
+                y_acc += y_r * m_w[None, :]
+            else:
+                y_acc += y_r
+
+        tl.store(
+            y_ptr + b_idx * sy_b + offs_t[:, None] * sy_t + h_idx * sy_h + offs_p[None, :] * sy_p,
+            y_acc.to(y_ptr.dtype.element_ty),
+            mask=mask_t[:, None] & mask_p[None, :],
+        )
+
+    @triton.jit
+    def _mamba3_bwd_dh_out_kernel(
+        dy_ptr,
+        c_ptr,
+        phi_ptr,
+        g_ptr,
+        mimo_ptr,
+        dstates_ptr,
+        H,
+        T,
+        K,
+        P,
+        N,
+        M_half,
+        R,
+        sdy_b,
+        sdy_t,
+        sdy_h,
+        sdy_p,
+        sc_b,
+        sc_t,
+        sc_h,
+        sc_n,
+        sc_r,
+        sphi_b,
+        sphi_t,
+        sphi_h,
+        sphi_m,
+        sm_h,
+        sm_p,
+        sm_r,
+        ROTARY: tl.constexpr,
+        HAS_MIMO: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        BP: tl.constexpr,
+        BN: tl.constexpr,
+        DOT_PREC: tl.constexpr,
+    ):
+        bh = tl.program_id(0)
+        k = tl.program_id(1)
+        pid_pn = tl.program_id(2)
+        dim_n = M_half if ROTARY else N
+        num_n = tl.cdiv(dim_n, BN)
+        pid_p = pid_pn // num_n
+        pid_n = pid_pn % num_n
+
+        b_idx = bh // H
+        h_idx = bh % H
+
+        offs_c = tl.arange(0, BLOCK_C)
+        offs_t = k * BLOCK_C + offs_c
+        mask_t = offs_t < T
+        offs_p = pid_p * BP + tl.arange(0, BP)
+        mask_p = offs_p < P
+
+        g = tl.load(g_ptr + (bh * K + k) * BLOCK_C + offs_c)
+        exp_g = tl.where(mask_t, tl.exp(tl.minimum(g, 0.0)), 0.0)
+        dy_base = tl.load(
+            dy_ptr + b_idx * sdy_b + offs_t[:, None] * sdy_t + h_idx * sdy_h + offs_p[None, :] * sdy_p,
+            mask=mask_t[:, None] & mask_p[None, :],
+            other=0.0,
+        ).to(tl.float32)
+
+        st_base = (bh * K + k) * P * N
+        if ROTARY:
+            offs_m = pid_n * BN + tl.arange(0, BN)
+            mask_m = offs_m < M_half
+            phi = tl.load(
+                phi_ptr + b_idx * sphi_b + offs_t[:, None] * sphi_t + h_idx * sphi_h + offs_m[None, :] * sphi_m,
+                mask=mask_t[:, None] & mask_m[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            cs = tl.cos(phi)
+            sn = tl.sin(phi)
+            acc0 = tl.zeros([BP, BN], dtype=tl.float32)
+            acc1 = tl.zeros([BP, BN], dtype=tl.float32)
+            for r_c in range(R):
+                if HAS_MIMO:
+                    mw = tl.load(mimo_ptr + h_idx * sm_h + offs_p * sm_p + r_c * sm_r, mask=mask_p, other=0.0).to(tl.float32)
+                    dy_r = dy_base * mw[None, :]
+                else:
+                    dy_r = dy_base
+                c0 = tl.load(
+                    c_ptr + b_idx * sc_b + offs_t[:, None] * sc_t + h_idx * sc_h + (2 * offs_m[None, :]) * sc_n + r_c * sc_r,
+                    mask=mask_t[:, None] & mask_m[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                c1 = tl.load(
+                    c_ptr + b_idx * sc_b + offs_t[:, None] * sc_t + h_idx * sc_h + (2 * offs_m[None, :] + 1) * sc_n + r_c * sc_r,
+                    mask=mask_t[:, None] & mask_m[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                cr0 = (c0 * cs + c1 * sn) * exp_g[:, None]
+                cr1 = (-c0 * sn + c1 * cs) * exp_g[:, None]
+                acc0 += tl.dot(tl.trans(dy_r), cr0, input_precision=DOT_PREC)
+                acc1 += tl.dot(tl.trans(dy_r), cr1, input_precision=DOT_PREC)
+            tl.store(
+                dstates_ptr + st_base + offs_p[:, None] * N + offs_m[None, :],
+                acc0,
+                mask=mask_p[:, None] & mask_m[None, :],
+            )
+            tl.store(
+                dstates_ptr + st_base + offs_p[:, None] * N + (M_half + offs_m[None, :]),
+                acc1,
+                mask=mask_p[:, None] & mask_m[None, :],
+            )
+        else:
+            offs_n = pid_n * BN + tl.arange(0, BN)
+            mask_n = offs_n < N
+            acc = tl.zeros([BP, BN], dtype=tl.float32)
+            for r_c in range(R):
+                if HAS_MIMO:
+                    mw = tl.load(mimo_ptr + h_idx * sm_h + offs_p * sm_p + r_c * sm_r, mask=mask_p, other=0.0).to(tl.float32)
+                    dy_r = dy_base * mw[None, :]
+                else:
+                    dy_r = dy_base
+                ct = tl.load(
+                    c_ptr + b_idx * sc_b + offs_t[:, None] * sc_t + h_idx * sc_h + offs_n[None, :] * sc_n + r_c * sc_r,
+                    mask=mask_t[:, None] & mask_n[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                acc += tl.dot(tl.trans(dy_r), ct * exp_g[:, None], input_precision=DOT_PREC)
+            tl.store(
+                dstates_ptr + st_base + offs_p[:, None] * N + offs_n[None, :],
+                acc,
+                mask=mask_p[:, None] & mask_n[None, :],
+            )
+
+    @triton.jit
+    def _mamba3_bwd_dx_dd_dmimo_kernel(
+        dy_ptr,
+        x_ptr,
+        b_ptr,
+        c_ptr,
+        phi_ptr,
+        g_ptr,
+        g_last_ptr,
+        gamma_ptr,
+        w_off_ptr,
+        states_ptr,
+        dstates_ptr,
+        D_ptr,
+        mimo_ptr,
+        dx_ptr,
+        dD_part_ptr,
+        dmimo_part_ptr,
+        H,
+        T,
+        K,
+        P,
+        N,
+        M_half,
+        R,
+        num_p_blocks,
+        sdy_b,
+        sdy_t,
+        sdy_h,
+        sdy_p,
+        sx_b,
+        sx_t,
+        sx_h,
+        sx_p,
+        sx_r,
+        sb_b,
+        sb_t,
+        sb_h,
+        sb_n,
+        sb_r,
+        sc_b,
+        sc_t,
+        sc_h,
+        sc_n,
+        sc_r,
+        sphi_b,
+        sphi_t,
+        sphi_h,
+        sphi_m,
+        sg_b,
+        sg_t,
+        sg_h,
+        sm_h,
+        sm_p,
+        sm_r,
+        sdx_b,
+        sdx_t,
+        sdx_h,
+        sdx_p,
+        sdx_r,
+        ROTARY: tl.constexpr,
+        HAS_MIMO: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        BP: tl.constexpr,
+        BN: tl.constexpr,
+        DOT_PREC: tl.constexpr,
+    ):
+        bh = tl.program_id(0)
+        k = tl.program_id(1)
+        pid_p = tl.program_id(2)
+        b_idx = bh // H
+        h_idx = bh % H
+
+        offs_c = tl.arange(0, BLOCK_C)
+        offs_t = k * BLOCK_C + offs_c
+        mask_t = offs_t < T
+        offs_p = pid_p * BP + tl.arange(0, BP)
+        mask_p = offs_p < P
+
+        g = tl.load(g_ptr + (bh * K + k) * BLOCK_C + offs_c)
+        g_end = tl.load(g_last_ptr + bh * K + k)
+        w_off = tl.load(w_off_ptr + (bh * K + k) * BLOCK_C + offs_c)
+        gam = tl.load(
+            gamma_ptr + b_idx * sg_b + offs_t * sg_t + h_idx * sg_h,
+            mask=mask_t,
+            other=0.0,
+        ).to(tl.float32)
+        exp_g = tl.where(mask_t, tl.exp(tl.minimum(g, 0.0)), 0.0)
+        last_valid = tl.minimum(BLOCK_C - 1, T - 1 - k * BLOCK_C)
+        scale_state = tl.where(
+            mask_t,
+            tl.exp(tl.where(offs_c == last_valid, 0.0, tl.minimum(g_end - g, 0.0))) * w_off,
+            0.0,
+        )
+
+        ci = offs_c[:, None]
+        cj = offs_c[None, :]
+        gt = (ci > cj) & mask_t[:, None] & mask_t[None, :]
+        eq = (ci == cj) & mask_t[:, None]
+        diff = tl.where(gt, tl.minimum(g[:, None] - g[None, :], 0.0), 0.0)
+        M_trap = tl.where(gt, tl.exp(diff) * w_off[None, :], tl.where(eq, gam[:, None], 0.0))
+
+        dy_base = tl.load(
+            dy_ptr + b_idx * sdy_b + offs_t[:, None] * sdy_t + h_idx * sdy_h + offs_p[None, :] * sdy_p,
+            mask=mask_t[:, None] & mask_p[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        d_val = tl.load(D_ptr + h_idx).to(tl.float32)
+        st_base = (bh * K + k) * P * N
+
+        dd_acc = 0.0
+        for r_b in range(R):
+            if HAS_MIMO:
+                mw_b = tl.load(mimo_ptr + h_idx * sm_h + offs_p * sm_p + r_b * sm_r, mask=mask_p, other=0.0).to(tl.float32)
+                dy_rb = dy_base * mw_b[None, :]
+            else:
+                dy_rb = dy_base
+
+            x_rb = tl.load(
+                x_ptr + b_idx * sx_b + offs_t[:, None] * sx_t + h_idx * sx_h + offs_p[None, :] * sx_p + r_b * sx_r,
+                mask=mask_t[:, None] & mask_p[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            dd_acc += tl.sum(dy_rb * x_rb)
+
+            # dx_state for rank r_b
+            dx_state = tl.zeros([BLOCK_C, BP], dtype=tl.float32)
+            if ROTARY:
+                for m_start in range(0, M_half, BN):
+                    offs_m = m_start + tl.arange(0, BN)
+                    mask_m = offs_m < M_half
+                    phi = tl.load(
+                        phi_ptr + b_idx * sphi_b + offs_t[:, None] * sphi_t + h_idx * sphi_h + offs_m[None, :] * sphi_m,
+                        mask=mask_t[:, None] & mask_m[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    cs = tl.cos(phi)
+                    sn = tl.sin(phi)
+                    b0 = tl.load(
+                        b_ptr + b_idx * sb_b + offs_t[:, None] * sb_t + h_idx * sb_h + (2 * offs_m[None, :]) * sb_n + r_b * sb_r,
+                        mask=mask_t[:, None] & mask_m[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    b1 = tl.load(
+                        b_ptr + b_idx * sb_b + offs_t[:, None] * sb_t + h_idx * sb_h + (2 * offs_m[None, :] + 1) * sb_n + r_b * sb_r,
+                        mask=mask_t[:, None] & mask_m[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    br0 = b0 * cs + b1 * sn
+                    br1 = -b0 * sn + b1 * cs
+                    dh0 = tl.load(
+                        dstates_ptr + st_base + offs_p[:, None] * N + offs_m[None, :],
+                        mask=mask_p[:, None] & mask_m[None, :],
+                        other=0.0,
+                    )
+                    dh1 = tl.load(
+                        dstates_ptr + st_base + offs_p[:, None] * N + (M_half + offs_m[None, :]),
+                        mask=mask_p[:, None] & mask_m[None, :],
+                        other=0.0,
+                    )
+                    dx_state += tl.dot(br0, tl.trans(dh0), input_precision=DOT_PREC) + tl.dot(
+                        br1, tl.trans(dh1), input_precision=DOT_PREC
+                    )
+            else:
+                for n_start in range(0, N, BN):
+                    offs_n = n_start + tl.arange(0, BN)
+                    mask_n = offs_n < N
+                    bt = tl.load(
+                        b_ptr + b_idx * sb_b + offs_t[:, None] * sb_t + h_idx * sb_h + offs_n[None, :] * sb_n + r_b * sb_r,
+                        mask=mask_t[:, None] & mask_n[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    dht = tl.load(
+                        dstates_ptr + st_base + offs_p[:, None] * N + offs_n[None, :],
+                        mask=mask_p[:, None] & mask_n[None, :],
+                        other=0.0,
+                    )
+                    dx_state += tl.dot(bt, tl.trans(dht), input_precision=DOT_PREC)
+
+            dx_acc = dx_state * scale_state[:, None] + dy_rb * d_val
+
+            for r_c in range(R):
+                if HAS_MIMO:
+                    mw_c = tl.load(mimo_ptr + h_idx * sm_h + offs_p * sm_p + r_c * sm_r, mask=mask_p, other=0.0).to(tl.float32)
+                    dy_rc = dy_base * mw_c[None, :]
+                else:
+                    dy_rc = dy_base
+                cb = tl.zeros([BLOCK_C, BLOCK_C], dtype=tl.float32)
+                if ROTARY:
+                    for m_start in range(0, M_half, BN):
+                        offs_m = m_start + tl.arange(0, BN)
+                        mask_m = offs_m < M_half
+                        phi = tl.load(
+                            phi_ptr + b_idx * sphi_b + offs_t[:, None] * sphi_t + h_idx * sphi_h + offs_m[None, :] * sphi_m,
+                            mask=mask_t[:, None] & mask_m[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        cs = tl.cos(phi)
+                        sn = tl.sin(phi)
+                        c0 = tl.load(
+                            c_ptr + b_idx * sc_b + offs_t[:, None] * sc_t + h_idx * sc_h + (2 * offs_m[None, :]) * sc_n + r_c * sc_r,
+                            mask=mask_t[:, None] & mask_m[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        c1 = tl.load(
+                            c_ptr + b_idx * sc_b + offs_t[:, None] * sc_t + h_idx * sc_h + (2 * offs_m[None, :] + 1) * sc_n + r_c * sc_r,
+                            mask=mask_t[:, None] & mask_m[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        b0 = tl.load(
+                            b_ptr + b_idx * sb_b + offs_t[:, None] * sb_t + h_idx * sb_h + (2 * offs_m[None, :]) * sb_n + r_b * sb_r,
+                            mask=mask_t[:, None] & mask_m[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        b1 = tl.load(
+                            b_ptr + b_idx * sb_b + offs_t[:, None] * sb_t + h_idx * sb_h + (2 * offs_m[None, :] + 1) * sb_n + r_b * sb_r,
+                            mask=mask_t[:, None] & mask_m[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        cr0 = c0 * cs + c1 * sn
+                        cr1 = -c0 * sn + c1 * cs
+                        br0 = b0 * cs + b1 * sn
+                        br1 = -b0 * sn + b1 * cs
+                        cb += tl.dot(cr0, tl.trans(br0), input_precision=DOT_PREC) + tl.dot(
+                            cr1, tl.trans(br1), input_precision=DOT_PREC
+                        )
+                else:
+                    for n_start in range(0, N, BN):
+                        offs_n = n_start + tl.arange(0, BN)
+                        mask_n = offs_n < N
+                        ct = tl.load(
+                            c_ptr + b_idx * sc_b + offs_t[:, None] * sc_t + h_idx * sc_h + offs_n[None, :] * sc_n + r_c * sc_r,
+                            mask=mask_t[:, None] & mask_n[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        bt = tl.load(
+                            b_ptr + b_idx * sb_b + offs_t[:, None] * sb_t + h_idx * sb_h + offs_n[None, :] * sb_n + r_b * sb_r,
+                            mask=mask_t[:, None] & mask_n[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        cb += tl.dot(ct, tl.trans(bt), input_precision=DOT_PREC)
+
+                dx_acc += tl.dot(tl.trans(cb * M_trap), dy_rc, input_precision=DOT_PREC)
+
+            tl.store(
+                dx_ptr + b_idx * sdx_b + offs_t[:, None] * sdx_t + h_idx * sdx_h + offs_p[None, :] * sdx_p + r_b * sdx_r,
+                dx_acc.to(dx_ptr.dtype.element_ty),
+                mask=mask_t[:, None] & mask_p[None, :],
+            )
+
+        tl.store(dD_part_ptr + (bh * K + k) * num_p_blocks + pid_p, dd_acc)
+
+        if HAS_MIMO:
+            # Recompute y_r[r_c] cleanly to compute exact d_mimo_out without saving [B, T, H, P, R]
+            for r_c in range(R):
+                y_inter = tl.zeros([BLOCK_C, BP], dtype=tl.float32)
+                if ROTARY:
+                    for m_start in range(0, M_half, BN):
+                        offs_m = m_start + tl.arange(0, BN)
+                        mask_m = offs_m < M_half
+                        phi = tl.load(
+                            phi_ptr + b_idx * sphi_b + offs_t[:, None] * sphi_t + h_idx * sphi_h + offs_m[None, :] * sphi_m,
+                            mask=mask_t[:, None] & mask_m[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        cs = tl.cos(phi)
+                        sn = tl.sin(phi)
+                        c0 = tl.load(
+                            c_ptr + b_idx * sc_b + offs_t[:, None] * sc_t + h_idx * sc_h + (2 * offs_m[None, :]) * sc_n + r_c * sc_r,
+                            mask=mask_t[:, None] & mask_m[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        c1 = tl.load(
+                            c_ptr + b_idx * sc_b + offs_t[:, None] * sc_t + h_idx * sc_h + (2 * offs_m[None, :] + 1) * sc_n + r_c * sc_r,
+                            mask=mask_t[:, None] & mask_m[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        cr0 = c0 * cs + c1 * sn
+                        cr1 = -c0 * sn + c1 * cs
+                        h0 = tl.load(
+                            states_ptr + st_base + offs_p[:, None] * N + offs_m[None, :],
+                            mask=mask_p[:, None] & mask_m[None, :],
+                            other=0.0,
+                        )
+                        h1 = tl.load(
+                            states_ptr + st_base + offs_p[:, None] * N + (M_half + offs_m[None, :]),
+                            mask=mask_p[:, None] & mask_m[None, :],
+                            other=0.0,
+                        )
+                        y_inter += tl.dot(cr0, tl.trans(h0), input_precision=DOT_PREC) + tl.dot(
+                            cr1, tl.trans(h1), input_precision=DOT_PREC
+                        )
+                else:
+                    for n_start in range(0, N, BN):
+                        offs_n = n_start + tl.arange(0, BN)
+                        mask_n = offs_n < N
+                        ct = tl.load(
+                            c_ptr + b_idx * sc_b + offs_t[:, None] * sc_t + h_idx * sc_h + offs_n[None, :] * sc_n + r_c * sc_r,
+                            mask=mask_t[:, None] & mask_n[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        ht = tl.load(
+                            states_ptr + st_base + offs_p[:, None] * N + offs_n[None, :],
+                            mask=mask_p[:, None] & mask_n[None, :],
+                            other=0.0,
+                        )
+                        y_inter += tl.dot(ct, tl.trans(ht), input_precision=DOT_PREC)
+
+                x_rc = tl.load(
+                    x_ptr + b_idx * sx_b + offs_t[:, None] * sx_t + h_idx * sx_h + offs_p[None, :] * sx_p + r_c * sx_r,
+                    mask=mask_t[:, None] & mask_p[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                y_r = y_inter * exp_g[:, None] + x_rc * d_val
+                for r_b in range(R):
+                    cb = tl.zeros([BLOCK_C, BLOCK_C], dtype=tl.float32)
+                    if ROTARY:
+                        for m_start in range(0, M_half, BN):
+                            offs_m = m_start + tl.arange(0, BN)
+                            mask_m = offs_m < M_half
+                            phi = tl.load(
+                                phi_ptr + b_idx * sphi_b + offs_t[:, None] * sphi_t + h_idx * sphi_h + offs_m[None, :] * sphi_m,
+                                mask=mask_t[:, None] & mask_m[None, :],
+                                other=0.0,
+                            ).to(tl.float32)
+                            cs = tl.cos(phi)
+                            sn = tl.sin(phi)
+                            c0 = tl.load(
+                                c_ptr + b_idx * sc_b + offs_t[:, None] * sc_t + h_idx * sc_h + (2 * offs_m[None, :]) * sc_n + r_c * sc_r,
+                                mask=mask_t[:, None] & mask_m[None, :],
+                                other=0.0,
+                            ).to(tl.float32)
+                            c1 = tl.load(
+                                c_ptr + b_idx * sc_b + offs_t[:, None] * sc_t + h_idx * sc_h + (2 * offs_m[None, :] + 1) * sc_n + r_c * sc_r,
+                                mask=mask_t[:, None] & mask_m[None, :],
+                                other=0.0,
+                            ).to(tl.float32)
+                            b0 = tl.load(
+                                b_ptr + b_idx * sb_b + offs_t[:, None] * sb_t + h_idx * sb_h + (2 * offs_m[None, :]) * sb_n + r_b * sb_r,
+                                mask=mask_t[:, None] & mask_m[None, :],
+                                other=0.0,
+                            ).to(tl.float32)
+                            b1 = tl.load(
+                                b_ptr + b_idx * sb_b + offs_t[:, None] * sb_t + h_idx * sb_h + (2 * offs_m[None, :] + 1) * sb_n + r_b * sb_r,
+                                mask=mask_t[:, None] & mask_m[None, :],
+                                other=0.0,
+                            ).to(tl.float32)
+                            cr0 = c0 * cs + c1 * sn
+                            cr1 = -c0 * sn + c1 * cs
+                            br0 = b0 * cs + b1 * sn
+                            br1 = -b0 * sn + b1 * cs
+                            cb += tl.dot(cr0, tl.trans(br0), input_precision=DOT_PREC) + tl.dot(
+                                cr1, tl.trans(br1), input_precision=DOT_PREC
+                            )
+                    else:
+                        for n_start in range(0, N, BN):
+                            offs_n = n_start + tl.arange(0, BN)
+                            mask_n = offs_n < N
+                            ct = tl.load(
+                                c_ptr + b_idx * sc_b + offs_t[:, None] * sc_t + h_idx * sc_h + offs_n[None, :] * sc_n + r_c * sc_r,
+                                mask=mask_t[:, None] & mask_n[None, :],
+                                other=0.0,
+                            ).to(tl.float32)
+                            bt = tl.load(
+                                b_ptr + b_idx * sb_b + offs_t[:, None] * sb_t + h_idx * sb_h + offs_n[None, :] * sb_n + r_b * sb_r,
+                                mask=mask_t[:, None] & mask_n[None, :],
+                                other=0.0,
+                            ).to(tl.float32)
+                            cb += tl.dot(ct, tl.trans(bt), input_precision=DOT_PREC)
+                    x_rb = tl.load(
+                        x_ptr + b_idx * sx_b + offs_t[:, None] * sx_t + h_idx * sx_h + offs_p[None, :] * sx_p + r_b * sx_r,
+                        mask=mask_t[:, None] & mask_p[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    y_r += tl.dot(cb * M_trap, x_rb, input_precision=DOT_PREC)
+                dm_p = tl.sum(dy_base * y_r, axis=0)
+                tl.store(
+                    dmimo_part_ptr + ((bh * K + k) * P + offs_p) * R + r_c,
+                    dm_p,
+                    mask=mask_p,
+                )
+
+    @triton.jit
+    def _mamba3_bwd_db_dc_dg_dphi_kernel(
+        dy_ptr,
+        x_ptr,
+        b_ptr,
+        c_ptr,
+        phi_ptr,
+        g_ptr,
+        g_last_ptr,
+        gamma_ptr,
+        w_off_ptr,
+        states_ptr,
+        dstates_ptr,
+        dg_decay_ptr,
+        mimo_ptr,
+        db_ptr,
+        dc_ptr,
+        d_log_a_ptr,
+        d_gamma_diag_ptr,
+        d_w_off_ptr,
+        dphi_local_ptr,
+        H,
+        T,
+        K,
+        P,
+        N,
+        M_half,
+        R,
+        sdy_b,
+        sdy_t,
+        sdy_h,
+        sdy_p,
+        sx_b,
+        sx_t,
+        sx_h,
+        sx_p,
+        sx_r,
+        sb_b,
+        sb_t,
+        sb_h,
+        sb_n,
+        sb_r,
+        sc_b,
+        sc_t,
+        sc_h,
+        sc_n,
+        sc_r,
+        sphi_b,
+        sphi_t,
+        sphi_h,
+        sphi_m,
+        sg_b,
+        sg_t,
+        sg_h,
+        sm_h,
+        sm_p,
+        sm_r,
+        sdb_b,
+        sdb_t,
+        sdb_h,
+        sdb_n,
+        sdb_r,
+        sdc_b,
+        sdc_t,
+        sdc_h,
+        sdc_n,
+        sdc_r,
+        sdla_b,
+        sdla_t,
+        sdla_h,
+        sdphi_b,
+        sdphi_t,
+        sdphi_h,
+        sdphi_m,
+        ROTARY: tl.constexpr,
+        HAS_MIMO: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        BP: tl.constexpr,
+        BN: tl.constexpr,
+        DOT_PREC: tl.constexpr,
+    ):
+        bh = tl.program_id(0)
+        k = tl.program_id(1)
+        b_idx = bh // H
+        h_idx = bh % H
+
+        offs_c = tl.arange(0, BLOCK_C)
+        offs_t = k * BLOCK_C + offs_c
+        mask_t = offs_t < T
+
+        g = tl.load(g_ptr + (bh * K + k) * BLOCK_C + offs_c)
+        g_end = tl.load(g_last_ptr + bh * K + k)
+        w_off = tl.load(w_off_ptr + (bh * K + k) * BLOCK_C + offs_c)
+        gam = tl.load(
+            gamma_ptr + b_idx * sg_b + offs_t * sg_t + h_idx * sg_h,
+            mask=mask_t,
+            other=0.0,
+        ).to(tl.float32)
+        exp_g = tl.where(mask_t, tl.exp(tl.minimum(g, 0.0)), 0.0)
+        last_valid = tl.minimum(BLOCK_C - 1, T - 1 - k * BLOCK_C)
+        exp_to_end = tl.where(
+            mask_t,
+            tl.exp(tl.where(offs_c == last_valid, 0.0, tl.minimum(g_end - g, 0.0))),
+            0.0,
+        )
+
+        ci = offs_c[:, None]
+        cj = offs_c[None, :]
+        gt = (ci > cj) & mask_t[:, None] & mask_t[None, :]
+        eq = (ci == cj) & mask_t[:, None]
+        diff = tl.where(gt, tl.minimum(g[:, None] - g[None, :], 0.0), 0.0)
+        exp_diff_gt = tl.where(gt, tl.exp(diff), 0.0)
+        M_trap = tl.where(gt, exp_diff_gt * w_off[None, :], tl.where(eq, gam[:, None], 0.0))
+
+        st_base = (bh * K + k) * P * N
+        Q_tot = tl.zeros([BLOCK_C, BLOCK_C], dtype=tl.float32)
+        dg_inter = tl.zeros([BLOCK_C], dtype=tl.float32)
+        s_proj = tl.zeros([BLOCK_C], dtype=tl.float32)
+
+        # Zero-init dphi_local for this chunk if rotary
+        if ROTARY:
+            for m_start in range(0, M_half, BN):
+                offs_m = m_start + tl.arange(0, BN)
+                mask_m = offs_m < M_half
+                tl.store(
+                    dphi_local_ptr + b_idx * sdphi_b + offs_t[:, None] * sdphi_t + h_idx * sdphi_h + offs_m[None, :] * sdphi_m,
+                    tl.zeros([BLOCK_C, BN], dtype=tl.float32),
+                    mask=mask_t[:, None] & mask_m[None, :],
+                )
+
+        # Pass A: compute dc[..., r_c] and accumulate Q_tot + dg_inter + dphi_c
+        for r_c in range(R):
+            # Inter-chunk dc_rot_inter[r_c] and intra sum over r_b
+            if ROTARY:
+                for m_start in range(0, M_half, BN):
+                    offs_m = m_start + tl.arange(0, BN)
+                    mask_m = offs_m < M_half
+                    phi = tl.load(
+                        phi_ptr + b_idx * sphi_b + offs_t[:, None] * sphi_t + h_idx * sphi_h + offs_m[None, :] * sphi_m,
+                        mask=mask_t[:, None] & mask_m[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    cs = tl.cos(phi)
+                    sn = tl.sin(phi)
+                    c0 = tl.load(
+                        c_ptr + b_idx * sc_b + offs_t[:, None] * sc_t + h_idx * sc_h + (2 * offs_m[None, :]) * sc_n + r_c * sc_r,
+                        mask=mask_t[:, None] & mask_m[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    c1 = tl.load(
+                        c_ptr + b_idx * sc_b + offs_t[:, None] * sc_t + h_idx * sc_h + (2 * offs_m[None, :] + 1) * sc_n + r_c * sc_r,
+                        mask=mask_t[:, None] & mask_m[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    cr0 = c0 * cs + c1 * sn
+                    cr1 = -c0 * sn + c1 * cs
+
+                    dcr0_inter = tl.zeros([BLOCK_C, BN], dtype=tl.float32)
+                    dcr1_inter = tl.zeros([BLOCK_C, BN], dtype=tl.float32)
+                    for p_start in range(0, P, BP):
+                        offs_p = p_start + tl.arange(0, BP)
+                        mask_p = offs_p < P
+                        dy_t = tl.load(
+                            dy_ptr + b_idx * sdy_b + offs_t[:, None] * sdy_t + h_idx * sdy_h + offs_p[None, :] * sdy_p,
+                            mask=mask_t[:, None] & mask_p[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        if HAS_MIMO:
+                            mw_c = tl.load(mimo_ptr + h_idx * sm_h + offs_p * sm_p + r_c * sm_r, mask=mask_p, other=0.0).to(tl.float32)
+                            dy_t = dy_t * mw_c[None, :]
+                        h0 = tl.load(
+                            states_ptr + st_base + offs_p[:, None] * N + offs_m[None, :],
+                            mask=mask_p[:, None] & mask_m[None, :],
+                            other=0.0,
+                        )
+                        h1 = tl.load(
+                            states_ptr + st_base + offs_p[:, None] * N + (M_half + offs_m[None, :]),
+                            mask=mask_p[:, None] & mask_m[None, :],
+                            other=0.0,
+                        )
+                        dcr0_inter += tl.dot(dy_t, h0, input_precision=DOT_PREC)
+                        dcr1_inter += tl.dot(dy_t, h1, input_precision=DOT_PREC)
+
+                    dcr0_inter = dcr0_inter * exp_g[:, None]
+                    dcr1_inter = dcr1_inter * exp_g[:, None]
+                    dg_inter += tl.sum(cr0 * dcr0_inter + cr1 * dcr1_inter, axis=1)
+
+                    dcr0 = dcr0_inter
+                    dcr1 = dcr1_inter
+                    for r_b in range(R):
+                        M_mat = tl.zeros([BLOCK_C, BLOCK_C], dtype=tl.float32)
+                        for p_start in range(0, P, BP):
+                            offs_p = p_start + tl.arange(0, BP)
+                            mask_p = offs_p < P
+                            dy_t = tl.load(
+                                dy_ptr + b_idx * sdy_b + offs_t[:, None] * sdy_t + h_idx * sdy_h + offs_p[None, :] * sdy_p,
+                                mask=mask_t[:, None] & mask_p[None, :],
+                                other=0.0,
+                            ).to(tl.float32)
+                            if HAS_MIMO:
+                                mw_c = tl.load(mimo_ptr + h_idx * sm_h + offs_p * sm_p + r_c * sm_r, mask=mask_p, other=0.0).to(tl.float32)
+                                dy_t = dy_t * mw_c[None, :]
+                            x_t = tl.load(
+                                x_ptr + b_idx * sx_b + offs_t[:, None] * sx_t + h_idx * sx_h + offs_p[None, :] * sx_p + r_b * sx_r,
+                                mask=mask_t[:, None] & mask_p[None, :],
+                                other=0.0,
+                            ).to(tl.float32)
+                            M_mat += tl.dot(dy_t, tl.trans(x_t), input_precision=DOT_PREC)
+                        dCB = M_mat * M_trap
+                        b0 = tl.load(
+                            b_ptr + b_idx * sb_b + offs_t[:, None] * sb_t + h_idx * sb_h + (2 * offs_m[None, :]) * sb_n + r_b * sb_r,
+                            mask=mask_t[:, None] & mask_m[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        b1 = tl.load(
+                            b_ptr + b_idx * sb_b + offs_t[:, None] * sb_t + h_idx * sb_h + (2 * offs_m[None, :] + 1) * sb_n + r_b * sb_r,
+                            mask=mask_t[:, None] & mask_m[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        br0 = b0 * cs + b1 * sn
+                        br1 = -b0 * sn + b1 * cs
+                        dcr0 += tl.dot(dCB, br0, input_precision=DOT_PREC)
+                        dcr1 += tl.dot(dCB, br1, input_precision=DOT_PREC)
+                        cb_part = tl.dot(cr0, tl.trans(br0), input_precision=DOT_PREC) + tl.dot(
+                            cr1, tl.trans(br1), input_precision=DOT_PREC
+                        )
+                        Q_tot += M_mat * cb_part
+
+                    # Rotate back dc = R(+phi) dc_rot and accumulate dphi_local
+                    dc0 = dcr0 * cs - dcr1 * sn
+                    dc1 = dcr0 * sn + dcr1 * cs
+                    tl.store(
+                        dc_ptr + b_idx * sdc_b + offs_t[:, None] * sdc_t + h_idx * sdc_h + (2 * offs_m[None, :]) * sdc_n + r_c * sdc_r,
+                        dc0.to(dc_ptr.dtype.element_ty),
+                        mask=mask_t[:, None] & mask_m[None, :],
+                    )
+                    tl.store(
+                        dc_ptr + b_idx * sdc_b + offs_t[:, None] * sdc_t + h_idx * sdc_h + (2 * offs_m[None, :] + 1) * sdc_n + r_c * sdc_r,
+                        dc1.to(dc_ptr.dtype.element_ty),
+                        mask=mask_t[:, None] & mask_m[None, :],
+                    )
+                    dp_ptr = dphi_local_ptr + b_idx * sdphi_b + offs_t[:, None] * sdphi_t + h_idx * sdphi_h + offs_m[None, :] * sdphi_m
+                    dp_prev = tl.load(dp_ptr, mask=mask_t[:, None] & mask_m[None, :], other=0.0)
+                    tl.store(dp_ptr, dp_prev + (dcr0 * cr1 - dcr1 * cr0), mask=mask_t[:, None] & mask_m[None, :])
+            else:
+                for n_start in range(0, N, BN):
+                    offs_n = n_start + tl.arange(0, BN)
+                    mask_n = offs_n < N
+                    ct = tl.load(
+                        c_ptr + b_idx * sc_b + offs_t[:, None] * sc_t + h_idx * sc_h + offs_n[None, :] * sc_n + r_c * sc_r,
+                        mask=mask_t[:, None] & mask_n[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    dc_inter = tl.zeros([BLOCK_C, BN], dtype=tl.float32)
+                    for p_start in range(0, P, BP):
+                        offs_p = p_start + tl.arange(0, BP)
+                        mask_p = offs_p < P
+                        dy_t = tl.load(
+                            dy_ptr + b_idx * sdy_b + offs_t[:, None] * sdy_t + h_idx * sdy_h + offs_p[None, :] * sdy_p,
+                            mask=mask_t[:, None] & mask_p[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        if HAS_MIMO:
+                            mw_c = tl.load(mimo_ptr + h_idx * sm_h + offs_p * sm_p + r_c * sm_r, mask=mask_p, other=0.0).to(tl.float32)
+                            dy_t = dy_t * mw_c[None, :]
+                        ht = tl.load(
+                            states_ptr + st_base + offs_p[:, None] * N + offs_n[None, :],
+                            mask=mask_p[:, None] & mask_n[None, :],
+                            other=0.0,
+                        )
+                        dc_inter += tl.dot(dy_t, ht, input_precision=DOT_PREC)
+                    dc_inter = dc_inter * exp_g[:, None]
+                    dg_inter += tl.sum(ct * dc_inter, axis=1)
+                    dc_acc = dc_inter
+                    for r_b in range(R):
+                        M_mat = tl.zeros([BLOCK_C, BLOCK_C], dtype=tl.float32)
+                        for p_start in range(0, P, BP):
+                            offs_p = p_start + tl.arange(0, BP)
+                            mask_p = offs_p < P
+                            dy_t = tl.load(
+                                dy_ptr + b_idx * sdy_b + offs_t[:, None] * sdy_t + h_idx * sdy_h + offs_p[None, :] * sdy_p,
+                                mask=mask_t[:, None] & mask_p[None, :],
+                                other=0.0,
+                            ).to(tl.float32)
+                            if HAS_MIMO:
+                                mw_c = tl.load(mimo_ptr + h_idx * sm_h + offs_p * sm_p + r_c * sm_r, mask=mask_p, other=0.0).to(tl.float32)
+                                dy_t = dy_t * mw_c[None, :]
+                            x_t = tl.load(
+                                x_ptr + b_idx * sx_b + offs_t[:, None] * sx_t + h_idx * sx_h + offs_p[None, :] * sx_p + r_b * sx_r,
+                                mask=mask_t[:, None] & mask_p[None, :],
+                                other=0.0,
+                            ).to(tl.float32)
+                            M_mat += tl.dot(dy_t, tl.trans(x_t), input_precision=DOT_PREC)
+                        dCB = M_mat * M_trap
+                        bt = tl.load(
+                            b_ptr + b_idx * sb_b + offs_t[:, None] * sb_t + h_idx * sb_h + offs_n[None, :] * sb_n + r_b * sb_r,
+                            mask=mask_t[:, None] & mask_n[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        dc_acc += tl.dot(dCB, bt, input_precision=DOT_PREC)
+                        Q_tot += M_mat * tl.dot(ct, tl.trans(bt), input_precision=DOT_PREC)
+                    tl.store(
+                        dc_ptr + b_idx * sdc_b + offs_t[:, None] * sdc_t + h_idx * sdc_h + offs_n[None, :] * sdc_n + r_c * sdc_r,
+                        dc_acc.to(dc_ptr.dtype.element_ty),
+                        mask=mask_t[:, None] & mask_n[None, :],
+                    )
+
+        # Pass B: compute db[..., r_b] and accumulate s_proj + dphi_b
+        for r_b in range(R):
+            if ROTARY:
+                for m_start in range(0, M_half, BN):
+                    offs_m = m_start + tl.arange(0, BN)
+                    mask_m = offs_m < M_half
+                    phi = tl.load(
+                        phi_ptr + b_idx * sphi_b + offs_t[:, None] * sphi_t + h_idx * sphi_h + offs_m[None, :] * sphi_m,
+                        mask=mask_t[:, None] & mask_m[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    cs = tl.cos(phi)
+                    sn = tl.sin(phi)
+                    b0 = tl.load(
+                        b_ptr + b_idx * sb_b + offs_t[:, None] * sb_t + h_idx * sb_h + (2 * offs_m[None, :]) * sb_n + r_b * sb_r,
+                        mask=mask_t[:, None] & mask_m[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    b1 = tl.load(
+                        b_ptr + b_idx * sb_b + offs_t[:, None] * sb_t + h_idx * sb_h + (2 * offs_m[None, :] + 1) * sb_n + r_b * sb_r,
+                        mask=mask_t[:, None] & mask_m[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    br0 = b0 * cs + b1 * sn
+                    br1 = -b0 * sn + b1 * cs
+
+                    u0 = tl.zeros([BLOCK_C, BN], dtype=tl.float32)
+                    u1 = tl.zeros([BLOCK_C, BN], dtype=tl.float32)
+                    for p_start in range(0, P, BP):
+                        offs_p = p_start + tl.arange(0, BP)
+                        mask_p = offs_p < P
+                        x_t = tl.load(
+                            x_ptr + b_idx * sx_b + offs_t[:, None] * sx_t + h_idx * sx_h + offs_p[None, :] * sx_p + r_b * sx_r,
+                            mask=mask_t[:, None] & mask_p[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        dh0 = tl.load(
+                            dstates_ptr + st_base + offs_p[:, None] * N + offs_m[None, :],
+                            mask=mask_p[:, None] & mask_m[None, :],
+                            other=0.0,
+                        )
+                        dh1 = tl.load(
+                            dstates_ptr + st_base + offs_p[:, None] * N + (M_half + offs_m[None, :]),
+                            mask=mask_p[:, None] & mask_m[None, :],
+                            other=0.0,
+                        )
+                        u0 += tl.dot(x_t, dh0, input_precision=DOT_PREC)
+                        u1 += tl.dot(x_t, dh1, input_precision=DOT_PREC)
+
+                    u0_sc = u0 * exp_to_end[:, None]
+                    u1_sc = u1 * exp_to_end[:, None]
+                    s_proj += tl.sum(br0 * u0_sc + br1 * u1_sc, axis=1)
+                    dbr0 = u0_sc * w_off[:, None]
+                    dbr1 = u1_sc * w_off[:, None]
+
+                    for r_c in range(R):
+                        M_mat = tl.zeros([BLOCK_C, BLOCK_C], dtype=tl.float32)
+                        for p_start in range(0, P, BP):
+                            offs_p = p_start + tl.arange(0, BP)
+                            mask_p = offs_p < P
+                            dy_t = tl.load(
+                                dy_ptr + b_idx * sdy_b + offs_t[:, None] * sdy_t + h_idx * sdy_h + offs_p[None, :] * sdy_p,
+                                mask=mask_t[:, None] & mask_p[None, :],
+                                other=0.0,
+                            ).to(tl.float32)
+                            if HAS_MIMO:
+                                mw_c = tl.load(mimo_ptr + h_idx * sm_h + offs_p * sm_p + r_c * sm_r, mask=mask_p, other=0.0).to(tl.float32)
+                                dy_t = dy_t * mw_c[None, :]
+                            x_t = tl.load(
+                                x_ptr + b_idx * sx_b + offs_t[:, None] * sx_t + h_idx * sx_h + offs_p[None, :] * sx_p + r_b * sx_r,
+                                mask=mask_t[:, None] & mask_p[None, :],
+                                other=0.0,
+                            ).to(tl.float32)
+                            M_mat += tl.dot(dy_t, tl.trans(x_t), input_precision=DOT_PREC)
+                        dCB = M_mat * M_trap
+                        c0 = tl.load(
+                            c_ptr + b_idx * sc_b + offs_t[:, None] * sc_t + h_idx * sc_h + (2 * offs_m[None, :]) * sc_n + r_c * sc_r,
+                            mask=mask_t[:, None] & mask_m[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        c1 = tl.load(
+                            c_ptr + b_idx * sc_b + offs_t[:, None] * sc_t + h_idx * sc_h + (2 * offs_m[None, :] + 1) * sc_n + r_c * sc_r,
+                            mask=mask_t[:, None] & mask_m[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        cr0 = c0 * cs + c1 * sn
+                        cr1 = -c0 * sn + c1 * cs
+                        dbr0 += tl.dot(tl.trans(dCB), cr0, input_precision=DOT_PREC)
+                        dbr1 += tl.dot(tl.trans(dCB), cr1, input_precision=DOT_PREC)
+
+                    db0 = dbr0 * cs - dbr1 * sn
+                    db1 = dbr0 * sn + dbr1 * cs
+                    tl.store(
+                        db_ptr + b_idx * sdb_b + offs_t[:, None] * sdb_t + h_idx * sdb_h + (2 * offs_m[None, :]) * sdb_n + r_b * sdb_r,
+                        db0.to(db_ptr.dtype.element_ty),
+                        mask=mask_t[:, None] & mask_m[None, :],
+                    )
+                    tl.store(
+                        db_ptr + b_idx * sdb_b + offs_t[:, None] * sdb_t + h_idx * sdb_h + (2 * offs_m[None, :] + 1) * sdb_n + r_b * sdb_r,
+                        db1.to(db_ptr.dtype.element_ty),
+                        mask=mask_t[:, None] & mask_m[None, :],
+                    )
+                    dp_ptr = dphi_local_ptr + b_idx * sdphi_b + offs_t[:, None] * sdphi_t + h_idx * sdphi_h + offs_m[None, :] * sdphi_m
+                    dp_prev = tl.load(dp_ptr, mask=mask_t[:, None] & mask_m[None, :], other=0.0)
+                    tl.store(dp_ptr, dp_prev + (dbr0 * br1 - dbr1 * br0), mask=mask_t[:, None] & mask_m[None, :])
+            else:
+                for n_start in range(0, N, BN):
+                    offs_n = n_start + tl.arange(0, BN)
+                    mask_n = offs_n < N
+                    bt = tl.load(
+                        b_ptr + b_idx * sb_b + offs_t[:, None] * sb_t + h_idx * sb_h + offs_n[None, :] * sb_n + r_b * sb_r,
+                        mask=mask_t[:, None] & mask_n[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    u_st = tl.zeros([BLOCK_C, BN], dtype=tl.float32)
+                    for p_start in range(0, P, BP):
+                        offs_p = p_start + tl.arange(0, BP)
+                        mask_p = offs_p < P
+                        x_t = tl.load(
+                            x_ptr + b_idx * sx_b + offs_t[:, None] * sx_t + h_idx * sx_h + offs_p[None, :] * sx_p + r_b * sx_r,
+                            mask=mask_t[:, None] & mask_p[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        dht = tl.load(
+                            dstates_ptr + st_base + offs_p[:, None] * N + offs_n[None, :],
+                            mask=mask_p[:, None] & mask_n[None, :],
+                            other=0.0,
+                        )
+                        u_st += tl.dot(x_t, dht, input_precision=DOT_PREC)
+                    u_sc = u_st * exp_to_end[:, None]
+                    s_proj += tl.sum(bt * u_sc, axis=1)
+                    db_acc = u_sc * w_off[:, None]
+                    for r_c in range(R):
+                        M_mat = tl.zeros([BLOCK_C, BLOCK_C], dtype=tl.float32)
+                        for p_start in range(0, P, BP):
+                            offs_p = p_start + tl.arange(0, BP)
+                            mask_p = offs_p < P
+                            dy_t = tl.load(
+                                dy_ptr + b_idx * sdy_b + offs_t[:, None] * sdy_t + h_idx * sdy_h + offs_p[None, :] * sdy_p,
+                                mask=mask_t[:, None] & mask_p[None, :],
+                                other=0.0,
+                            ).to(tl.float32)
+                            if HAS_MIMO:
+                                mw_c = tl.load(mimo_ptr + h_idx * sm_h + offs_p * sm_p + r_c * sm_r, mask=mask_p, other=0.0).to(tl.float32)
+                                dy_t = dy_t * mw_c[None, :]
+                            x_t = tl.load(
+                                x_ptr + b_idx * sx_b + offs_t[:, None] * sx_t + h_idx * sx_h + offs_p[None, :] * sx_p + r_b * sx_r,
+                                mask=mask_t[:, None] & mask_p[None, :],
+                                other=0.0,
+                            ).to(tl.float32)
+                            M_mat += tl.dot(dy_t, tl.trans(x_t), input_precision=DOT_PREC)
+                        dCB = M_mat * M_trap
+                        ct = tl.load(
+                            c_ptr + b_idx * sc_b + offs_t[:, None] * sc_t + h_idx * sc_h + offs_n[None, :] * sc_n + r_c * sc_r,
+                            mask=mask_t[:, None] & mask_n[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        db_acc += tl.dot(tl.trans(dCB), ct, input_precision=DOT_PREC)
+                    tl.store(
+                        db_ptr + b_idx * sdb_b + offs_t[:, None] * sdb_t + h_idx * sdb_h + offs_n[None, :] * sdb_n + r_b * sdb_r,
+                        db_acc.to(db_ptr.dtype.element_ty),
+                        mask=mask_t[:, None] & mask_n[None, :],
+                    )
+
+        # Finalize d_gamma_diag, d_w_off, d_log_a
+        d_gam_diag = tl.sum(tl.where(eq, Q_tot, 0.0), axis=1)
+        E_strict = exp_diff_gt * Q_tot
+        dw_off = tl.sum(E_strict, axis=0) + s_proj
+        P_strict = E_strict * w_off[None, :]
+        dg_intra = tl.sum(P_strict, axis=1) - tl.sum(P_strict, axis=0)
+        dg_state_neg = w_off * s_proj
+        dg = dg_inter + dg_intra - dg_state_neg
+
+        if k < K - 1:
+            dg_dec = tl.load(dg_decay_ptr + bh * K + k)
+            dg_end = dg_dec + tl.sum(dg_state_neg, axis=0)
+            dg = tl.where(offs_c == BLOCK_C - 1, dg + dg_end, dg)
+
+        dg = tl.where(mask_t, dg, 0.0)
+        d_log_a = tl.cumsum(dg, axis=0, reverse=True)
+
+        out_off = b_idx * sdla_b + offs_t * sdla_t + h_idx * sdla_h
+        tl.store(d_log_a_ptr + out_off, d_log_a, mask=mask_t)
+        tl.store(d_gamma_diag_ptr + out_off, tl.where(mask_t, d_gam_diag, 0.0), mask=mask_t)
+        tl.store(d_w_off_ptr + out_off, tl.where(mask_t, dw_off, 0.0), mask=mask_t)
+
+
+def _mamba3_scan_reference_pytorch(
+    x: torch.Tensor,
+    b: torch.Tensor,
+    c: torch.Tensor,
+    log_a: torch.Tensor,
+    gamma: torch.Tensor,
+    b_prev_scale: torch.Tensor,
+    dphi: Optional[torch.Tensor],
+    D: torch.Tensor,
+    mimo_out: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """Differentiable pure-PyTorch Mamba-3 scan (used for double-backward fallback)."""
+    B, T, H, P, _R = x.shape
+    N = b.shape[3]
+    calc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+    xf = x.to(calc_dtype)
+    bf = b.to(calc_dtype)
+    cf = c.to(calc_dtype)
+    alpha = torch.exp(log_a.to(calc_dtype))
+    gam = gamma.to(calc_dtype)
+    beta = b_prev_scale.to(calc_dtype) * alpha
+    Df = D.to(calc_dtype)
+    mf = mimo_out.to(calc_dtype) if mimo_out is not None else None
+    rotary = dphi is not None
+    if rotary:
+        cs_all = torch.cos(dphi.to(calc_dtype))
+        sn_all = torch.sin(dphi.to(calc_dtype))
+
+    def _rot(h_t, cs, sn):
+        hp = h_t.unflatten(-1, (-1, 2))
+        h0, h1 = hp[..., 0], hp[..., 1]
+        c_ = cs.unsqueeze(-2)
+        s_ = sn.unsqueeze(-2)
+        return torch.stack((h0 * c_ - h1 * s_, h0 * s_ + h1 * c_), dim=-1).flatten(-2)
+
+    h = torch.zeros(B, H, P, N, device=x.device, dtype=calc_dtype)
+    u_prev = torch.zeros(B, H, P, N, device=x.device, dtype=calc_dtype)
+    ys = []
+    for step in range(T):
+        xt = xf[:, step]
+        bt = bf[:, step]
+        ct = cf[:, step]
+        ut = torch.matmul(xt, bt.transpose(-1, -2))
+        a_t = alpha[:, step, :, None, None]
+        b_t = beta[:, step, :, None, None]
+        g_t = gam[:, step, :, None, None]
+        if rotary:
+            cs = cs_all[:, step]
+            sn = sn_all[:, step]
+            h = a_t * _rot(h, cs, sn) + b_t * _rot(u_prev, cs, sn) + g_t * ut
+        else:
+            h = a_t * h + b_t * u_prev + g_t * ut
+        u_prev = ut
+        y_r = torch.matmul(h, ct) + xt * Df[None, :, None, None]
+        yt = (y_r * mf[None]).sum(dim=-1) if mf is not None else y_r.squeeze(-1)
+        ys.append(yt.to(x.dtype))
+    return torch.stack(ys, dim=1)
+
+
+@torch.library.custom_op("hndl_triton::mamba3_scan_fwd", mutates_args=())
+def _mamba3_scan_fwd_op(
+    x: torch.Tensor,
+    b: torch.Tensor,
+    c: torch.Tensor,
+    log_a: torch.Tensor,
+    gamma: torch.Tensor,
+    b_prev_scale: torch.Tensor,
+    dphi: Optional[torch.Tensor],
+    D: torch.Tensor,
+    mimo_out: Optional[torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    B, T, H, P, R = x.shape
+    N = b.shape[3]
+    rotary = dphi is not None
+    M_half = N // 2 if rotary else 0
+    BLOCK_C = _choose_block_c(T, 64)
+    K = (T + BLOCK_C - 1) // BLOCK_C
+    BP = min(32, _next_pow2_min16(P))
+    BN = min(32, _next_pow2_min16(M_half if rotary else N))
+    dot_prec = "ieee" if x.dtype == torch.float32 else "tf32"
+
+    g = torch.empty((B * H, K, BLOCK_C), device=x.device, dtype=torch.float32)
+    g_last = torch.empty((B * H, K), device=x.device, dtype=torch.float32)
+    w_off = torch.empty((B * H, K, BLOCK_C), device=x.device, dtype=torch.float32)
+    states = torch.empty((B * H, K, P, N), device=x.device, dtype=torch.float32)
+    y = torch.empty((B, T, H, P), device=x.device, dtype=x.dtype)
+
+    if rotary:
+        phi = torch.cumsum(dphi.to(torch.float32), dim=1).contiguous()
+        sphi_b, sphi_t, sphi_h, sphi_m = phi.stride(0), phi.stride(1), phi.stride(2), phi.stride(3)
+    else:
+        phi = torch.empty((1,), device=x.device, dtype=torch.float32)
+        sphi_b = sphi_t = sphi_h = sphi_m = 0
+
+    _mamba3_chunk_prep_fwd_kernel[(B * H, K)](
+        log_a,
+        gamma,
+        b_prev_scale,
+        g,
+        g_last,
+        w_off,
+        H,
+        T,
+        K,
+        log_a.stride(0),
+        log_a.stride(1),
+        log_a.stride(2),
+        gamma.stride(0),
+        gamma.stride(1),
+        gamma.stride(2),
+        b_prev_scale.stride(0),
+        b_prev_scale.stride(1),
+        b_prev_scale.stride(2),
+        BLOCK_C=BLOCK_C,
+    )
+
+    num_p = triton.cdiv(P, BP)
+    num_n = triton.cdiv(M_half if rotary else N, BN)
+    _mamba3_chunk_state_fwd_kernel[(B * H, K, num_p * num_n)](
+        x,
+        b,
+        phi,
+        g,
+        g_last,
+        w_off,
+        states,
+        H,
+        T,
+        K,
+        P,
+        N,
+        M_half,
+        R,
+        x.stride(0),
+        x.stride(1),
+        x.stride(2),
+        x.stride(3),
+        x.stride(4),
+        b.stride(0),
+        b.stride(1),
+        b.stride(2),
+        b.stride(3),
+        b.stride(4),
+        sphi_b,
+        sphi_t,
+        sphi_h,
+        sphi_m,
+        ROTARY=rotary,
+        BLOCK_C=BLOCK_C,
+        BP=BP,
+        BN=BN,
+        DOT_PREC=dot_prec,
+        num_stages=2,
+    )
+
+    PN = P * N
+    BLOCK_PN = min(256, max(16, triton.next_power_of_2(PN)))
+    _mamba2_state_passing_fwd_kernel[(B * H, triton.cdiv(PN, BLOCK_PN))](
+        states,
+        g_last,
+        K,
+        PN,
+        BLOCK_PN=BLOCK_PN,
+    )
+
+    has_mimo = mimo_out is not None
+    mimo_arg = mimo_out.contiguous() if has_mimo else g_last
+    sm_h = mimo_arg.stride(0) if has_mimo else 0
+    sm_p = mimo_arg.stride(1) if has_mimo else 0
+    sm_r = mimo_arg.stride(2) if has_mimo else 0
+
+    _mamba3_chunk_scan_fwd_kernel[(B * H, K, num_p)](
+        x,
+        b,
+        c,
+        phi,
+        g,
+        gamma,
+        w_off,
+        states,
+        D.contiguous(),
+        mimo_arg,
+        y,
+        H,
+        T,
+        K,
+        P,
+        N,
+        M_half,
+        R,
+        x.stride(0),
+        x.stride(1),
+        x.stride(2),
+        x.stride(3),
+        x.stride(4),
+        b.stride(0),
+        b.stride(1),
+        b.stride(2),
+        b.stride(3),
+        b.stride(4),
+        c.stride(0),
+        c.stride(1),
+        c.stride(2),
+        c.stride(3),
+        c.stride(4),
+        sphi_b,
+        sphi_t,
+        sphi_h,
+        sphi_m,
+        gamma.stride(0),
+        gamma.stride(1),
+        gamma.stride(2),
+        sm_h,
+        sm_p,
+        sm_r,
+        y.stride(0),
+        y.stride(1),
+        y.stride(2),
+        y.stride(3),
+        ROTARY=rotary,
+        HAS_MIMO=has_mimo,
+        BLOCK_C=BLOCK_C,
+        BP=BP,
+        BN=BN,
+        DOT_PREC=dot_prec,
+        num_stages=2,
+        num_warps=4,
+    )
+    return y, g, g_last, w_off, states, phi
+
+
+@_mamba3_scan_fwd_op.register_fake
+def _mamba3_scan_fwd_fake(
+    x: torch.Tensor,
+    b: torch.Tensor,
+    c: torch.Tensor,
+    log_a: torch.Tensor,
+    gamma: torch.Tensor,
+    b_prev_scale: torch.Tensor,
+    dphi: Optional[torch.Tensor],
+    D: torch.Tensor,
+    mimo_out: Optional[torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    B, T, H, P, _R = x.shape
+    N = b.shape[3]
+    BLOCK_C = 16 if T <= 16 else (32 if T <= 32 else 64)
+    K = (T + BLOCK_C - 1) // BLOCK_C
+    phi = (
+        torch.empty_like(dphi, dtype=torch.float32)
+        if dphi is not None
+        else torch.empty((1,), device=x.device, dtype=torch.float32)
+    )
+    return (
+        torch.empty((B, T, H, P), device=x.device, dtype=x.dtype),
+        torch.empty((B * H, K, BLOCK_C), device=x.device, dtype=torch.float32),
+        torch.empty((B * H, K), device=x.device, dtype=torch.float32),
+        torch.empty((B * H, K, BLOCK_C), device=x.device, dtype=torch.float32),
+        torch.empty((B * H, K, P, N), device=x.device, dtype=torch.float32),
+        phi,
+    )
+
+
+@torch.library.custom_op("hndl_triton::mamba3_scan_bwd", mutates_args=())
+def _mamba3_scan_bwd_op(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    b: torch.Tensor,
+    c: torch.Tensor,
+    gamma: torch.Tensor,
+    D: torch.Tensor,
+    mimo_out: Optional[torch.Tensor],
+    g: torch.Tensor,
+    g_last: torch.Tensor,
+    w_off: torch.Tensor,
+    states: torch.Tensor,
+    phi: torch.Tensor,
+    rotary: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    B, T, H, P, R = x.shape
+    N = b.shape[3]
+    M_half = N // 2 if rotary else 0
+    K = g.shape[1]
+    BLOCK_C = g.shape[2]
+    BP = min(32, _next_pow2_min16(P))
+    BN = min(32, _next_pow2_min16(M_half if rotary else N))
+    dot_prec = "ieee" if x.dtype == torch.float32 else "tf32"
+
+    has_mimo = mimo_out is not None
+    mimo_arg = mimo_out.contiguous() if has_mimo else g_last
+    sm_h = mimo_arg.stride(0) if has_mimo else 0
+    sm_p = mimo_arg.stride(1) if has_mimo else 0
+    sm_r = mimo_arg.stride(2) if has_mimo else 0
+
+    sphi_b = phi.stride(0) if rotary else 0
+    sphi_t = phi.stride(1) if rotary else 0
+    sphi_h = phi.stride(2) if rotary else 0
+    sphi_m = phi.stride(3) if rotary else 0
+
+    dstates = torch.empty((B * H, K, P, N), device=x.device, dtype=torch.float32)
+    num_p = triton.cdiv(P, BP)
+    num_n = triton.cdiv(M_half if rotary else N, BN)
+
+    _mamba3_bwd_dh_out_kernel[(B * H, K, num_p * num_n)](
+        dy,
+        c,
+        phi,
+        g,
+        mimo_arg,
+        dstates,
+        H,
+        T,
+        K,
+        P,
+        N,
+        M_half,
+        R,
+        dy.stride(0),
+        dy.stride(1),
+        dy.stride(2),
+        dy.stride(3),
+        c.stride(0),
+        c.stride(1),
+        c.stride(2),
+        c.stride(3),
+        c.stride(4),
+        sphi_b,
+        sphi_t,
+        sphi_h,
+        sphi_m,
+        sm_h,
+        sm_p,
+        sm_r,
+        ROTARY=rotary,
+        HAS_MIMO=has_mimo,
+        BLOCK_C=BLOCK_C,
+        BP=BP,
+        BN=BN,
+        DOT_PREC=dot_prec,
+        num_stages=2,
+    )
+
+    PN = P * N
+    BLOCK_PN = min(256, max(16, triton.next_power_of_2(PN)))
+    num_pn_blocks = triton.cdiv(PN, BLOCK_PN)
+    dg_decay_part = torch.empty((B * H, K, num_pn_blocks), device=x.device, dtype=torch.float32)
+    _mamba2_state_passing_bwd_kernel[(B * H, num_pn_blocks)](
+        dstates,
+        states,
+        g_last,
+        dg_decay_part,
+        K,
+        PN,
+        num_pn_blocks,
+        BLOCK_PN=BLOCK_PN,
+    )
+    dg_decay = dg_decay_part.sum(dim=-1).contiguous()
+
+    dx = torch.empty((B, T, H, P, R), device=x.device, dtype=x.dtype)
+    dD_part = torch.empty((B * H, K, num_p), device=x.device, dtype=torch.float32)
+    dmimo_part = (
+        torch.empty((B * H, K, P, R), device=x.device, dtype=torch.float32)
+        if has_mimo
+        else torch.empty((1,), device=x.device, dtype=torch.float32)
+    )
+
+    _mamba3_bwd_dx_dd_dmimo_kernel[(B * H, K, num_p)](
+        dy,
+        x,
+        b,
+        c,
+        phi,
+        g,
+        g_last,
+        gamma,
+        w_off,
+        states,
+        dstates,
+        D.contiguous(),
+        mimo_arg,
+        dx,
+        dD_part,
+        dmimo_part,
+        H,
+        T,
+        K,
+        P,
+        N,
+        M_half,
+        R,
+        num_p,
+        dy.stride(0),
+        dy.stride(1),
+        dy.stride(2),
+        dy.stride(3),
+        x.stride(0),
+        x.stride(1),
+        x.stride(2),
+        x.stride(3),
+        x.stride(4),
+        b.stride(0),
+        b.stride(1),
+        b.stride(2),
+        b.stride(3),
+        b.stride(4),
+        c.stride(0),
+        c.stride(1),
+        c.stride(2),
+        c.stride(3),
+        c.stride(4),
+        sphi_b,
+        sphi_t,
+        sphi_h,
+        sphi_m,
+        gamma.stride(0),
+        gamma.stride(1),
+        gamma.stride(2),
+        sm_h,
+        sm_p,
+        sm_r,
+        dx.stride(0),
+        dx.stride(1),
+        dx.stride(2),
+        dx.stride(3),
+        dx.stride(4),
+        ROTARY=rotary,
+        HAS_MIMO=has_mimo,
+        BLOCK_C=BLOCK_C,
+        BP=BP,
+        BN=BN,
+        DOT_PREC=dot_prec,
+        num_stages=2,
+        num_warps=4,
+    )
+
+    db = torch.empty((B, T, H, N, R), device=b.device, dtype=b.dtype)
+    dc = torch.empty((B, T, H, N, R), device=c.device, dtype=c.dtype)
+    d_log_a = torch.empty((B, T, H), device=x.device, dtype=torch.float32)
+    d_gamma_diag = torch.empty((B, T, H), device=x.device, dtype=torch.float32)
+    d_w_off = torch.empty((B, T, H), device=x.device, dtype=torch.float32)
+    if rotary:
+        dphi_local = torch.empty((B, T, H, M_half), device=x.device, dtype=torch.float32)
+        sdphi_b, sdphi_t, sdphi_h, sdphi_m = (
+            dphi_local.stride(0),
+            dphi_local.stride(1),
+            dphi_local.stride(2),
+            dphi_local.stride(3),
+        )
+    else:
+        dphi_local = torch.empty((1,), device=x.device, dtype=torch.float32)
+        sdphi_b = sdphi_t = sdphi_h = sdphi_m = 0
+
+    _mamba3_bwd_db_dc_dg_dphi_kernel[(B * H, K)](
+        dy,
+        x,
+        b,
+        c,
+        phi,
+        g,
+        g_last,
+        gamma,
+        w_off,
+        states,
+        dstates,
+        dg_decay,
+        mimo_arg,
+        db,
+        dc,
+        d_log_a,
+        d_gamma_diag,
+        d_w_off,
+        dphi_local,
+        H,
+        T,
+        K,
+        P,
+        N,
+        M_half,
+        R,
+        dy.stride(0),
+        dy.stride(1),
+        dy.stride(2),
+        dy.stride(3),
+        x.stride(0),
+        x.stride(1),
+        x.stride(2),
+        x.stride(3),
+        x.stride(4),
+        b.stride(0),
+        b.stride(1),
+        b.stride(2),
+        b.stride(3),
+        b.stride(4),
+        c.stride(0),
+        c.stride(1),
+        c.stride(2),
+        c.stride(3),
+        c.stride(4),
+        sphi_b,
+        sphi_t,
+        sphi_h,
+        sphi_m,
+        gamma.stride(0),
+        gamma.stride(1),
+        gamma.stride(2),
+        sm_h,
+        sm_p,
+        sm_r,
+        db.stride(0),
+        db.stride(1),
+        db.stride(2),
+        db.stride(3),
+        db.stride(4),
+        dc.stride(0),
+        dc.stride(1),
+        dc.stride(2),
+        dc.stride(3),
+        dc.stride(4),
+        d_log_a.stride(0),
+        d_log_a.stride(1),
+        d_log_a.stride(2),
+        sdphi_b,
+        sdphi_t,
+        sdphi_h,
+        sdphi_m,
+        ROTARY=rotary,
+        HAS_MIMO=has_mimo,
+        BLOCK_C=BLOCK_C,
+        BP=BP,
+        BN=BN,
+        DOT_PREC=dot_prec,
+        num_stages=2,
+        num_warps=4,
+    )
+
+    d_gamma = d_gamma_diag + d_w_off
+    d_b_prev = torch.cat((torch.zeros_like(d_w_off[:, :1]), d_w_off[:, :-1]), dim=1)
+    if rotary:
+        d_dphi = torch.flip(torch.cumsum(torch.flip(dphi_local, dims=(1,)), dim=1), dims=(1,))
+    else:
+        d_dphi = torch.empty((0,), device=x.device, dtype=torch.float32)
+
+    dD = dD_part.view(B, H, K, num_p).sum(dim=(0, 2, 3)).to(D.dtype)
+    if has_mimo:
+        d_mimo = dmimo_part.view(B, H, K, P, R).sum(dim=(0, 2)).to(mimo_out.dtype)
+    else:
+        d_mimo = torch.empty((0,), device=x.device, dtype=torch.float32)
+
+    return dx, db, dc, d_log_a, d_gamma, d_b_prev, d_dphi, dD, d_mimo
+
+
+@_mamba3_scan_bwd_op.register_fake
+def _mamba3_scan_bwd_fake(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    b: torch.Tensor,
+    c: torch.Tensor,
+    gamma: torch.Tensor,
+    D: torch.Tensor,
+    mimo_out: Optional[torch.Tensor],
+    g: torch.Tensor,
+    g_last: torch.Tensor,
+    w_off: torch.Tensor,
+    states: torch.Tensor,
+    phi: torch.Tensor,
+    rotary: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    B, T, H, P, R = x.shape
+    N = b.shape[3]
+    d_dphi = (
+        torch.empty((B, T, H, N // 2), device=x.device, dtype=torch.float32)
+        if rotary
+        else torch.empty((0,), device=x.device, dtype=torch.float32)
+    )
+    d_mimo = (
+        torch.empty_like(mimo_out)
+        if mimo_out is not None
+        else torch.empty((0,), device=x.device, dtype=torch.float32)
+    )
+    return (
+        torch.empty((B, T, H, P, R), device=x.device, dtype=x.dtype),
+        torch.empty((B, T, H, N, R), device=b.device, dtype=b.dtype),
+        torch.empty((B, T, H, N, R), device=c.device, dtype=c.dtype),
+        torch.empty((B, T, H), device=x.device, dtype=torch.float32),
+        torch.empty((B, T, H), device=x.device, dtype=torch.float32),
+        torch.empty((B, T, H), device=x.device, dtype=torch.float32),
+        d_dphi,
+        torch.empty_like(D),
+        d_mimo,
+    )
+
+
+def _mamba3_scan_setup_context(ctx, inputs, output):
+    x, b, c, log_a, gamma, b_prev_scale, dphi, D, mimo_out = inputs
+    _y, g, g_last, w_off, states, phi = output
+    ctx.rotary = dphi is not None
+    ctx.has_mimo = mimo_out is not None
+    ctx.log_a_dtype = log_a.dtype
+    ctx.gamma_dtype = gamma.dtype
+    ctx.b_prev_dtype = b_prev_scale.dtype
+    ctx.dphi_dtype = dphi.dtype if dphi is not None else torch.float32
+    ctx.save_for_backward(x, b, c, log_a, gamma, b_prev_scale, dphi, D, mimo_out, g, g_last, w_off, states, phi)
+
+
+def _mamba3_scan_backward(ctx, dy, _dg, _dg_last, _dw_off, _dstates, _dphi_saved):
+    (
+        x,
+        b,
+        c,
+        log_a,
+        gamma,
+        b_prev_scale,
+        dphi,
+        D,
+        mimo_out,
+        g,
+        g_last,
+        w_off,
+        states,
+        phi,
+    ) = ctx.saved_tensors
+    if not torch.compiler.is_compiling() and torch.is_grad_enabled():
+        with torch.enable_grad():
+            y_ref = _mamba3_scan_reference_pytorch(x, b, c, log_a, gamma, b_prev_scale, dphi, D, mimo_out)
+            all_in = (x, b, c, log_a, gamma, b_prev_scale, dphi, D, mimo_out)
+            req = [t for t in all_in if t is not None and t.requires_grad]
+            grads = torch.autograd.grad(y_ref, req, dy, create_graph=True, allow_unused=True)
+            it = iter(grads)
+            return tuple(next(it) if (t is not None and t.requires_grad) else None for t in all_in)
+    dx, db, dc, d_log_a, d_gamma, d_b_prev, d_dphi, dD, d_mimo = _mamba3_scan_bwd_op(
+        dy,
+        x,
+        b,
+        c,
+        gamma,
+        D,
+        mimo_out,
+        g,
+        g_last,
+        w_off,
+        states,
+        phi,
+        ctx.rotary,
+    )
+    return (
+        dx,
+        db,
+        dc,
+        d_log_a.to(ctx.log_a_dtype),
+        d_gamma.to(ctx.gamma_dtype),
+        d_b_prev.to(ctx.b_prev_dtype),
+        d_dphi.to(ctx.dphi_dtype) if ctx.rotary else None,
+        dD,
+        d_mimo if ctx.has_mimo else None,
+    )
+
+
+_mamba3_scan_fwd_op.register_autograd(_mamba3_scan_backward, setup_context=_mamba3_scan_setup_context)
+
+
+def mamba3_triton_scan(
+    x: torch.Tensor,
+    b: torch.Tensor,
+    c: torch.Tensor,
+    log_a: torch.Tensor,
+    gamma: torch.Tensor,
+    b_prev_scale: torch.Tensor,
+    dphi: Optional[torch.Tensor],
+    D: torch.Tensor,
+    mimo_out: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """Run the fused Triton Mamba-3 trapezoidal rotational MIMO scan."""
+    y, *_ = _mamba3_scan_fwd_op(x, b, c, log_a, gamma, b_prev_scale, dphi, D, mimo_out)
+    return y
+
+
+def try_mamba3_scan(
+    owner: Optional[torch.nn.Module],
+    x_h: torch.Tensor,
+    b_h: torch.Tensor,
+    c_h: torch.Tensor,
+    log_a: torch.Tensor,
+    gamma: torch.Tensor,
+    b_prev_scale: torch.Tensor,
+    dphi: Optional[torch.Tensor],
+    D_calc: torch.Tensor,
+    mimo_out: Optional[torch.Tensor],
+    *,
+    has_cache: bool,
+) -> Optional[torch.Tensor]:
+    B, T, _H, _P, R = x_h.shape
+    supported = R <= 16
+    if not should_use_triton_scan(
+        owner,
+        (x_h, b_h, c_h, log_a, gamma, b_prev_scale, dphi, D_calc, mimo_out),
+        seq_len=T,
+        batch_size=B,
+        has_cache=has_cache,
+        supported_dims=supported,
+        unsupported_reason=f"mimo_rank={R} exceeds Triton scan limit",
+    ):
+        return None
+    return mamba3_triton_scan(x_h, b_h, c_h, log_a, gamma, b_prev_scale, dphi, D_calc, mimo_out)
+
+
