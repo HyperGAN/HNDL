@@ -993,6 +993,22 @@ class RoPE(nn.Module):
     def _forward_body(self, x, coords=None):
         if self.mode == "axial":
             if coords is not None:
+                if has_kernel_dispatch("rope", self):
+                    dispatched, out = dispatch_kernel(
+                        "rope",
+                        self,
+                        tensors=(x,),
+                        kwargs={
+                            "mode": self.mode,
+                            "coords": coords,
+                            "partial_rotary_factor": self.partial_rotary_factor,
+                            "skip_prefix": self.skip_prefix,
+                            "heads": x.shape[1] if x.ndim == 4 else self.heads,
+                            "cache": None,
+                        },
+                    )
+                    if dispatched:
+                        return out
                 if x.ndim == 4:
                     b, h, t, dh = x.shape
                     if b == 0 or t == 0:
@@ -1065,7 +1081,7 @@ class RoPE(nn.Module):
 
         # Learnable modes: mixed, commuting_ap, commuting_ld
         if has_kernel_dispatch("rope", self):
-            dispatch_kernel(
+            dispatched, out = dispatch_kernel(
                 "rope",
                 self,
                 tensors=(x,),
@@ -1074,10 +1090,12 @@ class RoPE(nn.Module):
                     "coords": coords,
                     "partial_rotary_factor": self.partial_rotary_factor,
                     "skip_prefix": self.skip_prefix,
-                    "heads": self.heads,
+                    "heads": x.shape[1] if x.ndim == 4 else self.heads,
                     "cache": None,
                 },
             )
+            if dispatched:
+                return out
         t = x.shape[2] if x.ndim == 4 else x.shape[1]
         if x.shape[0] == 0 or t == 0:
             return x.clone()
@@ -1141,6 +1159,23 @@ class RoPE(nn.Module):
             axis = 2 if x.ndim == 4 else 1
             state = cache._node(self, node_id, x, "rope", sequence_axis=axis)
             end = state.position + x.shape[axis]
+            if has_kernel_dispatch("rope", self):
+                dispatched, result = dispatch_kernel(
+                    "rope",
+                    self,
+                    tensors=(x,),
+                    kwargs={
+                        "mode": self.mode,
+                        "coords": coords,
+                        "partial_rotary_factor": self.partial_rotary_factor,
+                        "skip_prefix": self.skip_prefix,
+                        "heads": x.shape[1] if x.ndim == 4 else self.heads,
+                        "cache": cache,
+                    },
+                )
+                if dispatched:
+                    state.position = end
+                    return result
             dh = x.shape[-1] if x.ndim == 4 else x.shape[-1] // self.heads
             rdim = _resolve_rotary_dim(dh, self.partial_rotary_factor)
             if x.ndim == 4:

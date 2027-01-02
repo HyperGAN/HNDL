@@ -112,9 +112,13 @@ class LigerProvider(BaseKernelProvider):
                 return False, "liger rms_norm does not support channel_first=True"
             if len(ctx.tensors) < 2:
                 return False, "liger rms_norm requires affine weight tensor"
-            x = ctx.tensors[0]
+            x, weight = ctx.tensors[0], ctx.tensors[1]
             if x.numel() == 0:
                 return False, "empty input tensor"
+            if weight.dtype != x.dtype:
+                return False, f"liger rms_norm requires matching input ({x.dtype}) and weight ({weight.dtype}) dtypes"
+            if ctx.device is not None and torch.is_autocast_enabled(ctx.device.type) and x.dtype != torch.float32:
+                return False, "autocast active promotes rms_norm output to float32"
             if self._rms_norm_target() is None:
                 return False, "liger_kernel RMSNorm kernel symbol not found"
             return True, None
@@ -122,9 +126,16 @@ class LigerProvider(BaseKernelProvider):
         if op_name == "layer_norm":
             if len(ctx.tensors) < 3:
                 return False, "liger layer_norm requires affine weight and bias tensors"
-            x = ctx.tensors[0]
+            x, weight, bias = ctx.tensors[0], ctx.tensors[1], ctx.tensors[2]
             if x.numel() == 0:
                 return False, "empty input tensor"
+            if weight.dtype != x.dtype or bias.dtype != x.dtype:
+                return (
+                    False,
+                    f"liger layer_norm requires matching input ({x.dtype}), weight ({weight.dtype}), and bias ({bias.dtype}) dtypes",
+                )
+            if ctx.device is not None and torch.is_autocast_enabled(ctx.device.type) and x.dtype != torch.float32:
+                return False, "autocast active promotes layer_norm output to float32"
             if self._layer_norm_target() is None:
                 return False, "liger_kernel LayerNorm kernel symbol not found"
             return True, None
@@ -262,7 +273,7 @@ class LigerProvider(BaseKernelProvider):
 
         cos_3d = cos.reshape(-1, seq_len, head_dim).contiguous()
         sin_3d = sin.reshape(-1, seq_len, head_dim).contiguous()
-        dummy_k = q_4d.new_empty((bsz, 1, seq_len, head_dim))
+        dummy_k = q_4d.new_zeros((bsz, 1, seq_len, head_dim))
 
         if kind == "func":
             q_out, _ = fn(q_4d, dummy_k, cos_3d, sin_3d)

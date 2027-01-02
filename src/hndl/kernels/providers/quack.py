@@ -73,10 +73,17 @@ class QuackProvider(BaseKernelProvider):
         width = int(x.shape[-1])
         if width > _MAX_QUACK_HIDDEN:
             return False, f"quack {op_name} width {width} exceeds {_MAX_QUACK_HIDDEN}"
+        if ctx.device is not None and torch.is_autocast_enabled(ctx.device.type) and x.dtype != torch.float32:
+            return False, f"autocast active promotes {op_name} output to float32"
 
         if op_name == "rms_norm":
             if bool(ctx.arg("channel_first", False)):
                 return False, "quack rms_norm does not support channel_first=True"
+            if len(ctx.tensors) >= 2 and ctx.tensors[1].dtype != x.dtype:
+                return (
+                    False,
+                    f"quack rms_norm requires matching input ({x.dtype}) and weight ({ctx.tensors[1].dtype}) dtypes",
+                )
             if width % 8 != 0:
                 return False, f"quack rms_norm requires hidden dim divisible by 8, got {width}"
             if self._rmsnorm_fn() is None:
@@ -86,6 +93,8 @@ class QuackProvider(BaseKernelProvider):
         if op_name == "layer_norm":
             if len(ctx.tensors) < 2:
                 return False, "quack layer_norm requires affine weight tensor"
+            if any(t.dtype != x.dtype for t in ctx.tensors[1:]):
+                return False, f"quack layer_norm requires matching input ({x.dtype}) and parameter dtypes"
             if width % 8 != 0:
                 return False, f"quack layer_norm requires hidden dim divisible by 8, got {width}"
             if self._layernorm_fn() is None:

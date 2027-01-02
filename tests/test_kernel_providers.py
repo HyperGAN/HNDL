@@ -640,6 +640,7 @@ def test_liger_adapter_contracts_layouts_and_grad_parity(monkeypatch):
 
     def liger_rotary_pos_emb(q, k, cos, sin):
         calls.append("rope")
+        assert torch.isfinite(k).all() and torch.all(k == 0), "dummy_k must be zero-initialized"
         # Deliberately test in-place mutation safety (clone guard in adapter).
         cos_4d = cos.unsqueeze(1)
         sin_4d = sin.unsqueeze(1)
@@ -1335,3 +1336,249 @@ def test_cuda_real_device_capability_zero_sync_and_compile_training(monkeypatch)
         ctx_real = build_kernel_context("rms_norm", tensors=(x, net.nodes.n_rn.weight), kwargs={"eps": 1e-6})
         ok, reason = get_provider("quack").supports("rms_norm", ctx_real)
         assert not ok and "SM90" in (reason or "")
+
+    # 5. Real CUDA AMP autocast (both bf16+fp32 AND bf16+bf16) cleanly falls back with exact dtype & value parity!
+    for w_dtype in (torch.float32, torch.bfloat16):
+        rn_amp = RMSNorm(eps=1e-6, affine=True, D=32).to(device=device, dtype=w_dtype)
+        x_bf16 = torch.randn(2, 8, 32, device=device, dtype=torch.bfloat16, requires_grad=True)
+        configure_kernels(rn_amp, backend="reference")
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            ref_amp = rn_amp(x_bf16)
+        configure_kernels(rn_amp, backend="auto")
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            auto_amp = rn_amp(x_bf16)
+        assert rn_amp._hndl_kernel_provider == "reference"
+        assert auto_amp.dtype == ref_amp.dtype == torch.float32
+        torch.testing.assert_close(auto_amp, ref_amp)
+
+
+# ---------------------------------------------------------------------------
+# 10. Regression Tests for Adversarial Review Findings
+# ---------------------------------------------------------------------------
+
+def test_rope_dispatch_learnable_coords_and_cache(monkeypatch):
+    # (a) Custom provider supporting mode="mixed" must have its return value used (not discarded!).
+    sentinel = torch.full((2, 6, 16), 42.0)
+
+    class MixedRoPEProvider(BaseKernelProvider):
+        name = "test_mixed_rope"
+        tier = int(ProviderTier.EXTERNAL_SOTA)
+        priority = 290
+        supported_ops = frozenset({"rope"})
+
+        def is_available(self) -> bool:
+            return True
+
+        def supports(self, op_name: str, ctx: KernelContext):
+            ok, reason = self.check_common(op_name, ctx, require_cuda=False)
+            if not ok:
+                return False, reason
+            return (ctx.arg("mode") == "mixed"), "only mixed"
+
+        def get_kernel(self, op_name: str, ctx: KernelContext):
+            return lambda x, **_: sentinel.to(device=x.device, dtype=x.dtype)
+
+    rope_mixed = RoPE(heads=2, mode="mixed", input_shapes={"x": ("B", 6, 16)})
+    with temporary_provider(MixedRoPEProvider()):
+        configure_kernels(rope_mixed, backend="test_mixed_rope")
+        out = rope_mixed(torch.randn(2, 6, 16))
+        assert rope_mixed._hndl_kernel_provider == "test_mixed_rope"
+        torch.testing.assert_close(out, sentinel)
+
+    # (b) Axial RoPE with dynamic coords or InferenceCache invokes dispatch_kernel cleanly.
+    liger_mod = types.ModuleType("liger_kernel")
+    liger_tf = types.ModuleType("liger_kernel.transformers")
+    liger_func = types.ModuleType("liger_kernel.transformers.functional")
+    liger_func.liger_rotary_pos_emb = lambda q, k, cos, sin: (q, k)
+    _install_fake_package(monkeypatch, {
+        "liger_kernel": liger_mod,
+        "liger_kernel.transformers": liger_tf,
+        "liger_kernel.transformers.functional": liger_func,
+    })
+    liger = get_provider("liger")
+    _patch_cuda_capability(monkeypatch, liger, sm=(8, 6))
+
+    rope_axial = RoPE(heads=2)
+    x = torch.randn(2, 6, 16)
+    coords = torch.arange(6, dtype=torch.float32).view(1, 6, 1).expand(2, 6, 1)
+
+    configure_kernels(rope_axial, backend="auto")
+    _ = rope_axial(x, coords=coords)
+    assert rope_axial._hndl_kernel_provider == "reference"
+    assert "coords" in (rope_axial._hndl_kernel_fallback_reason or "")
+
+    configure_kernels(rope_axial, backend="liger")
+    with pytest.raises(RuntimeError, match="coords"):
+        _ = rope_axial(x, coords=coords)
+
+    # Cache path under auto + explicit liger
+    plan = resolve("rope(heads=2, name='r')", input_shape=("B", 6, 16), output_shape=("B", 6, 16))
+    net = build(plan, device="cpu", initialization_seed=1).eval()
+    configure_kernels(net, backend="auto")
+    cache_auto = InferenceCache(max_seq_len=16)
+    with torch.no_grad():
+        _ = net(x[:, :2], cache=cache_auto)
+    assert net.nodes.n_r._hndl_kernel_provider == "reference"
+    assert "cache" in (net.nodes.n_r._hndl_kernel_fallback_reason or "")
+
+    configure_kernels(net, backend="liger")
+    cache_strict = InferenceCache(max_seq_len=16)
+    with torch.no_grad(), pytest.raises(RuntimeError, match="cache"):
+        _ = net(x[:, :2], cache=cache_strict)
+
+
+def test_optional_kwarg_guards_prevent_silent_drops(monkeypatch):
+    # 1. FlashAttn lacking softmax_scale must NOT silently drop SDPA(qk_scale=0.5).
+    fa_mod = types.ModuleType("flash_attn")
+    fa_mod.flash_attn_func = lambda q, k, v, causal=False: _ref_attention_bthd(q, k, v, causal=causal)
+    _install_fake_package(monkeypatch, {
+        "flash_attn": fa_mod,
+        "flash_attn.cute": None,
+        "flash_attn.cute.interface": None,
+        "flash_attn_interface": None,
+        "flashinfer": None,
+    })
+    fa_provider = get_provider("flash_attn")
+    _patch_cuda_capability(monkeypatch, fa_provider, sm=(8, 6))
+
+    sdpa_scaled = SDPA(heads=4, kv_heads=2, causal=True, qk_scale=0.5)
+    q = torch.randn(2, 6, 64, dtype=torch.bfloat16)
+    k = torch.randn(2, 6, 32, dtype=torch.bfloat16)
+    v = torch.randn(2, 6, 32, dtype=torch.bfloat16)
+    configure_kernels(sdpa_scaled, backend="reference")
+    ref_scaled = sdpa_scaled(q, k, v)
+    configure_kernels(sdpa_scaled, backend="auto")
+    auto_scaled = sdpa_scaled(q, k, v)
+    assert sdpa_scaled._hndl_kernel_provider == "reference"
+    assert "softmax_scale" in (sdpa_scaled._hndl_kernel_fallback_reason or "")
+    torch.testing.assert_close(auto_scaled, ref_scaled)
+
+    configure_kernels(sdpa_scaled, backend="flash_attn")
+    with pytest.raises(RuntimeError, match="softmax_scale"):
+        _ = sdpa_scaled(q, k, v)
+
+    # 2. FlashInfer lacking logits_soft_cap / window_left / sm_scale must fall back cleanly.
+    fi_mod = types.ModuleType("flashinfer")
+    fi_mod.single_prefill_with_kv_cache = lambda q, k, v, causal=False: _ref_attention_bthd(
+        q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), causal=causal
+    ).squeeze(0)
+    _install_fake_package(monkeypatch, {"flashinfer": fi_mod, "flash_attn": None})
+    fi_provider = get_provider("flashinfer")
+    _patch_cuda_capability(monkeypatch, fi_provider, sm=(8, 6))
+
+    q64 = torch.randn(2, 6, 256, dtype=torch.bfloat16)
+    k64 = torch.randn(2, 6, 128, dtype=torch.bfloat16)
+    v64 = torch.randn(2, 6, 128, dtype=torch.bfloat16)
+    for sdpa_case, expected_kw in (
+        (SDPA(heads=4, kv_heads=2, causal=True, logit_softcap=5.0), "logits_soft_cap"),
+        (SDPA(heads=4, kv_heads=2, causal=True, window_size=4), "window_left"),
+        (SDPA(heads=4, kv_heads=2, causal=True, qk_scale=0.5), "sm_scale"),
+    ):
+        with torch.no_grad():
+            configure_kernels(sdpa_case, backend="reference")
+            ref_val = sdpa_case(q64, k64, v64)
+            configure_kernels(sdpa_case, backend="auto")
+            auto_val = sdpa_case(q64, k64, v64)
+            assert sdpa_case._hndl_kernel_provider == "reference"
+            assert expected_kw in (sdpa_case._hndl_kernel_fallback_reason or "")
+            torch.testing.assert_close(auto_val, ref_val)
+            configure_kernels(sdpa_case, backend="flashinfer")
+            with pytest.raises(RuntimeError, match=expected_kw):
+                _ = sdpa_case(q64, k64, v64)
+
+    # 3. FLA lacking normalize=False or scale=1.0 must NOT silently double-normalize or mis-scale!
+    fla_mod = types.ModuleType("fla")
+    fla_ops = types.ModuleType("fla.ops")
+    fla_la = types.ModuleType("fla.ops.linear_attn")
+    fla_dr = types.ModuleType("fla.ops.delta_rule")
+    fla_la.chunk_linear_attn = lambda q, k, v: q  # missing scale & normalize kwargs!
+    fla_dr.chunk_delta_rule = lambda q, k, v, beta: q  # missing scale kwarg!
+    _install_fake_package(monkeypatch, {
+        "fla": fla_mod,
+        "fla.ops": fla_ops,
+        "fla.ops.linear_attn": fla_la,
+        "fla.ops.delta_rule": fla_dr,
+        "fla.ops.gla": None,
+    })
+    fla_provider = get_provider("fla")
+    _patch_cuda_capability(monkeypatch, fla_provider, sm=(8, 6))
+
+    la = LinearAttention(heads=4, head_dim=8, causal=True, D=32)
+    x_la = torch.randn(2, 6, 32)
+    configure_kernels(la, backend="reference")
+    ref_la = la(x_la)
+    configure_kernels(la, backend="auto")
+    auto_la = la(x_la)
+    assert la._hndl_kernel_provider == "reference"
+    assert "normalize" in (la._hndl_kernel_fallback_reason or "")
+    torch.testing.assert_close(auto_la, ref_la)
+
+    ds = DeltaScan(heads=2, head_dim=8, chunk_size=4)
+    configure_kernels(ds, backend="auto")
+    _ = ds(torch.randn(2, 6, 16), torch.randn(2, 6, 16), torch.randn(2, 6, 16), torch.sigmoid(torch.randn(2, 6, 2)))
+    assert ds._hndl_kernel_provider == "reference"
+    assert "scale" in (ds._hndl_kernel_fallback_reason or "")
+
+
+def test_helion_once_differentiable_parallel_tile_order_and_mixed_dtype_guards(monkeypatch):
+    # (a) Reversed tile order verifies parallel CTA grid independence in rms_norm_bwd_dw.
+    reset_helion_kernel_cache()
+    helion_pkgs = _make_fake_helion()
+    orig_tile = helion_pkgs["helion.language"].tile
+    helion_pkgs["helion.language"].tile = lambda sizes, block_size=3: reversed(list(orig_tile(sizes, block_size=block_size)))
+    _install_fake_package(monkeypatch, helion_pkgs)
+
+    helion_provider = get_provider("helion")
+    _patch_cuda_capability(monkeypatch, helion_provider, sm=(8, 6))
+
+    rn = RMSNorm(eps=1e-6, affine=True, D=19, zero_centered=True)
+    x = torch.randn(3, 5, 19, requires_grad=True)
+    configure_kernels(rn, backend="reference")
+    ref_out = rn(x)
+    ref_gx, ref_gw = torch.autograd.grad(ref_out.square().mean(), [x, rn.weight])
+
+    configure_kernels(rn, backend="helion")
+    out = rn(x)
+    gx, gw = torch.autograd.grad(out.square().mean(), [x, rn.weight])
+    assert rn._hndl_kernel_provider == "helion"
+    torch.testing.assert_close(out, ref_out, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(gx, ref_gx, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(gw, ref_gw, rtol=1e-5, atol=1e-5)
+
+    # (b) @once_differentiable: raw create_graph=True fails loudly instead of silently detaching.
+    out_2nd = rn(x)
+    (gx_2nd,) = torch.autograd.grad(out_2nd.square().mean(), [x], create_graph=True)
+    with pytest.raises(RuntimeError):
+        torch.autograd.grad(gx_2nd.sum(), [x])
+
+    sg = SwiGLU(hidden=24, bias=False, D=19)
+    configure_kernels(sg, backend="helion")
+    out_sg = sg(x)
+    (gx_sg,) = torch.autograd.grad(out_sg.square().mean(), [x], create_graph=True)
+    with pytest.raises(RuntimeError):
+        torch.autograd.grad(gx_sg.sum(), [x])
+
+    # (c) Mixed input/weight dtypes (e.g. bf16 x + fp32 weight) fall back across Helion, Liger, Quack.
+    rn_fp32 = RMSNorm(eps=1e-6, affine=True, D=16)  # fp32 weight
+    x_bf16 = torch.randn(2, 4, 16, dtype=torch.bfloat16)
+    configure_kernels(rn_fp32, backend="reference")
+    ref_mixed = rn_fp32(x_bf16)
+    configure_kernels(rn_fp32, backend="auto")
+    out_mixed = rn_fp32(x_bf16)
+    assert rn_fp32._hndl_kernel_provider == "reference"
+    assert "matching" in (rn_fp32._hndl_kernel_fallback_reason or "")
+    assert out_mixed.dtype == ref_mixed.dtype
+    torch.testing.assert_close(out_mixed, ref_mixed)
+
+    ln_fp32 = LayerNorm(eps=1e-5, affine=True, D=16, bias=True)
+    ctx_ln_mixed = build_kernel_context(
+        "layer_norm",
+        tensors=(x_bf16, ln_fp32.weight, ln_fp32.bias),
+        kwargs={"eps": 1e-5},
+        device="cuda:0",
+        sm_capability=(9, 0),
+    )
+    ok_l, reason_l = get_provider("liger").supports("layer_norm", ctx_ln_mixed)
+    assert not ok_l and "matching" in (reason_l or "")
+    ok_q, reason_q = get_provider("quack").supports("layer_norm", ctx_ln_mixed)
+    assert not ok_q and "matching" in (reason_q or "")

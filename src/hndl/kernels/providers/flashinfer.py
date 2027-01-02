@@ -99,12 +99,27 @@ class FlashInferProvider(BaseKernelProvider):
         if (causal or window_size > 0) and t_q > 1 and query_offset != (t_kv - t_q):
             return False, f"non-bottom-right query_offset={query_offset} (expected {t_kv - t_q})"
 
+        prefill_fn = self._prefill_fn()
+        decode_fn = self._decode_fn()
         if t_q == 1:
-            if self._decode_fn() is None and self._prefill_fn() is None:
+            target_fn = decode_fn if decode_fn is not None else prefill_fn
+            if target_fn is None:
                 return False, "flashinfer decode/prefill functions not found"
         else:
-            if self._prefill_fn() is None:
+            target_fn = prefill_fn
+            if target_fn is None:
                 return False, "flashinfer.single_prefill_with_kv_cache not found"
+
+        softcap = float(ctx.arg("softcap", 0.0))
+        if softcap > 0.0 and not accepts_kwarg(target_fn, "logits_soft_cap"):
+            return False, "installed flashinfer function does not support logits_soft_cap"
+        if window_size > 0 and not accepts_kwarg(target_fn, "window_left"):
+            return False, "installed flashinfer function does not support window_left"
+        qk_scale = float(ctx.arg("qk_scale", 0.0))
+        if qk_scale > 0.0 and not accepts_kwarg(target_fn, "sm_scale"):
+            return False, "installed flashinfer function does not support custom sm_scale"
+        if causal and t_q > 1 and not accepts_kwarg(target_fn, "causal"):
+            return False, "installed flashinfer prefill function does not support causal masking"
         return True, None
 
     def get_kernel(self, op_name: str, ctx: KernelContext) -> Callable[..., Any]:

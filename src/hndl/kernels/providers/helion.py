@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+from torch.autograd.function import once_differentiable
 
 from ..registry import BaseKernelProvider, KernelContext, KernelFallbackError, ProviderTier
 from ._common import import_optional, module_available
@@ -26,7 +27,8 @@ class HelionKernelBundle:
     """Compiled Helion forward/backward tile kernels for one ``(helion, hl)`` pair."""
 
     rms_norm_fwd: Callable[..., Any]
-    rms_norm_bwd: Callable[..., Any]
+    rms_norm_bwd_dx: Callable[..., Any]
+    rms_norm_bwd_dw: Callable[..., Any]
     swiglu_fwd: Callable[..., Any]
     swiglu_bwd: Callable[..., Any]
 
@@ -73,15 +75,14 @@ def build_helion_kernels(helion_mod: Any | None = None, hl_mod: Any | None = Non
         return out, rstd
 
     @helion_mod.kernel()
-    def rms_norm_bwd(
+    def rms_norm_bwd_dx(
         dy: torch.Tensor,
         x: torch.Tensor,
         weight: torch.Tensor,
         rstd: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        m, n = x.size()
+    ) -> torch.Tensor:
+        m, _ = x.size()
         dx = torch.empty_like(x)
-        dw_acc = torch.zeros([n], dtype=torch.float32, device=x.device)
         for tile_m in hl_mod.tile(m):
             x_tile = x[tile_m, :].to(torch.float32)
             dy_tile = dy[tile_m, :].to(torch.float32)
@@ -92,8 +93,28 @@ def build_helion_kernels(helion_mod: Any | None = None, hl_mod: Any | None = Non
             dot = torch.mean(dy_w * normed, dim=-1, keepdim=True)
             dx_tile = (dy_w - normed * dot) * inv_rms
             dx[tile_m, :] = dx_tile.to(x.dtype)
-            dw_acc = dw_acc + torch.sum(dy_tile * normed, dim=0)
-        return dx, dw_acc.to(weight.dtype)
+        return dx
+
+    @helion_mod.kernel()
+    def rms_norm_bwd_dw(
+        dy: torch.Tensor,
+        x: torch.Tensor,
+        rstd: torch.Tensor,
+        weight_dtype_ref: torch.Tensor,
+    ) -> torch.Tensor:
+        # Parallel CTA grid over hidden columns tile_n; each CTA runs a sequential
+        # reduction over rows tile_m in registers (race-free under Helion grid semantics).
+        m, n = x.size()
+        dw = torch.empty([n], dtype=weight_dtype_ref.dtype, device=x.device)
+        for tile_n in hl_mod.tile(n):
+            acc = torch.zeros_like(weight_dtype_ref[tile_n], dtype=torch.float32)
+            for tile_m in hl_mod.tile(m):
+                x_tile = x[tile_m, tile_n].to(torch.float32)
+                dy_tile = dy[tile_m, tile_n].to(torch.float32)
+                inv_rms = rstd[tile_m][:, None]
+                acc = acc + torch.sum(dy_tile * (x_tile * inv_rms), dim=0)
+            dw[tile_n] = acc.to(weight_dtype_ref.dtype)
+        return dw
 
     @helion_mod.kernel()
     def swiglu_fwd(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
@@ -128,7 +149,8 @@ def build_helion_kernels(helion_mod: Any | None = None, hl_mod: Any | None = Non
 
     bundle = HelionKernelBundle(
         rms_norm_fwd=rms_norm_fwd,
-        rms_norm_bwd=rms_norm_bwd,
+        rms_norm_bwd_dx=rms_norm_bwd_dx,
+        rms_norm_bwd_dw=rms_norm_bwd_dw,
         swiglu_fwd=swiglu_fwd,
         swiglu_bwd=swiglu_bwd,
     )
@@ -160,13 +182,17 @@ class _HelionRMSNormFn(torch.autograd.Function):
         return out_2d.reshape(orig_shape)
 
     @staticmethod
+    @once_differentiable
     def backward(ctx: Any, dy: torch.Tensor) -> tuple[torch.Tensor | None, torch.Tensor | None, None, None]:
         x_2d, w_1d, rstd = ctx.saved_tensors
         dy_2d = dy.reshape(-1, ctx.orig_shape[-1]).contiguous()
-        dx_2d, dw = ctx.bundle.rms_norm_bwd(dy_2d, x_2d, w_1d, rstd)
-        dx = dx_2d.reshape(ctx.orig_shape) if ctx.needs_input_grad[0] else None
-        dw_out = dw if ctx.needs_input_grad[1] else None
-        return dx, dw_out, None, None
+        dx = (
+            ctx.bundle.rms_norm_bwd_dx(dy_2d, x_2d, w_1d, rstd).reshape(ctx.orig_shape)
+            if ctx.needs_input_grad[0]
+            else None
+        )
+        dw = ctx.bundle.rms_norm_bwd_dw(dy_2d, x_2d, rstd, w_1d) if ctx.needs_input_grad[1] else None
+        return dx, dw, None, None
 
 
 class _HelionSwiGLUActFn(torch.autograd.Function):
@@ -187,6 +213,7 @@ class _HelionSwiGLUActFn(torch.autograd.Function):
         return out_2d.reshape(orig_shape)
 
     @staticmethod
+    @once_differentiable
     def backward(ctx: Any, dy: torch.Tensor) -> tuple[torch.Tensor | None, torch.Tensor | None, None]:
         gate_2d, up_2d = ctx.saved_tensors
         dy_2d = dy.reshape(-1, ctx.orig_shape[-1]).contiguous()
@@ -225,6 +252,13 @@ class HelionProvider(BaseKernelProvider):
             x = ctx.tensors[0]
             if x.numel() == 0 or x.ndim < 2:
                 return False, "helion rms_norm requires non-empty rank >= 2 input"
+            if len(ctx.tensors) >= 2 and ctx.tensors[1].dtype != x.dtype:
+                return (
+                    False,
+                    f"helion rms_norm requires matching input ({x.dtype}) and weight ({ctx.tensors[1].dtype}) dtypes",
+                )
+            if ctx.device is not None and torch.is_autocast_enabled(ctx.device.type) and x.dtype != torch.float32:
+                return False, "autocast active promotes rms_norm output to float32"
             return True, None
 
         if op_name == "swiglu":

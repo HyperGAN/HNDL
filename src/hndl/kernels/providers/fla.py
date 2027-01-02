@@ -87,13 +87,13 @@ class FLAProvider(BaseKernelProvider):
             ("fla.ops.linear_attn", "chunk_linear_attn"),
             ("fla.ops", "chunk_linear_attn"),
         ))
-        if fn is not None:
+        if fn is not None and accepts_kwarg(fn, "normalize") and accepts_kwarg(fn, "scale"):
             return ("linear_attn", fn)
         fn = _find_fla_fn((
             ("fla.ops.gla", "chunk_gla"),
             ("fla.ops", "chunk_gla"),
         ))
-        if fn is not None:
+        if fn is not None and accepts_kwarg(fn, "scale"):
             return ("gla", fn)
         return None
 
@@ -102,13 +102,13 @@ class FLAProvider(BaseKernelProvider):
             ("fla.ops.simple_gla", "chunk_simple_gla"),
             ("fla.ops", "chunk_simple_gla"),
         ))
-        if fn is not None:
+        if fn is not None and accepts_kwarg(fn, "scale"):
             return ("simple_gla", fn)
         fn = _find_fla_fn((
             ("fla.ops.gla", "chunk_gla"),
             ("fla.ops", "chunk_gla"),
         ))
-        if fn is not None:
+        if fn is not None and accepts_kwarg(fn, "scale"):
             return ("gla", fn)
         return None
 
@@ -130,8 +130,11 @@ class FLAProvider(BaseKernelProvider):
             if head_dim <= 0 or head_dim > 256 or v_head_dim <= 0 or v_head_dim > 256:
                 return False, f"unsupported delta_scan head_dim={head_dim}, v_head_dim={v_head_dim}"
             decay_kind = str(ctx.arg("decay_kind", "none"))
-            if self._delta_rule_fn(decay_kind) is None:
+            fn = self._delta_rule_fn(decay_kind)
+            if fn is None:
                 return False, f"fla kernel unavailable for delta_scan decay_kind={decay_kind!r}"
+            if not accepts_kwarg(fn, "scale"):
+                return False, f"fla delta_scan kernel for decay_kind={decay_kind!r} does not accept scale=1.0"
             return True, None
 
         if op_name == "gated_delta_attention":
@@ -146,8 +149,11 @@ class FLAProvider(BaseKernelProvider):
             if head_dim <= 0 or head_dim > 256:
                 return False, f"unsupported gated_delta_attention head_dim={head_dim}"
             decay_kind = str(ctx.arg("decay_kind", "head"))
-            if self._delta_rule_fn(decay_kind) is None:
+            fn = self._delta_rule_fn(decay_kind)
+            if fn is None:
                 return False, f"fla kernel unavailable for gated_delta_attention decay_kind={decay_kind!r}"
+            if not accepts_kwarg(fn, "scale"):
+                return False, f"fla gated_delta_attention kernel for decay_kind={decay_kind!r} does not accept scale=1.0"
             return True, None
 
         if op_name == "linear_attention":
@@ -162,7 +168,7 @@ class FLAProvider(BaseKernelProvider):
             if head_dim <= 0 or head_dim > 256:
                 return False, f"unsupported linear_attention head_dim={head_dim}"
             if self._linear_attn_fn() is None:
-                return False, "fla chunk_linear_attn / chunk_gla not available"
+                return False, "fla chunk_linear_attn (with scale & normalize=False) / chunk_gla (with scale) unavailable"
             return True, None
 
         if op_name == "mamba2":
@@ -176,7 +182,7 @@ class FLAProvider(BaseKernelProvider):
             if head_dim <= 0 or head_dim > 256 or d_state <= 0 or d_state > 256:
                 return False, f"unsupported mamba2 head_dim={head_dim}, d_state={d_state}"
             if self._mamba2_fn() is None:
-                return False, "fla chunk_simple_gla / chunk_gla not available for mamba2 SSD"
+                return False, "fla chunk_simple_gla / chunk_gla (with scale=1.0) unavailable for mamba2 SSD"
             return True, None
 
         return False, f"unsupported op {op_name!r}"

@@ -113,6 +113,11 @@ class FlashAttnProvider(BaseKernelProvider):
             return False, f"no compatible flash_attn binary for SM{ctx.sm_capability}"
         variant, fn = entry
 
+        if causal and not accepts_kwarg(fn, "causal"):
+            return False, f"installed flash_attn ({variant}) does not support causal masking"
+        qk_scale = float(ctx.arg("qk_scale", 0.0))
+        if qk_scale > 0.0 and not accepts_kwarg(fn, "softmax_scale"):
+            return False, f"installed flash_attn ({variant}) does not support custom softmax_scale"
         softcap = float(ctx.arg("softcap", 0.0))
         if softcap > 0.0 and not accepts_kwarg(fn, "softcap"):
             return False, f"installed flash_attn ({variant}) does not support logit softcap"
