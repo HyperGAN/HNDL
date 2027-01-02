@@ -140,6 +140,14 @@ class RMSNorm(nn.Module):
             self.register_parameter("weight", None)
 
     def forward(self, x):
+        fused = getattr(self, "_hndl_fused_core", None)
+        if fused is not None:
+            if not self.channel_first:
+                if fused.can_use(self, x, self.weight, for_norm=True):
+                    fused.mark_triton(self)
+                    return fused.rms_norm(x, self.weight, self.eps, self.zero_centered)
+            else:
+                fused.mark_fallback(self, "channel_first=True")
         weight = 1.0 + self.weight if self.zero_centered else self.weight
         if not self.channel_first:
             return F.rms_norm(x, self.normalized_shape, weight, self.eps)

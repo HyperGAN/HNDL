@@ -1433,6 +1433,13 @@ def prepare_for_export(
     clear_packed(cloned)
     prepare_attention(cloned, backend="reference")
     clear_attention_cache(cloned)
+    for child in cloned.modules():
+        if getattr(child, "_hndl_fused_kernels", False) or getattr(child, "_hndl_fused_core", None) is not None:
+            child._hndl_fused_kernels = False
+            child._hndl_fused_core = None
+            child._hndl_fused_kernels_requested = "reference"
+            child._hndl_fused_kernel_backend = "reference"
+            child.__dict__.pop("_hndl_fused_kernel_fallback_reason", None)
     cloned.eval()
     for param in cloned.parameters():
         param.requires_grad_(False)

@@ -990,8 +990,11 @@ class RoPE(nn.Module):
     _supports_inference_cache = True
 
     def _forward_body(self, x, coords=None):
+        fused = getattr(self, "_hndl_fused_core", None)
         if self.mode == "axial":
             if coords is not None:
+                if fused is not None:
+                    fused.mark_fallback(self, "dynamic coords")
                 if x.ndim == 4:
                     b, h, t, dh = x.shape
                     if b == 0 or t == 0:
@@ -1022,13 +1025,22 @@ class RoPE(nn.Module):
                 b, h, t, dh = x.shape
                 rdim = _resolve_rotary_dim(dh, self.partial_rotary_factor)
                 cos, sin = self._tables_4d(t, rdim, x.device, x.dtype)
+                if fused is not None and fused.can_use(self, x, cos, sin):
+                    fused.mark_triton(self)
+                    return fused.rope(x, cos, sin, False)
                 return _apply_rotary_partial(x, cos, sin, rdim)
             b, t, d = x.shape
             dh = d // self.heads
             rdim = _resolve_rotary_dim(dh, self.partial_rotary_factor)
-            cos, sin = self._tables(t, rdim, x.device, x.dtype)
+            cos, sin = self._tables_4d(t, rdim, x.device, x.dtype)
             xh = x.view(b, t, self.heads, dh)
-            return _apply_rotary_partial(xh, cos, sin, rdim).view(b, t, d)
+            if fused is not None and fused.can_use(self, xh, cos, sin):
+                fused.mark_triton(self)
+                return fused.rope(xh, cos, sin, True).view(b, t, d)
+            return _apply_rotary_partial(xh, cos.transpose(1, 2), sin.transpose(1, 2), rdim).view(b, t, d)
+
+        if fused is not None:
+            fused.mark_fallback(self, f"mode={self.mode!r}")
 
         # Learnable modes: mixed, commuting_ap, commuting_ld
         t = x.shape[2] if x.ndim == 4 else x.shape[1]
@@ -1096,13 +1108,22 @@ class RoPE(nn.Module):
             end = state.position + x.shape[axis]
             dh = x.shape[-1] if x.ndim == 4 else x.shape[-1] // self.heads
             rdim = _resolve_rotary_dim(dh, self.partial_rotary_factor)
+            fused = getattr(self, "_hndl_fused_core", None)
             if x.ndim == 4:
                 cos, sin = self._tables_4d(end, rdim, x.device, x.dtype, start=state.position, capacity=cache.max_seq_len)
-                result = _apply_rotary_partial(x, cos, sin, rdim)
+                if fused is not None and fused.can_use(self, x, cos, sin):
+                    fused.mark_triton(self)
+                    result = fused.rope(x, cos, sin, False)
+                else:
+                    result = _apply_rotary_partial(x, cos, sin, rdim)
             else:
-                cos, sin = self._tables(end, rdim, x.device, x.dtype, start=state.position, capacity=cache.max_seq_len)
+                cos, sin = self._tables_4d(end, rdim, x.device, x.dtype, start=state.position, capacity=cache.max_seq_len)
                 shaped = x.reshape(x.shape[0], x.shape[1], self.heads, dh)
-                result = _apply_rotary_partial(shaped, cos, sin, rdim).reshape(x.shape)
+                if fused is not None and fused.can_use(self, shaped, cos, sin):
+                    fused.mark_triton(self)
+                    result = fused.rope(shaped, cos, sin, True).reshape(x.shape)
+                else:
+                    result = _apply_rotary_partial(shaped, cos.transpose(1, 2), sin.transpose(1, 2), rdim).reshape(x.shape)
             state.position = end
             return result
 

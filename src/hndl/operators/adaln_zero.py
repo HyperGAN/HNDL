@@ -116,21 +116,29 @@ class AdaLNZero(nn.Module):
                 f"adaln_zero cond must have rank 2 [B, D_cond] or rank 3 [B, T, D_cond], got rank {cond.ndim}",
             )
         params = self.modulation(F.silu(cond))
-        normed = F.layer_norm(x, (self.D,), eps=self.eps)
         if self.gate:
             shift, scale, gate = params.chunk(3, dim=-1)
-            if not per_token:
-                shift = shift.unsqueeze(1)
-                scale = scale.unsqueeze(1)
-                gate = gate.unsqueeze(1).expand_as(x)
-            out = (1.0 + scale) * normed + shift
-            return out, gate
         else:
             shift, scale = params.chunk(2, dim=-1)
-            if not per_token:
-                shift = shift.unsqueeze(1)
-                scale = scale.unsqueeze(1)
-            return (1.0 + scale) * normed + shift
+        fused = getattr(self, "_hndl_fused_core", None)
+        if fused is not None and fused.can_use(
+            self, x, shift, scale, extra_modules=(self.modulation,), for_norm=True
+        ):
+            fused.mark_triton(self)
+            out = fused.adaln_zero_mod(x, shift, scale, self.eps)
+            if self.gate:
+                gate_out = gate if per_token else gate.unsqueeze(1).expand_as(x)
+                return out, gate_out
+            return out
+        normed = F.layer_norm(x, (self.D,), eps=self.eps)
+        if not per_token:
+            shift = shift.unsqueeze(1)
+            scale = scale.unsqueeze(1)
+        out = (1.0 + scale) * normed + shift
+        if self.gate:
+            gate_out = gate if per_token else gate.unsqueeze(1).expand_as(x)
+            return out, gate_out
+        return out
 
     def extra_repr(self):
         s = f"D={self.D}, D_cond={self.D_cond}, eps={self.eps}"
