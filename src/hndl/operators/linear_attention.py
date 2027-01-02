@@ -5,6 +5,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from ..errors import HNDLError
+from ..kernels._dispatch import dispatch_kernel, has_kernel_dispatch
 from ..operator import Arg, Example, operator
 from ._packing import clear_packed_cache, project
 
@@ -303,7 +304,26 @@ class LinearAttention(nn.Module):
         v_f = v.to(calc_dtype)
         repeats = self.heads // self.kv_heads
 
-        if not self.causal:
+        dispatched = False
+        if has_kernel_dispatch("linear_attention", self):
+            dispatched, out = dispatch_kernel(
+                "linear_attention",
+                self,
+                tensors=(q_f, k_f, v_f),
+                kwargs={
+                    "causal": self.causal,
+                    "feature_map": self.feature_map,
+                    "eps": self.eps,
+                    "heads": self.heads,
+                    "kv_heads": self.kv_heads,
+                    "head_dim": self.head_dim,
+                    "cache": cache,
+                    "in_dtype": x.dtype,
+                },
+            )
+        if dispatched:
+            pass
+        elif not self.causal:
             kv_state = torch.matmul(k_f.transpose(-2, -1), v_f)
             k_sum = k_f.sum(dim=-2)
             if repeats == 1:

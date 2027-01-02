@@ -2,6 +2,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from ..kernels._dispatch import dispatch_kernel, has_kernel_dispatch
 from ..operator import Arg, Example, operator
 
 
@@ -78,6 +79,15 @@ class Softmax(nn.Module):
         self.dim = dim
 
     def forward(self, x):
+        if has_kernel_dispatch("softmax", self):
+            dispatched, out = dispatch_kernel(
+                "softmax",
+                self,
+                tensors=(x,),
+                kwargs={"dim": self.dim},
+            )
+            if dispatched:
+                return out
         return torch.softmax(x, dim=self.dim)
 
     def extra_repr(self):

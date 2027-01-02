@@ -5,6 +5,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from ..inference import _causal_conv
+from ..kernels._dispatch import dispatch_kernel, has_kernel_dispatch
 from ._packing import _global_call_hooks, _has_call_hooks
 from ..operator import Arg, Example, operator
 
@@ -275,7 +276,22 @@ class Mamba2(nn.Module):
                 state.tensors["recurrent"] = H_prev
         D_calc = self.D.to(calc_dtype) if self.D is not None else None
 
-        if t == 1:
+        dispatched = False
+        if has_kernel_dispatch("mamba2", self):
+            dispatched, y = dispatch_kernel(
+                "mamba2",
+                self,
+                tensors=(x_h, b_h, c_h, log_a, D_calc),
+                kwargs={
+                    "chunk_size": self.chunk_size,
+                    "cache": cache,
+                    "calc_dtype": calc_dtype,
+                    "out_dtype": x.dtype,
+                },
+            )
+        if dispatched:
+            pass
+        elif t == 1:
             x0 = x_h[:, 0].to(calc_dtype)
             b0 = b_h[:, 0].to(calc_dtype)
             c0 = c_h[:, 0].to(calc_dtype)

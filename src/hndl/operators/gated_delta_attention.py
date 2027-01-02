@@ -6,6 +6,7 @@ from torch.nn import functional as F
 
 from ..errors import HNDLError
 from ..inference import _causal_conv
+from ..kernels._dispatch import dispatch_kernel, has_kernel_dispatch
 from ._packing import _global_call_hooks, _has_call_hooks, clear_packed_cache, project
 from ..operator import Arg, Example, operator
 
@@ -784,7 +785,25 @@ class GatedDeltaAttention(nn.Module):
             if state is not None:
                 state.tensors["recurrent"] = S
 
-        if self.rule == "dplr":
+        dispatched = False
+        if has_kernel_dispatch("gated_delta_attention", self):
+            dispatched, out = dispatch_kernel(
+                "gated_delta_attention",
+                self,
+                tensors=(q, k, v, lr_or_beta, log_alpha),
+                kwargs={
+                    "rule": self.rule,
+                    "decay_kind": self.decay_kind,
+                    "head_dim": self.head_dim,
+                    "v_heads": v_heads,
+                    "chunk_size": self.chunk_size,
+                    "cache": cache,
+                    "calc_dtype": calc_dtype,
+                },
+            )
+        if dispatched:
+            pass
+        elif self.rule == "dplr":
             out, S = self._forward_dplr(
                 q_f, k_f, v_f, kappa.to(calc_dtype), lr_or_beta.to(calc_dtype), log_alpha, S, calc_dtype
             )

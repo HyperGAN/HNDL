@@ -4,6 +4,7 @@ import torch
 from torch import nn
 
 from ..errors import HNDLError
+from ..kernels._dispatch import dispatch_kernel, has_kernel_dispatch
 from ..operator import Arg, Example, operator
 
 
@@ -409,6 +410,23 @@ class DeltaScan(nn.Module):
         if b == 0 or t == 0:
             zero = (q.sum() + k.sum() + v.sum() + beta.sum() + (log_decay.sum() if log_decay is not None else 0.0)) * 0.0
             return q.new_zeros((b, t, dv)) + zero
+
+        if has_kernel_dispatch("delta_scan", self):
+            dispatched, out_kernel = dispatch_kernel(
+                "delta_scan",
+                self,
+                tensors=(q, k, v, beta, log_decay),
+                kwargs={
+                    "heads": heads,
+                    "head_dim": d_k,
+                    "v_head_dim": d_v,
+                    "decay_kind": decay_kind,
+                    "chunk_size": self.chunk_size,
+                    "cache": cache,
+                },
+            )
+            if dispatched:
+                return out_kernel
 
         calc_dtype = (
             torch.float64

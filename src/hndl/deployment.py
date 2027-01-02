@@ -70,6 +70,7 @@ _PREPARED_METADATA = frozenset({
     "_hndl_packed_layouts", "_hndl_packing_blocked", "_hndl_attention_masks", "_hndl_attention_failures",
     "_hndl_attention_backend", "_hndl_attention_fallback_reason", "_hndl_attention_softcap",
     "_hndl_packing_owner", "_hndl_packing_module_id",
+    "_hndl_kernel_requested", "_hndl_kernel_ops", "_hndl_kernel_provider", "_hndl_kernel_fallback_reason",
 })
 
 
