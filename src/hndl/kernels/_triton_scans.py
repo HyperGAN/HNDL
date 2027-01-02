@@ -107,6 +107,14 @@ def _effective_backend(owner: Optional[torch.nn.Module]) -> str:
     return _GLOBAL_SCAN_BACKEND
 
 
+def _distinct_view(t: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+    """Return a zero-copy distinct autograd view so aliased or ancestor-related inputs
+    receive independent per-slot partials under higher-order ``create_graph=True``."""
+    if t is None:
+        return None
+    return torch.ops.aten.alias(t)
+
+
 def _record_scan_diag(owner: Optional[torch.nn.Module], used: str, reason: Optional[str] = None) -> None:
     if owner is None or torch.compiler.is_compiling():
         return
@@ -1179,13 +1187,17 @@ def _mamba2_scan_backward(ctx, dy, _dg, _dg_last, _dstates):
     x, b, c, log_a, D, g, g_last, states = ctx.saved_tensors
     if not torch.compiler.is_compiling() and torch.is_grad_enabled():
         with torch.enable_grad():
-            y_ref = _mamba2_scan_reference_pytorch(x, b, c, log_a, D)
-            req_tensors = [t for t in (x, b, c, log_a, D) if t is not None and t.requires_grad]
+            x_v, b_v, c_v, log_a_v, D_v = (_distinct_view(t) for t in (x, b, c, log_a, D))
+            all_v = (x_v, b_v, c_v, log_a_v, D_v)
+            y_ref = _mamba2_scan_reference_pytorch(x_v, b_v, c_v, log_a_v, D_v)
+            req_tensors = [t for t in all_v if t is not None and t.requires_grad]
+            if not req_tensors:
+                return (None, None, None, None, None)
             grads = torch.autograd.grad(y_ref, req_tensors, dy, create_graph=True, allow_unused=True)
             grad_iter = iter(grads)
             return tuple(
                 next(grad_iter) if (t is not None and t.requires_grad) else None
-                for t in (x, b, c, log_a, D)
+                for t in all_v
             )
     dx, db, dc, d_log_a, dD = _mamba2_scan_bwd_op(dy, x, b, c, D, g, g_last, states)
     return (
@@ -3622,13 +3634,17 @@ def _delta_scan_backward(ctx, do, _dT, _dW, _dS, _dE, _dgr, _dgf, _df):
     q, k, v, beta, log_a, T_mat, W_init, S_before, E_buf, g_rel, g_full, flags = ctx.saved_tensors
     if not torch.compiler.is_compiling() and torch.is_grad_enabled():
         with torch.enable_grad():
-            out_ref = _delta_scan_reference_pytorch(q, k, v, beta, log_a, ctx.out_fp32)
-            req = [t for t in (q, k, v, beta, log_a) if t is not None and t.requires_grad]
+            q_v, k_v, v_v, beta_v, log_a_v = (_distinct_view(t) for t in (q, k, v, beta, log_a))
+            all_v = (q_v, k_v, v_v, beta_v, log_a_v)
+            out_ref = _delta_scan_reference_pytorch(q_v, k_v, v_v, beta_v, log_a_v, ctx.out_fp32)
+            req = [t for t in all_v if t is not None and t.requires_grad]
+            if not req:
+                return (None, None, None, None, None, None, None, None)
             grads = torch.autograd.grad(out_ref, req, do, create_graph=True, allow_unused=True)
             it = iter(grads)
             t_grads = tuple(
                 next(it) if (t is not None and t.requires_grad) else None
-                for t in (q, k, v, beta, log_a)
+                for t in all_v
             )
             return (*t_grads, None, None, None)
     dq, dk, dv, dbeta, d_log_a = _delta_scan_bwd_op(
@@ -5444,12 +5460,19 @@ def _mamba3_scan_backward(ctx, dy, _dg, _dg_last, _dw_off, _dstates, _dphi_saved
     ) = ctx.saved_tensors
     if not torch.compiler.is_compiling() and torch.is_grad_enabled():
         with torch.enable_grad():
-            y_ref = _mamba3_scan_reference_pytorch(x, b, c, log_a, gamma, b_prev_scale, dphi, D, mimo_out)
-            all_in = (x, b, c, log_a, gamma, b_prev_scale, dphi, D, mimo_out)
-            req = [t for t in all_in if t is not None and t.requires_grad]
+            all_v = tuple(
+                _distinct_view(t) for t in (x, b, c, log_a, gamma, b_prev_scale, dphi, D, mimo_out)
+            )
+            x_v, b_v, c_v, log_a_v, gamma_v, b_prev_v, dphi_v, D_v, mimo_v = all_v
+            y_ref = _mamba3_scan_reference_pytorch(
+                x_v, b_v, c_v, log_a_v, gamma_v, b_prev_v, dphi_v, D_v, mimo_v
+            )
+            req = [t for t in all_v if t is not None and t.requires_grad]
+            if not req:
+                return (None,) * len(all_v)
             grads = torch.autograd.grad(y_ref, req, dy, create_graph=True, allow_unused=True)
             it = iter(grads)
-            return tuple(next(it) if (t is not None and t.requires_grad) else None for t in all_in)
+            return tuple(next(it) if (t is not None and t.requires_grad) else None for t in all_v)
     dx, db, dc, d_log_a, d_gamma, d_b_prev, d_dphi, dD, d_mimo = _mamba3_scan_bwd_op(
         dy,
         x,

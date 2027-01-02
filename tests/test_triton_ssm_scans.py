@@ -957,3 +957,238 @@ def test_torch_library_opcheck_all_custom_ops():
     D3 = torch.ones(2, device="cuda", requires_grad=True)
     mimo3 = torch.full((2, 16, 2), 0.5, device="cuda", requires_grad=True)
     opcheck(_mamba3_scan_fwd_op, (x3, b3, c3, la3, gam3, bp3, dphi3, D3, mimo3), test_utils=tests)
+
+
+@NEED_CUDA
+def test_prepare_for_export_excludes_hndl_triton_ops_and_preserves_live_model():
+    from hndl import prepare_for_export, resolve
+    from hndl.kernels import configure_scan_backend
+    from hndl.torch import build
+
+    torch.manual_seed(301)
+    cases = [
+        (
+            "mamba2",
+            "mamba2(d_model=32, d_state=16, expand=2, heads=4, head_dim=16, chunk_size=16)",
+            ("B", 24, 32),
+            ("B", 24, 32),
+            lambda: (torch.randn(2, 24, 32, device="cuda"),),
+        ),
+        (
+            "mamba3",
+            "mamba3(d_model=32, d_state=16, expand=2, heads=4, mimo_rank=2, rotary_state=True, chunk_size=16)",
+            ("B", 24, 32),
+            ("B", 24, 32),
+            lambda: (torch.randn(2, 24, 32, device="cuda"),),
+        ),
+        (
+            "gda",
+            "gated_delta_attention(heads=2, head_dim=16, decay_kind='head', chunk_size=16)",
+            ("B", 24, 32),
+            ("B", 24, 32),
+            lambda: (torch.randn(2, 24, 32, device="cuda"),),
+        ),
+        (
+            "delta_scan",
+            "delta_scan(q, k, v, beta, log_decay, heads=2, head_dim=16, v_head_dim=16, chunk_size=16)",
+            {"q": ("B", 24, 32), "k": ("B", 24, 32), "v": ("B", 24, 32), "beta": ("B", 24, 2), "log_decay": ("B", 24, 2)},
+            ("B", 24, 32),
+            lambda: (
+                F.normalize(torch.randn(2, 24, 32, device="cuda"), dim=-1),
+                F.normalize(torch.randn(2, 24, 32, device="cuda"), dim=-1),
+                torch.randn(2, 24, 32, device="cuda"),
+                torch.sigmoid(torch.randn(2, 24, 2, device="cuda")),
+                -F.softplus(torch.randn(2, 24, 2, device="cuda")),
+            ),
+        ),
+    ]
+
+    prev = configure_scan_backend("triton")
+    try:
+        for name, expr, in_shape, out_shape, make_inputs in cases:
+            plan = resolve(expr, input_shape=in_shape, output_shape=out_shape)
+            net = build(plan, device="cuda", initialization_seed=17).eval()
+            inputs = make_inputs()
+
+            with torch.no_grad():
+                y_live = net(*inputs)
+                assert getattr(net["n0"], "_hndl_scan_backend_used", None) == "triton", name
+
+            exported_mod = prepare_for_export(net, inputs)
+            ep = torch.export.export(exported_mod, inputs)
+            graph_text = str(ep.graph)
+            assert "hndl_triton" not in graph_text, f"{name} leaked hndl_triton custom op into torch.export"
+
+            with torch.no_grad():
+                y_exp = ep.module()(*inputs)
+                torch.testing.assert_close(y_exp, y_live, atol=2e-4, rtol=2e-4)
+                # Verify live model was not mutated into reference mode.
+                _ = net(*inputs)
+                assert getattr(net["n0"], "_hndl_scan_backend_used", None) == "triton", name
+    finally:
+        configure_scan_backend(prev)
+
+
+@NEED_CUDA
+def test_deployment_implementation_digest_invariant_across_scan_execution_and_config():
+    from hndl import deployment, resolve
+    from hndl.kernels import prepare_fused_scans
+    from hndl.torch import build
+
+    torch.manual_seed(302)
+    cases = [
+        (
+            "mamba2(d_model=32, d_state=16, expand=2, heads=4, head_dim=16, chunk_size=16)",
+            ("B", 20, 32),
+            ("B", 20, 32),
+            lambda: (torch.randn(2, 20, 32, device="cuda"),),
+        ),
+        (
+            "mamba3(d_model=32, d_state=16, expand=2, heads=4, mimo_rank=2, rotary_state=True, chunk_size=16)",
+            ("B", 20, 32),
+            ("B", 20, 32),
+            lambda: (torch.randn(2, 20, 32, device="cuda"),),
+        ),
+        (
+            "gated_delta_attention(heads=2, head_dim=16, decay_kind='head', chunk_size=16)",
+            ("B", 20, 32),
+            ("B", 20, 32),
+            lambda: (torch.randn(2, 20, 32, device="cuda"),),
+        ),
+        (
+            "delta_scan(q, k, v, beta, heads=2, head_dim=16, v_head_dim=16, chunk_size=16)",
+            {"q": ("B", 20, 32), "k": ("B", 20, 32), "v": ("B", 20, 32), "beta": ("B", 20, 2)},
+            ("B", 20, 32),
+            lambda: (
+                F.normalize(torch.randn(2, 20, 32, device="cuda"), dim=-1),
+                F.normalize(torch.randn(2, 20, 32, device="cuda"), dim=-1),
+                torch.randn(2, 20, 32, device="cuda"),
+                torch.sigmoid(torch.randn(2, 20, 2, device="cuda")),
+            ),
+        ),
+    ]
+
+    for expr, in_shape, out_shape, make_inputs in cases:
+        plan = resolve(expr, input_shape=in_shape, output_shape=out_shape)
+        net = build(plan, device="cuda", initialization_seed=23).eval()
+        inputs = make_inputs()
+
+        before = deployment._implementation(net)
+        with torch.no_grad():
+            _ = net(*inputs)
+        assert getattr(net["n0"], "_hndl_scan_backend_used", None) == "triton"
+        after_triton = deployment._implementation(net)
+        assert after_triton == before
+
+        prepare_fused_scans(net, backend="reference")
+        with torch.no_grad():
+            _ = net(*inputs)
+        assert getattr(net["n0"], "_hndl_scan_backend_used", None) == "reference"
+        after_ref = deployment._implementation(net)
+        assert after_ref == before
+
+
+@NEED_CUDA
+def test_double_backward_aliased_and_ancestor_inputs_exact_parity():
+    from hndl.kernels._triton_scans import (
+        _delta_scan_reference_pytorch,
+        _mamba2_scan_reference_pytorch,
+        _mamba3_scan_reference_pytorch,
+        delta_triton_scan,
+        mamba2_triton_scan,
+        mamba3_triton_scan,
+    )
+
+    torch.manual_seed(303)
+
+    # 1) Delta scan: aliased q is k, AND ancestor-descendant k = 2 * q
+    for relation in ("alias", "ancestor"):
+        q_base = F.normalize(torch.randn(2, 2, 19, 16, device="cuda"), dim=-1)
+        v_base = torch.randn(2, 2, 19, 20, device="cuda")
+        beta_base = torch.sigmoid(torch.randn(2, 2, 19, device="cuda"))
+        la_base = -torch.rand(2, 2, 19, 1, device="cuda") * 0.5
+        w_out = torch.randn(2, 19, 2, 20, device="cuda")
+        u_q = torch.randn_like(q_base)
+
+        def run_delta(fn):
+            q = q_base.clone().detach().requires_grad_(True)
+            k = q if relation == "alias" else (0.5 * q)
+            v = v_base.clone().detach().requires_grad_(True)
+            beta = beta_base.clone().detach().requires_grad_(True)
+            la = la_base.clone().detach().requires_grad_(True)
+            y = fn(q, k, v, beta, la)
+            g_q, g_v, g_beta, g_la = torch.autograd.grad((y * w_out).sum(), (q, v, beta, la), create_graph=True)
+            h_q, h_v, h_beta, h_la = torch.autograd.grad(
+                (g_q * u_q).sum() + g_v.square().sum() + g_beta.square().sum() + g_la.square().sum(),
+                (q, v, beta, la),
+            )
+            return (g_q, g_v, g_beta, g_la, h_q, h_v, h_beta, h_la)
+
+        ref_res = run_delta(lambda q, k, v, b, la: _delta_scan_reference_pytorch(q, k, v, b, la, False))
+        tri_res = run_delta(lambda q, k, v, b, la: delta_triton_scan(q, k, v, b, la, decay_kind="head", check_fp64=False, out_fp32=False))
+        for r, t in zip(ref_res, tri_res):
+            torch.testing.assert_close(t, r, atol=2e-4, rtol=2e-4)
+
+    # 2) Mamba-2: aliased b is c, AND ancestor-descendant c = 0.5 * b
+    for relation in ("alias", "ancestor"):
+        x_base = torch.randn(2, 19, 2, 16, device="cuda")
+        b_base = torch.randn(2, 19, 2, 8, device="cuda") * 0.5
+        la_base = -torch.rand(2, 19, 2, device="cuda") * 0.5
+        D_base = torch.ones(2, device="cuda")
+        w_out = torch.randn_like(x_base)
+        u_b = torch.randn_like(b_base)
+
+        def run_m2(fn):
+            x = x_base.clone().detach().requires_grad_(True)
+            b = b_base.clone().detach().requires_grad_(True)
+            c = b if relation == "alias" else (0.5 * b)
+            la = la_base.clone().detach().requires_grad_(True)
+            D = D_base.clone().detach().requires_grad_(True)
+            y = fn(x, b, c, la, D)
+            g_x, g_b, g_la, g_D = torch.autograd.grad((y * w_out).sum(), (x, b, la, D), create_graph=True)
+            h_x, h_b, h_la, h_D = torch.autograd.grad(
+                g_x.square().sum() + (g_b * u_b).sum() + g_la.square().sum() + g_D.square().sum(),
+                (x, b, la, D),
+            )
+            return (g_x, g_b, g_la, g_D, h_x, h_b, h_la, h_D)
+
+        ref_res = run_m2(_mamba2_scan_reference_pytorch)
+        tri_res = run_m2(mamba2_triton_scan)
+        for r, t in zip(ref_res, tri_res):
+            torch.testing.assert_close(t, r, atol=2e-4, rtol=2e-4)
+
+    # 3) Mamba-3: aliased b is c, AND ancestor-descendant c = 0.5 * b (with rotary + MIMO)
+    for relation in ("alias", "ancestor"):
+        x_base = torch.randn(2, 19, 2, 16, 2, device="cuda") * 0.5
+        b_base = torch.randn(2, 19, 2, 8, 2, device="cuda") * 0.5
+        la_base = -torch.rand(2, 19, 2, device="cuda") * 0.5
+        gam_base = torch.rand(2, 19, 2, device="cuda") * 0.5
+        bp_base = torch.rand(2, 19, 2, device="cuda") * 0.5
+        dphi_base = torch.randn(2, 19, 2, 4, device="cuda") * 0.3
+        D_base = torch.ones(2, device="cuda")
+        mimo_base = torch.full((2, 16, 2), 0.5, device="cuda")
+        w_out = torch.randn(2, 19, 2, 16, device="cuda")
+        u_b = torch.randn_like(b_base)
+
+        def run_m3(fn):
+            x = x_base.clone().detach().requires_grad_(True)
+            b = b_base.clone().detach().requires_grad_(True)
+            c = b if relation == "alias" else (0.5 * b)
+            la = la_base.clone().detach().requires_grad_(True)
+            gam = gam_base.clone().detach().requires_grad_(True)
+            bp = bp_base.clone().detach().requires_grad_(True)
+            dphi = dphi_base.clone().detach().requires_grad_(True)
+            D = D_base.clone().detach().requires_grad_(True)
+            mimo = mimo_base.clone().detach().requires_grad_(True)
+            y = fn(x, b, c, la, gam, bp, dphi, D, mimo)
+            g_x, g_b, g_la, g_dphi = torch.autograd.grad((y * w_out).sum(), (x, b, la, dphi), create_graph=True)
+            h_x, h_b, h_la, h_dphi = torch.autograd.grad(
+                g_x.square().sum() + (g_b * u_b).sum() + g_la.square().sum() + g_dphi.square().sum(),
+                (x, b, la, dphi),
+            )
+            return (g_x, g_b, g_la, g_dphi, h_x, h_b, h_la, h_dphi)
+
+        ref_res = run_m3(_mamba3_scan_reference_pytorch)
+        tri_res = run_m3(mamba3_triton_scan)
+        for r, t in zip(ref_res, tri_res):
+            torch.testing.assert_close(t, r, atol=2e-4, rtol=2e-4)

@@ -1433,6 +1433,11 @@ def prepare_for_export(
     clear_packed(cloned)
     prepare_attention(cloned, backend="reference")
     clear_attention_cache(cloned)
+    for child in cloned.modules():
+        if hasattr(child, "configure_scan_backend") or hasattr(child, "_hndl_scan_backend"):
+            child._hndl_scan_backend = "reference"
+        child.__dict__.pop("_hndl_scan_backend_used", None)
+        child.__dict__.pop("_hndl_scan_fallback_reason", None)
     cloned.eval()
     for param in cloned.parameters():
         param.requires_grad_(False)
