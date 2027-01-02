@@ -75,6 +75,10 @@ def test_int_remap_set_table_validation():
 @pytest.mark.parametrize("device", DEVICES)
 def test_int_remap_out_of_range_rejected_cleanly(device):
     layer = IntRemap(10, 4).to(device)
+    if str(device).startswith("cuda"):
+        # Default CUDA forward avoids host-stalling bounds syncs; opt-in check
+        # rejects out-of-range IDs cleanly without CUDA assert poison.
+        layer.configure_bounds_check(True)
     for bad in (
         torch.tensor([[0, 10]], dtype=torch.int64, device=device),
         torch.tensor([[-1, 2]], dtype=torch.int64, device=device),

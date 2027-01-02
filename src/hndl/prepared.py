@@ -244,14 +244,18 @@ class PreparedNetwork(nn.Module):
 
     def __init__(self, model, example_inputs=None, *, backend="generated", max_graphs=4,
                  max_graph_bytes=256 * 1024 * 1024, clone_outputs=True, pack=False,
-                 attention_backend="reference"):
+                 attention_backend="reference", verify="strict"):
         super().__init__()
         if backend not in {"generated", "cuda_graph", "auto"}:
             raise ValueError("backend must be 'generated', 'cuda_graph' or 'auto'")
+        if verify not in {"strict", "epoch"}:
+            raise ValueError("verify must be 'strict' or 'epoch'")
         if type(max_graphs) is not int or max_graphs <= 0:
             raise ValueError("max_graphs must be a positive integer")
         if type(max_graph_bytes) is not int or max_graph_bytes <= 0:
             raise ValueError("max_graph_bytes must be a positive integer")
+        self.verify = verify
+        self._verify_epoch_only = verify == "epoch"
         self._packing_enabled = bool(pack)
         if pack:
             from .operators._packing import prepare_packed
@@ -365,7 +369,8 @@ class PreparedNetwork(nn.Module):
     def __deepcopy__(self, memo):
         result = type(self)(copy.deepcopy(self.source, memo), backend=self.backend,
                             max_graphs=self.max_graphs, max_graph_bytes=self.max_graph_bytes,
-                            clone_outputs=self.clone_outputs, pack=self._packing_enabled)
+                            clone_outputs=self.clone_outputs, pack=self._packing_enabled,
+                            verify=self.verify)
         memo[id(self)] = result
         for name, value in self.__dict__.items():
             if "hook" in name:
@@ -375,7 +380,7 @@ class PreparedNetwork(nn.Module):
     def __copy__(self):
         result = type(self)(self.source, backend=self.backend,
                             max_graphs=self.max_graphs, max_graph_bytes=self.max_graph_bytes,
-                            clone_outputs=self.clone_outputs)
+                            clone_outputs=self.clone_outputs, verify=self.verify)
         result._packing_enabled = self._packing_enabled
         return result
 
@@ -417,6 +422,8 @@ class PreparedNetwork(nn.Module):
             raise ValueError("training mode is expected to be boolean")
         self.training = mode
         self.source.train(mode)
+        if hasattr(self, "_export_module"):
+            self._export_module.training = mode
         return self
 
     def _graph(self, inputs, key):
@@ -624,9 +631,11 @@ class PreparedNetwork(nn.Module):
                     and not _runtime._is_compiling()
                     and not _get_tracing_state()
                     and not any(all_hooks)
-                    and same == copies
-                    and tuple(map(len, views)) == store_lens
-                    and tuple(map(id, _chain(views))) == tensor_ids
+                    and (self._verify_epoch_only or (
+                        same == copies
+                        and tuple(map(len, views)) == store_lens
+                        and tuple(map(id, _chain(views))) == tensor_ids
+                    ))
                 )
             except Exception:
                 fast_ok = False
@@ -665,16 +674,43 @@ class PreparedNetwork(nn.Module):
                     raise HNDLError("E_UNSUPPORTED", "Compile the generated executor without a stateful cache or CUDA graph wrapper")
                 if self._epoch != self.source._preparation_epoch:
                     raise HNDLError("E_RUNTIME", "prepared executor changed; call source.rebind_state() before compiled execution")
-                # Dynamo specializes these port checks as guards during tracing.
-                # The raw export module remains available for unchecked tensor programs.
-                outputs = self.source._run_checked(inputs, compiling=True)
+                # Enforce public input/output contracts as Dynamo guards while
+                # tracing the straight-line generated executor directly without
+                # per-node _run_checked validation overhead.
+                leading = inputs[0]
+                batch = leading.shape[0] if isinstance(leading, torch.Tensor) and leading.ndim else None
+                if _runtime._compiling_simulated:
+                    compiled = self.source._compiled
+                    if batch != compiled[0] or self.source._runtime_dtype is not compiled[1]:
+                        compiled = self.source._resolve_shapes(batch, cache=False)
+                    check = self.source._check
+                else:
+                    compiled = self.source._trace_program
+                    check = self.source._check_traced
+                _, _, input_program, _, output_program = compiled
+                for (_, _, expected, dtype, port), value in zip(input_program, inputs):
+                    check(value, expected, dtype, port, batch)
+                export_mod = self._export_module
+                if self.source.checkpoint_nodes and export_mod.training != self.source.training:
+                    outputs = self.source._run_checked(inputs, compiling=True)
+                    if self.source._single_output:
+                        return self._format(next(iter(outputs.values())), args, named, compiling=True)
+                    return outputs
+                if export_mod._can_direct_forward and not any(export_mod._hook_dicts):
+                    result = export_mod._forward_fast(*inputs)
+                else:
+                    result = export_mod.forward(*inputs)
                 if self.source._single_output:
-                    return self._format(next(iter(outputs.values())), args, named, compiling=True)
-                return outputs
+                    _, _, expected, dtype, port = output_program[0]
+                    check(result, expected, dtype, port, batch)
+                    return self._format(result, args, named, compiling=True)
+                for name, _, expected, dtype, port in output_program:
+                    check(result[name], expected, dtype, port, batch)
+                return result
             if self.backend == "generated" and cache is None:
                 if (self._epoch != self.source._preparation_epoch
                         or self._generation != _runtime._watch_generation
-                        or self.source._stores_changed()):
+                        or (not self._verify_epoch_only and self.source._stores_changed())):
                     self._refresh()
                 generation = self._generation
                 key = self.source._signature(inputs)
@@ -702,7 +738,7 @@ class PreparedNetwork(nn.Module):
             with self._lock:
                 if (self._epoch != getattr(self.source, "_preparation_epoch", 0)
                         or self._generation != _runtime._watch_generation
-                        or self.source._stores_changed()):
+                        or (not self._verify_epoch_only and self.source._stores_changed())):
                     self._refresh()
                 if cache is not None:
                     if self.backend == "cuda_graph":

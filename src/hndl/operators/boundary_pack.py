@@ -43,7 +43,7 @@ def _relation(s):
 
 
 def _reference(module):
-    """Independent per-batch loop reference validating causal packing, padding, and seg_ids."""
+    """Independent rank-match matrix reference validating causal packing, padding, and seg_ids."""
     k = module.max_chunks
     threshold = module.threshold
     force_first = module.force_first
@@ -64,47 +64,15 @@ def _reference(module):
         if force_first:
             is_b = torch.cat((torch.ones((b, 1), device=x.device, dtype=torch.bool), is_b[:, 1:]), dim=1)
 
-        packed_rows = []
-        prob_rows = []
-        seg_rows = []
-        mask_rows = []
-        zero_vec = x.new_zeros((d,))
-        zero_prob = p_cast.new_zeros((1,))
-        for bi in range(b):
-            chosen = [ti for ti in range(t) if bool(is_b[bi, ti].item())]
-            kept = chosen[:k]
-            row_x = []
-            row_p = []
-            row_m = []
-            for slot in range(k):
-                if slot < len(kept):
-                    pos = kept[slot]
-                    row_x.append(x[bi, pos])
-                    row_p.append(p_cast[bi, pos].unsqueeze(0))
-                    row_m.append(True)
-                else:
-                    row_x.append(zero_vec)
-                    row_p.append(zero_prob)
-                    row_m.append(False)
-            # Keep graph connectivity to x and probs even if a batch element has zero boundaries.
-            packed_rows.append(torch.stack(row_x, dim=0) + x[bi, :k] * 0.0)
-            prob_rows.append(torch.stack(row_p, dim=0) + p_cast[bi, :k].unsqueeze(-1) * 0.0)
-            mask_rows.append(torch.tensor(row_m, device=x.device, dtype=torch.bool))
-
-            seg = []
-            count = 0
-            for ti in range(t):
-                if bool(is_b[bi, ti].item()):
-                    count += 1
-                seg.append(max(0, min(k - 1, count - 1)))
-            seg_rows.append(torch.tensor(seg, device=x.device, dtype=torch.int64))
-
-        return (
-            torch.stack(packed_rows, dim=0),
-            torch.stack(prob_rows, dim=0),
-            torch.stack(seg_rows, dim=0),
-            torch.stack(mask_rows, dim=0),
-        )
+        counts = is_b.to(torch.int64).cumsum(dim=1)
+        seg_ids = (counts - 1).clamp(0, k - 1)
+        slot_ids = torch.arange(k, device=x.device, dtype=torch.int64).view(1, k, 1)
+        match = is_b.unsqueeze(1) & ((counts - 1).unsqueeze(1) == slot_ids)
+        valid_mask = match.any(dim=2)
+        match_f = match.to(x.dtype)
+        packed = torch.matmul(match_f, x)
+        packed_probs = torch.matmul(match_f, p_cast.unsqueeze(-1))
+        return packed, packed_probs, seg_ids, valid_mask
 
     return run
 

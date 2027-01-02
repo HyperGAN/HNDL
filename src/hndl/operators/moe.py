@@ -13,6 +13,25 @@ from .feed_forward import ACTIVATIONS
 
 _ROUTED_BIAS_MAX_MASK_BYTES = 8 * 1024 * 1024
 _ROUTED_BIAS_SYMBOLIC_E_CHUNK = 64
+_CUDA_ASYNC_GROUPED_MM = {}
+
+
+def _supports_async_grouped_mm(device):
+    """Return True if ``torch._grouped_mm`` executes without host sync on ``device``.
+
+    PyTorch's native async CUTLASS grouped GEMM requires SM90+ (Hopper/Blackwell);
+    earlier CUDA architectures fall back to a host-synchronizing CPU loop over
+    expert offsets.
+    """
+    if device.type != "cuda":
+        return True
+    idx = 0 if device.index is None else device.index
+    supported = _CUDA_ASYNC_GROUPED_MM.get(idx)
+    if supported is None:
+        supported = torch.cuda.get_device_capability(device)[0] >= 9
+        if not torch.compiler.is_compiling():
+            _CUDA_ASYNC_GROUPED_MM[idx] = supported
+    return supported
 
 
 def _reduce_routed_grad(grad_output, expert_ids, num_experts):
@@ -635,9 +654,10 @@ class MixtureOfExperts(nn.Module):
         if self._dispatch == "dense" or getattr(self, "_export_stacked", False):
             return self._forward_dense(flat, indices, weights, compute_dtype).reshape(x.shape)
         grouped = (
-            self._dispatch == "auto"
+            (self._dispatch == "auto" or (self._dispatch == "sparse" and flat.is_cuda))
             and getattr(self, "_hndl_grouped_mm", True)
             and hasattr(torch, "_grouped_mm")
+            and _supports_async_grouped_mm(flat.device)
             and aligned
             and compute_dtype in (torch.bfloat16, torch.float16, torch.float32)
             and (not compiling or compute_dtype == torch.bfloat16)
@@ -650,7 +670,13 @@ class MixtureOfExperts(nn.Module):
                 padded = True
             elif self._dispatch == "auto" and not is_symbolic:
                 estimated_padding = num_experts * flat.shape[0] * (2 * self.d_model + 3 * self.hidden) * element_size
-                padded = estimated_padding <= self._max_padding_bytes
+                if estimated_padding <= self._max_padding_bytes:
+                    if flat.is_cuda and self._can_batch_experts():
+                        # On CUDA without async grouped_mm, padded bmm already
+                        # allocates max_rows=N_tokens to stay zero-sync; dense
+                        # avoids sort/searchsorted/scatter/index_add with identical FLOPs.
+                        return self._forward_dense(flat, indices, weights, compute_dtype).reshape(x.shape)
+                    padded = True
 
         pre_weight = self.weight_position == "pre"
 
@@ -692,7 +718,7 @@ class MixtureOfExperts(nn.Module):
         else:
             gate_w = gate_b = None
 
-        if grouped or padded or not compiling:
+        if grouped or padded or (not compiling and not flat.is_cuda):
             expert_ids, order = torch.sort(indices.reshape(-1))
             token_ids = torch.div(order, self.top_k, rounding_mode="floor")
             routed_inputs = flat[token_ids]
