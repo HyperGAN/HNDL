@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
-from contextvars import ContextVar
 import copy
 from dataclasses import dataclass
 import heapq
@@ -1628,17 +1627,32 @@ class FlowBlockModule(nn.Module):
         return ", ".join(parts)
 
 
-_GRAD_MATH_SDPA: ContextVar[bool] = ContextVar("hndl_grad_math_sdpa", default=False)
+_GRAD_MATH_SDPA_DEPTH = 0
+_GRAD_MATH_SDPA_COUNTS: dict[int, int] = {}
+
+
+def _is_grad_math_sdpa() -> bool:
+    if not _GRAD_MATH_SDPA_DEPTH:
+        return False
+    return _GRAD_MATH_SDPA_COUNTS.get(threading.get_ident(), 0) > 0
 
 
 @contextmanager
 def _grad_math_sdpa_scope():
-    token = _GRAD_MATH_SDPA.set(True)
+    global _GRAD_MATH_SDPA_DEPTH
+    tid = threading.get_ident()
+    _GRAD_MATH_SDPA_COUNTS[tid] = _GRAD_MATH_SDPA_COUNTS.get(tid, 0) + 1
+    _GRAD_MATH_SDPA_DEPTH += 1
     try:
         with _sdpa_kernel(_SDPBackend.MATH):
             yield
     finally:
-        _GRAD_MATH_SDPA.reset(token)
+        _GRAD_MATH_SDPA_DEPTH -= 1
+        rem = _GRAD_MATH_SDPA_COUNTS.get(tid, 1) - 1
+        if rem > 0:
+            _GRAD_MATH_SDPA_COUNTS[tid] = rem
+        else:
+            _GRAD_MATH_SDPA_COUNTS.pop(tid, None)
 
 
 class GradBlockModule(nn.Module):
@@ -1757,16 +1771,31 @@ class GradBlockModule(nn.Module):
         return ", ".join(parts)
 
 
-_JVP_ACTIVE: ContextVar[bool] = ContextVar("hndl_jvp_active", default=False)
+_JVP_ACTIVE_DEPTH = 0
+_JVP_ACTIVE_COUNTS: dict[int, int] = {}
+
+
+def _is_jvp_active() -> bool:
+    if not _JVP_ACTIVE_DEPTH:
+        return False
+    return _JVP_ACTIVE_COUNTS.get(threading.get_ident(), 0) > 0
 
 
 @contextmanager
 def _jvp_active_scope():
-    token = _JVP_ACTIVE.set(True)
+    global _JVP_ACTIVE_DEPTH
+    tid = threading.get_ident()
+    _JVP_ACTIVE_COUNTS[tid] = _JVP_ACTIVE_COUNTS.get(tid, 0) + 1
+    _JVP_ACTIVE_DEPTH += 1
     try:
         yield
     finally:
-        _JVP_ACTIVE.reset(token)
+        _JVP_ACTIVE_DEPTH -= 1
+        rem = _JVP_ACTIVE_COUNTS.get(tid, 1) - 1
+        if rem > 0:
+            _JVP_ACTIVE_COUNTS[tid] = rem
+        else:
+            _JVP_ACTIVE_COUNTS.pop(tid, None)
 
 
 class _AlignDualTangentDtypeMode(_TorchFunctionMode):
@@ -1936,13 +1965,13 @@ class JVPBlockModule(nn.Module):
 
 def _checkpoint_node(module, *args):
     # Replaying only one participant cannot reconstruct a shared first-pass KV store.
-    if _get_kv_reuse() is not None or _JVP_ACTIVE.get():
+    if _get_kv_reuse() is not None or _is_jvp_active():
         return module(*args)
     runtime = _get_loop_runtime()
     need_loop = runtime is not None and isinstance(
         module, (LoopModule, MoEBlockModule, RouteBlockModule, TTTBlockModule, FlowBlockModule, GradBlockModule, JVPBlockModule)
     )
-    need_math = _GRAD_MATH_SDPA.get()
+    need_math = _is_grad_math_sdpa()
     if not need_loop and not need_math:
         return _checkpoint(module, *args, use_reentrant=False)
 
