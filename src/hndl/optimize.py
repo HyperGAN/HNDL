@@ -902,23 +902,34 @@ class _FusedSwiGLUStep:
 
 
 class _FusedAttentionStep:
-    """Standard ``Attention`` executing QKV (+ optional output gate) as one fused GEMM + hoisted RoPE."""
+    """Standard ``Attention`` executing QKV (+ optional aligned output gate) as one fused GEMM + hoisted RoPE."""
 
     def __init__(self, module: Attention, *, uses_hoisted_rope: bool = False) -> None:
         self.module = module
         self.uses_hoisted_rope = uses_hoisted_rope
+        q_dim = int(module.q_proj.out_features)
+        kv_dim = int(module.k_proj.out_features)
         projs: list[nn.Module] = [module.q_proj, module.k_proj, module.v_proj]
-        sizes = [
-            int(module.q_proj.out_features),
-            int(module.k_proj.out_features),
-            int(module.v_proj.out_features),
-        ]
+        sizes = [q_dim, kv_dim, kv_dim]
         self.has_gate_proj = module.output_gate != "none"
+        self._fuse_gate_proj = False
         if self.has_gate_proj:
-            projs.append(module.gate_proj)
-            sizes.append(int(module.gate_proj.out_features))
+            gate_dim = int(module.gate_proj.out_features)
+            # Only fuse gate_proj into QKV if doing so preserves 8-element (16-byte fp16/bf16)
+            # alignment of Q/K/V strides for FlashAttention / MemEfficient SDPA.
+            if q_dim % 8 == 0 and kv_dim % 8 == 0 and gate_dim % 8 == 0:
+                projs.append(module.gate_proj)
+                sizes.append(gate_dim)
+                self._fuse_gate_proj = True
         self._projs = tuple(projs)
         self._sizes = tuple(sizes)
+        total_dim = sum(sizes)
+        # FlashAttention / MemEfficient SDPA require 16-byte aligned token strides & slice offsets
+        # (8 elements in fp16/bf16). If total_dim or any Q/K/V slice offset is not 8-aligned,
+        # materialize contiguous Q/K/V before SDPA.
+        self._needs_contiguous_qkv = (
+            total_dim % 8 != 0 or q_dim % 8 != 0 or kv_dim % 8 != 0
+        )
         self.has_bias = module.q_proj.bias is not None
         self._hook_dicts = _collect_hook_dicts((module,), recurse=True)
         self._eval_cache: dict[str, Any] = {}
@@ -970,6 +981,11 @@ class _FusedAttentionStep:
             q = _apply_rope(q, cos, sin)
             k = _apply_rope(k, cos, sin)
 
+        if self._needs_contiguous_qkv:
+            q = q.contiguous()
+            k = k.contiguous()
+            v = v.contiguous()
+
         attended = F.scaled_dot_product_attention(
             q,
             k,
@@ -979,11 +995,19 @@ class _FusedAttentionStep:
             enable_gqa=(m.kv_heads != m.heads),
         )
         out = attended.transpose(1, 2)
-        if m.output_gate == "head":
-            out = out * torch.sigmoid(pieces[3]).unsqueeze(-1)
-        merged = out.reshape(batch, positions, m.heads * m.head_dim)
-        if m.output_gate == "elementwise":
-            merged = merged * torch.sigmoid(pieces[3])
+        if self.has_gate_proj:
+            gate_logits = (
+                pieces[3]
+                if self._fuse_gate_proj
+                else F.linear(x, m.gate_proj.weight, m.gate_proj.bias)
+            )
+            if m.output_gate == "head":
+                out = out * torch.sigmoid(gate_logits).unsqueeze(-1)
+            merged = out.reshape(batch, positions, m.heads * m.head_dim)
+            if m.output_gate == "elementwise":
+                merged = merged * torch.sigmoid(gate_logits)
+        else:
+            merged = out.reshape(batch, positions, m.heads * m.head_dim)
         return F.linear(merged, m.o_proj.weight, m.o_proj.bias)
 
     def __call__(self, x: torch.Tensor, rope_tables: tuple[torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
@@ -1162,7 +1186,6 @@ class _VectorizedChunkStep:
 
     def _fast(self, x: torch.Tensor, *hoisted_tables: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
         xh = x.unflatten(-1, (self.num_chunks, self.in_chunk_dim))
-        table_idx = 0
         for stage in self.stages:
             kind = stage["kind"]
             if kind == "rms_norm":
@@ -1174,15 +1197,13 @@ class _VectorizedChunkStep:
                 xh = F.layer_norm(xh, mod_ln.normalized_shape, mod_ln.weight, mod_ln.bias, mod_ln.eps)
             elif kind == "rope":
                 rope_mod: RoPE = stage["rep_module"]
-                hoisted = hoisted_tables[table_idx] if stage.get("uses_hoisted_table") else None
-                if stage.get("uses_hoisted_table"):
-                    table_idx += 1
+                t_idx = stage.get("hoisted_table_index")
+                hoisted = hoisted_tables[t_idx] if t_idx is not None else None
                 xh = self._apply_rope_on_batched(xh, rope_mod, hoisted)
             elif kind == "partial_rope":
                 rope_mod = stage["rep_rope_module"]
-                hoisted = hoisted_tables[table_idx] if stage.get("uses_hoisted_table") else None
-                if stage.get("uses_hoisted_table"):
-                    table_idx += 1
+                t_idx = stage.get("hoisted_table_index")
+                hoisted = hoisted_tables[t_idx] if t_idx is not None else None
                 split_size = stage["split_size"]
                 rem_size = xh.shape[-1] - split_size
                 first, rest = xh.split((split_size, rem_size), dim=-1)
@@ -1252,10 +1273,12 @@ class _FusedGatedResidualStep:
         add_module: nn.Module,
         *,
         res_first_in_add: bool,
+        unexpanded_gate_operand: int | None = None,
     ) -> None:
         self.mul_module = mul_module
         self.add_module = add_module
         self.res_first_in_add = res_first_in_add
+        self.unexpanded_gate_operand = unexpanded_gate_operand
         self._hook_dicts = _collect_hook_dicts((mul_module, add_module))
 
     def _fast(self, res: torch.Tensor, mul_a: torch.Tensor, mul_b: torch.Tensor) -> torch.Tensor:
@@ -1263,6 +1286,10 @@ class _FusedGatedResidualStep:
 
     def __call__(self, res: torch.Tensor, mul_a: torch.Tensor, mul_b: torch.Tensor) -> torch.Tensor:
         if any(self._hook_dicts):
+            if self.unexpanded_gate_operand == 0 and mul_a.shape != res.shape:
+                mul_a = mul_a.expand_as(res)
+            elif self.unexpanded_gate_operand == 1 and mul_b.shape != res.shape:
+                mul_b = mul_b.expand_as(res)
             scaled = self.mul_module(mul_a, mul_b)
             return self.add_module(res, scaled) if self.res_first_in_add else self.add_module(scaled, res)
         return self._fast(res, mul_a, mul_b)
@@ -1281,6 +1308,7 @@ class _FusedGatedResidualAdaLNStep:
         return_residual: bool,
         precomputed_params: bool,
         expand_gate: bool,
+        unexpanded_gate_operand: int | None = None,
     ) -> None:
         self.mul_module = mul_module
         self.add_module = add_module
@@ -1292,6 +1320,7 @@ class _FusedGatedResidualAdaLNStep:
         self.return_residual = return_residual
         self.precomputed_params = precomputed_params
         self.expand_gate = expand_gate
+        self.unexpanded_gate_operand = unexpanded_gate_operand
         self._hook_dicts = _collect_hook_dicts((mul_module, add_module, adaln_module), recurse=True)
 
     def _pack_outputs(self, res: torch.Tensor, adaln_out: Any):
@@ -1327,6 +1356,10 @@ class _FusedGatedResidualAdaLNStep:
 
     def __call__(self, res_in: torch.Tensor, mul_a: torch.Tensor, mul_b: torch.Tensor, cond: torch.Tensor, params: torch.Tensor | None = None):
         if any(self._hook_dicts) or (self.precomputed_params and params is None):
+            if self.unexpanded_gate_operand == 0 and mul_a.shape != res_in.shape:
+                mul_a = mul_a.expand_as(res_in)
+            elif self.unexpanded_gate_operand == 1 and mul_b.shape != res_in.shape:
+                mul_b = mul_b.expand_as(res_in)
             scaled = self.mul_module(mul_a, mul_b)
             res = self.add_module(res_in, scaled) if self.res_first_in_add else self.add_module(scaled, res_in)
             return self._pack_outputs(res, self.adaln_module(res, cond))
@@ -2259,7 +2292,8 @@ class CrossNodeFusionPass(OptimizationPass):
 
                 # Check if either mul operand comes from an adaln_zero gate port.
                 from_adaln = False
-                for m_in in cand_mul.inputs:
+                unexpanded_gate_operand: int | None = None
+                for op_idx, m_in in enumerate(cand_mul.inputs):
                     m_prod = pmap.get(m_in)
                     if m_prod is not None and m_prod.op in ("adaln_zero", "adaln_apply") and m_in.endswith("/gate"):
                         from_adaln = True
@@ -2271,6 +2305,7 @@ class CrossNodeFusionPass(OptimizationPass):
                             and m_in not in graph_outputs
                         ):
                             m_prod.spec["expand_gate"] = False
+                            unexpanded_gate_operand = op_idx
 
                 fused = _OptStep(
                     step_id=graph.fresh_id("gated_res"),
@@ -2284,6 +2319,7 @@ class CrossNodeFusionPass(OptimizationPass):
                         "add_node_id": step.node.id,
                         "res_first_in_add": res_first,
                         "adaln_gated": from_adaln,
+                        "unexpanded_gate_operand": unexpanded_gate_operand,
                     },
                 )
                 replacements[step.step_id] = fused
@@ -2377,6 +2413,7 @@ class CrossNodeFusionPass(OptimizationPass):
                         "return_residual": return_residual,
                         "precomputed_params": precomp,
                         "expand_gate": expand_gate,
+                        "unexpanded_gate_operand": step.spec.get("unexpanded_gate_operand"),
                     },
                 )
                 replacements_ga[step.step_id] = fused_ga
@@ -2629,14 +2666,17 @@ class DerivedTableHoistingPass(OptimizationPass):
                         ):
                             mask_groups.setdefault(("causal", t_len), []).append(node.id)
                 elif op == "latent_attention":
-                    rdim = int(node.args.get("rope_dim", 0))
+                    rdim = int(node.args.get("qk_rope_head_dim", 0))
                     if rdim > 0 and in_shape is not None and len(in_shape) == 3 and isinstance(in_shape[1], int):
+                        sp = node.args.get("spatial_shape", (0, 0))
+                        if isinstance(sp, int):
+                            sp = (sp, sp)
                         key = (
                             rdim,
                             float(node.args.get("rope_theta", 10000.0)),
                             str(node.args.get("rope_scaling", "none")),
                             float(node.args.get("rope_scale", 1.0)),
-                            (0, 0),
+                            (int(sp[0]), int(sp[1])),
                             (),
                             (),
                             int(in_shape[1]),
@@ -2647,6 +2687,7 @@ class DerivedTableHoistingPass(OptimizationPass):
         total_reuses = 0
 
         # Create graph-level hoisted RoPE table specs when >= 2 consumers OR fused/vectorized step uses it.
+        touched_vec_steps: dict[str, _OptStep] = {}
         for key, entries in rope_groups.items():
             # Count total logical table consumers (a vectorized chunk step already replaces N nodes!).
             fused_entries = [(st, stage, nid) for st, stage, nid in entries if st.kind in ("fused_attention", "vectorized_chunk")]
@@ -2657,17 +2698,20 @@ class DerivedTableHoistingPass(OptimizationPass):
                     table_id=table_id,
                     kind="rope",
                     key=key,
-                    consumer_step_ids=[st.step_id for st, _, _ in fused_entries],
+                    consumer_step_ids=list(dict.fromkeys(st.step_id for st, _, _ in fused_entries)),
                     first_dtype_ref=first_step.inputs[0] if first_step.inputs else None,
                 )
                 if fused_entries:
                     spec.first_dtype_ref = fused_entries[0][0].inputs[0]
                     for st, stage, _ in fused_entries:
-                        st.table_deps = (*st.table_deps, table_id)
                         if stage is not None:
                             stage["uses_hoisted_table"] = True
+                            stage["hoisted_table_id"] = table_id
+                            touched_vec_steps[st.step_id] = st
                         elif st.kind == "fused_attention":
                             st.spec["uses_hoisted_rope"] = True
+                            if table_id not in st.table_deps:
+                                st.table_deps = (*st.table_deps, table_id)
                     graph.hoisted_tables.append(spec)
                 tables_hoisted += 1
                 total_reuses += max(0, len(entries) - 1)
@@ -2685,6 +2729,18 @@ class DerivedTableHoistingPass(OptimizationPass):
                         },
                     )
                 )
+
+        # Build deduplicated table_deps in exact stage order for every vectorized_chunk step
+        # so multi-RoPE pipelines always bind each stage to its exact hoisted table.
+        for st in touched_vec_steps.values():
+            ordered_tids: list[str] = []
+            for stage in st.spec["stages"]:
+                tid = stage.get("hoisted_table_id")
+                if tid is not None:
+                    if tid not in ordered_tids:
+                        ordered_tids.append(tid)
+                    stage["hoisted_table_index"] = ordered_tids.index(tid)
+            st.table_deps = tuple(ordered_tids)
 
         # Record mask CSE groups (>= 2 nodes sharing identical mask).
         for mkey, node_ids in mask_groups.items():
@@ -3041,7 +3097,7 @@ def _bind_shared_caches_on_model(model: nn.Module, pool: _SharedTablePool) -> No
     shared_mask = pool._mask
     shared_win2d: dict[Any, Any] = {}
     shared_bsa: dict[Any, Any] = {}
-    shared_sin: dict[Any, Any] = {}
+    shared_sin_by_sig: dict[tuple[int, int, float], dict[Any, Any]] = {}
     shared_mesa: dict[Any, Any] = {}
 
     for mod in model.modules():
@@ -3060,7 +3116,10 @@ def _bind_shared_caches_on_model(model: nn.Module, pool: _SharedTablePool) -> No
         elif isinstance(mod, BlockSparseAttention):
             mod._mask_cache = shared_bsa
         elif isinstance(mod, SinusoidalEmbed):
-            mod._freq_cache = shared_sin
+            # SinusoidalEmbed._freq_cache only keys on (device, calc_dtype),
+            # so share only across instances with identical frequency schedules.
+            sig = (int(mod.features), int(mod.D_in), float(mod.max_period))
+            mod._freq_cache = shared_sin_by_sig.setdefault(sig, {})
         elif isinstance(mod, MesaScan):
             mod._strict_tril_cache = shared_mesa
 
@@ -3174,6 +3233,7 @@ def _bind_live_steps(
                 model.nodes[f"n_{step.spec['mul_node_id']}"],
                 model.nodes[f"n_{step.spec['add_node_id']}"],
                 res_first_in_add=bool(step.spec["res_first_in_add"]),
+                unexpanded_gate_operand=step.spec.get("unexpanded_gate_operand"),
             )
         elif kind == "fused_gated_residual_adaln":
             obj = _FusedGatedResidualAdaLNStep(
@@ -3184,6 +3244,7 @@ def _bind_live_steps(
                 return_residual=bool(step.spec["return_residual"]),
                 precomputed_params=bool(step.spec["precomputed_params"]),
                 expand_gate=bool(step.spec["expand_gate"]),
+                unexpanded_gate_operand=step.spec.get("unexpanded_gate_operand"),
             )
         else:
             raise HNDLError("E_INTERNAL", f"Unsupported optimized step kind {kind!r}")

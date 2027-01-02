@@ -603,6 +603,93 @@ def test_hook_fallback_safety_across_all_passes():
         h_root.remove()
 
 
+def test_hook_input_shape_parity_for_unexpanded_adaln_gate():
+    """Regression: forward hook on broadcast_mul downstream of adaln_zero sees exact [B, T, D] gate shape."""
+    plan, ref = _load_recipe("dit_tiny", device="cpu", seed=17)
+    opt = optimize(copy.deepcopy(ref))
+    inputs = _make_inputs(plan, batch=2, device="cpu", seed=18)
+
+    # Warm fast path first, then attach hooks dynamically to every broadcast_mul node.
+    _assert_fwd_bwd_parity(ref, opt, inputs)
+
+    bcast_nodes = [n.id for n in plan.nodes if plan._operation_name(n.op) == "broadcast_mul"]
+    assert len(bcast_nodes) == 4
+    for nid in bcast_nodes:
+        ref_shapes: list[tuple[torch.Size, ...]] = []
+        opt_shapes: list[tuple[torch.Size, ...]] = []
+        h_ref = ref.nodes[f"n_{nid}"].register_forward_hook(
+            lambda m, inp, out, buf=ref_shapes: buf.append(tuple(t.shape for t in inp))
+        )
+        h_opt = opt.source.nodes[f"n_{nid}"].register_forward_hook(
+            lambda m, inp, out, buf=opt_shapes: buf.append(tuple(t.shape for t in inp))
+        )
+        try:
+            _assert_fwd_bwd_parity(ref, opt, inputs)
+            assert opt_shapes == ref_shapes and len(opt_shapes) == 1
+            assert opt_shapes[0][0] == opt_shapes[0][1]
+        finally:
+            h_ref.remove()
+            h_opt.remove()
+
+
+def test_regression_sinusoidal_embed_cache_isolation_and_latent_attention_hoisting():
+    """Regressions: SinusoidalEmbed cache isolation across (features, D_in, max_period),
+    and LatentAttention qk_rope_head_dim RoPE table hoisting.
+    """
+    # 1. Two SinusoidalEmbed nodes with different max_period and different features must NOT corrupt each other!
+    src_sin = """
+    a = sinusoidal_embed(x, 16, max_period=10000.0, name="s1")
+    b = sinusoidal_embed(x, 16, max_period=100.0, name="s2")
+    c = sinusoidal_embed(x, 32, max_period=10000.0, name="s3")
+    d = sinusoidal_embed(x, 16, max_period=10000.0, name="s4")
+    concat(a, b, c, d, axis=1)
+    """
+    plan_s = hndl.resolve(src_sin, input_shape=("B", 1), output_shape=("B", 80), dtype="bfloat16")
+    ref_s = _build_cpu(plan_s)
+    opt_s = optimize(copy.deepcopy(ref_s))
+    assert opt_s.source.nodes["n_s1"]._freq_cache is opt_s.source.nodes["n_s4"]._freq_cache
+    assert opt_s.source.nodes["n_s1"]._freq_cache is not opt_s.source.nodes["n_s2"]._freq_cache
+    assert opt_s.source.nodes["n_s1"]._freq_cache is not opt_s.source.nodes["n_s3"]._freq_cache
+    _assert_fwd_bwd_parity(ref_s, opt_s, _make_inputs(plan_s, batch=4, device="cpu"), rtol=2e-2, atol=2e-2)
+
+    # 2. LatentAttention uses qk_rope_head_dim (not rope_dim) -> must record RoPE table hoisting.
+    src_mla = """
+    h = latent_attention(x, 2, kv_lora_rank=8, qk_nope_head_dim=8, qk_rope_head_dim=8, v_head_dim=8, causal=True, name="mla0")
+    latent_attention(h, 2, kv_lora_rank=8, qk_nope_head_dim=8, qk_rope_head_dim=8, v_head_dim=8, causal=True, name="mla1")
+    """
+    plan_m = hndl.resolve(src_mla, input_shape=("B", 8, 16), output_shape=("B", 8, 16))
+    ref_m = _build_cpu(plan_m)
+    opt_m = optimize(copy.deepcopy(ref_m))
+    assert any(f.kind == "hoist_rope_table" for f in opt_m.report.fusions)
+    assert opt_m.source.nodes["n_mla0"]._cache is opt_m.source.nodes["n_mla1"]._cache
+    _assert_fwd_bwd_parity(ref_m, opt_m, _make_inputs(plan_m, batch=2, device="cpu"))
+
+
+def test_regression_multi_rope_vectorized_chunk_table_ordering():
+    """Regression: multi-RoPE VectorizedChunkStep binds tables in stage order, not dict insertion order."""
+    src = """
+    # Earlier attention inserts (rdim=8, theta=50000.0) into rope_groups BEFORE the chunk pipeline's
+    # stage-0 partial_rope (rdim=4, theta=10000.0) and stage-1 full rope (rdim=8, theta=50000.0).
+    h = attention(x, 4, causal=True, rope=True, rope_theta=50000.0, bias=False, name="early_attn")
+    c0, c1, c2, c3 = chunk(h, 4, dim=2, name="ch")
+    a0, b0 = split(c0, 4, dim=2); c0 = concat(rope(a0, heads=1, theta=10000.0), b0, axis=2)
+    a1, b1 = split(c1, 4, dim=2); c1 = concat(rope(a1, heads=1, theta=10000.0), b1, axis=2)
+    a2, b2 = split(c2, 4, dim=2); c2 = concat(rope(a2, heads=1, theta=10000.0), b2, axis=2)
+    a3, b3 = split(c3, 4, dim=2); c3 = concat(rope(a3, heads=1, theta=10000.0), b3, axis=2)
+    c0 = rope(c0, heads=1, theta=50000.0)
+    c1 = rope(c1, heads=1, theta=50000.0)
+    c2 = rope(c2, heads=1, theta=50000.0)
+    c3 = rope(c3, heads=1, theta=50000.0)
+    concat(c0, c1, c2, c3, axis=2, name="merge")
+    """
+    plan = hndl.resolve(src, input_shape=("B", 10, 32), output_shape=("B", 10, 32))
+    ref = _build_cpu(plan)
+    opt = optimize(copy.deepcopy(ref))
+    assert any(f.kind == "vectorize_chunk_pipeline" for f in opt.report.fusions)
+    assert opt.report.hoisted_tables >= 2
+    _assert_fwd_bwd_parity(ref, opt, _make_inputs(plan, batch=2, device="cpu"))
+
+
 def test_checkpoint_nodes_and_streaming_cache_and_dynamic_batch():
     plan, ref = _load_recipe("llama_tiny", device="cpu", seed=55)
     # Activation checkpointing on selected nodes
@@ -761,50 +848,86 @@ def test_cuda_recipes_all_dtypes_fwd_bwd_parity(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("dtype", ("bfloat16", "float16", "float32"))
+@pytest.mark.parametrize(
+    "heads,kv_heads,d,qk_norm,rope,output_gate",
+    [
+        (4, 2, 32, "rms_norm", True, "head"),
+        (12, 4, 768, "none", True, "head"),
+        (4, 2, 32, "none", False, "head"),
+        (4, 4, 24, "none", False, "none"),  # odd head_dim=6, non-8-aligned Q/K/V slices
+    ],
+)
+def test_cuda_regression_fused_attention_alignment(
+    dtype: str, heads: int, kv_heads: int, d: int, qk_norm: str, rope: bool, output_gate: str
+):
+    """Regression: _FusedAttentionStep must never trigger CUDA_ERROR_MISALIGNED_ADDRESS on SDPA."""
+    src = (
+        f'attention(x, {heads}, kv_heads={kv_heads}, qk_norm="{qk_norm}", '
+        f'rope={rope}, causal=True, output_gate="{output_gate}", bias=False)'
+    )
+    plan = hndl.resolve(src, input_shape=("B", 16, d), output_shape=("B", 16, d), dtype=dtype)
+    torch.manual_seed(11)
+    ref = build(plan, device="cuda")
+    opt = optimize(copy.deepcopy(ref))
+    inputs = _make_inputs(plan, batch=2, device="cuda", seed=12)
+    rtol = 1e-4 if dtype == "float32" else (2.5e-2 if dtype == "bfloat16" else 1e-2)
+    grtol = 1e-3 if dtype == "float32" else (5e-2 if dtype == "bfloat16" else 3e-2)
+    _assert_fwd_bwd_parity(ref, opt, inputs, rtol=rtol, atol=rtol, grad_rtol=grtol, grad_atol=grtol)
+    torch.cuda.synchronize()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("recipe", ("qwen3_next_tiny", "llama_tiny", "dit_tiny", "mamba3_tiny", "deepseek_moe_tiny"))
 def test_cuda_torch_compile_fullgraph_training_and_adamw(recipe: str):
     torch._dynamo.reset()
-    plan, ref = _load_recipe(recipe, dtype="float32", device="cuda", seed=505)
-    opt = optimize(copy.deepcopy(ref))
-    opt_compiled = torch.compile(opt, fullgraph=True)
+    try:
+        plan, ref = _load_recipe(recipe, dtype="float32", device="cuda", seed=505)
+        opt = optimize(copy.deepcopy(ref))
+        opt_compiled = torch.compile(opt, fullgraph=True)
 
-    optim_ref = torch.optim.AdamW(ref.parameters(), lr=1e-3)
-    optim_opt = torch.optim.AdamW(opt.parameters(), lr=1e-3)
+        optim_ref = torch.optim.AdamW(ref.parameters(), lr=1e-3)
+        optim_opt = torch.optim.AdamW(opt.parameters(), lr=1e-3)
 
-    for step_idx in range(2):
-        inputs = _make_inputs(plan, batch=2, device="cuda", seed=600 + step_idx)
-        in_ref = _clone_inputs(inputs)
-        in_opt = _clone_inputs(inputs)
+        for step_idx in range(2):
+            inputs = _make_inputs(plan, batch=2, device="cuda", seed=600 + step_idx)
+            in_ref = _clone_inputs(inputs)
+            in_opt = _clone_inputs(inputs)
 
-        optim_ref.zero_grad(set_to_none=True)
-        optim_opt.zero_grad(set_to_none=True)
+            optim_ref.zero_grad(set_to_none=True)
+            optim_opt.zero_grad(set_to_none=True)
 
-        y_ref = ref(**in_ref)
-        y_opt = opt_compiled(**in_opt)
-        if isinstance(y_ref, dict):
-            for k in y_ref:
-                torch.testing.assert_close(y_opt[k], y_ref[k], rtol=1e-3, atol=1e-3)
-        else:
-            torch.testing.assert_close(y_opt, y_ref, rtol=1e-3, atol=1e-3)
+            y_ref = ref(**in_ref)
+            y_opt = opt_compiled(**in_opt)
+            if isinstance(y_ref, dict):
+                for k in y_ref:
+                    torch.testing.assert_close(y_opt[k], y_ref[k], rtol=1e-3, atol=1e-3)
+            else:
+                torch.testing.assert_close(y_opt, y_ref, rtol=1e-3, atol=1e-3)
 
-        _loss_from_output(y_ref).backward()
-        _loss_from_output(y_opt).backward()
-        optim_ref.step()
-        optim_opt.step()
+            _loss_from_output(y_ref).backward()
+            _loss_from_output(y_opt).backward()
+            optim_ref.step()
+            optim_opt.step()
 
-    for (k1, p1), (k2, p2) in zip(ref.named_parameters(), opt.named_parameters()):
-        assert k1 == k2
-        torch.testing.assert_close(p2, p1, rtol=2e-3, atol=2e-3, msg=f"compiled {recipe} AdamW mismatch on {k1}")
+        for (k1, p1), (k2, p2) in zip(ref.named_parameters(), opt.named_parameters()):
+            assert k1 == k2
+            torch.testing.assert_close(p2, p1, rtol=2e-3, atol=2e-3, msg=f"compiled {recipe} AdamW mismatch on {k1}")
+    finally:
+        torch._dynamo.reset()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_cuda_prepared_optimize_compile_fullgraph():
     torch._dynamo.reset()
-    plan, ref = _load_recipe("llama_tiny", dtype="bfloat16", device="cuda", seed=707)
-    prep = copy.deepcopy(ref).prepare(optimize=True)
-    prep_c = torch.compile(prep, fullgraph=True)
-    inputs = _make_inputs(plan, batch=2, device="cuda", seed=708)
-    _assert_fwd_bwd_parity(ref, prep_c, inputs, rtol=2.5e-2, atol=2.5e-2, grad_rtol=5e-2, grad_atol=5e-2)
+    try:
+        plan, ref = _load_recipe("llama_tiny", dtype="bfloat16", device="cuda", seed=707)
+        prep = copy.deepcopy(ref).prepare(optimize=True)
+        prep_c = torch.compile(prep, fullgraph=True)
+        inputs = _make_inputs(plan, batch=2, device="cuda", seed=708)
+        _assert_fwd_bwd_parity(ref, prep_c, inputs, rtol=2.5e-2, atol=2.5e-2, grad_rtol=5e-2, grad_atol=5e-2)
+    finally:
+        torch._dynamo.reset()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
