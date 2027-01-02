@@ -4,6 +4,7 @@ import torch
 from torch import nn
 
 from ..errors import HNDLError
+from ..kernels import try_delta_scan
 from ..operator import Arg, Example, operator
 
 
@@ -267,6 +268,13 @@ class DeltaScan(nn.Module):
 
     _supports_inference_cache = True
 
+    def configure_scan_backend(self, backend="auto"):
+        """Select scan execution backend: ``'auto'``, ``'triton'``, or ``'reference'``."""
+        if backend not in ("auto", "triton", "reference"):
+            raise ValueError(f"scan backend must be 'auto', 'triton', or 'reference', got {backend!r}")
+        self._hndl_scan_backend = backend
+        return self
+
     def __init__(self, heads, head_dim=0, v_head_dim=0, chunk_size=64, *, input_shapes=None):
         super().__init__()
         self.heads = int(heads)
@@ -409,6 +417,31 @@ class DeltaScan(nn.Module):
         if b == 0 or t == 0:
             zero = (q.sum() + k.sum() + v.sum() + beta.sum() + (log_decay.sum() if log_decay is not None else 0.0)) * 0.0
             return q.new_zeros((b, t, dv)) + zero
+
+        qh_t = q.view(b, t, heads, d_k).transpose(1, 2)
+        kh_t = k.view(b, t, heads, d_k).transpose(1, 2)
+        vh_t = v.view(b, t, heads, d_v).transpose(1, 2)
+        beta_t = beta.transpose(1, 2)
+        if decay_kind == "head":
+            log_a_t = log_decay.transpose(1, 2).unsqueeze(-1)
+        elif decay_kind == "channel":
+            log_a_t = log_decay.view(b, t, heads, d_k).transpose(1, 2)
+        else:
+            log_a_t = None
+        out_t = try_delta_scan(
+            self,
+            qh_t,
+            kh_t,
+            vh_t,
+            beta_t,
+            log_a_t,
+            decay_kind=decay_kind,
+            has_cache=state is not None,
+            check_fp64=True,
+            out_fp32=False,
+        )
+        if out_t is not None:
+            return out_t.reshape(b, t, dv)
 
         calc_dtype = (
             torch.float64

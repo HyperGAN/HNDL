@@ -5,7 +5,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from ..inference import _causal_conv
-from ..kernels._triton_scans import mamba2_triton_scan, should_use_triton_scan
+from ..kernels import try_mamba2_scan
 from ._packing import _global_call_hooks, _has_call_hooks
 from ..operator import Arg, Example, operator
 
@@ -283,14 +283,9 @@ class Mamba2(nn.Module):
                 state.tensors["recurrent"] = H_prev
         D_calc = self.D.to(calc_dtype) if self.D is not None else None
 
-        if should_use_triton_scan(
-            self,
-            (x_h, b_h, c_h, log_a, D_calc),
-            seq_len=t,
-            batch_size=b,
-            has_cache=state is not None,
-        ):
-            y = mamba2_triton_scan(x_h, b_h, c_h, log_a, D_calc).reshape(b, t, inner_dim)
+        y_triton = try_mamba2_scan(self, x_h, b_h, c_h, log_a, D_calc, has_cache=state is not None)
+        if y_triton is not None:
+            y = y_triton.reshape(b, t, inner_dim)
         elif t == 1:
             x0 = x_h[:, 0].to(calc_dtype)
             b0 = b_h[:, 0].to(calc_dtype)
