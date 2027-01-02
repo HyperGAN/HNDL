@@ -836,6 +836,190 @@ def test_cuda_dynamic_batch_zero_sync_and_higher_order_ad_fallback():
         assert rc.compile_stats.fallback_reasons
 
 
+@pytest.mark.parametrize("device", DEVICES)
+def test_runtime_config_signature_and_post_compile_staleness(device):
+    """Mutable runtime configs (ArkAttention routing, MesaScan cg_steps, LatentAttention absorption)
+    must prevent false region merging AND invalidate compiled plans when mutated post-compile."""
+    backend = "inductor" if device.startswith("cuda") else "eager"
+
+    # 1) ArkAttention: distinct configure_routing modes must NOT merge, and post-compile change must refresh.
+    ark_src = """
+    h = x
+    h = add(h, ark_attention(h, 4, head_dim=8, kv_heads=2, target_kv_ratio=0.5, name="a0"))
+    h = add(h, ark_attention(h, 4, head_dim=8, kv_heads=2, target_kv_ratio=0.5, name="a1"))
+    out = h
+    """
+    ark_plan = resolve(ark_src, input_shape=("B", 8, 32), output_shape=("B", 8, 32))
+    m_ark = build(ark_plan, device=device, initialization_seed=11).eval()
+    r_ark = copy.deepcopy(m_ark)
+    m_ark["a0"].configure_routing("all_recurrent")
+    m_ark["a1"].configure_routing("all_kv")
+    r_ark["a0"].configure_routing("all_recurrent")
+    r_ark["a1"].configure_routing("all_kv")
+    assert len(detect_regions(m_ark)) == 0
+
+    torch.compiler.reset()
+    c_ark = hndl.compile(m_ark, regional=True, fullgraph=True, backend=backend)
+    assert c_ark.compile_stats.unique_regions == 0
+    xa = torch.randn(2, 8, 32, device=device)
+    with torch.no_grad():
+        torch.testing.assert_close(c_ark(xa), r_ark(xa), atol=1e-4, rtol=1e-4)
+
+    # Mutate routing AFTER compile (making a0 == a1, then flipping a1) — must refresh with exact parity!
+    m_ark["a0"].configure_routing("all_kv")
+    r_ark["a0"].configure_routing("all_kv")
+    with torch.no_grad():
+        torch.testing.assert_close(c_ark(xa), r_ark(xa), atol=1e-4, rtol=1e-4)
+    assert c_ark.compile_stats.unique_regions == 1
+
+    m_ark["a1"].configure_routing("all_recurrent")
+    r_ark["a1"].configure_routing("all_recurrent")
+    with torch.no_grad():
+        torch.testing.assert_close(c_ark(xa), r_ark(xa), atol=1e-4, rtol=1e-4)
+    assert c_ark.compile_stats.unique_regions == 0
+
+    # 2) MesaScan: distinct cg_steps must NOT merge, and post-compile configure_cg_steps must refresh.
+    mesa_src = """
+    h = x
+    for _ in range(2):
+        q = linear(h, 16, bias=False)
+        k = linear(h, 16, bias=False)
+        v = linear(h, 16, bias=False)
+        forget = sigmoid(linear(h, 2))
+        beta = sigmoid(linear(h, 2))
+        h = add(h, mesa_scan(q, k, v, forget, beta, 2, cg_steps=2, chunk_size=4, name="ms"))
+    out = h
+    """
+    mesa_plan = resolve(mesa_src, input_shape=("B", 8, 16), output_shape=("B", 8, 16))
+    m_ms = build(mesa_plan, device=device, initialization_seed=17)
+    r_ms = copy.deepcopy(m_ms)
+    m_ms["ms0"].configure_cg_steps(1)
+    m_ms["ms1"].configure_cg_steps(6)
+    r_ms["ms0"].configure_cg_steps(1)
+    r_ms["ms1"].configure_cg_steps(6)
+    ms_regs = detect_regions(m_ms)
+    assert not any("ms0" in ids or "ms1" in ids for reg in ms_regs for ids in reg.node_ids_per_instance)
+
+    torch.compiler.reset()
+    c_ms = hndl.compile(m_ms, regional=True, fullgraph=True, backend=backend)
+    assert not any("ms0" in ids or "ms1" in ids for reg in c_ms.compile_stats.regions for ids in reg.node_ids_per_instance)
+    _assert_fwd_bwd_parity(c_ms, r_ms, mesa_plan, device=device, steps=1)
+
+    m_ms["ms0"].configure_cg_steps(6)
+    r_ms["ms0"].configure_cg_steps(6)
+    _assert_fwd_bwd_parity(c_ms, r_ms, mesa_plan, device=device, steps=1)
+    assert c_ms.compile_stats.unique_regions == 1
+    assert c_ms.compile_stats.regions[0].node_count == 9
+    assert any("ms0" in ids for ids in c_ms.compile_stats.regions[0].node_ids_per_instance)
+    assert any("ms1" in ids for ids in c_ms.compile_stats.regions[0].node_ids_per_instance)
+
+    # 3) LatentAttention: absorb_weights() post-compile refreshes and keeps exact eval parity.
+    mla_src = """
+    h = x
+    for _ in range(2):
+        h = add(h, latent_attention(rms_norm(h), 4, kv_lora_rank=8, qk_nope_head_dim=8, qk_rope_head_dim=8, v_head_dim=8, causal=True, name="mla"))
+    out = h
+    """
+    mla_plan = resolve(mla_src, input_shape=("B", 8, 32), output_shape=("B", 8, 32))
+    m_mla = build(mla_plan, device=device, initialization_seed=19).eval()
+    r_mla = copy.deepcopy(m_mla)
+    torch.compiler.reset()
+    c_mla = hndl.compile(m_mla, regional=True, fullgraph=True, backend=backend)
+    assert c_mla.compile_stats.unique_regions == 1
+    xm = torch.randn(2, 8, 32, device=device)
+    with torch.no_grad():
+        torch.testing.assert_close(c_mla(xm), r_mla(xm), atol=1e-4, rtol=1e-4)
+    m_mla["mla0"].absorb_weights()
+    r_mla["mla0"].absorb_weights()
+    with torch.no_grad():
+        torch.testing.assert_close(c_mla(xm), r_mla(xm), atol=1e-4, rtol=1e-4)
+    assert c_mla.compile_stats.unique_regions == 0
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_packed_prepared_network_meta_template_retains_zero_live_tensors(device):
+    """Compiling a packed PreparedNetwork must not leak live device tensors onto regional meta templates."""
+    src, _, kw = load("llama_tiny")
+    plan = resolve(src, **kw)
+    model = build(plan, device=device, initialization_seed=23)
+    ref = copy.deepcopy(model)
+    prep = model.prepare(pack=True)
+    x = _make_inputs(plan, device=device, batch_size=2, requires_grad=False)["x"]
+    prep(x)  # Materialize _hndl_packed_layouts on Attention & SwiGLU modules.
+
+    torch.compiler.reset()
+    backend = "inductor" if device.startswith("cuda") else "eager"
+    compiled = hndl.compile(prep, regional=True, fullgraph=True, backend=backend)
+    assert compiled.compile_stats.unique_regions == 1
+
+    # Walk every object reachable from every regional meta template and assert ZERO live non-meta tensors.
+    leaked: list[tuple[str, str, tuple[int, ...]]] = []
+    seen: set[int] = set()
+
+    def _walk(obj, path: str) -> None:
+        oid = id(obj)
+        if oid in seen:
+            return
+        seen.add(oid)
+        if isinstance(obj, torch.Tensor):
+            if obj.device.type != "meta":
+                leaked.append((path, str(obj.device), tuple(obj.shape)))
+            return
+        if isinstance(obj, nn.Module):
+            for k, v in obj.__dict__.items():
+                if k in {"_modules", "_parameters", "_buffers"}:
+                    for ck, cv in v.items():
+                        _walk(cv, f"{path}.{k}[{ck!r}]")
+                else:
+                    _walk(v, f"{path}.{k}")
+        elif isinstance(obj, dict):
+            for k, v in obj.items():
+                _walk(v, f"{path}[{k!r}]")
+        elif isinstance(obj, (list, tuple, set, frozenset)):
+            for i, v in enumerate(obj):
+                _walk(v, f"{path}[{i}]")
+        elif hasattr(obj, "__dict__") and not isinstance(obj, type):
+            for k, v in obj.__dict__.items():
+                _walk(v, f"{path}.{k}")
+
+    # Only inspect cloned meta templates (identified by having meta parameters).
+    meta_templates = [
+        sub for sub in compiled._trainable_submodules
+        if any(p.device.type == "meta" for p in sub.parameters())
+    ]
+    assert len(meta_templates) == 1
+    _walk(meta_templates[0], "template_0")
+    assert leaked == [], f"Meta template retained live device tensors: {leaked}"
+
+    _assert_fwd_bwd_parity(compiled, ref, plan, device=device, steps=2)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_flat_fullgraph_loop_steps_override_zero_graph_breaks(device):
+    """Runtime loop_steps overrides with regional=False, fullgraph=True must compile with 0 graph breaks."""
+    src, _, kw = load("looped_transformer_tiny")
+    plan = resolve(src, **kw)
+    model = build(plan, device=device, initialization_seed=29)
+    ref = copy.deepcopy(model)
+
+    torch.compiler.reset()
+    backend = "inductor" if device.startswith("cuda") else "eager"
+    compiled = hndl.compile(model, regional=False, fullgraph=True, fallback=False, backend=backend)
+
+    prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+    if device.startswith("cuda"):
+        torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        for lsteps in (2, 5, None):
+            _assert_fwd_bwd_parity(compiled, ref, plan, device=device, loop_steps=lsteps, steps=1)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+
+    assert compiled.compile_stats.graph_breaks == 0
+    assert compiled.compile_stats.fallback_count == 0
+    assert compiled.compile_stats.effective_fullgraph is True
+
+
 # ---------------------------------------------------------------------------
 # 7. Broad recipe-catalog compile compatibility across all bundled networks
 # ---------------------------------------------------------------------------

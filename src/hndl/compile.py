@@ -117,7 +117,49 @@ _DERIVED_CACHE_ATTRS = (
     "_strict_tril_cache",
     "_cache",
     "_freq_cache",
+    "_hndl_attention_masks",
+    "_hndl_attention_failures",
 )
+
+# Non-registered packed / absorbed / backend cache attributes popped on meta templates
+# so zero live device tensors are ever retained on a cloned regional template.
+_TEMPLATE_STRIP_ATTRS = (
+    "_hndl_packed_layouts",
+    "_hndl_project_cache",
+    "_hndl_packing_blocked",
+    "_hndl_packing_shared",
+    "_hndl_packing_owner",
+    "_hndl_packing_module_id",
+    "_hndl_attention_softcap",
+    "_absorbed_W_uk",
+    "_absorbed_W_o",
+    "_absorbed_W_o_flat",
+)
+
+# Mutable runtime configuration attributes (set via configure_* / absorb_weights /
+# prepare_attention / etc.) that alter forward math or dispatch semantics.
+_RUNTIME_CONFIG_ATTRS: tuple[str, ...] = (
+    "_dispatch",
+    "_max_padding_bytes",
+    "_window_2d_mode",
+    "_routing_mode",
+    "_routing_ratio",
+    "_routing_period",
+    "cg_steps",
+    "_skip_bounds_check",
+    "_weight_absorption",
+    "_hndl_flex_attention",
+    "_hndl_attention_backend",
+    "_hndl_attention_requested",
+    "_hndl_grouped_mm",
+)
+
+_ATTENTION_BACKEND_CLASS_NAMES = frozenset({
+    "Attention",
+    "SDPA",
+    "CrossAttention",
+    "BlockSparseAttention",
+})
 
 _MAX_REGION_LENGTH = 64
 _MAX_VALIDATED_SIGNATURES = 64
@@ -329,6 +371,8 @@ def _detach_template_to_meta(module: nn.Module) -> nn.Module:
     This prevents Dynamo from aliasing Instance 0's live parameter/buffer objects
     onto the template during ``torch.func.functional_call``, while preserving
     Python attributes (such as ``_runtime_device``) and intra-template ties.
+    Also strips packed/absorbed/derived tensor caches so zero live device tensors
+    are retained on the template.
     """
     memo: dict[int, torch.Tensor] = {}
     for mod in module.modules():
@@ -336,6 +380,12 @@ def _detach_template_to_meta(module: nn.Module) -> nn.Module:
             val = mod.__dict__.get(attr)
             if isinstance(val, dict):
                 val.clear()
+        for attr in _TEMPLATE_STRIP_ATTRS:
+            mod.__dict__.pop(attr, None)
+        if "_hndl_packing" in mod.__dict__:
+            mod.__dict__["_hndl_packing"] = False
+        if "_weight_absorption" in mod.__dict__:
+            mod.__dict__["_weight_absorption"] = False
         for key, param in list(mod._parameters.items()):
             if param is None:
                 continue
@@ -354,6 +404,50 @@ def _detach_template_to_meta(module: nn.Module) -> nn.Module:
                 memo[bid] = torch.empty(buf.shape, dtype=buf.dtype, device="meta")
             mod._buffers[key] = memo[bid]
     return module
+
+
+def _node_runtime_config(layer: nn.Module) -> tuple[Any, ...]:
+    """Capture mutable runtime configuration attributes across ``layer`` and its children."""
+    entries: list[tuple[str, tuple[tuple[str, Any], ...]]] = []
+    for rel_path, mod in layer.named_modules():
+        d = mod.__dict__
+        attrs = tuple(
+            (attr, _canonical_value(d[attr]))
+            for attr in _RUNTIME_CONFIG_ATTRS
+            if attr in d
+        )
+        if attrs:
+            entries.append((rel_path, attrs))
+    return tuple(entries)
+
+
+def _collect_watched_config_entries(
+    source: _runtime.GraphModule,
+) -> tuple[tuple[nn.Module, tuple[str, ...]], ...]:
+    """Build a minimal list of ``(module, attrs)`` pairs to watch for post-compile config changes."""
+    watched: list[tuple[nn.Module, tuple[str, ...]]] = []
+    for mod in source.modules():
+        d = mod.__dict__
+        present = [attr for attr in _RUNTIME_CONFIG_ATTRS if attr in d]
+        if type(mod).__name__ in _ATTENTION_BACKEND_CLASS_NAMES:
+            for attr in ("_hndl_flex_attention", "_hndl_attention_requested", "_hndl_attention_backend"):
+                if attr not in present:
+                    present.append(attr)
+        if present:
+            watched.append((mod, tuple(present)))
+    return tuple(watched)
+
+
+def _runtime_config_fingerprint(
+    watched_entries: tuple[tuple[nn.Module, tuple[str, ...]], ...],
+) -> tuple[Any, ...]:
+    if not watched_entries:
+        return ()
+    return tuple(
+        _canonical_value(mod.__dict__.get(attr))
+        for mod, attrs in watched_entries
+        for attr in attrs
+    )
 
 
 def _extract_state_slot_spec(
@@ -440,10 +534,13 @@ class _CompiledLoopAdapter(nn.Module):
         loop_mod: _runtime.LoopModule,
         body_fx: fx.GraphModule,
         *,
+        loop_path: str | None = None,
         regional_body_unit: _CompiledUnit | None = None,
     ):
         super().__init__()
         self.node_id = loop_mod.node_id
+        self._loop_path = loop_path if loop_path is not None else loop_mod.node_id
+        self._bound_steps: int | None = None
         self.default_steps = loop_mod.default_steps
         self.state_ports = loop_mod.state_ports
         self.const_ports = loop_mod.const_ports
@@ -492,16 +589,15 @@ class _CompiledLoopAdapter(nn.Module):
         batch = state_vals[0].shape[0]
         device = state_vals[0].device
 
-        rt = _runtime._get_loop_runtime()
-        steps = self.default_steps
-        if rt is not None:
-            steps = rt["steps"].get(self.node_id, steps)
-            if steps == self.default_steps:
-                for path, _ in rt["paths"].values():
-                    if path == self.node_id or path.endswith(f"/{self.node_id}"):
-                        if path in rt["steps"]:
-                            steps = rt["steps"][path]
-                            break
+        if self._bound_steps is not None:
+            steps = self._bound_steps
+        elif not _runtime._is_compiling():
+            rt = _runtime._get_loop_runtime()
+            steps = self.default_steps
+            if rt is not None:
+                steps = rt["steps"].get(self._loop_path, rt["steps"].get(self.node_id, steps))
+        else:
+            steps = self.default_steps
 
         grad_enabled = self.training and torch.is_grad_enabled()
         no_grad_until = (
@@ -969,24 +1065,27 @@ def _adapt_node_module(
     *,
     lower_structured: bool,
     loop_regional_factory=None,
+    loop_paths: Mapping[Any, tuple[str, str]] | None = None,
 ) -> nn.Module:
     layer = model.nodes[f"n_{node.id}"]
     adapted: nn.Module = layer
+    effective_loop_paths = loop_paths if loop_paths is not None else getattr(model, "_loop_paths", None)
     if lower_structured and not _has_hooks_recursive(layer):
         if node.op == LOOP_OP and isinstance(layer, _runtime.LoopModule):
-            body_fx = lower_to_fx(layer.body, lower_structured=True)
+            body_fx = lower_to_fx(layer.body, lower_structured=True, _loop_paths=effective_loop_paths)
             regional_unit = None
             if loop_regional_factory is not None:
                 regional_unit = loop_regional_factory(node, layer, body_fx)
-            adapted = _CompiledLoopAdapter(layer, body_fx, regional_body_unit=regional_unit)
+            lpath = effective_loop_paths[layer][0] if (effective_loop_paths and layer in effective_loop_paths) else layer.node_id
+            adapted = _CompiledLoopAdapter(layer, body_fx, loop_path=lpath, regional_body_unit=regional_unit)
         elif node.op == MOE_BLOCK_OP and isinstance(layer, _runtime.MoEBlockModule):
-            expert_fxs = [lower_to_fx(exp, lower_structured=True) for exp in layer.experts]
+            expert_fxs = [lower_to_fx(exp, lower_structured=True, _loop_paths=effective_loop_paths) for exp in layer.experts]
             adapted = _CompiledMoEBlockAdapter(layer, expert_fxs)
         elif node.op == ROUTE_BLOCK_OP and isinstance(layer, _runtime.RouteBlockModule):
-            branch_fxs = [lower_to_fx(br, lower_structured=True) for br in layer.branches]
+            branch_fxs = [lower_to_fx(br, lower_structured=True, _loop_paths=effective_loop_paths) for br in layer.branches]
             adapted = _CompiledRouteBlockAdapter(layer, branch_fxs)
         elif node.op == FLOW_BLOCK_OP and isinstance(layer, _runtime.FlowBlockModule):
-            cond_fx = lower_to_fx(layer.conditioner, lower_structured=True)
+            cond_fx = lower_to_fx(layer.conditioner, lower_structured=True, _loop_paths=effective_loop_paths)
             adapted = _CompiledFlowBlockAdapter(layer, cond_fx)
 
     if node.id in model.checkpoint_nodes:
@@ -1018,6 +1117,7 @@ def lower_to_fx(
     model: _runtime.GraphModule,
     *,
     lower_structured: bool = True,
+    _loop_paths: Mapping[Any, tuple[str, str]] | None = None,
 ) -> fx.GraphModule:
     """Lower a built HNDL ``GraphModule`` directly from ``ResolvedPlan`` into a ``torch.fx.GraphModule``.
 
@@ -1027,6 +1127,7 @@ def lower_to_fx(
     validation overhead.
     """
     source = _unwrap_graph_module(model, "lower_to_fx")
+    effective_loop_paths = _loop_paths if _loop_paths is not None else getattr(source, "_loop_paths", None)
 
     plan = source.plan
     root = _FXRoot()
@@ -1040,7 +1141,12 @@ def lower_to_fx(
 
     for node in plan.nodes:
         sub_name = f"n_{node.id}"
-        adapted = _adapt_node_module(source, node, lower_structured=lower_structured)
+        adapted = _adapt_node_module(
+            source,
+            node,
+            lower_structured=lower_structured,
+            loop_paths=effective_loop_paths,
+        )
         root.add_module(sub_name, adapted)
         bound = tuple(env[node.inputs[port]] for port in source._port_orders[node.id])
         raw_node = fx_graph.call_module(sub_name, args=bound)
@@ -1197,12 +1303,7 @@ def _node_structural_signature(source: _runtime.GraphModule, index: int) -> tupl
             seen_ids[tid] = len(seen_ids)
         buf_spec.append((bname, tuple(b.shape), str(b.dtype), b.device.type, seen_ids[tid]))
 
-    layer_cfg = (
-        getattr(layer, "_dispatch", None),
-        getattr(layer, "_window_2d_mode", None),
-        getattr(layer, "_hndl_attention_backend", None),
-        getattr(layer, "_hndl_grouped_mm", None),
-    )
+    layer_cfg = _node_runtime_config(layer)
     body_digest = node.body.semantic_digest if node.body is not None else None
     branches_digest = tuple(b.semantic_digest for b in node.branches) if node.branches is not None else None
 
@@ -1223,7 +1324,8 @@ def _node_structural_signature(source: _runtime.GraphModule, index: int) -> tupl
         tuple(buf_spec),
     )
     has_hooks = _has_hooks_recursive(layer)
-    eligible = (not has_hooks) and (not _contains_higher_order_ad(node))
+    has_absorbed = any(getattr(m, "_weight_absorption", False) for m in layer.modules())
+    eligible = (not has_hooks) and (not has_absorbed) and (not _contains_higher_order_ad(node))
     alias = source._alias(node.op)
     heavy_single = (alias in _HEAVY_SINGLE_NODE_OPS) or (len(param_spec) >= 3)
     has_params = len(param_spec) > 0
@@ -2186,6 +2288,9 @@ class CompiledNetwork(nn.Module):
         self._validated_keys: frozenset[Any] = frozenset()
         self._layout_key: Any = None
         self._hook_fp: tuple[int, ...] = ()
+        self._watched_config_entries: tuple[tuple[nn.Module, tuple[str, ...]], ...] = ()
+        self._config_fp: tuple[Any, ...] = ()
+        self._loop_adapters: tuple[_CompiledLoopAdapter, ...] = ()
         self._trainable_submodules: list[nn.Module] = []
         self._instance_runners: list[_RegionalInstanceRunner] = []
         self._uses_cudagraphs = False
@@ -2205,6 +2310,7 @@ class CompiledNetwork(nn.Module):
             ),
             tuple((id(b), tuple(b.shape), b.dtype) for b in source.buffers()),
             _hook_fingerprint(source),
+            _runtime_config_fingerprint(self._watched_config_entries),
         )
 
     def _build_compiled_plan(self) -> None:
@@ -2307,6 +2413,18 @@ class CompiledNetwork(nn.Module):
         self._epoch = getattr(source, "_preparation_epoch", 0)
         self._generation = _runtime._watch_generation
         self._hook_fp = _hook_fingerprint(source)
+        self._watched_config_entries = _collect_watched_config_entries(source)
+        self._config_fp = _runtime_config_fingerprint(self._watched_config_entries)
+        # Collect all lowered loop adapters so runtime loop_steps bind directly without
+        # touching thread-local state inside traced graphs.
+        adapters: list[_CompiledLoopAdapter] = []
+        seen_adapters: set[int] = set()
+        for root_mod in (self._fx_module, *self._trainable_submodules):
+            for mod in root_mod.modules():
+                if isinstance(mod, _CompiledLoopAdapter) and id(mod) not in seen_adapters:
+                    seen_adapters.add(id(mod))
+                    adapters.append(mod)
+        self._loop_adapters = tuple(adapters)
         self._layout_key = self._compute_layout_key()
 
     def clear_cache(self) -> None:
@@ -2480,12 +2598,13 @@ class CompiledNetwork(nn.Module):
 
         inputs = source._bind(args, named)
 
-        # Keep in sync with moves, casts, training toggles, rebinds, or newly registered hooks.
+        # Keep in sync with moves, casts, training toggles, rebinds, config updates, or hooks.
         if (
             self._epoch != source._preparation_epoch
             or self._generation != _runtime._watch_generation
             or source._stores_changed()
             or _hook_fingerprint(source) != self._hook_fp
+            or (self._watched_config_entries and _runtime_config_fingerprint(self._watched_config_entries) != self._config_fp)
         ):
             self._refresh()
 
@@ -2495,10 +2614,12 @@ class CompiledNetwork(nn.Module):
             if sig is not None:
                 self._record_validated(sig)
 
-        loop_tok = None
+        bound_adapters: list[tuple[_CompiledLoopAdapter, int | None]] = []
         if loop_steps is not None:
             resolved_steps = source._resolve_loop_steps(loop_steps)
-            loop_tok = _runtime._push_loop_runtime(source._loop_runtime(resolved_steps, None))
+            for adapter in self._loop_adapters:
+                bound_adapters.append((adapter, adapter._bound_steps))
+                adapter._bound_steps = resolved_steps.get(adapter._loop_path, adapter.default_steps)
 
         try:
             if (
@@ -2513,8 +2634,8 @@ class CompiledNetwork(nn.Module):
             if self._stats.cold_compile_time_s is None:
                 self._stats.cold_compile_time_s = 0.0
         finally:
-            if loop_tok is not None:
-                _runtime._pop_loop_runtime(loop_tok)
+            for adapter, prev_steps in bound_adapters:
+                adapter._bound_steps = prev_steps
 
         if _runtime._watch_generation != self._generation:
             new_gen = _runtime._watch_generation
