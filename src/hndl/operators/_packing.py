@@ -161,7 +161,22 @@ class _VersionGuard(torch.autograd.Function):
     @staticmethod
     def backward(ctx, gradient):
         parameters = ctx.saved_tensors
+        if torch.compiler.is_compiling():
+            # Prevent AOTAutograd dead-code elimination from stripping saved
+            # frozen parameters out of the compiled backward graph.
+            zero = None
+            for p in parameters:
+                if p.numel() > 0:
+                    term = (p.reshape(-1)[0] == 0).to(gradient.dtype) * 0.0
+                    zero = term if zero is None else (zero + term)
+            if zero is not None:
+                gradient = gradient + zero
         return gradient, *(None for _ in parameters)
+
+
+@torch._dynamo.assume_constant_result
+def _layout_storage_matches_const(layout):
+    return layout.storage_matches()
 
 
 def _signature(parameters):
@@ -210,7 +225,10 @@ class _Layout:
                     parameter.data = view
         self.packed = packed
         self.signature = _signature(self.parameters)
-        self._storage_checks = tuple((p, p.data_ptr(), p.shape, p.dtype) for p in self.parameters)
+        self._storage_checks = tuple(
+            (p, p.data_ptr(), p.untyped_storage().data_ptr(), p.storage_offset(), p.shape, p.dtype)
+            for p in self.parameters
+        )
         self.token = None
 
     def matches(self, parameters):
@@ -220,16 +238,20 @@ class _Layout:
         return all(store.get(name) is parameter for store, name, parameter in self.bindings)
 
     def storage_matches(self):
-        for p, ptr, shape, dtype in self._storage_checks:
-            if p.data_ptr() != ptr or p.shape != shape or p.dtype is not dtype or not p.is_contiguous():
+        for p, ptr, sptr, offset, shape, dtype in self._storage_checks:
+            if (p.data_ptr() != ptr or p.untyped_storage().data_ptr() != sptr
+                    or p.storage_offset() != offset or p.shape != shape
+                    or p.dtype is not dtype or not p.is_contiguous()):
                 return False
         return True
 
     def matches_compile(self):
+        if not _layout_storage_matches_const(self):
+            return False
         packed = self.packed
         p_dev = packed.device
         p_dt = packed.dtype
-        for p, _, shape, dtype in self._storage_checks:
+        for p, _, _, _, shape, dtype in self._storage_checks:
             if (p.shape != shape or p.dtype is not dtype or p.dtype is not p_dt
                     or p.device != p_dev or not p.is_contiguous()):
                 return False
@@ -401,12 +423,17 @@ def project(owner, x, names):
                 x = _guard_packed_input(owner, w_key, x, weight)
                 return F.linear(x, weight, bias).split(sizes, dim=-1)
             if compiling:
-                return F.linear(x, w_layout.value(), b_layout.value()).split(w_layout.sizes, dim=-1)
+                weight = w_layout.value()
+                bias = b_layout.value()
+                x = _guard_packed_input(owner, w_key, x, weight)
+                return F.linear(x, weight, bias).split(w_layout.sizes, dim=-1)
             b_packed = b_layout.packed
             all_params = (*w_layout.parameters, *b_layout.parameters)
         else:
             if compiling:
-                return F.linear(x, w_layout.value(), None).split(w_layout.sizes, dim=-1)
+                weight = w_layout.value()
+                x = _guard_packed_input(owner, w_key, x, weight)
+                return F.linear(x, weight, None).split(w_layout.sizes, dim=-1)
             b_packed = None
             all_params = w_layout.parameters
         if torch.is_grad_enabled() and (x.requires_grad or any(p.requires_grad for p in all_params)):
@@ -449,11 +476,17 @@ def expert_pair_parameters(owner, names, attribute="weight"):
 
 
 def _guard_packed_input(owner, key, inputs, weights):
-    if (torch.compiler.is_compiling() or _functorch_active() or not torch.is_grad_enabled()
+    if (_functorch_active() or not torch.is_grad_enabled()
             or not inputs.requires_grad or not getattr(owner, "_hndl_packing", False)):
         return inputs
     layout = getattr(owner, "_hndl_packed_layouts", {}).get(key)
-    if layout is not None and layout.identities_match() and weights.data_ptr() == layout.packed.data_ptr():
+    if layout is None or not layout.identities_match():
+        return inputs
+    if torch.compiler.is_compiling():
+        if layout.matches_compile() and not any(p.requires_grad for p in layout.parameters):
+            return _VersionGuard.apply(inputs, *layout.parameters)
+        return inputs
+    if weights.data_ptr() == layout.packed.data_ptr():
         # When any public parameter requires grad, _PackedParameters / _PackedExpertGroup
         # already saves every public parameter for version checking, so no separate
         # _VersionGuard node is needed during training.

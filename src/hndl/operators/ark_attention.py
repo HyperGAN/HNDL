@@ -820,10 +820,15 @@ class ArkAttention(nn.Module):
             kv_cap = state.tensors["kv_k"].shape[2]
             if self._routing_mode != "all_recurrent":
                 if offset + 1 > kv_cap and kv_cap < cache.max_seq_len:
-                    needed = int((kv_len + ret_0.to(torch.int32)).max().item())
-                    if needed > kv_cap:
-                        self._ensure_kv_capacity(state, cache, needed)
+                    if x.is_cuda:
+                        # Grow KV capacity proactively on CUDA (O(log T) resizes, zero host sync).
+                        self._ensure_kv_capacity(state, cache, offset + 1)
                         kv_cap = state.tensors["kv_k"].shape[2]
+                    else:
+                        needed = int((kv_len + ret_0.to(torch.int32)).max().item())
+                        if needed > kv_cap:
+                            self._ensure_kv_capacity(state, cache, needed)
+                            kv_cap = state.tensors["kv_k"].shape[2]
                 slots_l = kv_len.to(torch.long).clamp(max=kv_cap - 1)
                 idx_k = slots_l.unsqueeze(-1).unsqueeze(-1).expand(b, g, 1, d_k)
                 idx_v = slots_l.unsqueeze(-1).unsqueeze(-1).expand(b, g, 1, d_v)

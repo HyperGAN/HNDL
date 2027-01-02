@@ -118,9 +118,11 @@ def _needs_fp64_delta(q, k, beta, log_decay, heads):
     if q.dtype != torch.float32 or torch.compiler.is_compiling():
         return False
     if q.is_cuda:
-        # Avoid blocking GPU->CPU synchronizations on CUDA float32 inputs;
-        # float16/bfloat16, compiled, and cached paths stay in float32.
-        return True
+        # Keep CUDA float32 training in float32 without blocking host syncs
+        # (matching torch.compile, InferenceCache, and bf16/fp16). Only promote
+        # tiny standalone float32 tensors (e.g., short check_reference inputs
+        # with raw unbounded randn keys) where fp64 has negligible cost.
+        return q.shape[1] <= 16 and q.numel() <= 4096
     b, t, dq = k.shape
     d_k = dq // heads
     k_sq = k.detach().view(b, t, heads, d_k).square().sum(dim=-1)

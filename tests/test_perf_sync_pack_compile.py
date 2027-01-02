@@ -768,3 +768,156 @@ def test_compiled_flex_attention_falls_back_cleanly_under_fwad():
     compiled = torch.compile(fn, fullgraph=True)
     assert compiled(q, dq, k, v) is None
     torch.compiler.reset()
+
+
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA required")
+@pytest.mark.parametrize("expert_kind", ["swiglu", "mlp"])
+def test_moe_sparse_cuda_fwad_and_autocast_double_backward(expert_kind):
+    from torch.autograd import forward_ad
+
+    torch.manual_seed(113)
+    moe_sparse = MixtureOfExperts(
+        4, 32, 2, "silu", D=16, expert_kind=expert_kind, bias=True
+    ).cuda().configure_dispatch("sparse")
+    moe_dense = copy.deepcopy(moe_sparse).configure_dispatch("dense")
+
+    # 1a: Forward-mode AD (dual_level + torch.func.jvp outer bwd) parity on CUDA sparse _RoutedLinear
+    x = torch.randn(2, 6, 16, device="cuda:0", dtype=torch.float32)
+    dx = torch.randn_like(x)
+    with forward_ad.dual_level():
+        xd = forward_ad.make_dual(x, dx)
+        p_s, t_s = forward_ad.unpack_dual(moe_sparse(xd))
+        p_d, t_d = forward_ad.unpack_dual(moe_dense(xd))
+    torch.testing.assert_close(p_s, p_d, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(t_s, t_d, rtol=1e-4, atol=1e-4)
+
+    xj_s = x.detach().clone().requires_grad_(True)
+    xj_d = x.detach().clone().requires_grad_(True)
+    out_js, dout_js = torch.func.jvp(moe_sparse, (xj_s,), (dx,))
+    out_jd, dout_jd = torch.func.jvp(moe_dense, (xj_d,), (dx,))
+    torch.testing.assert_close(out_js, out_jd, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(dout_js, dout_jd, rtol=1e-4, atol=1e-4)
+    dout_js.square().mean().backward()
+    dout_jd.square().mean().backward()
+    torch.testing.assert_close(xj_s.grad, xj_d.grad, rtol=1e-4, atol=1e-4)
+
+    # 1c: torch.compile(fullgraph=True) on CUDA sparse MoE remains graph-break free
+    torch.compiler.reset()
+    try:
+        cm = torch.compile(moe_sparse, fullgraph=True)
+        xc = x.detach().clone().requires_grad_(True)
+        xc_d = x.detach().clone().requires_grad_(True)
+        yc = cm(xc)
+        yd_c = moe_dense(xc_d)
+        torch.testing.assert_close(yc, yd_c, rtol=1e-4, atol=1e-4)
+        yc.sum().backward()
+        yd_c.sum().backward()
+        torch.testing.assert_close(xc.grad, xc_d.grad, rtol=1e-4, atol=1e-4)
+    finally:
+        torch.compiler.reset()
+
+    # 1b: 2nd-order backward (create_graph=True) under bf16 autocast across x and ALL params
+    xs = torch.randn(2, 6, 16, device="cuda:0", dtype=torch.float32, requires_grad=True)
+    xd2 = xs.detach().clone().requires_grad_(True)
+    w = torch.randn_like(xs)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        ys = moe_sparse(xs)
+        yd = moe_dense(xd2)
+        (gxs,) = torch.autograd.grad((ys * w).sum(), xs, create_graph=True)
+        (gxd,) = torch.autograd.grad((yd * w).sum(), xd2, create_graph=True)
+        loss_s = gxs.square().mean()
+        loss_d = gxd.square().mean()
+    grads_s = torch.autograd.grad(loss_s, [xs, *moe_sparse.parameters()], allow_unused=True)
+    grads_d = torch.autograd.grad(loss_d, [xd2, *moe_dense.parameters()], allow_unused=True)
+    names = ["x", *(n for n, _ in moe_sparse.named_parameters())]
+    for name, gs, gd in zip(names, grads_s, grads_d, strict=True):
+        if gs is None and gd is None:
+            continue
+        assert gs is not None and gd is not None, f"missing 2nd-order grad for {name}"
+        torch.testing.assert_close(gs, gd, rtol=5e-2, atol=5e-2, msg=f"2nd-order autocast mismatch on {name}")
+
+
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA required")
+def test_compiled_packed_storage_reassignment_and_frozen_version_guard():
+    torch.manual_seed(114)
+    src = """
+    x = swiglu(x, hidden=32, bias=True)
+    """
+    plan = resolve(src, input_shape=("B", 8, 16), output_shape=("B", 8, 16), dtype="float32")
+    model = build(plan, device="cuda:0", initialization_seed=2)
+    prep = model.prepare(pack=True)
+    x = torch.randn(2, 8, 16, device="cuda:0", dtype=torch.float32)
+
+    # Warm packed layout, then reassign .data before compiling -> must NOT use stale packed storage.
+    _ = prep(x)
+    model.nodes["n_n0"].gate.weight.data = torch.zeros_like(model.nodes["n_n0"].gate.weight)
+    torch.compiler.reset()
+    try:
+        compiled = torch.compile(prep, fullgraph=True)
+        y_compiled = compiled(x)
+        y_eager = model(x)
+        torch.testing.assert_close(y_compiled, y_eager, rtol=1e-5, atol=1e-5)
+    finally:
+        torch.compiler.reset()
+
+    # Frozen weights + x.requires_grad=True under torch.compile must still catch in-place mutation.
+    model2 = build(plan, device="cuda:0", initialization_seed=3)
+    for p in model2.parameters():
+        p.requires_grad_(False)
+    prep2 = model2.prepare(pack=True)
+    xg = torch.randn(2, 8, 16, device="cuda:0", dtype=torch.float32, requires_grad=True)
+    torch.compiler.reset()
+    try:
+        compiled2 = torch.compile(prep2, fullgraph=True)
+        y2 = compiled2(xg)
+        model2.nodes["n_n0"].gate.weight.add_(1.0)
+        with pytest.raises(RuntimeError, match="inplace operation"):
+            y2.sum().backward()
+    finally:
+        torch.compiler.reset()
+
+
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA required")
+def test_ark_attention_multi_step_cached_decode_past_kv_cap_zero_sync():
+    torch.manual_seed(115)
+    layer = ArkAttention(
+        heads=4, kv_heads=2, head_dim=8, target_kv_ratio=0.1, chunk_size=8, D=32
+    ).cuda().eval()
+    x = torch.randn(2, 16, 32, device="cuda:0", dtype=torch.float32)
+    with torch.no_grad():
+        expected = layer(x)
+
+    cache = InferenceCache(max_seq_len=16)
+
+    def decode_all():
+        outs = []
+        with torch.no_grad():
+            for t in range(16):
+                outs.append(layer(x[:, t : t + 1], cache=cache, node_id="ark"))
+        return torch.cat(outs, dim=1)
+
+    # Warm initial cache allocation outside sync check? No — even the full 16-step decode
+    # (starting at kv_cap=2 and growing past kv_cap=2, 4, 8 to 16) must have ZERO host syncs!
+    torch.cuda.synchronize()
+    prev = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        actual = decode_all()
+    finally:
+        torch.cuda.set_sync_debug_mode(prev)
+    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA required")
+def test_delta_scan_and_ema_scan_stay_fp32_on_cuda_training_shapes():
+    from hndl.operators.delta_scan import _needs_fp64_delta
+    from hndl.operators.ema_scan import _needs_fp64_ema
+
+    q = torch.randn(4, 64, 128, device="cuda:0", dtype=torch.float32)
+    k = torch.randn(4, 64, 128, device="cuda:0", dtype=torch.float32)
+    beta = torch.sigmoid(torch.randn(4, 64, 4, device="cuda:0", dtype=torch.float32))
+    assert not _needs_fp64_delta(q, k, beta, None, 4)
+
+    x = torch.randn(4, 64, 128, device="cuda:0", dtype=torch.float32)
+    alpha = torch.sigmoid(torch.randn(4, 64, 128, device="cuda:0", dtype=torch.float32))
+    assert not _needs_fp64_ema(x, alpha)
