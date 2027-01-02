@@ -1,3 +1,5 @@
+import sys
+
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -32,6 +34,18 @@ def _supports_async_grouped_mm(device):
         if not torch.compiler.is_compiling():
             _CUDA_ASYNC_GROUPED_MM[idx] = supported
     return supported
+
+
+def _get_triton_moe():
+    return sys.modules.get("hndl.kernels._triton_moe")
+
+
+def _forward_ad_active():
+    if getattr(torch._C, "_are_functorch_transforms_active", lambda: False)():
+        return True
+    if not torch.compiler.is_compiling():
+        return getattr(torch.autograd.forward_ad, "_current_level", -1) >= 0
+    return False
 
 
 def _reduce_routed_grad(grad_output, expert_ids, num_experts):
@@ -713,8 +727,16 @@ class MixtureOfExperts(nn.Module):
         compiling = torch.compiler.is_compiling()
         if self._dispatch == "dense" or getattr(self, "_export_stacked", False):
             return self._forward_dense(flat, indices, weights, compute_dtype).reshape(x.shape)
+        triton_moe = _get_triton_moe() if getattr(self, "_hndl_triton_moe", True) else None
+        use_triton_fused = (
+            triton_moe is not None
+            and self._dispatch in ("auto", "sparse")
+            and triton_moe.can_use_triton_moe(flat.device, compute_dtype)
+        )
         grouped = (
-            (self._dispatch == "auto" or (self._dispatch == "sparse" and flat.is_cuda))
+            not use_triton_fused
+            and not _forward_ad_active()
+            and (self._dispatch == "auto" or (self._dispatch == "sparse" and flat.is_cuda))
             and getattr(self, "_hndl_grouped_mm", True)
             and hasattr(torch, "_grouped_mm")
             and _supports_async_grouped_mm(flat.device)
@@ -722,10 +744,10 @@ class MixtureOfExperts(nn.Module):
             and compute_dtype in (torch.bfloat16, torch.float16, torch.float32)
             and (not compiling or compute_dtype == torch.bfloat16)
         )
-        if self._dispatch == "auto" and compiling and not grouped and is_symbolic:
+        if self._dispatch == "auto" and compiling and not use_triton_fused and not grouped and is_symbolic:
             return self._forward_dense(flat, indices, weights, compute_dtype).reshape(x.shape)
         padded = False
-        if not grouped:
+        if not use_triton_fused and not grouped:
             if self._dispatch == "padded":
                 padded = True
             elif self._dispatch == "auto" and not is_symbolic:
@@ -777,6 +799,37 @@ class MixtureOfExperts(nn.Module):
             gate_b = expert_parameters(self, "gate", "bias") if self.bias else None
         else:
             gate_w = gate_b = None
+
+        if use_triton_fused:
+            up_w_c, up_b_c = _align_dtype(up_w, compute_dtype), _align_dtype(up_b, compute_dtype)
+            down_w_c, down_b_c = _align_dtype(down_w, compute_dtype), _align_dtype(down_b, compute_dtype)
+            gate_w_c, gate_b_c = _align_dtype(gate_w, compute_dtype), _align_dtype(gate_b, compute_dtype)
+            packing = getattr(self, "_hndl_packing", False)
+            flat_in = flat
+            if packing:
+                flat_in = guard_expert_input(self, "up", flat_in, up_w)
+                if self.expert_kind == "swiglu":
+                    flat_in = guard_expert_input(self, "gate", flat_in, gate_w)
+            out = triton_moe.fused_grouped_moe_forward(
+                flat_in,
+                indices,
+                weights,
+                num_experts=num_experts,
+                top_k=self.top_k,
+                expert_kind=self.expert_kind,
+                activation_name=self.activation,
+                up_w=up_w_c,
+                up_b=up_b_c,
+                down_w=down_w_c,
+                down_b=down_b_c,
+                gate_w=gate_w_c,
+                gate_b=gate_b_c,
+                compute_dtype=compute_dtype,
+                pre_weight=pre_weight,
+                routed_scaling_factor=self.routed_scaling_factor,
+                guard_down=(lambda t: guard_expert_input(self, "down", t, down_w)) if packing else None,
+            )
+            return out.reshape(x.shape)
 
         if grouped or padded or (not compiling and not flat.is_cuda):
             expert_ids, order = torch.sort(indices.reshape(-1))
@@ -939,3 +992,9 @@ class MixtureOfExperts(nn.Module):
             opts += f", weight_position={self.weight_position!r}"
         return (f"experts={self.router.out_features}, hidden={self.hidden}, top_k={self.top_k}, "
                 f"activation={self.activation!r}{opts}")
+
+
+try:
+    from ..kernels import _triton_moe as _loaded_triton_moe  # noqa: F401
+except Exception:  # pragma: no cover - optional when triton unavailable
+    _loaded_triton_moe = None
