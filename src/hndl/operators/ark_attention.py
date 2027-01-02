@@ -805,33 +805,49 @@ class ArkAttention(nn.Module):
             else:
                 cum_log_f = None
 
-            # Update recurrent state only for compressed (r == 0) slots; skip v_mean for r == 1.
-            lin_b, lin_g = (~ret_0).nonzero(as_tuple=True)
-            if lin_b.numel() > 0:
-                old_v = v_mean[lin_b, lin_g]
-                old_lz = log_z[lin_b, lin_g]
-                new_v = v_0_c[lin_b, lin_g].unsqueeze(-2).expand_as(old_v)
-                new_lz = lk_0[lin_b, lin_g]
-                merged_v, merged_lz = _stable_merge(
-                    torch.stack((old_v, new_v), dim=0),
-                    torch.stack((old_lz, new_lz), dim=0),
-                    dim=0,
-                )
-                v_mean[lin_b, lin_g] = merged_v
-                log_z[lin_b, lin_g] = merged_lz
+            # Update recurrent state only for compressed (r == 0) slots via vectorized masking (zero sync).
+            new_v = v_0_c.unsqueeze(-2).expand_as(v_mean)
+            merged_v, merged_lz = _stable_merge(
+                torch.stack((v_mean, new_v), dim=0),
+                torch.stack((log_z, lk_0), dim=0),
+                dim=0,
+            )
+            use_lin = (~ret_0).unsqueeze(-1)
+            v_mean.copy_(torch.where(use_lin.unsqueeze(-1), merged_v, v_mean))
+            log_z.copy_(torch.where(use_lin, merged_lz, log_z))
 
-            # Conditionally append retained (r == 1) slots into KV buffers.
-            ret_b, ret_g = ret_0.nonzero(as_tuple=True)
-            if ret_b.numel() > 0:
-                slots = kv_len[ret_b, ret_g]
-                self._ensure_kv_capacity(state, cache, int(slots.max().item()) + 1)
-                slots_l = slots.to(torch.long)
-                state.tensors["kv_k"][ret_b, ret_g, slots_l] = k_exp_0[ret_b, ret_g]
-                state.tensors["kv_v"][ret_b, ret_g, slots_l] = v_0[ret_b, ret_g]
+            # Conditionally append retained (r == 1) slots into KV buffers without .nonzero() syncs.
+            kv_cap = state.tensors["kv_k"].shape[2]
+            if self._routing_mode != "all_recurrent":
+                if offset + 1 > kv_cap and kv_cap < cache.max_seq_len:
+                    if x.is_cuda:
+                        # Grow KV capacity proactively on CUDA (O(log T) resizes, zero host sync).
+                        self._ensure_kv_capacity(state, cache, offset + 1)
+                        kv_cap = state.tensors["kv_k"].shape[2]
+                    else:
+                        needed = int((kv_len + ret_0.to(torch.int32)).max().item())
+                        if needed > kv_cap:
+                            self._ensure_kv_capacity(state, cache, needed)
+                            kv_cap = state.tensors["kv_k"].shape[2]
+                slots_l = kv_len.to(torch.long).clamp(max=kv_cap - 1)
+                idx_k = slots_l.unsqueeze(-1).unsqueeze(-1).expand(b, g, 1, d_k)
+                idx_v = slots_l.unsqueeze(-1).unsqueeze(-1).expand(b, g, 1, d_v)
+                ret_m = ret_0.unsqueeze(-1).unsqueeze(-1)
+                kv_k = state.tensors["kv_k"]
+                kv_v = state.tensors["kv_v"]
+                kv_k.scatter_(2, idx_k, torch.where(ret_m, k_exp_0.unsqueeze(2), kv_k.gather(2, idx_k)))
+                kv_v.scatter_(2, idx_v, torch.where(ret_m, v_0.unsqueeze(2), kv_v.gather(2, idx_v)))
+                idx_s = slots_l.unsqueeze(-1)
+                ret_s = ret_0.unsqueeze(-1)
                 if self.use_decay:
-                    state.tensors["kv_log_f"][ret_b, ret_g, slots_l] = cum_log_f[ret_b, ret_g]
-                state.tensors["kv_pos"][ret_b, ret_g, slots_l] = offset
-                kv_len[ret_b, ret_g] = slots + 1
+                    kv_lf_buf = state.tensors["kv_log_f"]
+                    kv_lf_buf.scatter_(
+                        2, idx_s, torch.where(ret_s, cum_log_f.unsqueeze(2), kv_lf_buf.gather(2, idx_s))
+                    )
+                kv_pos_buf = state.tensors["kv_pos"]
+                pos_val = torch.full((b, g, 1), offset, device=x.device, dtype=torch.int32)
+                kv_pos_buf.scatter_(2, idx_s, torch.where(ret_s, pos_val, kv_pos_buf.gather(2, idx_s)))
+                kv_len.add_(ret_0.to(torch.int32))
 
             # Linear readout.
             log_w_lin = lq_0 + log_z.unsqueeze(2)
@@ -839,27 +855,31 @@ class ArkAttention(nn.Module):
             o_lin = torch.matmul(probs_lin.unsqueeze(-2), v_mean.unsqueeze(2)).squeeze(-2)
             log_z_lin = log_z_lin_raw + log_inv_sqrt_dk
 
-            # Exponential readout from retained KV cache.
-            max_len = int(kv_len.max().item())
-            if max_len == 0:
+            # Exponential readout from retained KV cache (bounded statically on CPU; zero sync).
+            if self._routing_mode == "all_recurrent":
                 o_exp = torch.zeros_like(o_lin)
                 log_z_exp = torch.full_like(log_z_lin, float("-inf"))
             else:
-                k_cached = state.tensors["kv_k"][:, :, :max_len].to(calc_dtype)
-                v_cached = state.tensors["kv_v"][:, :, :max_len].to(calc_dtype)
-                logits = (
-                    torch.matmul(q_exp_c.unsqueeze(-2), k_cached.unsqueeze(2).transpose(-2, -1)).squeeze(-2)
-                    * scale
-                )
-                if self.use_decay:
-                    kv_lf = state.tensors["kv_log_f"][:, :, :max_len]
-                    decay_exp = (cum_log_f.unsqueeze(-1) - kv_lf).clamp(max=0.0).unsqueeze(2)
-                    logits = logits + decay_exp
-                slot_idx = torch.arange(max_len, device=x.device, dtype=torch.int32).view(1, 1, 1, max_len)
-                valid_exp = slot_idx < kv_len.unsqueeze(2).unsqueeze(-1)
-                logits = torch.where(valid_exp, logits, torch.full_like(logits, float("-inf")))
-                probs_exp, log_z_exp = _stable_softmax_lse(logits, dim=-1)
-                o_exp = torch.matmul(probs_exp.unsqueeze(-2), v_cached.unsqueeze(2)).squeeze(-2)
+                read_len = min(offset + 1, kv_cap) if x.is_cuda else int(kv_len.max().item())
+                if read_len == 0:
+                    o_exp = torch.zeros_like(o_lin)
+                    log_z_exp = torch.full_like(log_z_lin, float("-inf"))
+                else:
+                    k_cached = state.tensors["kv_k"][:, :, :read_len].to(calc_dtype)
+                    v_cached = state.tensors["kv_v"][:, :, :read_len].to(calc_dtype)
+                    logits = (
+                        torch.matmul(q_exp_c.unsqueeze(-2), k_cached.unsqueeze(2).transpose(-2, -1)).squeeze(-2)
+                        * scale
+                    )
+                    if self.use_decay:
+                        kv_lf = state.tensors["kv_log_f"][:, :, :read_len]
+                        decay_exp = (cum_log_f.unsqueeze(-1) - kv_lf).clamp(max=0.0).unsqueeze(2)
+                        logits = logits + decay_exp
+                    slot_idx = torch.arange(read_len, device=x.device, dtype=torch.int32).view(1, 1, 1, read_len)
+                    valid_exp = slot_idx < kv_len.unsqueeze(2).unsqueeze(-1)
+                    logits = torch.where(valid_exp, logits, torch.full_like(logits, float("-inf")))
+                    probs_exp, log_z_exp = _stable_softmax_lse(logits, dim=-1)
+                    o_exp = torch.matmul(probs_exp.unsqueeze(-2), v_cached.unsqueeze(2)).squeeze(-2)
 
             o, _ = _stable_merge(
                 torch.stack((o_lin, o_exp), dim=0),
@@ -975,7 +995,7 @@ class ArkAttention(nn.Module):
             lf_g = None
             cum_l = None
 
-        if torch.compiler.is_compiling() or _is_capturing(x.device):
+        if x.is_cuda or torch.compiler.is_compiling() or _is_capturing(x.device):
             o_exp, log_z_exp = self._exp_branch_static(q_exp_c, k_exp_c, v_c, ret_g, cum_l)
         else:
             o_exp, log_z_exp = self._exp_branch_packed(q_exp_c, k_exp_c, v_c, ret_g, cum_l)

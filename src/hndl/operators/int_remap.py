@@ -102,6 +102,18 @@ class IntRemap(nn.Module):
             "table",
             torch.arange(self.vocab_size, dtype=torch.int64) % self.target_size,
         )
+        self._check_cuda_bounds = False
+
+    def configure_bounds_check(self, enabled=True):
+        """Enable or disable synchronous bounds checking on CUDA inputs.
+
+        CPU inputs are always bounds-checked without GPU stalls. CUDA inputs
+        skip host-synchronizing bounds checks by default (matching ``nn.Embedding``)
+        to avoid stalling the CUDA stream on every forward pass; pass
+        ``enabled=True`` when debugging out-of-range GPU indices.
+        """
+        self._check_cuda_bounds = bool(enabled)
+        return self
 
     def set_table(self, mapping):
         """Replace the canonicalization table in-place after validating shape, dtype, and range."""
@@ -121,8 +133,11 @@ class IntRemap(nn.Module):
                 f"int_remap table must have shape ({self.vocab_size},), got {tuple(tensor.shape)}",
             )
         if tensor.numel() > 0:
-            lo = int(tensor.min().item())
-            hi = int(tensor.max().item())
+            lo_t, hi_t = tensor.aminmax()
+            if tensor.is_cuda:
+                lo, hi = torch.stack((lo_t, hi_t)).tolist()
+            else:
+                lo, hi = int(lo_t.item()), int(hi_t.item())
             if lo < 0 or hi >= self.target_size:
                 raise HNDLError(
                     "E_ARGUMENT",
@@ -138,8 +153,13 @@ class IntRemap(nn.Module):
         if ids.dtype != torch.int64:
             raise HNDLError("E_RUNTIME", f"int_remap expects int64 ids, got {ids.dtype}")
         if not torch.compiler.is_compiling() and ids.numel() > 0:
-            if not (ids.is_cuda and torch.cuda.is_current_stream_capturing()):
-                if bool((ids < 0).any().item()) or bool((ids >= self.vocab_size).any().item()):
+            if not ids.is_cuda or (self._check_cuda_bounds and not torch.cuda.is_current_stream_capturing()):
+                lo_t, hi_t = ids.aminmax()
+                if ids.is_cuda:
+                    lo, hi = torch.stack((lo_t, hi_t)).tolist()
+                else:
+                    lo, hi = int(lo_t.item()), int(hi_t.item())
+                if lo < 0 or hi >= self.vocab_size:
                     raise HNDLError(
                         "E_RUNTIME",
                         f"int_remap received token IDs outside [0, {self.vocab_size})",

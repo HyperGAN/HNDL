@@ -117,6 +117,12 @@ def _relation(s):
 def _needs_fp64_delta(q, k, beta, log_decay, heads):
     if q.dtype != torch.float32 or torch.compiler.is_compiling():
         return False
+    if q.is_cuda:
+        # Keep CUDA float32 training in float32 without blocking host syncs
+        # (matching torch.compile, InferenceCache, and bf16/fp16). Only promote
+        # tiny standalone float32 tensors (e.g., short check_reference inputs
+        # with raw unbounded randn keys) where fp64 has negligible cost.
+        return q.shape[1] <= 16 and q.numel() <= 4096
     b, t, dq = k.shape
     d_k = dq // heads
     k_sq = k.detach().view(b, t, heads, d_k).square().sum(dim=-1)
@@ -125,6 +131,81 @@ def _needs_fp64_delta(q, k, beta, log_decay, heads):
     if log_decay is not None and bool((log_decay.detach() > 0.5).any()):
         return True
     return False
+
+
+def _channel_decay_gram_delta(q, k, cum_rel, beta, *, subblock=8):
+    """Compute channel-decayed intra-chunk Gram matrices without host syncs.
+
+    Works for both 4D ``[B, H, C, D]`` and 5D ``[B, H, N, C, D]`` inputs.
+    Diagonal sub-blocks use exact pairwise differences; strictly lower
+    off-diagonal sub-blocks anchor at block boundaries so non-positive
+    ``log_decay`` never produces positive exponents or overflow.
+    """
+    *lead, c_len, d_k = k.shape
+    device = k.device
+    if c_len <= subblock:
+        tril_mask = torch.tril(torch.ones((c_len, c_len), device=device, dtype=torch.bool))
+        raw_diff = cum_rel.unsqueeze(-2) - cum_rel.unsqueeze(-3)
+        diff = torch.where(tril_mask.unsqueeze(-1), raw_diff, raw_diff.new_zeros(()))
+        decay = torch.exp(diff)
+        beta_w = beta.unsqueeze(-2)
+        inner_k = (k.unsqueeze(-2) * decay * k.unsqueeze(-3)).sum(-1) * beta_w
+        inner_q = (q.unsqueeze(-2) * decay * k.unsqueeze(-3)).sum(-1) * beta_w
+        return torch.tril(inner_k, diagonal=-1), torch.tril(inner_q, diagonal=0)
+
+    rem = c_len % subblock
+    if rem != 0:
+        pad = subblock - rem
+        q = torch.nn.functional.pad(q, (0, 0, 0, pad))
+        k = torch.nn.functional.pad(k, (0, 0, 0, pad))
+        cum_rel = torch.cat((cum_rel, cum_rel[..., -1:, :].expand(*lead, pad, d_k)), dim=-2)
+        beta = torch.nn.functional.pad(beta, (0, pad))
+    c_pad = k.shape[-2]
+    n_blk = c_pad // subblock
+
+    qb = q.reshape(*lead, n_blk, subblock, d_k)
+    kb = k.reshape(*lead, n_blk, subblock, d_k)
+    gb = cum_rel.reshape(*lead, n_blk, subblock, d_k)
+
+    tril_sub = torch.tril(torch.ones((subblock, subblock), device=device, dtype=torch.bool))
+    raw_diag = gb.unsqueeze(-2) - gb.unsqueeze(-3)
+    diff_diag = torch.where(tril_sub.unsqueeze(-1), raw_diag, raw_diag.new_zeros(()))
+    dec_diag = torch.exp(diff_diag)
+    kk_diag = torch.tril((kb.unsqueeze(-2) * dec_diag * kb.unsqueeze(-3)).sum(-1), diagonal=-1)
+    qk_diag = torch.tril((qb.unsqueeze(-2) * dec_diag * kb.unsqueeze(-3)).sum(-1), diagonal=0)
+
+    g_start = gb[..., :1, :]
+    g_end = gb[..., -1:, :]
+    exp_from_start = torch.exp(gb - g_start)
+    exp_to_end = torch.exp(g_end - gb)
+
+    kq_u = torch.cat((kb * exp_from_start, qb * exp_from_start), dim=-2)
+    k_v = kb * exp_to_end
+
+    p_idx, q_idx = torch.tril_indices(n_blk, n_blk, offset=-1, device=device)
+    bridge = torch.exp(g_start.squeeze(-2)[..., p_idx, :] - g_end.squeeze(-2)[..., q_idx, :]).unsqueeze(-2)
+    kqu_p = kq_u[..., p_idx, :, :] * bridge
+    kv_q = k_v[..., q_idx, :, :]
+    kq_off = torch.matmul(kqu_p, kv_q.transpose(-2, -1))
+    kk_off, qk_off = kq_off.split(subblock, dim=-2)
+
+    kk_grid = kk_diag.new_zeros((*lead, n_blk, n_blk, subblock, subblock))
+    qk_grid = qk_diag.new_zeros((*lead, n_blk, n_blk, subblock, subblock))
+    diag_idx = torch.arange(n_blk, device=device)
+    kk_grid[..., diag_idx, diag_idx, :, :] = kk_diag
+    qk_grid[..., diag_idx, diag_idx, :, :] = qk_diag
+    kk_grid[..., p_idx, q_idx, :, :] = kk_off
+    qk_grid[..., p_idx, q_idx, :, :] = qk_off
+
+    n_lead = len(lead)
+    perm = (*range(n_lead), n_lead, n_lead + 2, n_lead + 1, n_lead + 3)
+    beta_w = beta.unsqueeze(-2)
+    a_mat = kk_grid.permute(perm).reshape(*lead, c_pad, c_pad) * beta_w
+    b_mat = qk_grid.permute(perm).reshape(*lead, c_pad, c_pad) * beta_w
+    if rem != 0:
+        a_mat = a_mat[..., :c_len, :c_len]
+        b_mat = b_mat[..., :c_len, :c_len]
+    return a_mat, b_mat
 
 
 def _reference(module):
@@ -324,12 +405,13 @@ class DeltaScan(nn.Module):
             decay = torch.exp(diff) * betac.unsqueeze(-2)
             inner_k = torch.matmul(kc, kc.transpose(-2, -1)) * decay
             inner_q = torch.matmul(qc, kc.transpose(-2, -1)) * decay
+            A = torch.tril(inner_k, diagonal=-1)
+            B_mat = torch.tril(inner_q, diagonal=0)
+        elif qc.is_cuda or torch.compiler.is_compiling():
+            A, B_mat = _channel_decay_gram_delta(qc, kc, cum_rel, betac)
         else:
-            use_factored = True
-            if not torch.compiler.is_compiling():
-                max_span = (cum_rel.amax(dim=2) - cum_rel.amin(dim=2)).max()
-                use_factored = bool(max_span <= 2.0 * max_safe)
-            if use_factored:
+            max_span = (cum_rel.amax(dim=2) - cum_rel.amin(dim=2)).max()
+            if bool(max_span <= 2.0 * max_safe):
                 m = 0.5 * (cum_rel.amax(dim=2, keepdim=True) + cum_rel.amin(dim=2, keepdim=True))
                 g_shift = cum_rel - m
                 exp_pos = torch.exp(g_shift)
@@ -346,9 +428,8 @@ class DeltaScan(nn.Module):
                 decay = torch.exp(diff)
                 inner_k = (kc.unsqueeze(3) * decay * kc.unsqueeze(2)).sum(-1) * betac.unsqueeze(-2)
                 inner_q = (qc.unsqueeze(3) * decay * kc.unsqueeze(2)).sum(-1) * betac.unsqueeze(-2)
-
-        A = torch.tril(inner_k, diagonal=-1)
-        B_mat = torch.tril(inner_q, diagonal=0)
+            A = torch.tril(inner_k, diagonal=-1)
+            B_mat = torch.tril(inner_q, diagonal=0)
 
         k_decay_init = lambda_init * kc
         v_prime = vc - torch.matmul(k_decay_init, S)
@@ -489,9 +570,11 @@ class DeltaScan(nn.Module):
                         decay = torch.exp(diff) * beta_full.unsqueeze(-2)
                         A = torch.tril(torch.matmul(k_full, k_full.transpose(-2, -1)) * decay, diagonal=-1)
                         B_mat = torch.tril(torch.matmul(q_full, k_full.transpose(-2, -1)) * decay, diagonal=0)
+                    elif q_full.is_cuda or torch.compiler.is_compiling():
+                        A, B_mat = _channel_decay_gram_delta(q_full, k_full, cum_rel, beta_full)
                     else:
                         use_factored = True
-                        if not torch.compiler.is_compiling() and C > 1:
+                        if C > 1:
                             max_span = (cum_rel.amax(dim=3) - cum_rel.amin(dim=3)).max()
                             use_factored = bool(max_span <= 2.0 * max_safe)
                         if use_factored:

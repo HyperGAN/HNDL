@@ -2,10 +2,19 @@
 
 from collections import OrderedDict
 from functools import lru_cache
-import importlib
 import inspect
 
 import torch
+
+
+def _torch_minor_version():
+    parts = torch.__version__.split(".", 2)
+    try:
+        major = int(parts[0])
+        minor = int("".join(ch for ch in parts[1] if ch.isdigit()))
+        return (major, minor)
+    except (IndexError, ValueError):
+        return (0, 0)
 
 
 _MAX_MASKS = 16
@@ -13,6 +22,33 @@ _MAX_MASKS = 16
 # when selecting backward tiles and ordering packed Q/K/V strides.
 _ISOLATED_FLEX = "isolate_recompiles" in inspect.signature(torch.compile).parameters
 _UNSAFE_FLEX_BACKWARD = torch.__version__.startswith("2.6.")
+_COMPILED_FLEX_SUPPORTED = _torch_minor_version() >= (2, 7) and not _UNSAFE_FLEX_BACKWARD
+_DEVICE_CAP_CACHE = {}
+
+
+def _device_supports_flex(device):
+    idx = device.index if device.index is not None else 0
+    cap = _DEVICE_CAP_CACHE.get(idx)
+    if cap is None:
+        cap = torch.cuda.get_device_capability(device)
+        _DEVICE_CAP_CACHE[idx] = cap
+    return cap[0] >= 8
+
+
+def _has_forward_ad_tangent(*tensors):
+    for tensor in tensors:
+        if tensor is not None and torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None:
+            return True
+    return False
+
+
+def _compiled_capped_score(softcap):
+    cap = float(softcap)
+
+    def score_mod(score, batch, head, query, key):
+        return cap * torch.tanh(score / cap)
+
+    return score_mod
 
 
 def _capped_score(owner, softcap, device):
@@ -135,29 +171,61 @@ def specialized_attention(q, k, v, *, causal=False, window_size=0,
     """
     if owner is not None and not getattr(owner, "_hndl_flex_attention", False):
         return None
-    if torch.compiler.is_compiling():
+    compiling = torch.compiler.is_compiling()
+    if compiling and not _COMPILED_FLEX_SUPPORTED:
         return None
     if not (window_size > 0 or softcap > 0.0):
         return None
     if mask is not None:
-        return _fallback(owner, "dense attention bias")
+        return None if compiling else _fallback(owner, "dense attention bias")
     if dropout_p != 0.0:
-        return _fallback(owner, "attention dropout")
+        return None if compiling else _fallback(owner, "attention dropout")
     if q.device.type != "cuda" or q.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        return _fallback(owner, "device or dtype")
+        return None if compiling else _fallback(owner, "device or dtype")
     if (q.shape[-1] < 16 or q.shape[-1] > 128 or q.shape[-1] % 8 or q.shape[-1] != v.shape[-1]
             or q.shape[-2] == 0 or k.shape[-2] == 0):
-        return _fallback(owner, "head dimensions or empty sequence")
+        return None if compiling else _fallback(owner, "head dimensions or empty sequence")
     if _UNSAFE_FLEX_BACKWARD and torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v)):
-        return _fallback(owner, "PyTorch 2.6 FlexAttention backward can return incorrect key/value gradients")
-    if torch.cuda.get_device_capability(q.device)[0] < 8:
-        return _fallback(owner, "CUDA capability below SM80")
+        return None if compiling else _fallback(owner, "PyTorch 2.6 FlexAttention backward can return incorrect key/value gradients")
+    if _has_forward_ad_tangent(q, k, v):
+        return None if compiling else _fallback(owner, "forward-mode AD")
+    if not _device_supports_flex(q.device):
+        return None if compiling else _fallback(owner, "CUDA capability below SM80")
     try:
-        api = importlib.import_module("torch.nn.attention.flex_attention")
+        from torch.nn.attention import flex_attention as api
     except ImportError:
-        return _fallback(owner, "PyTorch has no FlexAttention")
+        return None if compiling else _fallback(owner, "PyTorch has no FlexAttention")
 
     window_grid = spatial_shape if window_mode == "2d" else (0, 0)
+
+    if compiling:
+        block_mask = None
+        if causal or window_size > 0:
+            if window_mode == "2d":
+                grid_width = window_grid[1]
+
+                def allowed(batch, head, query, key):
+                    q_row = query // grid_width
+                    q_col = query % grid_width
+                    k_row = key // grid_width
+                    k_col = key % grid_width
+                    return ((q_row - k_row).abs() < window_size) & ((q_col - k_col).abs() < window_size)
+            else:
+                def allowed(batch, head, query, key):
+                    delta = query + query_offset - key
+                    if causal:
+                        return (delta >= 0) & (delta < window_size) if window_size > 0 else delta >= 0
+                    return delta.abs() < window_size
+
+            block_mask = api.create_block_mask(
+                allowed, None, None, q.shape[-2], k.shape[-2], device=q.device
+            )
+        score_mod = _compiled_capped_score(softcap) if softcap > 0.0 else None
+        return api.flex_attention(
+            q, k, v, score_mod=score_mod, block_mask=block_mask,
+            enable_gqa=q.shape[1] != k.shape[1],
+        )
+
     failure_key = (q.shape, k.shape, v.shape, q.dtype, q.device, causal, window_size,
                    window_mode, window_grid, softcap, query_offset, torch.is_grad_enabled(),
                    q.requires_grad, k.requires_grad, v.requires_grad)
@@ -219,23 +287,36 @@ def custom_block_attention(q, k, v, *, mask_mod, mask_key, softcap=0.0, dropout_
     """Try FlexAttention with a caller-supplied static ``mask_mod``; return None on fallback."""
     if owner is not None and not getattr(owner, "_hndl_flex_attention", False):
         return None
-    if torch.compiler.is_compiling():
+    compiling = torch.compiler.is_compiling()
+    if compiling and not _COMPILED_FLEX_SUPPORTED:
         return None
     if dropout_p != 0.0:
-        return _fallback(owner, "attention dropout")
+        return None if compiling else _fallback(owner, "attention dropout")
     if q.device.type != "cuda" or q.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        return _fallback(owner, "device or dtype")
+        return None if compiling else _fallback(owner, "device or dtype")
     if (q.shape[-1] < 16 or q.shape[-1] > 128 or q.shape[-1] % 8 or q.shape[-1] != v.shape[-1]
             or q.shape[-2] == 0 or k.shape[-2] == 0):
-        return _fallback(owner, "head dimensions or empty sequence")
+        return None if compiling else _fallback(owner, "head dimensions or empty sequence")
     if _UNSAFE_FLEX_BACKWARD and torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v)):
-        return _fallback(owner, "PyTorch 2.6 FlexAttention backward can return incorrect key/value gradients")
-    if torch.cuda.get_device_capability(q.device)[0] < 8:
-        return _fallback(owner, "CUDA capability below SM80")
+        return None if compiling else _fallback(owner, "PyTorch 2.6 FlexAttention backward can return incorrect key/value gradients")
+    if _has_forward_ad_tangent(q, k, v):
+        return None if compiling else _fallback(owner, "forward-mode AD")
+    if not _device_supports_flex(q.device):
+        return None if compiling else _fallback(owner, "CUDA capability below SM80")
     try:
-        api = importlib.import_module("torch.nn.attention.flex_attention")
+        from torch.nn.attention import flex_attention as api
     except ImportError:
-        return _fallback(owner, "PyTorch has no FlexAttention")
+        return None if compiling else _fallback(owner, "PyTorch has no FlexAttention")
+
+    if compiling:
+        block_mask = api.create_block_mask(
+            mask_mod, None, None, q.shape[-2], k.shape[-2], device=q.device
+        )
+        score_mod = _compiled_capped_score(softcap) if softcap > 0.0 else None
+        return api.flex_attention(
+            q, k, v, score_mod=score_mod, block_mask=block_mask,
+            enable_gqa=q.shape[1] != k.shape[1],
+        )
 
     failure_key = (q.shape, k.shape, v.shape, q.dtype, q.device, mask_key, softcap,
                    torch.is_grad_enabled(), q.requires_grad, k.requires_grad, v.requires_grad)

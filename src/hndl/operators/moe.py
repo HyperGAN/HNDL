@@ -13,6 +13,25 @@ from .feed_forward import ACTIVATIONS
 
 _ROUTED_BIAS_MAX_MASK_BYTES = 8 * 1024 * 1024
 _ROUTED_BIAS_SYMBOLIC_E_CHUNK = 64
+_CUDA_ASYNC_GROUPED_MM = {}
+
+
+def _supports_async_grouped_mm(device):
+    """Return True if ``torch._grouped_mm`` executes without host sync on ``device``.
+
+    PyTorch's native async CUTLASS grouped GEMM requires SM90+ (Hopper/Blackwell);
+    earlier CUDA architectures fall back to a host-synchronizing CPU loop over
+    expert offsets.
+    """
+    if device.type != "cuda":
+        return True
+    idx = 0 if device.index is None else device.index
+    supported = _CUDA_ASYNC_GROUPED_MM.get(idx)
+    if supported is None:
+        supported = torch.cuda.get_device_capability(device)[0] >= 9
+        if not torch.compiler.is_compiling():
+            _CUDA_ASYNC_GROUPED_MM[idx] = supported
+    return supported
 
 
 def _reduce_routed_grad(grad_output, expert_ids, num_experts):
@@ -158,6 +177,20 @@ def _add_routed_bias(y, bias, expert_ids):
     return _RoutedBiasAdd.apply(y, bias, expert_ids)
 
 
+def _has_forward_ad(*tensors):
+    if torch.compiler.is_compiling():
+        return False
+    functorch_active = getattr(torch._C, "_are_functorch_transforms_active", None)
+    if (functorch_active is not None and functorch_active()) or getattr(
+        torch.autograd.forward_ad, "_current_level", -1
+    ) >= 0:
+        return True
+    for tensor in tensors:
+        if tensor is not None and torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None:
+            return True
+    return False
+
+
 class _RoutedLinear(torch.autograd.Function):
     """Selected-expert matmuls with a bounded temporary in both passes.
 
@@ -167,61 +200,107 @@ class _RoutedLinear(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, inputs, weights, expert_ids, bias):
-        if torch.is_autocast_enabled(inputs.device.type):
-            compute_dtype = torch.get_autocast_dtype(inputs.device.type)
-            if inputs.dtype != compute_dtype:
-                inputs = inputs.to(compute_dtype)
-            if weights.dtype != compute_dtype:
-                weights = weights.to(compute_dtype)
-            if bias is not None and bias.dtype != compute_dtype:
-                bias = bias.to(compute_dtype)
+        x_orig_dtype = inputs.dtype
+        w_orig_dtype = weights.dtype
+        b_orig_dtype = None if bias is None else bias.dtype
+        dev_type = inputs.device.type
+        if (
+            torch.amp.autocast_mode.is_autocast_available(dev_type)
+            and torch.is_autocast_enabled(dev_type)
+        ):
+            compute_dtype = torch.get_autocast_dtype(dev_type)
         else:
-            if weights.dtype != inputs.dtype:
-                weights = weights.to(inputs.dtype)
-            if bias is not None and bias.dtype != inputs.dtype:
-                bias = bias.to(inputs.dtype)
+            compute_dtype = inputs.dtype
+        x_c = inputs if inputs.dtype == compute_dtype else inputs.to(compute_dtype)
+        w_c = weights if weights.dtype == compute_dtype else weights.to(compute_dtype)
+        b_c = None if bias is None else (bias if bias.dtype == compute_dtype else bias.to(compute_dtype))
         ctx.save_for_backward(inputs, weights, expert_ids)
         ctx.has_bias = bias is not None
-        weight_bytes = max(1, weights.shape[1] * weights.shape[2] * weights.element_size())
+        ctx.x_dtype = x_orig_dtype
+        ctx.w_dtype = w_orig_dtype
+        ctx.b_dtype = b_orig_dtype
+        ctx.compute_dtype = compute_dtype
+        weight_bytes = max(1, w_c.shape[1] * w_c.shape[2] * w_c.element_size())
         tile = max(1, min(64, (16 * 1024 * 1024) // weight_bytes))
         ctx.tile = tile
-        out = inputs.new_empty((inputs.shape[0], weights.shape[1]))
-        for start in range(0, inputs.shape[0], tile):
+        out = x_c.new_empty((x_c.shape[0], w_c.shape[1]))
+        for start in range(0, x_c.shape[0], tile):
             end = start + tile
-            chosen = weights[expert_ids[start:end]]
-            result = torch.bmm(chosen, inputs[start:end].unsqueeze(-1)).squeeze(-1)
-            if bias is not None:
-                result = result + bias[expert_ids[start:end]]
+            chosen = w_c[expert_ids[start:end]]
+            result = torch.bmm(chosen, x_c[start:end].unsqueeze(-1)).squeeze(-1)
+            if b_c is not None:
+                result = result + b_c[expert_ids[start:end]]
             out[start:end] = result
         return out
 
     @staticmethod
     def backward(ctx, gradient):
         inputs, weights, expert_ids = ctx.saved_tensors
-        if gradient.dtype != inputs.dtype:
-            gradient = gradient.to(inputs.dtype)
-        input_gradient = torch.empty_like(inputs) if ctx.needs_input_grad[0] else None
-        weight_gradient = torch.zeros_like(weights) if ctx.needs_input_grad[1] else None
+        compute_dtype = ctx.compute_dtype
+        x_c = inputs if inputs.dtype == compute_dtype else inputs.to(compute_dtype)
+        w_c = weights if weights.dtype == compute_dtype else weights.to(compute_dtype)
+        if gradient.dtype != compute_dtype:
+            gradient = gradient.to(compute_dtype)
+        need_x = ctx.needs_input_grad[0]
+        need_w = ctx.needs_input_grad[1]
+        grad_enabled = torch.is_grad_enabled()
+        in_chunks = [] if (need_x and grad_enabled) else None
+        input_gradient = torch.empty_like(x_c) if (need_x and not grad_enabled) else None
+        weight_gradient = torch.zeros_like(w_c) if need_w else None
         bias_gradient = (
-            _reduce_routed_grad(gradient, expert_ids, weights.shape[0])
+            _reduce_routed_grad(gradient, expert_ids, w_c.shape[0])
             if ctx.has_bias and ctx.needs_input_grad[3]
             else None
         )
-        if input_gradient is not None or weight_gradient is not None:
-            for start in range(0, inputs.shape[0], ctx.tile):
+        if need_x or need_w:
+            for start in range(0, x_c.shape[0], ctx.tile):
                 end = start + ctx.tile
                 ids = expert_ids[start:end]
                 grad = gradient[start:end]
-                if input_gradient is not None:
-                    input_gradient[start:end] = torch.bmm(
-                        weights[ids].transpose(1, 2), grad.unsqueeze(-1)).squeeze(-1)
-                if weight_gradient is not None:
-                    products = grad.unsqueeze(-1) * inputs[start:end].unsqueeze(1)
-                    if torch.is_grad_enabled():
+                if need_x:
+                    gx_chunk = torch.bmm(w_c[ids].transpose(1, 2), grad.unsqueeze(-1)).squeeze(-1)
+                    if grad_enabled:
+                        in_chunks.append(gx_chunk)
+                    else:
+                        input_gradient[start:end] = gx_chunk
+                if need_w:
+                    products = grad.unsqueeze(-1) * x_c[start:end].unsqueeze(1)
+                    if grad_enabled:
                         weight_gradient = weight_gradient.index_add(0, ids, products)
                     else:
                         weight_gradient.index_add_(0, ids, products)
+        if need_x:
+            if grad_enabled:
+                input_gradient = (
+                    torch.cat(in_chunks, dim=0)
+                    if in_chunks
+                    else x_c.new_empty((0, x_c.shape[1]))
+                )
+            if input_gradient.dtype != ctx.x_dtype:
+                input_gradient = input_gradient.to(ctx.x_dtype)
+        if weight_gradient is not None and weight_gradient.dtype != ctx.w_dtype:
+            weight_gradient = weight_gradient.to(ctx.w_dtype)
+        if bias_gradient is not None and bias_gradient.dtype != ctx.b_dtype:
+            bias_gradient = bias_gradient.to(ctx.b_dtype)
         return input_gradient, weight_gradient, None, bias_gradient
+
+
+def _routed_linear(inputs, weights, expert_ids, bias):
+    if _has_forward_ad(inputs, weights, bias):
+        if inputs.shape[0] == 0:
+            return inputs.new_zeros((0, weights.shape[1]))
+        weight_bytes = max(1, weights.shape[1] * weights.shape[2] * weights.element_size())
+        tile = max(1, min(64, (16 * 1024 * 1024) // weight_bytes))
+        chunks = []
+        for start in range(0, inputs.shape[0], tile):
+            end = start + tile
+            ids = expert_ids[start:end]
+            result = torch.bmm(weights[ids], inputs[start:end].unsqueeze(-1)).squeeze(-1)
+            if bias is not None:
+                result = result + bias[ids]
+            chunks.append(result)
+        return torch.cat(chunks, dim=0)
+    return _RoutedLinear.apply(inputs, weights, expert_ids, bias)
 
 
 def _align_dtype(tensor, dtype):
@@ -635,9 +714,10 @@ class MixtureOfExperts(nn.Module):
         if self._dispatch == "dense" or getattr(self, "_export_stacked", False):
             return self._forward_dense(flat, indices, weights, compute_dtype).reshape(x.shape)
         grouped = (
-            self._dispatch == "auto"
+            (self._dispatch == "auto" or (self._dispatch == "sparse" and flat.is_cuda))
             and getattr(self, "_hndl_grouped_mm", True)
             and hasattr(torch, "_grouped_mm")
+            and _supports_async_grouped_mm(flat.device)
             and aligned
             and compute_dtype in (torch.bfloat16, torch.float16, torch.float32)
             and (not compiling or compute_dtype == torch.bfloat16)
@@ -650,7 +730,13 @@ class MixtureOfExperts(nn.Module):
                 padded = True
             elif self._dispatch == "auto" and not is_symbolic:
                 estimated_padding = num_experts * flat.shape[0] * (2 * self.d_model + 3 * self.hidden) * element_size
-                padded = estimated_padding <= self._max_padding_bytes
+                if estimated_padding <= self._max_padding_bytes:
+                    if flat.is_cuda and self._can_batch_experts():
+                        # On CUDA without async grouped_mm, padded bmm already
+                        # allocates max_rows=N_tokens to stay zero-sync; dense
+                        # avoids sort/searchsorted/scatter/index_add with identical FLOPs.
+                        return self._forward_dense(flat, indices, weights, compute_dtype).reshape(x.shape)
+                    padded = True
 
         pre_weight = self.weight_position == "pre"
 
@@ -692,7 +778,7 @@ class MixtureOfExperts(nn.Module):
         else:
             gate_w = gate_b = None
 
-        if grouped or padded or not compiling:
+        if grouped or padded or (not compiling and not flat.is_cuda):
             expert_ids, order = torch.sort(indices.reshape(-1))
             token_ids = torch.div(order, self.top_k, rounding_mode="floor")
             routed_inputs = flat[token_ids]
@@ -813,16 +899,19 @@ class MixtureOfExperts(nn.Module):
             routing_weights = weights.reshape(-1, 1)
             if pre_weight:
                 routed_inputs = routed_inputs * routing_weights.to(routed_inputs.dtype)
-            up = _RoutedLinear.apply(guard_expert_input(self, "up", routed_inputs, up_w), up_w, expert_ids, up_b)
+            up_w_c, up_b_c = _align_dtype(up_w, compute_dtype), _align_dtype(up_b, compute_dtype)
+            down_w_c, down_b_c = _align_dtype(down_w, compute_dtype), _align_dtype(down_b, compute_dtype)
+            gate_w_c, gate_b_c = _align_dtype(gate_w, compute_dtype), _align_dtype(gate_b, compute_dtype)
+            up = _routed_linear(guard_expert_input(self, "up", routed_inputs, up_w), up_w_c, expert_ids, up_b_c)
             if self.expert_kind == "swiglu":
-                gate = _RoutedLinear.apply(
-                    guard_expert_input(self, "gate", routed_inputs, gate_w), gate_w, expert_ids, gate_b
+                gate = _routed_linear(
+                    guard_expert_input(self, "gate", routed_inputs, gate_w), gate_w_c, expert_ids, gate_b_c
                 )
                 hidden = F.silu(gate) * up
             else:
                 hidden = self.experts[0].activation(up)
-            expert_out = _RoutedLinear.apply(
-                guard_expert_input(self, "down", hidden, down_w), down_w, expert_ids, down_b
+            expert_out = _routed_linear(
+                guard_expert_input(self, "down", hidden, down_w), down_w_c, expert_ids, down_b_c
             )
             if not pre_weight:
                 expert_out = expert_out * routing_weights.to(expert_out.dtype)
