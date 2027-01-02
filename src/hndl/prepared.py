@@ -244,7 +244,7 @@ class PreparedNetwork(nn.Module):
 
     def __init__(self, model, example_inputs=None, *, backend="generated", max_graphs=4,
                  max_graph_bytes=256 * 1024 * 1024, clone_outputs=True, pack=False,
-                 attention_backend="reference"):
+                 attention_backend="reference", fused_kernels="reference"):
         super().__init__()
         if backend not in {"generated", "cuda_graph", "auto"}:
             raise ValueError("backend must be 'generated', 'cuda_graph' or 'auto'")
@@ -252,7 +252,10 @@ class PreparedNetwork(nn.Module):
             raise ValueError("max_graphs must be a positive integer")
         if type(max_graph_bytes) is not int or max_graph_bytes <= 0:
             raise ValueError("max_graph_bytes must be a positive integer")
+        if fused_kernels not in {"auto", "triton", "reference"}:
+            raise ValueError("fused_kernels must be 'auto', 'triton', or 'reference'")
         self._packing_enabled = bool(pack)
+        self._fused_kernels = fused_kernels
         if pack:
             from .operators._packing import prepare_packed
             model.rebind_state()  # Finish replay before moving parameter storage.
@@ -262,6 +265,10 @@ class PreparedNetwork(nn.Module):
             from .operators._attention_backend import prepare_attention
             model.rebind_state()  # Release captures before resetting cached masks.
             prepare_attention(model, backend=attention_backend)
+        if fused_kernels != "reference":
+            from .kernels._triton_core import prepare_fused_core_kernels
+            model.rebind_state()  # Release captures before enabling fused kernels.
+            prepare_fused_core_kernels(model, backend=fused_kernels)
         # Register the existing node tree at its original path, so checkpoints,
         # optimizers and enclosing PyTorch modules keep ordinary state names.
         object.__setattr__(self, "source", model)
@@ -365,7 +372,8 @@ class PreparedNetwork(nn.Module):
     def __deepcopy__(self, memo):
         result = type(self)(copy.deepcopy(self.source, memo), backend=self.backend,
                             max_graphs=self.max_graphs, max_graph_bytes=self.max_graph_bytes,
-                            clone_outputs=self.clone_outputs, pack=self._packing_enabled)
+                            clone_outputs=self.clone_outputs, pack=self._packing_enabled,
+                            fused_kernels=self._fused_kernels)
         memo[id(self)] = result
         for name, value in self.__dict__.items():
             if "hook" in name:
@@ -375,7 +383,7 @@ class PreparedNetwork(nn.Module):
     def __copy__(self):
         result = type(self)(self.source, backend=self.backend,
                             max_graphs=self.max_graphs, max_graph_bytes=self.max_graph_bytes,
-                            clone_outputs=self.clone_outputs)
+                            clone_outputs=self.clone_outputs, fused_kernels=self._fused_kernels)
         result._packing_enabled = self._packing_enabled
         return result
 

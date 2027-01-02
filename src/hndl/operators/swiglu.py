@@ -74,8 +74,16 @@ class SwiGLU(nn.Module):
 
     def forward(self, x):
         if not getattr(self, "_hndl_packing", False):
-            return self.down(F.silu(self.gate(x)) * self.up(x))
-        gate, up = project(self, x, ("gate", "up"))
+            gate = self.gate(x)
+            up = self.up(x)
+        else:
+            gate, up = project(self, x, ("gate", "up"))
+        fused = getattr(self, "_hndl_fused_core", None)
+        if fused is not None and fused.can_use(
+            self, gate, up, extra_modules=(self.gate, self.up, self.down)
+        ):
+            fused.mark_triton(self)
+            return self.down(fused.swiglu_act(gate, up))
         return self.down(F.silu(gate) * up)
 
     def _apply(self, fn, recurse=True):

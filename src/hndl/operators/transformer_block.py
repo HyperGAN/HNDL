@@ -285,6 +285,17 @@ class TransformerBlock(nn.Module):
 
     _supports_inference_cache = True
 
+    def _can_fuse_residual_rms_norm(self, fused, norm_mod, a, b):
+        return (
+            fused is not None
+            and self.norm_kind == "rms_norm"
+            and type(norm_mod) is RMSNorm
+            and "forward" not in norm_mod.__dict__
+            and not norm_mod.channel_first
+            and a.shape == b.shape
+            and fused.can_use(self, a, b, norm_mod.weight, extra_modules=(norm_mod,))
+        )
+
     def forward(self, x, *, cache=None, node_id=None):
         if cache is not None:
             if not isinstance(node_id, str) or not node_id:
@@ -292,16 +303,38 @@ class TransformerBlock(nn.Module):
             attention_kwargs = {"cache": cache, "node_id": f"{node_id}/attention"}
         else:
             attention_kwargs = {}
+        fused = getattr(self, "_hndl_fused_core", None)
         if self.post_norm:
             branch = self.attn(x, **attention_kwargs)
-            x = self.norm1(x + branch if self.gamma1 is None else torch.addcmul(x, branch, self.gamma1))
+            if self.gamma1 is None and self._can_fuse_residual_rms_norm(fused, self.norm1, branch, x):
+                fused.mark_triton(self)
+                fused.mark_triton(self.norm1)
+                x = fused.residual_rms_norm(
+                    branch, x, self.norm1.weight, self.norm1.eps, self.norm1.zero_centered
+                )[0]
+            else:
+                x = self.norm1(x + branch if self.gamma1 is None else torch.addcmul(x, branch, self.gamma1))
             branch = self.ffn(x)
+            if self.gamma2 is None and self._can_fuse_residual_rms_norm(fused, self.norm2, branch, x):
+                fused.mark_triton(self)
+                fused.mark_triton(self.norm2)
+                return fused.residual_rms_norm(
+                    branch, x, self.norm2.weight, self.norm2.eps, self.norm2.zero_centered
+                )[0]
             return self.norm2(x + branch if self.gamma2 is None else torch.addcmul(x, branch, self.gamma2))
         branch = self.attn(self.norm1(x), **attention_kwargs)
         if self.sandwich_norm:
             branch = self.norm1_post(branch)
-        x = x + branch if self.gamma1 is None else torch.addcmul(x, branch, self.gamma1)
-        branch = self.ffn(self.norm2(x))
+        if self.gamma1 is None and self._can_fuse_residual_rms_norm(fused, self.norm2, branch, x):
+            fused.mark_triton(self)
+            fused.mark_triton(self.norm2)
+            norm2_out, x = fused.residual_rms_norm(
+                branch, x, self.norm2.weight, self.norm2.eps, self.norm2.zero_centered
+            )
+            branch = self.ffn(norm2_out)
+        else:
+            x = x + branch if self.gamma1 is None else torch.addcmul(x, branch, self.gamma1)
+            branch = self.ffn(self.norm2(x))
         if self.sandwich_norm:
             branch = self.norm2_post(branch)
         return x + branch if self.gamma2 is None else torch.addcmul(x, branch, self.gamma2)
