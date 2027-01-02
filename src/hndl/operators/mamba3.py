@@ -7,6 +7,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from ..errors import HNDLError
+from ..kernels import try_mamba3_scan
 from ..operator import Arg, Example, operator
 
 
@@ -382,6 +383,13 @@ class Mamba3(nn.Module):
 
     _supports_inference_cache = True
 
+    def configure_scan_backend(self, backend="auto"):
+        """Select scan execution backend: ``'auto'``, ``'triton'``, or ``'reference'``."""
+        if backend not in ("auto", "triton", "reference"):
+            raise ValueError(f"scan backend must be 'auto', 'triton', or 'reference', got {backend!r}")
+        self._hndl_scan_backend = backend
+        return self
+
     def forward(self, x, *, cache=None, node_id=None):
         state = cache._node(self, node_id, x, "mamba3") if cache is not None else None
         b, t, _ = x.shape
@@ -424,13 +432,37 @@ class Mamba3(nn.Module):
         b_prev_scale = (1.0 - lam) * dt
         gamma = lam * dt
 
+        dphi_triton = None
+        if self.rotary_state:
+            theta = theta_raw.to(calc_dtype) + self.theta_bias.to(calc_dtype)
+            dphi_triton = dt.unsqueeze(-1) * theta
+
+        d_calc = self.D.to(calc_dtype)
+        mimo_out_calc = self.mimo_out.to(calc_dtype) if self.mimo_out is not None else None
+
+        y_triton = try_mamba3_scan(
+            self,
+            x_h,
+            b_h,
+            c_h,
+            log_a,
+            gamma,
+            b_prev_scale,
+            dphi_triton,
+            d_calc,
+            mimo_out_calc,
+            has_cache=state is not None,
+        )
+        if y_triton is not None:
+            y = self.norm(y_triton.reshape(b, t, inner_dim)) * F.silu(z)
+            return self.out_proj(y)
+
         x_calc = x_h.to(calc_dtype)
         b_calc = b_h.to(calc_dtype)
         c_calc = c_h.to(calc_dtype)
 
         if self.rotary_state:
-            theta = theta_raw.to(calc_dtype) + self.theta_bias.to(calc_dtype)
-            dphi = dt.unsqueeze(-1) * theta
+            dphi = dphi_triton
             phi_init = state.tensors.get("theta_acc") if state is not None else None
             if phi_init is None:
                 phi_init = torch.zeros(b, heads, d_state // 2, device=x.device, dtype=calc_dtype)
@@ -457,9 +489,6 @@ class Mamba3(nn.Module):
             bx_prev = torch.zeros(b, heads, head_dim, d_state, device=x.device, dtype=calc_dtype)
             if state is not None:
                 state.tensors["bx_prev"] = bx_prev
-
-        d_calc = self.D.to(calc_dtype)
-        mimo_out_calc = self.mimo_out.to(calc_dtype) if self.mimo_out is not None else None
 
         # Effective initial state folds beta_0 * U_{-1} = alpha_0 * (b_prev_0 * U_{-1})
         h_curr = h_prev + b_prev_scale[:, 0, :, None, None] * bx_prev

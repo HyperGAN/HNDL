@@ -5,6 +5,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from ..inference import _causal_conv
+from ..kernels import try_mamba2_scan
 from ..kernels._dispatch import dispatch_kernel, has_kernel_dispatch
 from ._packing import _global_call_hooks, _has_call_hooks
 from ..operator import Arg, Example, operator
@@ -214,6 +215,13 @@ class Mamba2(nn.Module):
 
     _supports_inference_cache = True
 
+    def configure_scan_backend(self, backend="auto"):
+        """Select scan execution backend: ``'auto'``, ``'triton'``, or ``'reference'``."""
+        if backend not in ("auto", "triton", "reference"):
+            raise ValueError(f"scan backend must be 'auto', 'triton', or 'reference', got {backend!r}")
+        self._hndl_scan_backend = backend
+        return self
+
     def forward(self, x, *, cache=None, node_id=None):
         state = cache._node(self, node_id, x, "mamba2") if cache is not None else None
         b, t, d = x.shape
@@ -289,6 +297,13 @@ class Mamba2(nn.Module):
                     "out_dtype": x.dtype,
                 },
             )
+        if dispatched:
+            pass
+        else:
+            y_triton = try_mamba2_scan(self, x_h, b_h, c_h, log_a, D_calc, has_cache=state is not None)
+            if y_triton is not None:
+                y = y_triton.reshape(b, t, inner_dim)
+                dispatched = True
         if dispatched:
             pass
         elif t == 1:

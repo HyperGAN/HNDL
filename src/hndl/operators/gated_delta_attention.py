@@ -6,6 +6,7 @@ from torch.nn import functional as F
 
 from ..errors import HNDLError
 from ..inference import _causal_conv
+from ..kernels import try_delta_scan
 from ..kernels._dispatch import dispatch_kernel, has_kernel_dispatch
 from ._packing import _global_call_hooks, _has_call_hooks, clear_packed_cache, project
 from ..operator import Arg, Example, operator
@@ -717,6 +718,13 @@ class GatedDeltaAttention(nn.Module):
 
     _supports_inference_cache = True
 
+    def configure_scan_backend(self, backend="auto"):
+        """Select scan execution backend: ``'auto'``, ``'triton'``, or ``'reference'``."""
+        if backend not in ("auto", "triton", "reference"):
+            raise ValueError(f"scan backend must be 'auto', 'triton', or 'reference', got {backend!r}")
+        self._hndl_scan_backend = backend
+        return self
+
     def _forward_dplr(self, q_f, k_f, v_f, u_f, a_f, log_w, S, calc_dtype):
         b, heads, t, head_dim = q_f.shape
         device = q_f.device
@@ -921,8 +929,28 @@ class GatedDeltaAttention(nn.Module):
             return x * 0.0
         calc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
         q, k, v, kappa, lr_or_beta, log_alpha, g = self._prepare_inputs(x, state=state)
-        q_f, k_f, v_f = q.to(calc_dtype), k.to(calc_dtype), v.to(calc_dtype)
         v_heads = self.v_heads
+
+        if self.rule == "delta":
+            out_triton = try_delta_scan(
+                self,
+                q,
+                k,
+                v,
+                lr_or_beta,
+                log_alpha,
+                decay_kind=self.decay_kind,
+                has_cache=state is not None,
+                check_fp64=False,
+                out_fp32=True,
+            )
+            if out_triton is not None:
+                out = F.rms_norm(out_triton, (self.head_dim,), eps=self.eps) * self.rms_norm_weight.to(calc_dtype)
+                out = (out * g.to(calc_dtype)).to(x.dtype)
+                out = out.reshape(b, t, v_heads * self.head_dim)
+                return self.o_proj(out)
+
+        q_f, k_f, v_f = q.to(calc_dtype), k.to(calc_dtype), v.to(calc_dtype)
         S = state.tensors.get("recurrent") if state is not None else None
         if S is None:
             S = torch.zeros(b, v_heads, self.head_dim, self.head_dim, device=x.device, dtype=calc_dtype)

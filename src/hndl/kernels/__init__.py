@@ -12,6 +12,8 @@ Public API:
 
 from __future__ import annotations
 
+import importlib
+
 from .providers import (
     FLAProvider,
     FlashAttnProvider,
@@ -52,6 +54,113 @@ from .registry import (
 # Each provider stays dormant with zero imports until its library is present.
 register_builtin_providers(replace=False)
 
+_TRITON_SCANS = None
+_TRITON_SCANS_CHECKED = False
+
+
+def _load_triton_scans():
+    global _TRITON_SCANS, _TRITON_SCANS_CHECKED
+    if not _TRITON_SCANS_CHECKED:
+        _TRITON_SCANS_CHECKED = True
+        try:
+            _TRITON_SCANS = importlib.import_module("hndl.kernels._triton_scans")
+        except Exception:
+            _TRITON_SCANS = None
+    return _TRITON_SCANS
+
+
+def configure_scan_backend(backend: str = "auto") -> str:
+    mod = _load_triton_scans()
+    if mod is None:
+        if backend == "triton":
+            raise RuntimeError("Triton fused scan kernels are unavailable")
+        return "reference"
+    return mod.configure_scan_backend(backend)
+
+
+def get_scan_backend() -> str:
+    mod = _load_triton_scans()
+    return "reference" if mod is None else mod.get_scan_backend()
+
+
+def prepare_fused_scans(module, *, backend: str = "auto"):
+    mod = _load_triton_scans()
+    if mod is None:
+        if backend == "triton":
+            raise RuntimeError("Triton fused scan kernels are unavailable")
+        return module
+    return mod.prepare_fused_scans(module, backend=backend)
+
+
+def try_mamba2_scan(owner, x_h, b_h, c_h, log_a, D_calc, *, has_cache: bool):
+    mod = _TRITON_SCANS if _TRITON_SCANS_CHECKED else _load_triton_scans()
+    if mod is None:
+        return None
+    return mod.try_mamba2_scan(owner, x_h, b_h, c_h, log_a, D_calc, has_cache=has_cache)
+
+
+def try_delta_scan(
+    owner,
+    q,
+    k,
+    v,
+    beta,
+    log_a,
+    *,
+    decay_kind: str,
+    has_cache: bool,
+    check_fp64: bool,
+    out_fp32: bool,
+):
+    mod = _TRITON_SCANS if _TRITON_SCANS_CHECKED else _load_triton_scans()
+    if mod is None:
+        return None
+    return mod.try_delta_scan(
+        owner,
+        q,
+        k,
+        v,
+        beta,
+        log_a,
+        decay_kind=decay_kind,
+        has_cache=has_cache,
+        check_fp64=check_fp64,
+        out_fp32=out_fp32,
+    )
+
+
+def try_mamba3_scan(
+    owner,
+    x_h,
+    b_h,
+    c_h,
+    log_a,
+    gamma,
+    b_prev_scale,
+    dphi,
+    D_calc,
+    mimo_out,
+    *,
+    has_cache: bool,
+):
+    mod = _TRITON_SCANS if _TRITON_SCANS_CHECKED else _load_triton_scans()
+    if mod is None:
+        return None
+    return mod.try_mamba3_scan(
+        owner,
+        x_h,
+        b_h,
+        c_h,
+        log_a,
+        gamma,
+        b_prev_scale,
+        dphi,
+        D_calc,
+        mimo_out,
+        has_cache=has_cache,
+    )
+
+
 __all__ = [
     "SUPPORTED_OPS",
     "ProviderTier",
@@ -84,4 +193,10 @@ __all__ = [
     "reset_helion_kernel_cache",
     "reset_probe_cache",
     "register_builtin_providers",
+    "configure_scan_backend",
+    "get_scan_backend",
+    "prepare_fused_scans",
+    "try_delta_scan",
+    "try_mamba2_scan",
+    "try_mamba3_scan",
 ]
