@@ -246,11 +246,16 @@ def prepare_fused_core_kernels(module: nn.Module, *, backend: str = "auto") -> n
     return module
 
 
+def _is_cuda_autocast_active() -> bool:
+    return bool(torch.is_autocast_enabled("cuda"))
+
+
 def can_use_triton_core(
     owner: Optional[nn.Module],
     *tensors: Optional[torch.Tensor],
     extra_modules: tuple[nn.Module, ...] = (),
     require_same_dtype: bool = True,
+    for_norm: bool = False,
 ) -> bool:
     """Return True if Triton core kernels are eligible for this call."""
     if owner is not None and not getattr(owner, "_hndl_fused_kernels", False):
@@ -306,6 +311,9 @@ def can_use_triton_core(
     if ref_device is None:
         _record_backend(owner, "reference", "no tensor inputs")
         return False
+    if for_norm and _is_cuda_autocast_active() and ref_dtype != torch.float32:
+        _record_backend(owner, "reference", "CUDA autocast promotes norms to float32")
+        return False
     return True
 
 
@@ -328,12 +336,15 @@ def _rms_norm_ref(
     eps: float,
     zero_centered: bool,
 ) -> torch.Tensor:
+    w = (1.0 + weight) if (weight is not None and zero_centered) else weight
+    if x.is_cuda and _is_cuda_autocast_active():
+        return F.rms_norm(x, (x.shape[-1],), w, eps)
     calc = x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
     rstd = torch.rsqrt(calc.square().mean(dim=-1, keepdim=True) + eps)
     out = calc * rstd
-    if weight is not None:
-        w = weight.float() if x.dtype in (torch.float16, torch.bfloat16) else weight
-        out = out * ((1.0 + w) if zero_centered else w)
+    if w is not None:
+        w_calc = w.float() if x.dtype in (torch.float16, torch.bfloat16) else w
+        out = out * w_calc
     return out.to(x.dtype)
 
 
@@ -2232,7 +2243,7 @@ def fused_rms_norm(
     zero_centered: bool = False,
 ) -> torch.Tensor:
     """Fused RMSNorm over the last axis with automatic safe PyTorch fallback."""
-    if not can_use_triton_core(None, x, weight):
+    if not can_use_triton_core(None, x, weight, for_norm=True):
         return _rms_norm_ref(x, weight, float(eps), bool(zero_centered))
     return _dispatch_rms_norm(x, weight, float(eps), bool(zero_centered))
 
@@ -2431,7 +2442,7 @@ def fused_residual_rms_norm(
     zero_centered: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused ``h = x + residual; out_norm = rms_norm(h)`` with safe PyTorch fallback."""
-    if x.shape != residual.shape or not can_use_triton_core(None, x, residual, weight):
+    if x.shape != residual.shape or not can_use_triton_core(None, x, residual, weight, for_norm=True):
         return _residual_rms_norm_ref(x, residual, weight, float(eps), bool(zero_centered))
     return _dispatch_residual_rms_norm(x, residual, weight, float(eps), bool(zero_centered))
 
@@ -2840,7 +2851,7 @@ def fused_adaln_zero_mod(
             or (shift.ndim == 3 and shift.shape == x.shape)
         )
     )
-    if not valid_shapes or not can_use_triton_core(None, x, shift, scale):
+    if not valid_shapes or not can_use_triton_core(None, x, shift, scale, for_norm=True):
         return _adaln_zero_mod_ref(x, shift, scale, float(eps))
     return _dispatch_adaln_zero_mod(x, shift, scale, float(eps))
 

@@ -293,7 +293,7 @@ class TransformerBlock(nn.Module):
             and "forward" not in norm_mod.__dict__
             and not norm_mod.channel_first
             and a.shape == b.shape
-            and fused.can_use(self, a, b, norm_mod.weight, extra_modules=(norm_mod,))
+            and fused.can_use(self, a, b, norm_mod.weight, extra_modules=(norm_mod,), for_norm=True)
         )
 
     def forward(self, x, *, cache=None, node_id=None):

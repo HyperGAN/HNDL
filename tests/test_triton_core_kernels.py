@@ -1174,3 +1174,152 @@ def test_edge_cases_dim1_t1_mixed_grad_autocast_packed_and_non_contiguous():
         (ybr * gb).sum().backward()
         torch.testing.assert_close(xb.grad, xbr.grad, rtol=1e-3, atol=1e-3)
 
+
+@CUDA_TRITON
+def test_prepare_for_export_resets_fused_core_kernels_to_pure_aten():
+    from hndl.export import prepare_for_export
+
+    src = """
+    x = rope(x, 4)
+    x = transformer_block(x, 4, norm="rms_norm", ffn_kind="swiglu", hidden=128, causal=True, rope=True, bias=False)
+    rms_norm(x)
+    """
+    m_fused = network(
+        src,
+        input_shape=("B", 16, 64),
+        output_shape=("B", 16, 64),
+        device="cuda",
+        dtype="bfloat16",
+        initialization_seed=11,
+    )
+    prepare_fused_core_kernels(m_fused, backend="triton")
+    x = torch.randn(2, 16, 64, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        y_live = m_fused.eval()(x)
+    exported_mod = prepare_for_export(m_fused, (x,))
+    for child in exported_mod.modules():
+        assert not getattr(child, "_hndl_fused_kernels", False)
+        assert getattr(child, "_hndl_fused_core", None) is None
+    ep = torch.export.export(exported_mod, (x,))
+    targets = [str(n.target) for n in ep.graph.nodes if n.op == "call_function"]
+    assert not any("hndl.fused_" in t for t in targets), f"leaked custom ops into export: {targets}"
+    with torch.no_grad():
+        torch.testing.assert_close(ep.module()(x), y_live, rtol=2e-2, atol=2e-2)
+
+
+@CUDA_TRITON
+def test_deployment_implementation_fingerprint_preserved_with_fused_kernels():
+    from hndl import deployment
+
+    src = """
+    x = rope(x, 4)
+    x = transformer_block(x, 4, norm="rms_norm", ffn_kind="swiglu", hidden=128, causal=True, rope=True, bias=False)
+    rms_norm(x)
+    """
+    m_base = network(
+        src,
+        input_shape=("B", 16, 64),
+        output_shape=("B", 16, 64),
+        device="cuda",
+        dtype="bfloat16",
+        initialization_seed=13,
+    )
+    m_fused = copy.deepcopy(m_base)
+    base_fp = deployment._implementation(m_base)
+    prep = m_fused.prepare(fused_kernels="auto")
+    assert deployment._implementation(m_fused) == base_fp
+    x = torch.randn(2, 16, 64, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        prep(x)
+    assert deployment._implementation(m_fused) == base_fp
+
+
+@CUDA_TRITON
+@pytest.mark.parametrize("amp_dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("param_dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_cuda_autocast_amp_promotion_parity_all_core_ops(amp_dtype, param_dtype):
+    torch.manual_seed(303)
+    dev = "cuda"
+    rtol, atol = (3e-2, 3e-2) if (amp_dtype == torch.bfloat16 or param_dtype == torch.bfloat16) else (1e-2, 1e-2)
+
+    # 1. RMSNorm + standalone fused_rms_norm + standalone fused_residual_rms_norm
+    rn_ref = RMSNorm(eps=1e-6, affine=True, D=64, zero_centered=True).to(device=dev, dtype=param_dtype)
+    with torch.no_grad():
+        rn_ref.weight.normal_(0.0, 0.3)
+    rn_tri = copy.deepcopy(rn_ref)
+    prepare_fused_core_kernels(rn_tri, backend="triton")
+
+    x_r = torch.randn(2, 17, 64, device=dev, dtype=param_dtype, requires_grad=True)
+    x_t = x_r.detach().clone().requires_grad_()
+    with torch.autocast("cuda", dtype=amp_dtype):
+        yr = rn_ref(x_r)
+        yt = rn_tri(x_t)
+    assert yt.dtype == yr.dtype
+    torch.testing.assert_close(yt, yr, rtol=rtol, atol=atol)
+    g = torch.randn_like(yr)
+    (yr * g).sum().backward()
+    (yt * g).sum().backward()
+    torch.testing.assert_close(x_t.grad, x_r.grad, rtol=rtol * 2, atol=atol * 2)
+    torch.testing.assert_close(rn_tri.weight.grad, rn_ref.weight.grad, rtol=rtol * 2, atol=atol * 2)
+
+    # Standalone fused_rms_norm & fused_residual_rms_norm under autocast
+    xs = torch.randn(2, 17, 64, device=dev, dtype=param_dtype, requires_grad=True)
+    rs = torch.randn(2, 17, 64, device=dev, dtype=param_dtype, requires_grad=True)
+    ws = torch.randn(64, device=dev, dtype=param_dtype, requires_grad=True)
+    xsr, rsr, wsr = xs.detach().clone().requires_grad_(), rs.detach().clone().requires_grad_(), ws.detach().clone().requires_grad_()
+    with torch.autocast("cuda", dtype=amp_dtype):
+        y_rn_tri = fused_rms_norm(xs, ws, 1e-6, False)
+        y_rn_ref = torch.nn.functional.rms_norm(xsr, (64,), wsr, 1e-6)
+        y_res_tri, h_res_tri = fused_residual_rms_norm(xs, rs, ws, 1e-6, False)
+        h_res_ref = xsr + rsr
+        y_res_ref = torch.nn.functional.rms_norm(h_res_ref, (64,), wsr, 1e-6)
+    assert y_rn_tri.dtype == y_rn_ref.dtype
+    assert y_res_tri.dtype == y_res_ref.dtype and h_res_tri.dtype == h_res_ref.dtype
+    torch.testing.assert_close(y_rn_tri, y_rn_ref, rtol=rtol, atol=atol)
+    torch.testing.assert_close(y_res_tri, y_res_ref, rtol=rtol, atol=atol)
+    torch.testing.assert_close(h_res_tri, h_res_ref, rtol=rtol, atol=atol)
+
+    # 2. AdaLNZero under autocast
+    ad_ref = AdaLNZero(eps=1e-6, gate=True, D=64, D_cond=32).to(device=dev, dtype=param_dtype)
+    with torch.no_grad():
+        ad_ref.modulation.weight.normal_(0.0, 0.15)
+        ad_ref.modulation.bias.normal_(0.0, 0.15)
+    ad_tri = copy.deepcopy(ad_ref)
+    prepare_fused_core_kernels(ad_tri, backend="triton")
+    xa_r = torch.randn(2, 17, 64, device=dev, dtype=param_dtype, requires_grad=True)
+    ca_r = torch.randn(2, 32, device=dev, dtype=param_dtype, requires_grad=True)
+    xa_t, ca_t = xa_r.detach().clone().requires_grad_(), ca_r.detach().clone().requires_grad_()
+    with torch.autocast("cuda", dtype=amp_dtype):
+        yr, gr = ad_ref(xa_r, ca_r)
+        yt, gt = ad_tri(xa_t, ca_t)
+    assert yt.dtype == yr.dtype and gt.dtype == gr.dtype
+    torch.testing.assert_close(yt, yr, rtol=rtol, atol=atol)
+    torch.testing.assert_close(gt, gr, rtol=rtol, atol=atol)
+    ga = torch.randn_like(yr)
+    ((yr * ga).sum() + (gr * 0.1).sum()).backward()
+    ((yt * ga).sum() + (gt * 0.1).sum()).backward()
+    torch.testing.assert_close(xa_t.grad, xa_r.grad, rtol=rtol * 2, atol=atol * 2)
+    torch.testing.assert_close(ca_t.grad, ca_r.grad, rtol=rtol * 2, atol=atol * 2)
+
+    # 3. TransformerBlock (post_norm=True and post_norm=False) under autocast
+    for post_norm in (False, True):
+        blk_ref = TransformerBlock(
+            heads=4, mlp_ratio=2, activation="silu", norm="rms_norm", causal=True, dropout=0.0,
+            layer_scale=False, layer_scale_init=1e-5, eps=1e-6, D=64,
+            ffn_kind="swiglu", hidden=128, rope=True, bias=False, post_norm=post_norm,
+        ).to(device=dev, dtype=param_dtype)
+        blk_tri = copy.deepcopy(blk_ref)
+        prepare_fused_core_kernels(blk_tri, backend="triton")
+        xb_r = torch.randn(2, 17, 64, device=dev, dtype=param_dtype, requires_grad=True)
+        xb_t = xb_r.detach().clone().requires_grad_()
+        with torch.autocast("cuda", dtype=amp_dtype):
+            yr = blk_ref(xb_r)
+            yt = blk_tri(xb_t)
+        assert yt.dtype == yr.dtype
+        torch.testing.assert_close(yt, yr, rtol=rtol * 2, atol=atol * 2)
+        gb = torch.randn_like(yr) * 0.2
+        (yr * gb).sum().backward()
+        (yt * gb).sum().backward()
+        torch.testing.assert_close(xb_t.grad, xb_r.grad, rtol=rtol * 3, atol=atol * 3)
+
+

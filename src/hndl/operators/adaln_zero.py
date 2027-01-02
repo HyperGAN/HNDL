@@ -122,7 +122,7 @@ class AdaLNZero(nn.Module):
             shift, scale = params.chunk(2, dim=-1)
         fused = getattr(self, "_hndl_fused_core", None)
         if fused is not None and fused.can_use(
-            self, x, shift, scale, extra_modules=(self.modulation,)
+            self, x, shift, scale, extra_modules=(self.modulation,), for_norm=True
         ):
             fused.mark_triton(self)
             out = fused.adaln_zero_mod(x, shift, scale, self.eps)
