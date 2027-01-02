@@ -83,6 +83,45 @@ to generated execution when capture is unsupported or exceeds the memory budget.
 CPU and training calls use generated execution. This opt-in tuning adds warmup
 and measurement work to the first call.
 
+## Unified preparation, IR optimization, kernels, and compilation
+
+`model.prepare(...)` is the single unified HNDL execution entry point returning
+a `PreparedNetwork` that shares the source model's live parameters, `state_dict`
+keys, hooks, and optimizer state:
+
+```python
+fast = model.prepare(
+    optimize=True,                  # training-safe ResolvedPlan IR passes (False | True | dict)
+    backend="compile",              # "generated" | "cuda_graph" | "compile" | "auto"
+    compile_mode="reduce-overhead", # "default" | "reduce-overhead" | "max-autotune-no-cudagraphs" | "max-autotune"
+    regional=True,                  # compile each unique repeated block template once (O(1) compile time)
+    kernels="auto",                 # "auto" | "triton" | "reference" | "<provider>" | {op: backend}
+    verify="epoch",                 # "strict" (default) | "epoch" (O(1) per-call guard check)
+)
+```
+
+- **`optimize=True` (or dict of IR pass options):** applies training-safe
+  `ResolvedPlan` IR passes (horizontal sibling/QKV/SwiGLU/AdaLN projection
+  fusion, tied chunk pipeline vectorization, graph-wide RoPE/mask table
+  hoisting, algebraic simplification, and residual-norm/gated-residual fusion)
+  and exposes `.optimization_report`. When combined with `backend="compile"`,
+  IR optimization composes first before FX lowering and regional compilation.
+- **`backend="compile"`:** lowers the (optionally IR-optimized) graph directly
+  to a `torch.fx.GraphModule` (exposed as `.fx_graph`), detects structurally
+  isomorphic repeated blocks (`regional=True`) to compile each unique block
+  template once via meta-device `torch.func.functional_call`, and exposes
+  `.compile_stats`. PyTorch's native `nn.Module.compile(...)` is never shadowed
+  on `GraphModule` or `Network`.
+- **`kernels=`:** configures the unified `hndl.kernels` provider registry
+  (`explicit -> EXTERNAL_SOTA -> BUILTIN_TRITON -> reference`), including
+  built-in Triton fused scans (`mamba2`, `mamba3`, `delta_scan`,
+  `gated_delta_attention`), built-in Triton zero-sync grouped MoE (`moe`), and
+  optional auto-detecting SOTA adapters (`fla`, `liger`, `quack`, `helion`,
+  `flash_attn`, `flashinfer`). Pass `kernels="triton"` to select built-in
+  Triton providers directly, or `kernels="reference"` for pure PyTorch.
+- **`verify="epoch"`:** checks preparation epoch and watch generation in O(1)
+  time instead of re-verifying all module stores on every call (`verify="strict"`).
+
 ## Measuring a preparation
 
 Measure startup separately from warmed execution. For CUDA, synchronize around

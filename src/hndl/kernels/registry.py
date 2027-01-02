@@ -49,6 +49,7 @@ __all__ = [
     "kernel_diagnostics",
     "has_kernel_dispatch",
     "dispatch_kernel",
+    "prepare_kernels_for_compile",
 ]
 
 SUPPORTED_OPS: frozenset[str] = frozenset({
@@ -60,12 +61,14 @@ SUPPORTED_OPS: frozenset[str] = frozenset({
     "attention",
     "sdpa",
     "mamba2",
+    "mamba3",
     "delta_scan",
     "gated_delta_attention",
     "linear_attention",
+    "moe",
 })
 
-_RESERVED_BACKEND_NAMES: frozenset[str] = frozenset({"auto", "reference"})
+_RESERVED_BACKEND_NAMES: frozenset[str] = frozenset({"auto", "reference", "triton"})
 
 _functorch_active = getattr(torch._C, "_are_functorch_transforms_active", lambda: False)
 
@@ -157,6 +160,9 @@ def _detect_hooks(owner: nn.Module | None, extra_modules: Sequence[nn.Module] = 
 def _detect_forward_ad(tensors: Sequence[torch.Tensor]) -> bool:
     if _is_jvp_scope_active():
         return True
+    if not torch.compiler.is_compiling():
+        if getattr(torch.autograd.forward_ad, "_current_level", -1) >= 0:
+            return True
     for tensor in tensors:
         if torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None:
             return True
@@ -310,6 +316,10 @@ class BaseKernelProvider:
 
     def is_available(self) -> bool:
         return False
+
+    def ensure_loaded(self) -> Any:
+        """Optional hook to preload lazy kernel modules before ``torch.compile``."""
+        return None
 
     def check_common(
         self,
@@ -587,6 +597,52 @@ def resolve_kernel(
             extra_modules=extra_modules,
         )
 
+    if backend == "triton":
+        candidates = tuple(
+            p
+            for p in _REGISTRY.candidates_for_op(op_name, ctx)
+            if int(getattr(p, "tier", 0)) == int(ProviderTier.BUILTIN_TRITON)
+        )
+        attempted: list[tuple[str, str]] = []
+        available_reasons: list[tuple[str, str]] = []
+        for provider in candidates:
+            if not provider.is_available():
+                attempted.append((provider.name, _provider_unavailable_reason(provider)))
+                continue
+            ok, reason = provider.supports(op_name, ctx)
+            if not ok:
+                reason_text = reason or "unsupported context"
+                attempted.append((provider.name, reason_text))
+                available_reasons.append((provider.name, reason_text))
+                continue
+            kernel = provider.get_kernel(op_name, ctx)
+            return KernelResolution(
+                op_name=op_name,
+                provider_name=provider.name,
+                kernel=kernel,
+                provider=provider,
+                tier=int(getattr(provider, "tier", ProviderTier.BUILTIN_TRITON)),
+                fallback_reason=None,
+                attempted=tuple(attempted),
+            )
+        if available_reasons:
+            summary = "; ".join(f"{name}: {reason}" for name, reason in available_reasons)
+        elif candidates:
+            summary = f"no available built-in Triton provider for op '{op_name}'"
+        else:
+            summary = f"no built-in Triton provider for op '{op_name}'"
+        if strict:
+            raise RuntimeError(f"Kernel provider 'triton' unavailable for {op_name!r}: {summary}")
+        return KernelResolution(
+            op_name=op_name,
+            provider_name="reference",
+            kernel=None,
+            provider=None,
+            tier=int(ProviderTier.REFERENCE),
+            fallback_reason=summary,
+            attempted=tuple(attempted),
+        )
+
     if backend != "auto":
         provider = _REGISTRY.get(backend)
         if provider is None:
@@ -685,8 +741,59 @@ def _validate_backend_name(backend: str) -> None:
     if backend in _RESERVED_BACKEND_NAMES:
         return
     if _REGISTRY.get(backend) is None:
-        known = ", ".join(sorted(("auto", "reference", *_REGISTRY.names())))
+        known = ", ".join(sorted(("auto", "reference", "triton", *_REGISTRY.names())))
         raise ValueError(f"Unknown kernel backend {backend!r}; expected one of: {known}")
+
+
+_MODULE_CLASS_TO_OP: dict[str, str] = {
+    "Mamba2": "mamba2",
+    "Mamba3": "mamba3",
+    "DeltaScan": "delta_scan",
+    "GatedDeltaAttention": "gated_delta_attention",
+    "MixtureOfExperts": "moe",
+    "MoEBlockModule": "moe",
+}
+
+
+def prepare_kernels_for_compile(model: nn.Module) -> None:
+    """Preload lazy compile-safe built-in kernel modules for ops present in ``model``.
+
+    Safe to call on CPU or ``reference``-configured models: never imports Triton
+    unless CUDA is available, the model has a matching op whose requested kernel
+    backend is not ``"reference"``, and the provider is available.
+    """
+    if not torch.cuda.is_available():
+        return
+    needed_ops: set[str] = set()
+    has_cuda_tensor = False
+    for p in model.parameters():
+        if p.device.type == "cuda":
+            has_cuda_tensor = True
+            break
+    if not has_cuda_tensor:
+        for b in model.buffers():
+            if b.device.type == "cuda":
+                has_cuda_tensor = True
+                break
+    for child in model.modules():
+        op_name = _MODULE_CLASS_TO_OP.get(type(child).__name__)
+        if op_name is None:
+            continue
+        req, _ = _requested_backend(child, op_name)
+        if req == "reference":
+            continue
+        # Only preload for modules already on CUDA, or parameterless ops (e.g. DeltaScan)
+        # when explicitly targeting triton or when any tensor in the model is on CUDA.
+        if has_cuda_tensor or req == "triton" or (op_name == "delta_scan" and next(child.parameters(), None) is None):
+            needed_ops.add(op_name)
+    if not needed_ops:
+        return
+    for op_name in needed_ops:
+        for provider in _REGISTRY.candidates_for_op(op_name):
+            if getattr(provider, "supports_compile", False) and provider.is_available():
+                ensure = getattr(provider, "ensure_loaded", None)
+                if callable(ensure):
+                    ensure()
 
 
 def configure_kernels(
@@ -717,6 +824,8 @@ def configure_kernels(
             child._hndl_kernel_ops = dict(validated_map)
             child._hndl_kernel_provider = "reference"
             child._hndl_kernel_fallback_reason = None
+        if any(v != "reference" for v in validated_map.values()):
+            prepare_kernels_for_compile(model)
         return model
 
     _validate_backend_name(backend)
@@ -734,6 +843,8 @@ def configure_kernels(
             child.__dict__.pop("_hndl_kernel_ops", None)
         child._hndl_kernel_provider = "reference"
         child._hndl_kernel_fallback_reason = None
+    if backend != "reference":
+        prepare_kernels_for_compile(model)
     return model
 
 
@@ -834,6 +945,18 @@ def dispatch_kernel(
                 _set_diagnostics(owner, "reference", f"no available provider for op '{op_name}'")
             return False, None
         strict = False
+    elif requested == "triton":
+        has_triton_op = any(
+            int(getattr(p, "tier", 0)) == int(ProviderTier.BUILTIN_TRITON)
+            for p in _REGISTRY._by_op.get(op_name, ())
+        )
+        if not has_triton_op:
+            reason = f"no built-in Triton provider for op '{op_name}'"
+            _set_diagnostics(owner, "reference", reason)
+            if explicit_for_op:
+                raise RuntimeError(f"Kernel provider 'triton' unavailable for {op_name!r}: {reason}")
+            return False, None
+        strict = True
     else:
         provider = _REGISTRY.get(requested)
         if provider is None:

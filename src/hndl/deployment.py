@@ -67,11 +67,12 @@ _DERIVED_TABLES = {
     "hndl.operators.sinusoidal_embed": {"_freq_cache"},
 }
 _PREPARED_METADATA = frozenset({
-    "_hndl_packed_layouts", "_hndl_packing_blocked", "_hndl_attention_masks", "_hndl_attention_failures",
+    "_hndl_packed_layouts", "_hndl_packing_blocked", "_hndl_project_cache",
+    "_hndl_attention_masks", "_hndl_attention_failures",
     "_hndl_attention_backend", "_hndl_attention_fallback_reason", "_hndl_attention_softcap",
     "_hndl_packing_owner", "_hndl_packing_module_id",
     "_hndl_kernel_requested", "_hndl_kernel_ops", "_hndl_kernel_provider", "_hndl_kernel_fallback_reason",
-    "_hndl_scan_backend", "_hndl_scan_backend_used", "_hndl_scan_fallback_reason",
+    "_hndl_triton_moe",
 })
 
 
@@ -120,6 +121,14 @@ def _source(value):
         return None
 
 
+_IGNORED_FUNCTION_GLOBALS = frozenset({
+    ("hndl.operators._attention_backend", "_compiled_flex"),
+    ("hndl.operators._attention_backend", "_DEVICE_CAP_CACHE"),
+    ("hndl.operators.moe", "_CUDA_ASYNC_GROUPED_MM"),
+    ("hndl.operators._packing", "_layout_storage_matches_const"),
+})
+
+
 def _semantic(value, seen=None):
     """Fingerprint Python settings, closures, and custom callable behavior."""
     import torch
@@ -163,8 +172,7 @@ def _semantic(value, seen=None):
     if inspect.isfunction(value):
         globals_used = {name: value.__globals__[name] for name in value.__code__.co_names
                         if name in value.__globals__ and not name.startswith("__")
-                        and not (value.__module__ == "hndl.operators._attention_backend"
-                                 and name == "_compiled_flex")}
+                        and (value.__module__, name) not in _IGNORED_FUNCTION_GLOBALS}
         return {"function": f"{value.__module__}.{value.__qualname__}",
                 "code": _semantic(value.__code__, seen), "source": _source(value),
                 "defaults": _semantic(value.__defaults__, seen),

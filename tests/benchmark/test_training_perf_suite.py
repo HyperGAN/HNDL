@@ -2,11 +2,12 @@
 
 Opt-in ``@pytest.mark.benchmark`` suite comparing full **training steps**
 (forward + backward + exact output & gradient parity on untrained random weights!)
-across 4 execution paths:
+across 5 execution paths:
   1. ``hndl_eager``      — baseline HNDL ``GraphModule`` (``reference`` kernels)
-  2. ``hndl_compile``    — optimized HNDL (``auto`` kernel providers + ``prepare`` + ``torch.compile``)
-  3. ``pytorch_eager``   — weight-matched handwritten PyTorch ``nn.Module`` (eager)
-  4. ``pytorch_compile`` — weight-matched handwritten PyTorch ``nn.Module`` (``torch.compile``)
+  2. ``hndl_compile``    — prepared HNDL (``auto`` kernels + ``prepare`` + ``torch.compile``)
+  3. ``hndl_stacked``    — unified stacked HNDL (``model.prepare(optimize=True, backend="compile", compile_mode="reduce-overhead", kernels="auto", verify="epoch")``)
+  4. ``pytorch_eager``   — weight-matched handwritten PyTorch ``nn.Module`` (eager)
+  5. ``pytorch_compile`` — weight-matched handwritten PyTorch ``nn.Module`` (``torch.compile``)
 
 Canonical workloads (all bfloat16 on CUDA):
   1. 12-Layer LLaMA (``B=4, T=256, D=768, GQA 12:4, RoPE, SwiGLU 2048, bf16``)
@@ -1075,15 +1076,28 @@ def test_training_perf_and_parity_suite(builder, benchmark_min_time):
     he_mean_out_diff = float((he_out - pt_out).abs().mean().item())
     he_grad_diff = max(_max_diff_list(he_pgrads, pt_pgrads), _max_diff_list(he_igrads, pt_igrads))
 
-    # Optimized HNDL path: auto kernel providers + generated prepared export module + torch.compile
-    configure_kernels(hndl_model, backend="auto")
-    prepared_hndl = hndl_model.prepare(backend="generated")
+    # Prepared + torch.compile HNDL path
+    prepared_hndl = hndl_model.prepare(backend="generated", kernels="auto")
     hndl_compiled_fn = torch.compile(prepared_hndl._export_module, fullgraph=True)
     hc_out, hc_pgrads, hc_igrads = _run_parity_step(hndl_compiled_fn, hndl_params, inputs, target_weight)
     assert hc_out.isfinite().all()
     hc_out_diff = float((hc_out - pt_out).abs().max().item())
     hc_mean_out_diff = float((hc_out - pt_out).abs().mean().item())
     hc_grad_diff = max(_max_diff_list(hc_pgrads, pt_pgrads), _max_diff_list(hc_igrads, pt_igrads))
+
+    # Unified stacked HNDL path: IR optimizer + regional FX compile + reduce-overhead + auto Triton kernels + epoch verify
+    hndl_stacked = hndl_model.prepare(
+        optimize=True,
+        backend="compile",
+        compile_mode="reduce-overhead",
+        kernels="auto",
+        verify="epoch",
+    )
+    hs_out, hs_pgrads, hs_igrads = _run_parity_step(hndl_stacked, hndl_params, inputs, target_weight)
+    assert hs_out.isfinite().all()
+    hs_out_diff = float((hs_out - pt_out).abs().max().item())
+    hs_mean_out_diff = float((hs_out - pt_out).abs().mean().item())
+    hs_grad_diff = max(_max_diff_list(hs_pgrads, pt_pgrads), _max_diff_list(hs_igrads, pt_igrads))
 
     # Compiled handwritten PyTorch path
     pt_compiled_fn = torch.compile(pt_model, fullgraph=True)
@@ -1100,6 +1114,11 @@ def test_training_perf_and_parity_suite(builder, benchmark_min_time):
         f"{name} hndl_compile mean out diff {hc_mean_out_diff} > {compile_mean_out_tol}"
     )
     assert hc_grad_diff <= compile_grad_tol, f"{name} hndl_compile grad diff {hc_grad_diff} > {compile_grad_tol}"
+    assert hs_out_diff <= compile_out_tol, f"{name} hndl_stacked out diff {hs_out_diff} > {compile_out_tol}"
+    assert hs_mean_out_diff <= compile_mean_out_tol, (
+        f"{name} hndl_stacked mean out diff {hs_mean_out_diff} > {compile_mean_out_tol}"
+    )
+    assert hs_grad_diff <= compile_grad_tol, f"{name} hndl_stacked grad diff {hs_grad_diff} > {compile_grad_tol}"
     assert pc_out_diff <= compile_out_tol, f"{name} pytorch_compile out diff {pc_out_diff} > {compile_out_tol}"
     assert pc_mean_out_diff <= compile_mean_out_tol, (
         f"{name} pytorch_compile mean out diff {pc_mean_out_diff} > {compile_mean_out_tol}"
@@ -1107,7 +1126,13 @@ def test_training_perf_and_parity_suite(builder, benchmark_min_time):
     assert pc_grad_diff <= compile_grad_tol, f"{name} pytorch_compile grad diff {pc_grad_diff} > {compile_grad_tol}"
 
     # Free parity tensors before isolated latency & peak VRAM measurements.
-    del pt_out, pt_pgrads, pt_igrads, he_out, he_pgrads, he_igrads, hc_out, hc_pgrads, hc_igrads, pc_out, pc_pgrads, pc_igrads
+    del (
+        pt_out, pt_pgrads, pt_igrads,
+        he_out, he_pgrads, he_igrads,
+        hc_out, hc_pgrads, hc_igrads,
+        hs_out, hs_pgrads, hs_igrads,
+        pc_out, pc_pgrads, pc_igrads,
+    )
 
     # ---- 2. Isolated Latency & Peak VRAM Benchmarks ----
     # Move inactive model to CPU so peak_vram_mib reflects only the benchmarked model + activations/grads.
@@ -1123,6 +1148,10 @@ def test_training_perf_and_parity_suite(builder, benchmark_min_time):
     configure_kernels(hndl_model, backend="auto")
     hc_us, hc_mean_us, hc_vram = _benchmark_training_path(
         hndl_compiled_fn, hndl_model, inputs, target_weight, device, benchmark_min_time
+    )
+
+    hs_us, hs_mean_us, hs_vram = _benchmark_training_path(
+        hndl_stacked, hndl_model, inputs, target_weight, device, benchmark_min_time
     )
 
     hndl_model.to("cpu")
@@ -1157,6 +1186,16 @@ def test_training_perf_and_parity_suite(builder, benchmark_min_time):
             "max_out_diff": hc_out_diff,
             "mean_out_diff": hc_mean_out_diff,
             "max_grad_diff": hc_grad_diff,
+        },
+        {
+            "path": "hndl_stacked",
+            "latency_us": round(hs_us, 2),
+            "mean_us": round(hs_mean_us, 2),
+            "speedup_vs_hndl_eager": round(he_us / hs_us, 4),
+            "peak_vram_mib": round(hs_vram, 2),
+            "max_out_diff": hs_out_diff,
+            "mean_out_diff": hs_mean_out_diff,
+            "max_grad_diff": hs_grad_diff,
         },
         {
             "path": "pytorch_eager",

@@ -231,12 +231,22 @@ def test_builtin_providers_registered_and_dormant_when_absent(monkeypatch):
         "flash_attn",
         "flash_attn_interface",
         "flashinfer",
+        "triton",
     ):
         monkeypatch.setitem(sys.modules, pkg, None)
     reset_probe_cache()
 
     registered = available_providers(include_unavailable=True)
-    for expected in ("fla", "liger", "quack", "helion", "flash_attn", "flashinfer"):
+    for expected in (
+        "fla",
+        "liger",
+        "quack",
+        "helion",
+        "flash_attn",
+        "flashinfer",
+        "triton_scans",
+        "triton_moe",
+    ):
         assert expected in registered
         prov = get_provider(expected)
         assert isinstance(prov, KernelProvider)
@@ -246,6 +256,10 @@ def test_builtin_providers_registered_and_dormant_when_absent(monkeypatch):
     rows = {row["name"]: row for row in list_providers()}
     assert rows["fla"]["available"] is False
     assert "not installed" in rows["fla"]["unavailable_reason"]
+    assert rows["triton_scans"]["tier"] == int(ProviderTier.BUILTIN_TRITON)
+    assert rows["triton_moe"]["tier"] == int(ProviderTier.BUILTIN_TRITON)
+    assert rows["triton_scans"]["supports_compile"] is True
+    assert rows["triton_moe"]["supports_compile"] is True
 
 
 def test_register_provider_validation_and_temporary_provider():
@@ -392,6 +406,12 @@ def test_priority_precedence_chain_and_fallback_cascade():
 
         # 4. Explicit BUILTIN_TRITON overrides EXTERNAL_SOTA even when D=16!
         configure_kernels(mod16, backend="test_builtin_triton")
+        _ = mod16(x16)
+        assert calls[-1] == "test_builtin_triton"
+        assert mod16._hndl_kernel_provider == "test_builtin_triton"
+
+        # 4b. Tier selector backend="triton" skips EXTERNAL_SOTA and picks BUILTIN_TRITON!
+        configure_kernels(mod16, backend="triton")
         _ = mod16(x16)
         assert calls[-1] == "test_builtin_triton"
         assert mod16._hndl_kernel_provider == "test_builtin_triton"

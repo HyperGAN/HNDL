@@ -174,9 +174,17 @@ class _VersionGuard(torch.autograd.Function):
         return gradient, *(None for _ in parameters)
 
 
-@torch._dynamo.assume_constant_result
-def _layout_storage_matches_const(layout):
+def _layout_storage_matches_raw(layout):
     return layout.storage_matches()
+
+
+_layout_storage_matches_const = _layout_storage_matches_raw
+
+
+def _ensure_compile_packing_guard():
+    global _layout_storage_matches_const
+    if _layout_storage_matches_const is _layout_storage_matches_raw:
+        _layout_storage_matches_const = torch._dynamo.assume_constant_result(_layout_storage_matches_raw)
 
 
 def _signature(parameters):
@@ -559,6 +567,7 @@ def prepare_packed(module, *, trusted=False):
     parameters sharing storage keep their existing layout. Hooks on individual
     projections continue to run via the plain path.
     """
+    _ensure_compile_packing_guard()
     named = tuple(module.named_parameters(remove_duplicate=False))
     counts = Counter(id(p) for _, p in named)
     storage_ids = {}

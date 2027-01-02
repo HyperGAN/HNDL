@@ -718,11 +718,29 @@ class MoEBlockModule(nn.Module):
                     and flat_x.ndim == 2
                     and not flat_consts
                     and len(self._expert_output_shape) == 1
-                    and getattr(self, "_hndl_triton_moe", True)
                 ):
-                    from .kernels._triton_moe import can_use_triton_moe, fused_moe_routing
+                    from .kernels._dispatch import has_kernel_dispatch
 
-                    use_fused_permute = can_use_triton_moe(flat_x.device, flat_x.dtype)
+                    if has_kernel_dispatch("moe", self):
+                        from .kernels.registry import _requested_backend, resolve_kernel
+
+                        req, _ = _requested_backend(self, "moe")
+                        res = resolve_kernel(
+                            "moe",
+                            backend=req,
+                            tensors=(flat_x,),
+                            kwargs={"compute_dtype": flat_x.dtype, "dispatch": self._dispatch},
+                            owner=self,
+                            strict=False,
+                        )
+                        if res.provider_name == "triton_moe" and res.provider is not None:
+                            triton_moe_mod = res.provider.ensure_loaded()
+                            if triton_moe_mod is not None and triton_moe_mod.can_use_triton_moe(
+                                flat_x.device, flat_x.dtype
+                            ):
+                                fused_moe_routing = triton_moe_mod.fused_moe_routing
+                                can_use_triton_moe = triton_moe_mod.can_use_triton_moe
+                                use_fused_permute = True
                 if use_fused_permute:
                     offsets, inv_order, sort_order = fused_moe_routing(top_idx, self.num_experts)
                     routed_x = torch.ops.hndl.moe_permute(flat_x, sort_order, inv_order, None, int(self.top_k))
@@ -2348,54 +2366,70 @@ class GraphModule(nn.Module):
             self._notify_prepared()
         return self
 
-    def prepare(self, example_inputs=None, *, backend="generated", max_graphs=4,
-                max_graph_bytes=256 * 1024 * 1024, clone_outputs=True, pack=False,
-                attention_backend="reference", verify="strict", optimize=False):
-        """Prepare a generated or CUDA graph executor sharing these parameters.
+    def prepare(
+        self,
+        example_inputs=None,
+        *,
+        backend="generated",
+        optimize=False,
+        kernels="auto",
+        pack=False,
+        attention_backend="reference",
+        verify="strict",
+        max_graphs=4,
+        max_graph_bytes=256 * 1024 * 1024,
+        clone_outputs=True,
+        compile_mode="default",
+        regional=True,
+        fullgraph=True,
+        dynamic=None,
+        compile_backend="inductor",
+        compile_options=None,
+        fallback=True,
+        warn_on_fallback=True,
+    ):
+        """Prepare an optimized, compiled, or CUDA-graph executor sharing these parameters.
 
-        Example inputs are an ordered tuple or a mapping of input names. CUDA
-        graph execution requires eval mode inside no_grad or inference_mode.
-        Direct structural edits require rebind_state() before using a prepared
-        executor; ordinary optimizer updates preserve its parameter references.
-        ``verify="strict"`` (default) checks module stores on every call;
-        ``verify="epoch"`` checks preparation epoch and registration generation
-        in O(1) time. Pass ``optimize=True`` (or a mapping of optimizer options)
-        to apply training-safe ``ResolvedPlan`` IR passes.
+        This is the single unified HNDL execution preparation path:
+
+        - ``backend="generated"`` (default): straight-line generated PyTorch executor.
+        - ``backend="cuda_graph"``: captured CUDA graph replay (requires eval + no_grad/inference_mode).
+        - ``backend="compile"``: direct FX lowering + optional regional block compilation via ``torch.compile``.
+        - ``backend="auto"``: selects between generated and CUDA graph replay on eligible inference calls.
+        - ``optimize=True`` (or dict of IR pass options): applies training-safe ``ResolvedPlan`` IR
+          optimization passes; composes before FX lowering/compilation when ``backend="compile"``.
+        - ``kernels="auto"`` (or ``"triton"``, ``"reference"``, a provider name, or ``{op: backend}``):
+          configures the unified ``hndl.kernels`` provider dispatch chain.
+        - ``verify="strict"`` (default) checks module stores on every call; ``verify="epoch"`` checks
+          preparation epoch and registration generation in O(1) time.
         """
         from .prepared import PreparedNetwork
         return PreparedNetwork(
-            self, example_inputs, backend=backend, max_graphs=max_graphs,
-            max_graph_bytes=max_graph_bytes, clone_outputs=clone_outputs,
-            pack=pack, attention_backend=attention_backend, verify=verify,
-            optimize=optimize)
-
-    def optimize(self, **options):
-        """Return a training-safe IR-optimized executor sharing these parameters."""
-        from .optimize import optimize as _optimize
-        return _optimize(self, **options)
+            self,
+            example_inputs,
+            backend=backend,
+            optimize=optimize,
+            kernels=kernels,
+            pack=pack,
+            attention_backend=attention_backend,
+            verify=verify,
+            max_graphs=max_graphs,
+            max_graph_bytes=max_graph_bytes,
+            clone_outputs=clone_outputs,
+            compile_mode=compile_mode,
+            regional=regional,
+            fullgraph=fullgraph,
+            dynamic=dynamic,
+            compile_backend=compile_backend,
+            compile_options=compile_options,
+            fallback=fallback,
+            warn_on_fallback=warn_on_fallback,
+        )
 
     def prepare_for_export(self, example_inputs=None, **options):
         """Return a non-mutating static-export copy lowered for ``torch.export`` / ONNX."""
         from .export import prepare_for_export
         return prepare_for_export(self, example_inputs, **options)
-
-    def compile(self, *, mode="default", regional=True, fullgraph=True, dynamic=None,
-                backend="inductor", options=None, fallback=True, disable=False,
-                warn_on_fallback=True):
-        """Compile this graph via direct FX lowering and optional regional block compilation."""
-        from .compile import compile as _compile_graph
-        return _compile_graph(
-            self,
-            mode=mode,
-            regional=regional,
-            fullgraph=fullgraph,
-            dynamic=dynamic,
-            backend=backend,
-            options=options,
-            fallback=fallback,
-            disable=disable,
-            warn_on_fallback=warn_on_fallback,
-        )
 
     def export(self, directory, example_inputs, **options):
         """Compile and cache an inference deployment package (AOTInductor)."""

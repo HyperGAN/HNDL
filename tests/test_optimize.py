@@ -19,12 +19,15 @@ from hndl.optimize import (
     DerivedTableHoistingPass,
     HorizontalLinearFusionPass,
     OptimizationReport,
-    OptimizedNetwork,
     PassManager,
     analyze_plan,
-    optimize,
 )
+from hndl.prepared import PreparedNetwork
 from hndl.torch import DTYPES, InferenceCache, build
+
+
+def _prepare_opt(model, **options):
+    return PreparedNetwork(model, optimize=options if options else True)
 
 NETWORKS_DIR = pathlib.Path(__file__).resolve().parent.parent / "examples" / "networks"
 TARGET_RECIPES = (
@@ -159,25 +162,27 @@ def test_public_api_and_static_analyze_plan():
     for expected_pass in ("vectorize_chunks", "horizontal_linear", "cross_node_fusion", "hoist_tables"):
         assert expected_pass in static_report.passes_applied
 
-    # Both hndl.optimize(model), optimize(model), and model.optimize() produce identical reports.
-    opt1 = hndl.optimize(copy.deepcopy(model))
-    opt2 = optimize(copy.deepcopy(model))
-    opt3 = copy.deepcopy(model).optimize()
-    for opt in (opt1, opt2, opt3):
-        assert isinstance(opt, OptimizedNetwork)
-        assert opt.report == opt.plan_report
-        assert opt.report.original_node_count == static_report.original_node_count
-        assert opt.report.optimized_node_count == static_report.optimized_node_count
-        assert opt.passes_applied == opt.report.passes_applied
-        assert "OptimizationReport:" in opt.report.summary()
-        d = opt.report.to_dict()
+    # Unified single prepare(optimize=True) API; no competing model._prepare_opt() or hndl.optimize.
+    assert not hasattr(model, "optimize")
+    assert "optimize" not in hndl.__all__
+
+    opt1 = copy.deepcopy(model).prepare(optimize=True)
+    opt2 = PreparedNetwork(copy.deepcopy(model), optimize=True)
+    for opt in (opt1, opt2):
+        assert isinstance(opt, PreparedNetwork)
+        assert opt.optimization_report == opt.plan_report
+        assert opt.optimization_report.original_node_count == static_report.original_node_count
+        assert opt.optimization_report.optimized_node_count == static_report.optimized_node_count
+        assert opt.optimization_report.passes_applied == static_report.passes_applied
+        assert "OptimizationReport:" in opt.optimization_report.summary()
+        d = opt.optimization_report.to_dict()
         assert d["original_node_count"] == 82
-        assert isinstance(opt.source_code, str) and "def forward(" in opt.source_code
+        assert isinstance(opt._export_module.source_code, str) and "def forward(" in opt._export_module.source_code
 
     # Custom pass list and error handling.
-    opt_only_vec = optimize(copy.deepcopy(model), passes=["vectorize_chunks"])
-    assert opt_only_vec.passes_applied == ("vectorize_chunks",)
-    assert opt_only_vec.report.optimized_node_count == 82 - 26
+    opt_only_vec = copy.deepcopy(model).prepare(optimize={"passes": ["vectorize_chunks"]})
+    assert opt_only_vec.optimization_report.passes_applied == ("vectorize_chunks",)
+    assert opt_only_vec.optimization_report.optimized_node_count == 82 - 26
 
     pm = PassManager([
         AlgebraicSimplificationPass(),
@@ -187,13 +192,13 @@ def test_public_api_and_static_analyze_plan():
         DerivedTableHoistingPass(),
     ])
     assert len(pm.passes) == 5
-    opt_pm = optimize(copy.deepcopy(model), passes=pm.passes)
-    assert opt_pm.report.optimized_node_count == static_report.optimized_node_count
+    opt_pm = copy.deepcopy(model).prepare(optimize={"passes": pm.passes})
+    assert opt_pm.optimization_report.optimized_node_count == static_report.optimized_node_count
 
     with pytest.raises(HNDLError, match="Unknown optimization pass"):
-        optimize(copy.deepcopy(model), passes=["nonexistent_pass"])
+        copy.deepcopy(model).prepare(optimize={"passes": ["nonexistent_pass"]})
     with pytest.raises(HNDLError):
-        optimize(nn.Linear(4, 4))
+        PreparedNetwork(nn.Linear(4, 4), optimize=True)
     with pytest.raises(HNDLError):
         analyze_plan("not_a_plan")  # type: ignore[arg-type]
 
@@ -233,10 +238,10 @@ def test_pass1_horizontal_sibling_linear_variants():
     """
     plan = hndl.resolve(src, input_shape=("B", 8, 32), output_shape=("B", 8, 144))
     ref = _build_cpu(plan)
-    opt = optimize(copy.deepcopy(ref))
-    hl_records = [f for f in opt.report.fusions if f.kind == "horizontal_linear"]
+    opt = _prepare_opt(copy.deepcopy(ref))
+    hl_records = [f for f in opt.optimization_report.fusions if f.kind == "horizontal_linear"]
     assert len(hl_records) == 3  # (q,k,v), (nb_a,nb_b), (eq1,eq2)
-    assert opt.report.nodes_eliminated == 4
+    assert opt.optimization_report.nodes_eliminated == 4
 
     inputs = _make_inputs(plan, batch=3)
     _assert_fwd_bwd_parity(ref, opt, inputs)
@@ -266,8 +271,8 @@ def test_pass1_horizontal_tied_and_mixed_trainable_and_unsafe_skips():
     """
     plan = hndl.resolve(src_tied, input_shape=("B", 6, 16), output_shape=("B", 6, 48))
     ref = _build_cpu(plan)
-    opt = optimize(copy.deepcopy(ref))
-    assert any(f.kind == "horizontal_linear" for f in opt.report.fusions)
+    opt = _prepare_opt(copy.deepcopy(ref))
+    assert any(f.kind == "horizontal_linear" for f in opt.optimization_report.fusions)
     inputs = _make_inputs(plan, batch=2)
     _assert_fwd_bwd_parity(ref, opt, inputs)
     assert opt.source.nodes["n_lin_c"].weight.grad is None
@@ -285,8 +290,8 @@ def test_pass1_horizontal_tied_and_mixed_trainable_and_unsafe_skips():
     """
     plan_s = hndl.resolve(src_special, input_shape=("B", 4, 16), output_shape=("B", 4, 96))
     ref_s = _build_cpu(plan_s)
-    opt_s = optimize(copy.deepcopy(ref_s))
-    assert not any(f.kind == "horizontal_linear" for f in opt_s.report.fusions)
+    opt_s = _prepare_opt(copy.deepcopy(ref_s))
+    assert not any(f.kind == "horizontal_linear" for f in opt_s.optimization_report.fusions)
     _assert_fwd_bwd_parity(ref_s, opt_s, _make_inputs(plan_s, batch=2))
 
 
@@ -299,8 +304,8 @@ def test_pass1_horizontal_linear_swiglu_alignment():
     """
     plan = hndl.resolve(src_aligned, input_shape=("B", 6, 32), output_shape=("B", 6, 48))
     ref = _build_cpu(plan)
-    opt = optimize(copy.deepcopy(ref))
-    assert any(f.kind == "horizontal_linear_swiglu" for f in opt.report.fusions)
+    opt = _prepare_opt(copy.deepcopy(ref))
+    assert any(f.kind == "horizontal_linear_swiglu" for f in opt.optimization_report.fusions)
     _assert_fwd_bwd_parity(ref, opt, _make_inputs(plan, batch=2))
 
     # Unaligned linear (1) + aligned SwiGLU (hidden=32) does NOT create N=65 GEMM; SwiGLU still fuses gate+up.
@@ -311,9 +316,9 @@ def test_pass1_horizontal_linear_swiglu_alignment():
     """
     plan_u = hndl.resolve(src_unaligned, input_shape=("B", 6, 32), output_shape=("B", 6, 32))
     ref_u = _build_cpu(plan_u)
-    opt_u = optimize(copy.deepcopy(ref_u))
-    assert not any(f.kind == "horizontal_linear_swiglu" for f in opt_u.report.fusions)
-    assert any(f.kind == "intra_swiglu_gate_up" for f in opt_u.report.fusions)
+    opt_u = _prepare_opt(copy.deepcopy(ref_u))
+    assert not any(f.kind == "horizontal_linear_swiglu" for f in opt_u.optimization_report.fusions)
+    assert any(f.kind == "intra_swiglu_gate_up" for f in opt_u.optimization_report.fusions)
     _assert_fwd_bwd_parity(ref_u, opt_u, _make_inputs(plan_u, batch=2))
 
 
@@ -344,11 +349,11 @@ def test_pass2_vectorize_chunks_layer_norm_suffix_rope_and_linear():
     """
     plan = hndl.resolve(src, input_shape=("B", 10, 64), output_shape=("B", 10, 48))
     ref = _build_cpu(plan)
-    opt = optimize(copy.deepcopy(ref))
-    vc = [f for f in opt.report.fusions if f.kind == "vectorize_chunk_pipeline"]
+    opt = _prepare_opt(copy.deepcopy(ref))
+    vc = [f for f in opt.optimization_report.fusions if f.kind == "vectorize_chunk_pipeline"]
     assert len(vc) == 1
     assert vc[0].details["stages"] == ["layer_norm", "partial_rope", "linear", "elementwise"]
-    assert opt.report.optimized_node_count == 1
+    assert opt.optimization_report.optimized_node_count == 1
 
     inputs = _make_inputs(plan, batch=3)
     _assert_fwd_bwd_parity(ref, opt, inputs, rtol=1e-4, atol=1e-4, grad_rtol=1e-3, grad_atol=1e-3)
@@ -367,8 +372,8 @@ def test_pass2_untied_norms_are_not_vectorized():
     with torch.no_grad():
         ref.nodes["n_rn0"].weight.fill_(1.5)
         ref.nodes["n_rn1"].weight.fill_(0.5)
-    opt = optimize(copy.deepcopy(ref))
-    assert not any(f.kind == "vectorize_chunk_pipeline" for f in opt.report.fusions)
+    opt = _prepare_opt(copy.deepcopy(ref))
+    assert not any(f.kind == "vectorize_chunk_pipeline" for f in opt.optimization_report.fusions)
     _assert_fwd_bwd_parity(ref, opt, _make_inputs(plan, batch=2))
 
 
@@ -399,13 +404,13 @@ def test_pass3_table_hoisting_and_inference_mode_to_training_safety():
     # Optimize AND run first forward strictly inside inference_mode!
     inputs = _make_inputs(plan, batch=2, requires_grad=True)
     with torch.inference_mode():
-        opt = optimize(src_copy)
+        opt = _prepare_opt(src_copy)
         opt.eval()
         _ = opt(**{k: v.detach() for k, v in inputs.items()})
 
     # Report should record hoisted RoPE table & hoisted window mask.
-    assert opt.report.hoisted_tables >= 2
-    assert opt.report.table_reuses >= 4
+    assert opt.optimization_report.hoisted_tables >= 2
+    assert opt.optimization_report.table_reuses >= 4
 
     # Leaf caches should be shared across identical modules.
     attns = [m for m in opt.source.nodes.values() if m.__class__.__name__ == "Attention"]
@@ -438,10 +443,10 @@ def test_pass4_algebraic_simplification_and_lossy_cast_guard():
     """
     plan = hndl.resolve(src, input_shape=("B", 8, 16), output_shape=("B", 8, 16))
     ref = _build_cpu(plan)
-    opt = optimize(copy.deepcopy(ref))
-    assert opt.report.original_node_count == 9
-    assert opt.report.optimized_node_count == 1
-    assert "algebraic_simplification" in opt.passes_applied
+    opt = _prepare_opt(copy.deepcopy(ref))
+    assert opt.optimization_report.original_node_count == 9
+    assert opt.optimization_report.optimized_node_count == 1
+    assert "algebraic_simplification" in opt.optimization_report.passes_applied
     _assert_fwd_bwd_parity(ref, opt, _make_inputs(plan, batch=2))
 
     # Lossy cast chain float32 -> float16 -> float32 MUST NOT be folded!
@@ -452,8 +457,8 @@ def test_pass4_algebraic_simplification_and_lossy_cast_guard():
     """
     plan_l = hndl.resolve(src_lossy, input_shape=("B", 4, 16), output_shape=("B", 4, 16), dtype="float32")
     ref_l = _build_cpu(plan_l)
-    opt_l = optimize(copy.deepcopy(ref_l))
-    assert not any(f.pass_name == "algebraic_simplification" for f in opt_l.report.fusions)
+    opt_l = _prepare_opt(copy.deepcopy(ref_l))
+    assert not any(f.pass_name == "algebraic_simplification" for f in opt_l.optimization_report.fusions)
     _assert_fwd_bwd_parity(ref_l, opt_l, _make_inputs(plan_l, batch=2))
 
 
@@ -469,8 +474,8 @@ def test_pass4_residual_norm_and_adaln_rank2_and_rank3():
     """
     plan_ln = hndl.resolve(src_ln, input_shape=("B", 6, 16), output_shape=("B", 6, 16))
     ref_ln = _build_cpu(plan_ln)
-    opt_ln = optimize(copy.deepcopy(ref_ln))
-    rn_records = [f for f in opt_ln.report.fusions if f.kind == "residual_layer_norm"]
+    opt_ln = _prepare_opt(copy.deepcopy(ref_ln))
+    rn_records = [f for f in opt_ln.optimization_report.fusions if f.kind == "residual_layer_norm"]
     assert len(rn_records) == 2
     assert rn_records[0].details["return_residual"] is True
     assert rn_records[1].details["return_residual"] is False
@@ -496,10 +501,10 @@ def test_pass4_residual_norm_and_adaln_rank2_and_rank3():
         for name in ("n_ad1", "n_ad2"):
             ref_ad.nodes[name].modulation.weight.normal_(std=0.1)
             ref_ad.nodes[name].modulation.bias.normal_(std=0.1)
-    opt_ad = optimize(copy.deepcopy(ref_ad))
-    assert any(f.kind == "horizontal_adaln_modulation" for f in opt_ad.report.fusions)
-    assert any(f.kind == "adaln_gated_residual" for f in opt_ad.report.fusions)
-    assert any(f.kind == "gated_residual_adaln" for f in opt_ad.report.fusions)
+    opt_ad = _prepare_opt(copy.deepcopy(ref_ad))
+    assert any(f.kind == "horizontal_adaln_modulation" for f in opt_ad.optimization_report.fusions)
+    assert any(f.kind == "adaln_gated_residual" for f in opt_ad.optimization_report.fusions)
+    assert any(f.kind == "gated_residual_adaln" for f in opt_ad.optimization_report.fusions)
     _assert_fwd_bwd_parity(ref_ad, opt_ad, _make_inputs(plan_ad, batch=2))
 
 
@@ -512,7 +517,7 @@ def test_pass4_residual_norm_and_adaln_rank2_and_rank3():
 def test_recipes_cpu_fwd_bwd_state_dict_and_adamw_parity(recipe: str):
     plan, ref = _load_recipe(recipe, device="cpu", seed=101)
     opt_src = copy.deepcopy(ref)
-    opt = optimize(opt_src)
+    opt = _prepare_opt(opt_src)
 
     # Exact parameter identity and state_dict key parity.
     assert list(opt.state_dict().keys()) == list(ref.state_dict().keys())
@@ -550,7 +555,7 @@ def test_recipes_cpu_fwd_bwd_state_dict_and_adamw_parity(recipe: str):
     # state_dict roundtrip: opt -> fresh unoptimized model, and ref -> fresh optimized model.
     fresh_unopt = build(plan, device="cpu")
     fresh_unopt.load_state_dict(opt.state_dict())
-    fresh_opt = optimize(build(plan, device="cpu"))
+    fresh_opt = _prepare_opt(build(plan, device="cpu"))
     fresh_opt.load_state_dict(ref.state_dict())
     check_in = _make_inputs(plan, batch=2, device="cpu", seed=999)
     _assert_fwd_bwd_parity(fresh_unopt, fresh_opt, check_in, rtol=1e-3, atol=1e-3)
@@ -571,8 +576,8 @@ def test_hook_fallback_safety_across_all_passes():
     """
     plan = hndl.resolve(src, input_shape=("B", 6, 16), output_shape=("B", 6, 16))
     ref = _build_cpu(plan)
-    opt = optimize(copy.deepcopy(ref))
-    assert opt.report.nodes_eliminated >= 6
+    opt = _prepare_opt(copy.deepcopy(ref))
+    assert opt.optimization_report.nodes_eliminated >= 6
     inputs = _make_inputs(plan, batch=2)
 
     # Warm fast path first.
@@ -606,7 +611,7 @@ def test_hook_fallback_safety_across_all_passes():
 def test_hook_input_shape_parity_for_unexpanded_adaln_gate():
     """Regression: forward hook on broadcast_mul downstream of adaln_zero sees exact [B, T, D] gate shape."""
     plan, ref = _load_recipe("dit_tiny", device="cpu", seed=17)
-    opt = optimize(copy.deepcopy(ref))
+    opt = _prepare_opt(copy.deepcopy(ref))
     inputs = _make_inputs(plan, batch=2, device="cpu", seed=18)
 
     # Warm fast path first, then attach hooks dynamically to every broadcast_mul node.
@@ -646,7 +651,7 @@ def test_regression_sinusoidal_embed_cache_isolation_and_latent_attention_hoisti
     """
     plan_s = hndl.resolve(src_sin, input_shape=("B", 1), output_shape=("B", 80), dtype="bfloat16")
     ref_s = _build_cpu(plan_s)
-    opt_s = optimize(copy.deepcopy(ref_s))
+    opt_s = _prepare_opt(copy.deepcopy(ref_s))
     assert opt_s.source.nodes["n_s1"]._freq_cache is opt_s.source.nodes["n_s4"]._freq_cache
     assert opt_s.source.nodes["n_s1"]._freq_cache is not opt_s.source.nodes["n_s2"]._freq_cache
     assert opt_s.source.nodes["n_s1"]._freq_cache is not opt_s.source.nodes["n_s3"]._freq_cache
@@ -659,8 +664,8 @@ def test_regression_sinusoidal_embed_cache_isolation_and_latent_attention_hoisti
     """
     plan_m = hndl.resolve(src_mla, input_shape=("B", 8, 16), output_shape=("B", 8, 16))
     ref_m = _build_cpu(plan_m)
-    opt_m = optimize(copy.deepcopy(ref_m))
-    assert any(f.kind == "hoist_rope_table" for f in opt_m.report.fusions)
+    opt_m = _prepare_opt(copy.deepcopy(ref_m))
+    assert any(f.kind == "hoist_rope_table" for f in opt_m.optimization_report.fusions)
     assert opt_m.source.nodes["n_mla0"]._cache is opt_m.source.nodes["n_mla1"]._cache
     _assert_fwd_bwd_parity(ref_m, opt_m, _make_inputs(plan_m, batch=2, device="cpu"))
 
@@ -684,9 +689,9 @@ def test_regression_multi_rope_vectorized_chunk_table_ordering():
     """
     plan = hndl.resolve(src, input_shape=("B", 10, 32), output_shape=("B", 10, 32))
     ref = _build_cpu(plan)
-    opt = optimize(copy.deepcopy(ref))
-    assert any(f.kind == "vectorize_chunk_pipeline" for f in opt.report.fusions)
-    assert opt.report.hoisted_tables >= 2
+    opt = _prepare_opt(copy.deepcopy(ref))
+    assert any(f.kind == "vectorize_chunk_pipeline" for f in opt.optimization_report.fusions)
+    assert opt.optimization_report.hoisted_tables >= 2
     _assert_fwd_bwd_parity(ref, opt, _make_inputs(plan, batch=2, device="cpu"))
 
 
@@ -695,12 +700,12 @@ def test_checkpoint_nodes_and_streaming_cache_and_dynamic_batch():
     # Activation checkpointing on selected nodes
     ref_cp = build(plan, device="cpu", checkpoint={"attn0", "ffn0"})
     ref_cp.load_state_dict(ref.state_dict())
-    opt_cp = optimize(copy.deepcopy(ref_cp))
+    opt_cp = _prepare_opt(copy.deepcopy(ref_cp))
     inputs = _make_inputs(plan, batch=2, device="cpu")
     _assert_fwd_bwd_parity(ref_cp, opt_cp, inputs)
 
     # Dynamic batch sizes (B=1, B=3, B=2)
-    opt = optimize(copy.deepcopy(ref))
+    opt = _prepare_opt(copy.deepcopy(ref))
     for b in (1, 3, 2):
         _assert_fwd_bwd_parity(ref, opt, _make_inputs(plan, batch=b, device="cpu"))
 
@@ -721,7 +726,7 @@ def test_checkpoint_nodes_and_streaming_cache_and_dynamic_batch():
 
 def test_invalid_inputs_preserve_hndl_runtime_errors():
     plan, model = _load_recipe("llama_tiny", device="cpu")
-    opt = optimize(model)
+    opt = _prepare_opt(model)
     bad_shape = torch.randint(0, 16, (2, 1), dtype=torch.int64)
     with pytest.raises(HNDLError):
         opt(bad_shape)
@@ -733,7 +738,7 @@ def test_invalid_inputs_preserve_hndl_runtime_errors():
 def test_dtype_cast_deepcopy_rebind_and_higher_order_ad():
     # 1. Dtype cast (.to(bfloat16)) + deepcopy independence
     plan, ref = _load_recipe("dit_tiny", device="cpu", seed=88)
-    opt = optimize(copy.deepcopy(ref))
+    opt = _prepare_opt(copy.deepcopy(ref))
     opt_clone = copy.deepcopy(opt)
     ref_bf = copy.deepcopy(ref).to(dtype=torch.bfloat16)
     opt_bf = opt_clone.to(dtype=torch.bfloat16)
@@ -752,12 +757,12 @@ def test_dtype_cast_deepcopy_rebind_and_higher_order_ad():
     """
     p_tie = hndl.resolve(src_tie, input_shape=("B", 4, 16), output_shape=("B", 4, 16))
     m_tie = _build_cpu(p_tie)
-    opt_tie = optimize(m_tie)
-    assert any(f.kind == "vectorize_chunk_pipeline" for f in opt_tie.report.fusions)
+    opt_tie = _prepare_opt(m_tie)
+    assert any(f.kind == "vectorize_chunk_pipeline" for f in opt_tie.optimization_report.fusions)
     with m_tie.allow_state_mutation():
         m_tie.nodes["n_rn1"].weight = nn.Parameter(torch.full((8,), 2.0))
     # After rebind_state(), tie is broken -> Pass 2 must NOT vectorize!
-    assert not any(f.kind == "vectorize_chunk_pipeline" for f in opt_tie.report.fusions)
+    assert not any(f.kind == "vectorize_chunk_pipeline" for f in opt_tie.optimization_report.fusions)
     ref_untied = copy.deepcopy(m_tie)
     _assert_fwd_bwd_parity(ref_untied, opt_tie, _make_inputs(p_tie, batch=2, device="cpu"))
 
@@ -773,9 +778,9 @@ def test_dtype_cast_deepcopy_rebind_and_higher_order_ad():
     """
     p_loop = hndl.resolve(src_loop, input_shape=("B", 4, 16), output_shape=("B", 4, 16))
     ref_loop = _build_cpu(p_loop)
-    opt_loop = optimize(copy.deepcopy(ref_loop))
-    assert "rep" in opt_loop.report.subgraphs
-    assert any(f.kind == "horizontal_linear" for f in opt_loop.report.subgraphs["rep"].fusions)
+    opt_loop = _prepare_opt(copy.deepcopy(ref_loop))
+    assert "rep" in opt_loop.optimization_report.subgraphs
+    assert any(f.kind == "horizontal_linear" for f in opt_loop.optimization_report.subgraphs["rep"].fusions)
     _assert_fwd_bwd_parity(ref_loop, opt_loop, _make_inputs(p_loop, batch=2, device="cpu"))
 
     # 4. Higher-order input_grad + jvp composability (double backward & forward AD!)
@@ -791,7 +796,7 @@ def test_dtype_cast_deepcopy_rebind_and_higher_order_ad():
     """
     p_ho = hndl.resolve(src_ho, input_shape=("B", 16), output_shape=("B", 16))
     ref_ho = _build_cpu(p_ho)
-    opt_ho = optimize(copy.deepcopy(ref_ho))
+    opt_ho = _prepare_opt(copy.deepcopy(ref_ho))
     _assert_fwd_bwd_parity(ref_ho, opt_ho, _make_inputs(p_ho, batch=2, device="cpu"))
 
     # Forward-mode AD (dual tensors) through Pass 1 + Pass 2 + Pass 4
@@ -803,7 +808,7 @@ def test_dtype_cast_deepcopy_rebind_and_higher_order_ad():
     """
     p_fw = hndl.resolve(src_fw, input_shape=("B", 4, 16), output_shape=("B", 4, 16))
     ref_fw = _build_cpu(p_fw)
-    opt_fw = optimize(copy.deepcopy(ref_fw))
+    opt_fw = _prepare_opt(copy.deepcopy(ref_fw))
     x_primal = torch.randn(2, 4, 16)
     x_tangent = torch.randn(2, 4, 16)
     with torch.autograd.forward_ad.dual_level():
@@ -842,7 +847,7 @@ def test_cuda_recipes_all_dtypes_fwd_bwd_parity(
                 if m.__class__.__name__ == "AdaLNZero":
                     m.modulation.weight.normal_(std=0.05)
                     m.modulation.bias.normal_(std=0.05)
-    opt = optimize(copy.deepcopy(ref))
+    opt = _prepare_opt(copy.deepcopy(ref))
     inputs = _make_inputs(plan, batch=2, device="cuda", seed=404)
     _assert_fwd_bwd_parity(ref, opt, inputs, rtol=rtol, atol=atol, grad_rtol=grtol, grad_atol=gatol)
 
@@ -869,7 +874,7 @@ def test_cuda_regression_fused_attention_alignment(
     plan = hndl.resolve(src, input_shape=("B", 16, d), output_shape=("B", 16, d), dtype=dtype)
     torch.manual_seed(11)
     ref = build(plan, device="cuda")
-    opt = optimize(copy.deepcopy(ref))
+    opt = _prepare_opt(copy.deepcopy(ref))
     inputs = _make_inputs(plan, batch=2, device="cuda", seed=12)
     rtol = 1e-4 if dtype == "float32" else (2.5e-2 if dtype == "bfloat16" else 1e-2)
     grtol = 1e-3 if dtype == "float32" else (5e-2 if dtype == "bfloat16" else 3e-2)
@@ -883,7 +888,7 @@ def test_cuda_torch_compile_fullgraph_training_and_adamw(recipe: str):
     torch._dynamo.reset()
     try:
         plan, ref = _load_recipe(recipe, dtype="float32", device="cuda", seed=505)
-        opt = optimize(copy.deepcopy(ref))
+        opt = _prepare_opt(copy.deepcopy(ref))
         opt_compiled = torch.compile(opt, fullgraph=True)
 
         optim_ref = torch.optim.AdamW(ref.parameters(), lr=1e-3)
@@ -966,7 +971,7 @@ def test_cuda_zero_sync_training_under_sync_debug_error():
         _load_recipe("dit_tiny", dtype="bfloat16", device="cuda"),
     ]
     for plan, model in workloads:
-        opt = optimize(model)
+        opt = _prepare_opt(model)
         inputs = _make_inputs(plan, batch=2, device="cuda")
         # Warmup once so lazy CUDA/cuBLAS init happens before strict sync error check.
         _loss_from_output(opt(**inputs)).backward()

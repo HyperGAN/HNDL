@@ -11,7 +11,7 @@ structure is compiled once and reused across all instances in O(1) compile time.
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 import copy
 from dataclasses import dataclass
@@ -19,10 +19,8 @@ import hashlib
 import json
 import keyword
 import operator
-import sys
 import threading
 import time
-import types
 import warnings
 from typing import Any
 
@@ -48,7 +46,6 @@ __all__ = [
     "CompileStats",
     "CompiledNetwork",
     "RegionInfo",
-    "compile",
     "detect_regions",
     "lower_to_fx",
 ]
@@ -152,6 +149,8 @@ _RUNTIME_CONFIG_ATTRS: tuple[str, ...] = (
     "_hndl_attention_backend",
     "_hndl_attention_requested",
     "_hndl_grouped_mm",
+    "_hndl_kernel_requested",
+    "_hndl_kernel_ops",
 )
 
 _ATTENTION_BACKEND_CLASS_NAMES = frozenset({
@@ -159,6 +158,23 @@ _ATTENTION_BACKEND_CLASS_NAMES = frozenset({
     "SDPA",
     "CrossAttention",
     "BlockSparseAttention",
+})
+
+_KERNEL_DISPATCH_CLASS_NAMES = frozenset({
+    "RMSNorm",
+    "LayerNorm",
+    "SwiGLU",
+    "RoPE",
+    "Softmax",
+    "Attention",
+    "SDPA",
+    "Mamba2",
+    "Mamba3",
+    "DeltaScan",
+    "GatedDeltaAttention",
+    "LinearAttention",
+    "MixtureOfExperts",
+    "MoEBlockModule",
 })
 
 _MAX_REGION_LENGTH = 64
@@ -376,6 +392,34 @@ def _detach_template_to_meta(module: nn.Module) -> nn.Module:
     """
     memo: dict[int, torch.Tensor] = {}
     for mod in module.modules():
+        if isinstance(mod, _OptStepModule):
+            step_obj = mod._step
+            clear_fn = getattr(step_obj, "clear_cache", None)
+            if callable(clear_fn):
+                clear_fn()
+            if hasattr(step_obj, "_hook_dicts"):
+                step_obj._hook_dicts = ()
+            if hasattr(step_obj, "_table_pool"):
+                step_obj._table_pool = None
+            for attr in ("chunk_module", "concat_module", "add_module", "mul_module"):
+                if hasattr(step_obj, attr):
+                    setattr(step_obj, attr, None)
+            if type(step_obj).__name__ == "_AdaLNApplyStep":
+                step_obj.module = None
+            elif type(step_obj).__name__ == "_FusedGatedResidualAdaLNStep" and getattr(
+                step_obj, "precomputed_params", False
+            ):
+                step_obj.adaln_module = None
+            elif type(step_obj).__name__ == "_VectorizedChunkStep":
+                cleaned_stages = []
+                for st in step_obj.stages:
+                    st_copy = {
+                        k: v
+                        for k, v in st.items()
+                        if k not in ("modules", "split_modules", "rope_modules", "concat_modules")
+                    }
+                    cleaned_stages.append(st_copy)
+                step_obj.stages = tuple(cleaned_stages)
         for attr in _DERIVED_CACHE_ATTRS:
             val = mod.__dict__.get(attr)
             if isinstance(val, dict):
@@ -431,6 +475,10 @@ def _collect_watched_config_entries(
         present = [attr for attr in _RUNTIME_CONFIG_ATTRS if attr in d]
         if type(mod).__name__ in _ATTENTION_BACKEND_CLASS_NAMES:
             for attr in ("_hndl_flex_attention", "_hndl_attention_requested", "_hndl_attention_backend"):
+                if attr not in present:
+                    present.append(attr)
+        if type(mod).__name__ in _KERNEL_DISPATCH_CLASS_NAMES:
+            for attr in ("_hndl_kernel_requested", "_hndl_kernel_ops"):
                 if attr not in present:
                     present.append(attr)
         if present:
@@ -504,6 +552,155 @@ def _broadcast_halt_weight(weight: torch.Tensor, target: torch.Tensor) -> torch.
 
 class _FXRoot(nn.Module):
     """Internal container for an FX GraphModule holding references to live layers."""
+
+
+class _HoisterModule(nn.Module):
+    """FX wrapper around an IR-optimizer derived-table hoister."""
+
+    def __init__(self, hoister: Any):
+        super().__init__()
+        object.__setattr__(self, "_hoister", hoister)
+
+    def forward(self, ref_tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return self._hoister(ref_tensor)
+
+
+class _OptStepModule(nn.Module):
+    """FX wrapper around a fused IR-optimizer step callable and its live leaf modules."""
+
+    def __init__(
+        self,
+        step_obj: Any,
+        ref_modules: tuple[nn.Module, ...],
+        num_inputs: int,
+        num_table_deps: int,
+        *,
+        use_fast: bool,
+    ):
+        super().__init__()
+        self._step = step_obj
+        self._refs = nn.ModuleList(ref_modules)
+        self._num_inputs = num_inputs
+        self._num_table_deps = num_table_deps
+        self._use_fast = use_fast
+
+    def forward(self, *args: torch.Tensor) -> Any:
+        fn = self._step._fast if self._use_fast else self._step
+        if self._num_table_deps == 0:
+            return fn(*args)
+        data_args = args[: self._num_inputs]
+        tables = tuple(
+            (args[self._num_inputs + 2 * i], args[self._num_inputs + 2 * i + 1])
+            for i in range(self._num_table_deps)
+        )
+        return fn(*data_args, *tables)
+
+
+_OPT_SPEC_IGNORE_KEYS = frozenset({
+    "node_id",
+    "node_ids",
+    "add_node_id",
+    "norm_node_id",
+    "mul_node_id",
+    "adaln_node_id",
+    "chunk_node_id",
+    "concat_node_id",
+    "linear_node_ids",
+    "swiglu_node_ids",
+    "split_node_ids",
+    "rope_node_ids",
+    "concat_node_ids",
+    "cond_ref",
+})
+
+
+def _collect_opt_step_ref_modules(step: Any, step_obj: Any) -> tuple[nn.Module, ...]:
+    """Return deduplicated live leaf ``nn.Module``s read by ``step_obj._fast``."""
+    kind = step.kind
+    raw: Sequence[nn.Module]
+    if kind == "horizontal_linear":
+        raw = step_obj.modules
+    elif kind == "horizontal_linear_swiglu":
+        raw = (*step_obj.linear_modules, *step_obj.swiglu_modules)
+    elif kind in ("fused_swiglu", "fused_attention"):
+        raw = (step_obj.module,)
+    elif kind == "horizontal_adaln_mod":
+        raw = step_obj.adaln_modules
+    elif kind in ("adaln_apply", "fused_gated_residual"):
+        raw = ()
+    elif kind == "fused_residual_norm":
+        raw = (step_obj.norm_module,)
+    elif kind == "fused_gated_residual_adaln":
+        raw = () if step_obj.precomputed_params else (step_obj.adaln_module,)
+    elif kind == "vectorized_chunk":
+        mods: list[nn.Module] = []
+        for st in step_obj.stages:
+            if st["kind"] == "partial_rope":
+                mods.append(st["rep_rope_module"])
+            else:
+                mods.append(st["rep_module"])
+        raw = mods
+    else:
+        raw = ()
+    seen: set[int] = set()
+    unique: list[nn.Module] = []
+    for m in raw:
+        if id(m) not in seen:
+            seen.add(id(m))
+            unique.append(m)
+    return tuple(unique)
+
+
+def _canonical_opt_spec(spec: Mapping[str, Any]) -> Any:
+    items = []
+    for k in sorted(spec):
+        if k in _OPT_SPEC_IGNORE_KEYS:
+            continue
+        v = spec[k]
+        if k == "stages" and isinstance(v, (list, tuple)):
+            canon_stages = []
+            for st in v:
+                if isinstance(st, Mapping):
+                    canon_stages.append(_canonical_opt_spec(st))
+                else:
+                    canon_stages.append(_canonical_value(st))
+            items.append((k, tuple(canon_stages)))
+        else:
+            items.append((k, _canonical_value(v)))
+    return tuple(items)
+
+
+def _opt_step_all_inputs(step: Any) -> tuple[str, ...]:
+    if not step.table_deps:
+        return step.inputs
+    return (*step.inputs, *(f"__table:{tid}/{k}" for tid in step.table_deps for k in (0, 1)))
+
+
+def _adapt_opt_step(
+    source: _runtime.GraphModule,
+    step: Any,
+    step_obj: Any,
+    *,
+    lower_structured: bool,
+    loop_regional_factory=None,
+    use_fast: bool = False,
+) -> nn.Module:
+    if step.kind == "node":
+        assert step.node is not None
+        return _adapt_node_module(
+            source,
+            step.node,
+            lower_structured=lower_structured,
+            loop_regional_factory=loop_regional_factory,
+        )
+    refs = _collect_opt_step_ref_modules(step, step_obj)
+    return _OptStepModule(
+        step_obj,
+        refs,
+        len(step.inputs),
+        len(step.table_deps),
+        use_fast=use_fast,
+    )
 
 
 class _CheckpointedNode(nn.Module):
@@ -1117,6 +1314,7 @@ def lower_to_fx(
     model: _runtime.GraphModule,
     *,
     lower_structured: bool = True,
+    optimize: bool | Mapping[str, Any] = False,
     _loop_paths: Mapping[Any, tuple[str, str]] | None = None,
 ) -> fx.GraphModule:
     """Lower a built HNDL ``GraphModule`` directly from ``ResolvedPlan`` into a ``torch.fx.GraphModule``.
@@ -1124,9 +1322,25 @@ def lower_to_fx(
     The returned ``torch.fx.GraphModule`` executes a straight-line SSA graph
     over the live submodules of ``model.nodes`` (sharing parameters, buffers,
     hooks, and optimizer state with ``model``) without per-node Python contract
-    validation overhead.
+    validation overhead. Pass ``optimize=True`` (or a mapping of IR pass options)
+    to apply training-safe ``ResolvedPlan`` IR optimizations before FX lowering.
     """
     source = _unwrap_graph_module(model, "lower_to_fx")
+    if optimize:
+        from .optimize import build_optimized_graph
+
+        opt_opts = dict(optimize) if isinstance(optimize, Mapping) else {}
+        opt_graph, _, steps_callables, hoisters, table_index, _, _, _ = build_optimized_graph(
+            source, **opt_opts
+        )
+        return _lower_opt_graph_to_fx(
+            source,
+            opt_graph,
+            steps_callables,
+            hoisters,
+            table_index,
+            lower_structured=lower_structured,
+        )
     effective_loop_paths = _loop_paths if _loop_paths is not None else getattr(source, "_loop_paths", None)
 
     plan = source.plan
@@ -1221,6 +1435,168 @@ def _lower_slice_to_fx(
             unpacked = fx_graph.call_function(_unpack_many, args=(raw_node, tuple(node.outputs)))
             for out_idx, out_port in enumerate(node.outputs):
                 env[f"node:{node.id}/{out_port}"] = fx_graph.call_function(operator.getitem, args=(unpacked, out_idx))
+
+    out_nodes = tuple(env[ref] for ref in live_out_refs)
+    if len(out_nodes) == 1:
+        fx_graph.output(out_nodes[0])
+    else:
+        fx_graph.output(out_nodes)
+    fx_graph.lint()
+
+    gm = fx.GraphModule(root, fx_graph)
+    gm.training = source.training
+    return gm, tuple(slice_modules), tuple(slice_prefixes)
+
+
+def _lower_opt_graph_to_fx(
+    source: _runtime.GraphModule,
+    opt_graph: Any,
+    steps_callables: tuple[Any, ...],
+    hoisters: tuple[Any, ...],
+    table_index: dict[str, int],
+    *,
+    lower_structured: bool = True,
+) -> fx.GraphModule:
+    """Lower an entire IR-optimized ``_OptGraph`` directly into one flat ``torch.fx.GraphModule``."""
+    root = _FXRoot()
+    root.training = source.training
+    fx_graph = fx.Graph()
+
+    arg_names = _valid_arg_names(source._input_names)
+    env: dict[str, fx.Node] = {}
+    for port_name, arg_name in zip(source._input_names, arg_names):
+        env[f"input:{port_name}"] = fx_graph.placeholder(arg_name)
+
+    table_specs = {h.table_id: h for h in opt_graph.hoisted_tables}
+    emitted_tables: set[str] = set()
+
+    for idx, (step, step_obj) in enumerate(zip(opt_graph.steps, steps_callables)):
+        for tid in step.table_deps:
+            if tid not in emitted_tables:
+                h_idx = table_index[tid]
+                h_mod = _HoisterModule(hoisters[h_idx])
+                h_name = f"hoist_{h_idx}"
+                root.add_module(h_name, h_mod)
+                dtype_ref = table_specs[tid].first_dtype_ref
+                ref_node = env[dtype_ref] if (dtype_ref is not None and dtype_ref in env) else env[step.inputs[0]]
+                t_pair = fx_graph.call_module(h_name, args=(ref_node,))
+                env[f"__table:{tid}/0"] = fx_graph.call_function(operator.getitem, args=(t_pair, 0))
+                env[f"__table:{tid}/1"] = fx_graph.call_function(operator.getitem, args=(t_pair, 1))
+                emitted_tables.add(tid)
+
+        sub_name = f"step_{idx}"
+        adapted = _adapt_opt_step(
+            source,
+            step,
+            step_obj,
+            lower_structured=lower_structured,
+            use_fast=False,
+        )
+        root.add_module(sub_name, adapted)
+        bound = tuple(env[ref] for ref in _opt_step_all_inputs(step))
+        raw_node = fx_graph.call_module(sub_name, args=bound)
+        if len(step.outputs) == 1:
+            out_ref = step.outputs[0]
+            if step.kind == "node" and not _is_guaranteed_single_tensor(adapted):
+                out_port = step.node.outputs[0]
+                env[out_ref] = fx_graph.call_function(_unpack_one, args=(raw_node, out_port))
+            else:
+                env[out_ref] = raw_node
+        else:
+            if step.kind == "node":
+                unpacked = fx_graph.call_function(_unpack_many, args=(raw_node, tuple(step.node.outputs)))
+            else:
+                unpacked = raw_node
+            for out_idx, out_ref in enumerate(step.outputs):
+                env[out_ref] = fx_graph.call_function(operator.getitem, args=(unpacked, out_idx))
+
+    out_nodes = tuple(env[opt_graph.output_refs[name]] for name in opt_graph.output_names)
+    if len(out_nodes) == 1:
+        fx_graph.output(out_nodes[0])
+    else:
+        fx_graph.output(out_nodes)
+    fx_graph.lint()
+
+    gm = fx.GraphModule(root, fx_graph)
+    gm.training = source.training
+    return gm
+
+
+def _lower_opt_slice_to_fx(
+    source: _runtime.GraphModule,
+    opt_graph: Any,
+    steps_callables: tuple[Any, ...],
+    step_indices: tuple[int, ...],
+    ext_in_refs: tuple[str, ...],
+    live_out_refs: tuple[str, ...],
+    *,
+    canonical_names: bool,
+    lower_structured: bool = True,
+    loop_regional_factory=None,
+    hoisters: tuple[Any, ...] = (),
+    table_index: Mapping[str, int] | None = None,
+    internal_hoist_tids: frozenset[str] = frozenset(),
+) -> tuple[fx.GraphModule, tuple[nn.Module, ...], tuple[str, ...]]:
+    """Lower a slice of ``opt_graph.steps`` into a standalone ``torch.fx.GraphModule``."""
+    root = _FXRoot()
+    root.training = source.training
+    fx_graph = fx.Graph()
+
+    env: dict[str, fx.Node] = {}
+    for idx, ref in enumerate(ext_in_refs):
+        env[ref] = fx_graph.placeholder(f"in_{idx}")
+
+    table_specs = {h.table_id: h for h in opt_graph.hoisted_tables}
+    emitted_tables: set[str] = set()
+    slice_modules: list[nn.Module] = []
+    slice_prefixes: list[str] = []
+
+    for local_idx, global_idx in enumerate(step_indices):
+        step = opt_graph.steps[global_idx]
+        step_obj = steps_callables[global_idx]
+        for tid in step.table_deps:
+            if tid in internal_hoist_tids and tid not in emitted_tables:
+                assert table_index is not None
+                h_idx = table_index[tid]
+                h_mod = _HoisterModule(hoisters[h_idx])
+                h_name = f"hoist_{h_idx}"
+                root.add_module(h_name, h_mod)
+                dtype_ref = table_specs[tid].first_dtype_ref
+                ref_node = env[dtype_ref] if (dtype_ref is not None and dtype_ref in env) else env[step.inputs[0]]
+                t_pair = fx_graph.call_module(h_name, args=(ref_node,))
+                env[f"__table:{tid}/0"] = fx_graph.call_function(operator.getitem, args=(t_pair, 0))
+                env[f"__table:{tid}/1"] = fx_graph.call_function(operator.getitem, args=(t_pair, 1))
+                emitted_tables.add(tid)
+
+        sub_name = f"local_{local_idx}" if canonical_names else f"step_{global_idx}"
+        adapted = _adapt_opt_step(
+            source,
+            step,
+            step_obj,
+            lower_structured=lower_structured,
+            loop_regional_factory=loop_regional_factory,
+            use_fast=canonical_names,
+        )
+        root.add_module(sub_name, adapted)
+        slice_modules.append(adapted)
+        slice_prefixes.append(sub_name)
+
+        bound = tuple(env[ref] for ref in _opt_step_all_inputs(step))
+        raw_node = fx_graph.call_module(sub_name, args=bound)
+        if len(step.outputs) == 1:
+            out_ref = step.outputs[0]
+            if step.kind == "node" and not _is_guaranteed_single_tensor(adapted):
+                out_port = step.node.outputs[0]
+                env[out_ref] = fx_graph.call_function(_unpack_one, args=(raw_node, out_port))
+            else:
+                env[out_ref] = raw_node
+        else:
+            if step.kind == "node":
+                unpacked = fx_graph.call_function(_unpack_many, args=(raw_node, tuple(step.node.outputs)))
+            else:
+                unpacked = raw_node
+            for out_idx, out_ref in enumerate(step.outputs):
+                env[out_ref] = fx_graph.call_function(operator.getitem, args=(unpacked, out_idx))
 
     out_nodes = tuple(env[ref] for ref in live_out_refs)
     if len(out_nodes) == 1:
@@ -1546,6 +1922,299 @@ def _detect_graph_region_groups(
         )
 
     # Order regions by first appearance in the graph for readable stats.
+    selected.sort(key=lambda g: g.instances[0].start)
+    return [
+        _RegionGroup(
+            region_id=f"region_{i}",
+            signature_hash=g.signature_hash,
+            length=g.length,
+            op_sequence=g.op_sequence,
+            instances=g.instances,
+        )
+        for i, g in enumerate(selected)
+    ]
+
+
+def _opt_step_structural_signature(
+    source: _runtime.GraphModule,
+    opt_graph: Any,
+    step: Any,
+    step_obj: Any,
+    plan_idx_by_id: Mapping[str, int],
+) -> tuple[Any, bool, bool, bool]:
+    """Compute canonical structural signature and eligibility flags for one ``_OptStep``."""
+    if step.kind == "node":
+        assert step.node is not None
+        sig, elig, heavy, has_p = _node_structural_signature(source, plan_idx_by_id[step.node.id])
+        return ("node", sig, len(step.table_deps)), elig, heavy, has_p
+
+    ref_mods = _collect_opt_step_ref_modules(step, step_obj)
+    seen_ids: dict[int, int] = {}
+    param_spec = []
+    buf_spec = []
+    cfg_spec = []
+    has_absorbed = False
+    for r_idx, mod in enumerate(ref_mods):
+        if any(getattr(m, "_weight_absorption", False) for m in mod.modules()):
+            has_absorbed = True
+        cfg_spec.append((r_idx, _node_runtime_config(mod)))
+        for pname, p in mod.named_parameters(remove_duplicate=False):
+            tid = id(p)
+            if tid not in seen_ids:
+                seen_ids[tid] = len(seen_ids)
+            param_spec.append((r_idx, pname, tuple(p.shape), str(p.dtype), bool(p.requires_grad), p.device.type, seen_ids[tid]))
+        for bname, b in mod.named_buffers(remove_duplicate=False):
+            tid = id(b)
+            if tid not in seen_ids:
+                seen_ids[tid] = len(seen_ids)
+            buf_spec.append((r_idx, bname, tuple(b.shape), str(b.dtype), b.device.type, seen_ids[tid]))
+
+    has_hooks = any(
+        _has_hooks_recursive(source.nodes[f"n_{nid}"])
+        for nid in step.source_node_ids
+        if f"n_{nid}" in source.nodes
+    )
+    has_higher_order = any(
+        _contains_higher_order_ad(opt_graph.nodes_by_id[nid])
+        for nid in step.source_node_ids
+        if nid in opt_graph.nodes_by_id
+    )
+    in_shapes = tuple(tuple(opt_graph.ref_shapes.get(r, ())) for r in step.inputs)
+    out_shapes = tuple(tuple(opt_graph.ref_shapes.get(r, ())) for r in step.outputs)
+    sig = (
+        "opt",
+        step.kind,
+        step.op,
+        _canonical_opt_spec(step.spec),
+        in_shapes,
+        out_shapes,
+        len(step.table_deps),
+        tuple(cfg_spec),
+        tuple(param_spec),
+        tuple(buf_spec),
+    )
+    eligible = (
+        (not has_hooks)
+        and (not has_absorbed)
+        and (not has_higher_order)
+        and step.kind != "horizontal_adaln_mod"
+    )
+    heavy_single = (
+        step.kind in ("fused_attention", "fused_swiglu", "vectorized_chunk", "horizontal_linear", "horizontal_linear_swiglu")
+        or len(param_spec) >= 3
+    )
+    has_params = len(param_spec) > 0
+    return sig, eligible, heavy_single, has_params
+
+
+def _opt_block_interface_and_signature(
+    source: _runtime.GraphModule,
+    opt_graph: Any,
+    steps_callables: tuple[Any, ...],
+    step_sigs: tuple[Any, ...],
+    ref_producer: Mapping[str, int],
+    last_use_index: Mapping[str, int],
+    output_refs: frozenset[str],
+    start: int,
+    length: int,
+) -> tuple[Any, tuple[str, ...], tuple[str, ...]] | None:
+    end = start + length
+    ext_in_map: dict[str, int] = {}
+    ext_in_refs: list[str] = []
+    rel_edges: list[tuple[Any, ...]] = []
+
+    for rel_i in range(length):
+        step = opt_graph.steps[start + rel_i]
+        step_edges: list[Any] = []
+        for ref in _opt_step_all_inputs(step):
+            prod_idx = ref_producer.get(ref, -1)
+            if start <= prod_idx < end:
+                prod_step = opt_graph.steps[prod_idx]
+                out_port_idx = prod_step.outputs.index(ref)
+                step_edges.append(("local", prod_idx - start, out_port_idx))
+            else:
+                ext_idx = ext_in_map.get(ref)
+                if ext_idx is None:
+                    ext_idx = len(ext_in_refs)
+                    ext_in_map[ref] = ext_idx
+                    ext_in_refs.append(ref)
+                step_edges.append(("ext", ext_idx))
+        rel_edges.append(tuple(step_edges))
+
+    live_out_refs: list[str] = []
+    live_out_rel: list[tuple[int, int]] = []
+    for rel_i in range(length):
+        step = opt_graph.steps[start + rel_i]
+        for out_port_idx, ref in enumerate(step.outputs):
+            if ref in output_refs or last_use_index.get(ref, -1) >= end:
+                live_out_refs.append(ref)
+                live_out_rel.append((rel_i, out_port_idx))
+
+    if not live_out_refs:
+        return None
+
+    seen_ids: dict[int, int] = {}
+    intra_aliases: list[int] = []
+    for rel_i in range(length):
+        g_idx = start + rel_i
+        step = opt_graph.steps[g_idx]
+        step_obj = steps_callables[g_idx]
+        mods = (source.nodes[f"n_{step.node.id}"],) if step.kind == "node" else _collect_opt_step_ref_modules(step, step_obj)
+        for mod in mods:
+            for _, p in mod.named_parameters(remove_duplicate=False):
+                tid = id(p)
+                if tid not in seen_ids:
+                    seen_ids[tid] = len(seen_ids)
+                intra_aliases.append(seen_ids[tid])
+            for _, b in mod.named_buffers(remove_duplicate=False):
+                tid = id(b)
+                if tid not in seen_ids:
+                    seen_ids[tid] = len(seen_ids)
+                intra_aliases.append(seen_ids[tid])
+
+    block_sig = (
+        step_sigs[start:end],
+        tuple(rel_edges),
+        tuple(live_out_rel),
+        tuple(intra_aliases),
+    )
+    return block_sig, tuple(ext_in_refs), tuple(live_out_refs)
+
+
+def _detect_opt_region_groups(
+    source: _runtime.GraphModule,
+    opt_graph: Any,
+    steps_callables: tuple[Any, ...],
+    *,
+    min_instances: int = 2,
+) -> list[_RegionGroup]:
+    """Detect maximal non-overlapping structurally isomorphic repeated blocks on an ``_OptGraph``."""
+    steps = opt_graph.steps
+    n = len(steps)
+    if n < min_instances:
+        return []
+
+    plan_idx_by_id = {node.id: i for i, node in enumerate(source.plan.nodes)}
+    step_sigs_list: list[Any] = []
+    eligible: list[bool] = []
+    heavy_single: list[bool] = []
+    has_params_list: list[bool] = []
+    ref_producer: dict[str, int] = {}
+    last_use_index: dict[str, int] = {}
+    output_refs = frozenset(opt_graph.output_refs.values())
+
+    for idx, (step, step_obj) in enumerate(zip(steps, steps_callables)):
+        sig, elig, heavy, has_p = _opt_step_structural_signature(
+            source, opt_graph, step, step_obj, plan_idx_by_id
+        )
+        step_sigs_list.append(sig)
+        eligible.append(elig)
+        heavy_single.append(heavy)
+        has_params_list.append(has_p)
+        for out_ref in step.outputs:
+            ref_producer[out_ref] = idx
+        for ref in _opt_step_all_inputs(step):
+            last_use_index[ref] = idx
+
+    step_sigs = tuple(step_sigs_list)
+    max_len = min(_MAX_REGION_LENGTH, n // min_instances)
+    candidates: list[tuple[Any, int, list[_BlockInstance]]] = []
+
+    for length in range(1, max_len + 1):
+        buckets: dict[tuple[Any, ...], list[int]] = {}
+        for s in range(0, n - length + 1):
+            if not all(eligible[s : s + length]):
+                continue
+            if length == 1 and not heavy_single[s]:
+                continue
+            if length == 2 and not any(has_params_list[s : s + length]):
+                continue
+            key = step_sigs[s : s + length]
+            buckets.setdefault(key, []).append(s)
+
+        surviving_any = False
+        for starts in buckets.values():
+            if len(starts) < min_instances:
+                continue
+            if len(_select_non_overlapping(starts, length)) < min_instances:
+                continue
+            surviving_any = True
+
+            by_block_sig: dict[Any, list[_BlockInstance]] = {}
+            for s in starts:
+                info = _opt_block_interface_and_signature(
+                    source,
+                    opt_graph,
+                    steps_callables,
+                    step_sigs,
+                    ref_producer,
+                    last_use_index,
+                    output_refs,
+                    s,
+                    length,
+                )
+                if info is None:
+                    continue
+                bsig, ext_in, live_out = info
+                by_block_sig.setdefault(bsig, []).append(
+                    _BlockInstance(start=s, length=length, ext_in_refs=ext_in, live_out_refs=live_out)
+                )
+
+            for bsig, insts in by_block_sig.items():
+                if len(insts) < min_instances:
+                    continue
+                by_start = {inst.start: inst for inst in insts}
+                chosen_starts = _select_non_overlapping(list(by_start), length)
+                if len(chosen_starts) >= min_instances:
+                    candidates.append((bsig, length, [by_start[s] for s in chosen_starts]))
+
+        if not surviving_any and length >= 2:
+            break
+
+    if not candidates:
+        return []
+
+    covered = [False] * n
+    selected: list[_RegionGroup] = []
+
+    while True:
+        best_score: tuple[int, int, int] | None = None
+        best_choice: tuple[Any, int, list[_BlockInstance]] | None = None
+
+        for bsig, length, insts in candidates:
+            free_starts = [inst.start for inst in insts if not any(covered[inst.start : inst.start + length])]
+            if len(free_starts) < min_instances:
+                continue
+            chosen_starts = _select_non_overlapping(free_starts, length)
+            k = len(chosen_starts)
+            if k < min_instances:
+                continue
+            score = (k * length, k, -length)
+            if best_score is None or score > best_score:
+                by_start = {inst.start: inst for inst in insts}
+                best_score = score
+                best_choice = (bsig, length, [by_start[s] for s in chosen_starts])
+
+        if best_choice is None:
+            break
+
+        bsig, length, chosen_insts = best_choice
+        for inst in chosen_insts:
+            for idx in range(inst.start, inst.start + length):
+                covered[idx] = True
+
+        first = chosen_insts[0]
+        op_seq = tuple(steps[i].op for i in range(first.start, first.start + length))
+        selected.append(
+            _RegionGroup(
+                region_id=f"region_{len(selected)}",
+                signature_hash=_hash_signature(bsig),
+                length=length,
+                op_sequence=op_seq,
+                instances=tuple(chosen_insts),
+            )
+        )
+
     selected.sort(key=lambda g: g.instances[0].start)
     return [
         _RegionGroup(
@@ -2201,6 +2870,450 @@ def _build_segmented_plan(
     return outer_fx, trainable_submodules, instance_runners, region_infos, compiled_unit_count, total_cov
 
 
+def _build_optimized_segmented_plan(
+    source: _runtime.GraphModule,
+    *,
+    opt_graph: Any,
+    steps_callables: tuple[Any, ...],
+    hoisters: tuple[Any, ...],
+    table_index: Mapping[str, int],
+    groups: list[_RegionGroup],
+    compile_kwargs: dict[str, Any],
+    fallback: bool,
+    stats: CompileStats,
+    warn_on_fallback: bool,
+    regional_loops: bool,
+) -> tuple[
+    fx.GraphModule,
+    list[nn.Module],
+    list[_RegionalInstanceRunner],
+    list[RegionInfo],
+    int,
+    int,
+]:
+    """Partition an IR-optimized ``_OptGraph`` into compiled canonical regions, segments, and eager islands."""
+    steps = opt_graph.steps
+    n = len(steps)
+    isolate_higher_order = fallback and not compile_kwargs.get("disable", False)
+
+    instance_at_start: dict[int, tuple[int, int, _BlockInstance]] = {}
+    step_to_region: dict[int, int] = {}
+    for g_idx, g in enumerate(groups):
+        for inst_idx, inst in enumerate(g.instances):
+            instance_at_start[inst.start] = (g_idx, inst_idx, inst)
+            for idx in range(inst.start, inst.start + inst.length):
+                step_to_region[idx] = g_idx
+
+    region_units: list[_CompiledUnit] = []
+    region_templates: list[fx.GraphModule] = []
+    region_infos: list[RegionInfo] = []
+    compiled_unit_count = 0
+
+    for g in groups:
+        inst0 = g.instances[0]
+        inst0_indices = tuple(range(inst0.start, inst0.start + inst0.length))
+        inst0_fx, inst0_mods, inst0_prefixes = _lower_opt_slice_to_fx(
+            source,
+            opt_graph,
+            steps_callables,
+            inst0_indices,
+            inst0.ext_in_refs,
+            inst0.live_out_refs,
+            canonical_names=True,
+            lower_structured=True,
+        )
+        slot_map, n_slots = _extract_state_slot_spec(inst0_mods, inst0_prefixes)
+        template_fx = _detach_template_to_meta(copy.deepcopy(inst0_fx))
+        template_fx.train(source.training)
+        region_templates.append(template_fx)
+
+        n_in = len(inst0.ext_in_refs)
+        if n_slots == 0:
+            def _make_stateless_fn(tpl: fx.GraphModule):
+                def _run(*args: torch.Tensor) -> Any:
+                    return tpl(*args)
+                return _run
+            template_callable = _make_stateless_fn(template_fx)
+        else:
+            def _make_stateful_fn(
+                tpl: fx.GraphModule,
+                smap: tuple[tuple[str, int], ...],
+                num_in: int,
+            ):
+                def _run(*args: torch.Tensor) -> Any:
+                    in_tensors = args[:num_in]
+                    state_tensors = args[num_in:]
+                    state_dict = {k: state_tensors[slot] for k, slot in smap}
+                    return torch.func.functional_call(tpl, state_dict, in_tensors)
+                return _run
+            template_callable = _make_stateful_fn(template_fx, slot_map, n_in)
+
+        unit = _CompiledUnit(
+            label=g.region_id,
+            eager_fn=template_callable,
+            compile_kwargs=compile_kwargs,
+            fallback=fallback,
+            stats=stats,
+            warn_on_fallback=warn_on_fallback,
+        )
+        region_units.append(unit)
+        compiled_unit_count += 1
+        region_infos.append(
+            RegionInfo(
+                region_id=g.region_id,
+                signature_hash=g.signature_hash,
+                node_count=g.length,
+                instances=len(g.instances),
+                node_ids_per_instance=tuple(
+                    tuple(steps[i].step_id for i in range(inst.start, inst.start + inst.length))
+                    for inst in g.instances
+                ),
+                op_sequence=g.op_sequence,
+                source="graph",
+            )
+        )
+
+    output_refs = frozenset(opt_graph.output_refs.values())
+    ref_producer: dict[str, int] = {}
+    last_use_index: dict[str, int] = {}
+    table_last_use: dict[str, int] = {}
+    for idx, step in enumerate(steps):
+        for out_ref in step.outputs:
+            ref_producer[out_ref] = idx
+        for ref in _opt_step_all_inputs(step):
+            last_use_index[ref] = idx
+        for tid in step.table_deps:
+            table_last_use[tid] = idx
+
+    table_specs = {h.table_id: h for h in opt_graph.hoisted_tables}
+    emitted_tables: set[str] = set()
+
+    outer_root = _FXRoot()
+    outer_root.training = source.training
+    outer_graph = fx.Graph()
+
+    arg_names = _valid_arg_names(source._input_names)
+    env: dict[str, fx.Node] = {}
+    for port_name, arg_name in zip(source._input_names, arg_names):
+        env[f"input:{port_name}"] = outer_graph.placeholder(arg_name)
+
+    trainable_submodules: list[nn.Module] = [*region_templates]
+    instance_runners: list[_RegionalInstanceRunner] = []
+    loop_region_coverage = 0
+    seg_counter = 0
+
+    def _emit_outer_hoister(tid: str, fallback_ref: str) -> None:
+        if tid in emitted_tables:
+            return
+        h_idx = table_index[tid]
+        h_mod = _HoisterModule(hoisters[h_idx])
+        h_name = f"hoist_{h_idx}"
+        outer_root.add_module(h_name, h_mod)
+        dtype_ref = table_specs[tid].first_dtype_ref
+        ref_node = env[dtype_ref] if (dtype_ref is not None and dtype_ref in env) else env[fallback_ref]
+        t_pair = outer_graph.call_module(h_name, args=(ref_node,))
+        env[f"__table:{tid}/0"] = outer_graph.call_function(operator.getitem, args=(t_pair, 0))
+        env[f"__table:{tid}/1"] = outer_graph.call_function(operator.getitem, args=(t_pair, 1))
+        emitted_tables.add(tid)
+
+    def _ensure_tables_for_refs(refs: Sequence[str], fallback_ref: str) -> None:
+        for ref in refs:
+            if ref.startswith("__table:"):
+                tid = ref[len("__table:") :].partition("/")[0]
+                _emit_outer_hoister(tid, fallback_ref)
+
+    def _make_loop_regional_unit(loop_node, loop_mod: _runtime.LoopModule, body_fx: fx.GraphModule):
+        nonlocal compiled_unit_count, loop_region_coverage
+        if loop_mod.default_steps < 2 or loop_mod.kv_mode == "reuse_first" or _has_hooks_recursive(loop_mod):
+            return None
+        trainable_submodules.append(body_fx)
+        body_unit = _CompiledUnit(
+            label=f"loop_{loop_node.id}",
+            eager_fn=body_fx,
+            compile_kwargs=compile_kwargs,
+            fallback=fallback,
+            stats=stats,
+            warn_on_fallback=warn_on_fallback,
+        )
+        compiled_unit_count += 1
+        body_nodes = loop_mod.body.plan.nodes
+        body_ids = tuple(bn.id for bn in body_nodes)
+        body_ops = tuple(loop_mod.body._alias(bn.op) for bn in body_nodes)
+        region_infos.append(
+            RegionInfo(
+                region_id=f"loop_{loop_node.id}",
+                signature_hash=loop_mod.body.plan.semantic_digest[:16],
+                node_count=len(body_nodes),
+                instances=loop_mod.default_steps,
+                node_ids_per_instance=tuple(body_ids for _ in range(loop_mod.default_steps)),
+                op_sequence=body_ops,
+                source="loop",
+            )
+        )
+        loop_region_coverage += 1
+        return body_unit
+
+    def _flush_segment(seg_indices: list[int]) -> None:
+        nonlocal seg_counter, compiled_unit_count
+        if not seg_indices:
+            return
+        seg_set = set(seg_indices)
+        seg_end = seg_indices[-1] + 1
+
+        # Determine which hoisted tables needed by this segment can be hoisted in outer_fx vs internally.
+        internal_hoist: set[str] = set()
+        for idx in seg_indices:
+            st = steps[idx]
+            for tid in st.table_deps:
+                if tid in emitted_tables:
+                    continue
+                dtype_ref = table_specs[tid].first_dtype_ref
+                fb_ref = dtype_ref if dtype_ref is not None else st.inputs[0]
+                if fb_ref in env:
+                    _emit_outer_hoister(tid, fb_ref)
+                else:
+                    internal_hoist.add(tid)
+
+        ext_in_seen: set[str] = set()
+        ext_in_refs: list[str] = []
+        for idx in seg_indices:
+            st = steps[idx]
+            for ref in _opt_step_all_inputs(st):
+                if ref.startswith("__table:"):
+                    tid = ref[len("__table:") :].partition("/")[0]
+                    if tid in internal_hoist:
+                        continue
+                if ref_producer.get(ref, -1) not in seg_set and ref not in ext_in_seen:
+                    ext_in_seen.add(ref)
+                    ext_in_refs.append(ref)
+
+        live_out_refs: list[str] = []
+        for idx in seg_indices:
+            st = steps[idx]
+            for out_ref in st.outputs:
+                if out_ref in output_refs or last_use_index.get(out_ref, -1) >= seg_end:
+                    live_out_refs.append(out_ref)
+        for tid in sorted(internal_hoist):
+            if table_last_use.get(tid, -1) >= seg_end:
+                live_out_refs.append(f"__table:{tid}/0")
+                live_out_refs.append(f"__table:{tid}/1")
+            emitted_tables.add(tid)
+
+        if not live_out_refs:
+            return
+
+        seg_fx, _, _ = _lower_opt_slice_to_fx(
+            source,
+            opt_graph,
+            steps_callables,
+            tuple(seg_indices),
+            tuple(ext_in_refs),
+            tuple(live_out_refs),
+            canonical_names=False,
+            lower_structured=True,
+            loop_regional_factory=None,
+            hoisters=hoisters,
+            table_index=table_index,
+            internal_hoist_tids=frozenset(internal_hoist),
+        )
+        trainable_submodules.append(seg_fx)
+        seg_label = f"segment_{seg_counter}"
+        seg_unit = _CompiledUnit(
+            label=seg_label,
+            eager_fn=seg_fx,
+            compile_kwargs=compile_kwargs,
+            fallback=fallback,
+            stats=stats,
+            warn_on_fallback=warn_on_fallback,
+        )
+        compiled_unit_count += 1
+        runner = _SegmentRunner(seg_unit, seg_fx)
+        sub_name = f"seg_{seg_counter}"
+        seg_counter += 1
+        outer_root.add_module(sub_name, runner)
+        bound = tuple(env[ref] for ref in ext_in_refs)
+        raw = outer_graph.call_module(sub_name, args=bound)
+        if len(live_out_refs) == 1:
+            env[live_out_refs[0]] = raw
+        else:
+            for out_idx, ref in enumerate(live_out_refs):
+                env[ref] = outer_graph.call_function(operator.getitem, args=(raw, out_idx))
+
+    cursor = 0
+    pending_segment: list[int] = []
+
+    while cursor < n:
+        if cursor in instance_at_start:
+            _flush_segment(pending_segment)
+            pending_segment = []
+
+            g_idx, inst_idx, inst = instance_at_start[cursor]
+            fallback_ref = next((r for r in inst.ext_in_refs if not r.startswith("__table:")), f"input:{source._input_names[0]}")
+            _ensure_tables_for_refs(inst.ext_in_refs, fallback_ref)
+
+            inst_indices = tuple(range(inst.start, inst.start + inst.length))
+            live_mods = tuple(
+                _adapt_opt_step(
+                    source,
+                    steps[i],
+                    steps_callables[i],
+                    lower_structured=True,
+                    use_fast=True,
+                )
+                for i in inst_indices
+            )
+            runner = _RegionalInstanceRunner(
+                unit=region_units[g_idx],
+                live_modules=live_mods,
+                n_inputs=len(inst.ext_in_refs),
+            )
+            instance_runners.append(runner)
+            sub_name = f"reg_{g_idx}_inst_{inst_idx}"
+            outer_root.add_module(sub_name, runner)
+            bound = tuple(env[ref] for ref in inst.ext_in_refs)
+            raw = outer_graph.call_module(sub_name, args=bound)
+            if len(inst.live_out_refs) == 1:
+                env[inst.live_out_refs[0]] = raw
+            else:
+                for out_idx, ref in enumerate(inst.live_out_refs):
+                    env[ref] = outer_graph.call_function(operator.getitem, args=(raw, out_idx))
+            cursor += inst.length
+            continue
+
+        step = steps[cursor]
+        step_obj = steps_callables[cursor]
+        if step.kind == "node" and step.node is not None:
+            node = step.node
+            layer = source.nodes[f"n_{node.id}"]
+            if (
+                regional_loops
+                and node.op == LOOP_OP
+                and isinstance(layer, _runtime.LoopModule)
+                and layer.default_steps >= 2
+                and layer.kv_mode != "reuse_first"
+                and not _has_hooks_recursive(layer)
+                and not _contains_higher_order_ad(node)
+            ):
+                _flush_segment(pending_segment)
+                pending_segment = []
+
+                adapted_loop = _adapt_node_module(
+                    source,
+                    node,
+                    lower_structured=True,
+                    loop_regional_factory=_make_loop_regional_unit,
+                )
+                trainable_submodules.append(adapted_loop)
+                sub_name = f"loop_{node.id}"
+                outer_root.add_module(sub_name, adapted_loop)
+                bound = tuple(env[ref] for ref in step.inputs)
+                raw = outer_graph.call_module(sub_name, args=bound)
+                if len(step.outputs) == 1:
+                    env[step.outputs[0]] = raw
+                else:
+                    unpacked = outer_graph.call_function(_unpack_many, args=(raw, tuple(node.outputs)))
+                    for out_idx, out_ref in enumerate(step.outputs):
+                        env[out_ref] = outer_graph.call_function(operator.getitem, args=(unpacked, out_idx))
+                cursor += 1
+                continue
+
+            if isolate_higher_order and _contains_higher_order_ad(node):
+                _flush_segment(pending_segment)
+                pending_segment = []
+
+                alias = source._alias(node.op)
+                reason = f"node {node.id!r} ({alias}): kept eager (higher-order AD/vmap unsupported by AOTAutograd)"
+                stats.fallback_count += 1
+                stats.fallback_reasons = (*stats.fallback_reasons, reason)
+                stats.effective_fullgraph = False
+                stats.eager_fallback = True
+                if warn_on_fallback:
+                    warnings.warn(f"hndl.compile fallback ({reason})", RuntimeWarning, stacklevel=4)
+
+                sub_name = f"eager_{node.id}"
+                adapted = _CheckpointedNode(layer) if node.id in source.checkpoint_nodes else _EagerNodeRunner(layer)
+                trainable_submodules.append(adapted)
+                outer_root.add_module(sub_name, adapted)
+                bound = tuple(env[ref] for ref in step.inputs)
+                raw = outer_graph.call_module(sub_name, args=bound)
+                if len(step.outputs) == 1:
+                    env[step.outputs[0]] = outer_graph.call_function(_unpack_one, args=(raw, node.outputs[0]))
+                else:
+                    unpacked = outer_graph.call_function(_unpack_many, args=(raw, tuple(node.outputs)))
+                    for out_idx, out_ref in enumerate(step.outputs):
+                        env[out_ref] = outer_graph.call_function(operator.getitem, args=(unpacked, out_idx))
+                cursor += 1
+                continue
+
+            if fallback and _has_hooks_recursive(layer):
+                _flush_segment(pending_segment)
+                pending_segment = []
+
+                reason = f"node {node.id!r} ({source._alias(node.op)}): kept eager to preserve PyTorch hooks"
+                stats.fallback_count += 1
+                stats.fallback_reasons = (*stats.fallback_reasons, reason)
+                stats.effective_fullgraph = False
+
+                sub_name = f"hooked_{node.id}"
+                adapted = _CheckpointedNode(layer) if node.id in source.checkpoint_nodes else _EagerNodeRunner(layer)
+                trainable_submodules.append(adapted)
+                outer_root.add_module(sub_name, adapted)
+                bound = tuple(env[ref] for ref in step.inputs)
+                raw = outer_graph.call_module(sub_name, args=bound)
+                if len(step.outputs) == 1:
+                    env[step.outputs[0]] = outer_graph.call_function(_unpack_one, args=(raw, node.outputs[0]))
+                else:
+                    unpacked = outer_graph.call_function(_unpack_many, args=(raw, tuple(node.outputs)))
+                    for out_idx, out_ref in enumerate(step.outputs):
+                        env[out_ref] = outer_graph.call_function(operator.getitem, args=(unpacked, out_idx))
+                cursor += 1
+                continue
+        elif fallback and any(
+            _has_hooks_recursive(source.nodes[f"n_{nid}"])
+            for nid in step.source_node_ids
+            if f"n_{nid}" in source.nodes
+        ):
+            _flush_segment(pending_segment)
+            pending_segment = []
+            _ensure_tables_for_refs(_opt_step_all_inputs(step), step.inputs[0])
+
+            reason = f"step {step.step_id!r} ({step.op}): kept eager to preserve PyTorch hooks"
+            stats.fallback_count += 1
+            stats.fallback_reasons = (*stats.fallback_reasons, reason)
+            stats.effective_fullgraph = False
+
+            sub_name = f"hooked_{step.step_id}"
+            adapted = _adapt_opt_step(source, step, step_obj, lower_structured=True, use_fast=False)
+            trainable_submodules.append(adapted)
+            outer_root.add_module(sub_name, adapted)
+            bound = tuple(env[ref] for ref in _opt_step_all_inputs(step))
+            raw = outer_graph.call_module(sub_name, args=bound)
+            if len(step.outputs) == 1:
+                env[step.outputs[0]] = raw
+            else:
+                for out_idx, out_ref in enumerate(step.outputs):
+                    env[out_ref] = outer_graph.call_function(operator.getitem, args=(raw, out_idx))
+            cursor += 1
+            continue
+
+        pending_segment.append(cursor)
+        cursor += 1
+
+    _flush_segment(pending_segment)
+
+    out_nodes = tuple(env[opt_graph.output_refs[name]] for name in opt_graph.output_names)
+    if len(out_nodes) == 1:
+        outer_graph.output(out_nodes[0])
+    else:
+        outer_graph.output(out_nodes)
+    outer_graph.lint()
+
+    outer_fx = fx.GraphModule(outer_root, outer_graph)
+    outer_fx.training = source.training
+    total_cov = len(step_to_region) + loop_region_coverage
+    return outer_fx, trainable_submodules, instance_runners, region_infos, compiled_unit_count, total_cov
+
+
 # ---------------------------------------------------------------------------
 # CompiledNetwork wrapper & public hndl.compile entry point
 # ---------------------------------------------------------------------------
@@ -2239,6 +3352,9 @@ class CompiledNetwork(nn.Module):
         fallback: bool = True,
         disable: bool = False,
         warn_on_fallback: bool = True,
+        optimize: bool | Mapping[str, Any] = False,
+        verify: str = "strict",
+        _register_dependent: bool = True,
     ):
         super().__init__()
         source = _unwrap_graph_module(model, "hndl.compile")
@@ -2262,6 +3378,8 @@ class CompiledNetwork(nn.Module):
             raise HNDLError("E_ARGUMENT", "disable must be a boolean")
         if options is not None and not isinstance(options, Mapping):
             raise HNDLError("E_ARGUMENT", "options must be a Mapping or None")
+        if verify not in {"strict", "epoch"}:
+            raise ValueError("verify must be 'strict' or 'epoch'")
 
         object.__setattr__(self, "source", source)
         self.nodes = source.nodes
@@ -2277,6 +3395,18 @@ class CompiledNetwork(nn.Module):
         self._fallback = fallback
         self._disable = disable
         self._warn_on_fallback = warn_on_fallback
+        if isinstance(optimize, Mapping):
+            self._optimize_enabled = True
+            self._optimize_options: dict[str, Any] = dict(optimize)
+        else:
+            self._optimize_enabled = bool(optimize)
+            self._optimize_options = {}
+        self._verify = verify
+        self._verify_epoch_only = verify == "epoch"
+        self._opt_report: Any = None
+        self._opt_pool: Any = None
+        self._opt_steps_callables: tuple[Any, ...] = ()
+        self._opt_eliminated_hook_dicts: tuple[dict, ...] = ()
 
         self._lock = threading.RLock()
         self.training = source.training
@@ -2296,7 +3426,8 @@ class CompiledNetwork(nn.Module):
         self._uses_cudagraphs = False
 
         self._build_compiled_plan()
-        source._prepared_dependents.add(self)
+        if _register_dependent:
+            source._prepared_dependents.add(self)
 
     def _compute_layout_key(self) -> tuple[Any, ...]:
         source = self.source
@@ -2314,9 +3445,12 @@ class CompiledNetwork(nn.Module):
         )
 
     def _build_compiled_plan(self) -> None:
+        from .kernels import prepare_kernels_for_compile
+
         source = self.source
         source._verify_state("build")
         self.training = source.training
+        prepare_kernels_for_compile(source)
         device_type = source._runtime_device.type
         compile_kwargs, uses_cudagraphs = _build_torch_compile_kwargs(
             mode=self._mode,
@@ -2329,83 +3463,195 @@ class CompiledNetwork(nn.Module):
         )
         self._uses_cudagraphs = uses_cudagraphs
 
-        stats = CompileStats(
-            mode=self._mode,
-            backend=self._backend,
-            regional=self._regional,
-            fullgraph=self._fullgraph,
-            dynamic=self._dynamic,
-            total_nodes=len(source.plan.nodes),
-            regions=(),
-            unique_regions=0,
-            total_blocks=0,
-            regional_node_coverage=0,
-            compiled_segments=0,
-            effective_fullgraph=self._fullgraph,
-        )
+        if self._optimize_enabled:
+            from .optimize import build_optimized_graph
 
-        has_higher_order = (
-            self._fallback
-            and not compile_kwargs.get("disable", False)
-            and any(_contains_higher_order_ad(node) for node in source.plan.nodes)
-        )
-        has_node_hooks = any(
-            _has_hooks_recursive(source.nodes[f"n_{node.id}"]) for node in source.plan.nodes
-        )
-
-        groups = _detect_graph_region_groups(source, min_instances=2) if self._regional else []
-        has_regional_loops = self._regional and any(
-            node.op == LOOP_OP
-            and isinstance(source.nodes[f"n_{node.id}"], _runtime.LoopModule)
-            and source.nodes[f"n_{node.id}"].default_steps >= 2
-            and source.nodes[f"n_{node.id}"].kv_mode != "reuse_first"
-            and not _has_hooks_recursive(source.nodes[f"n_{node.id}"])
-            and not _contains_higher_order_ad(node)
-            for node in source.plan.nodes
-        )
-
-        use_segmented = bool(groups or has_regional_loops or has_higher_order or (has_node_hooks and self._fallback))
-        if use_segmented:
             (
-                outer_fx,
-                trainable_subs,
-                inst_runners,
-                region_infos,
-                compiled_segs,
-                coverage,
-            ) = _build_segmented_plan(
-                source,
-                groups=groups,
-                compile_kwargs=compile_kwargs,
-                fallback=self._fallback,
-                stats=stats,
-                warn_on_fallback=self._warn_on_fallback,
-                regional_loops=self._regional,
+                opt_graph,
+                opt_report,
+                steps_callables,
+                hoisters,
+                table_index,
+                pool,
+                _all_hook_dicts,
+                eliminated_hook_dicts,
+            ) = build_optimized_graph(source, **self._optimize_options)
+            self._opt_report = opt_report
+            self._opt_pool = pool
+            self._opt_steps_callables = steps_callables
+            self._opt_eliminated_hook_dicts = eliminated_hook_dicts
+
+            stats = CompileStats(
+                mode=self._mode,
+                backend=self._backend,
+                regional=self._regional,
+                fullgraph=self._fullgraph,
+                dynamic=self._dynamic,
+                total_nodes=len(opt_graph.steps),
+                regions=(),
+                unique_regions=0,
+                total_blocks=0,
+                regional_node_coverage=0,
+                compiled_segments=0,
+                effective_fullgraph=self._fullgraph,
             )
-            stats.regions = tuple(region_infos)
-            stats.unique_regions = len(region_infos)
-            stats.total_blocks = sum(r.instances for r in region_infos)
-            stats.regional_node_coverage = coverage
-            stats.compiled_segments = compiled_segs
-            object.__setattr__(self, "_fx_module", outer_fx)
-            object.__setattr__(self, "_executor", outer_fx)
-            self._trainable_submodules = trainable_subs
-            self._instance_runners = inst_runners
+
+            has_higher_order = (
+                self._fallback
+                and not compile_kwargs.get("disable", False)
+                and any(
+                    st.kind == "node" and st.node is not None and _contains_higher_order_ad(st.node)
+                    for st in opt_graph.steps
+                )
+            )
+            has_node_hooks = any(
+                _has_hooks_recursive(source.nodes[f"n_{nid}"])
+                for st in opt_graph.steps
+                for nid in st.source_node_ids
+                if f"n_{nid}" in source.nodes
+            )
+            groups = _detect_opt_region_groups(source, opt_graph, steps_callables, min_instances=2) if self._regional else []
+            has_regional_loops = self._regional and any(
+                st.kind == "node"
+                and st.node is not None
+                and st.node.op == LOOP_OP
+                and isinstance(source.nodes[f"n_{st.node.id}"], _runtime.LoopModule)
+                and source.nodes[f"n_{st.node.id}"].default_steps >= 2
+                and source.nodes[f"n_{st.node.id}"].kv_mode != "reuse_first"
+                and not _has_hooks_recursive(source.nodes[f"n_{st.node.id}"])
+                and not _contains_higher_order_ad(st.node)
+                for st in opt_graph.steps
+            )
+            use_segmented = bool(groups or has_regional_loops or has_higher_order or (has_node_hooks and self._fallback))
+            if use_segmented:
+                (
+                    outer_fx,
+                    trainable_subs,
+                    inst_runners,
+                    region_infos,
+                    compiled_segs,
+                    coverage,
+                ) = _build_optimized_segmented_plan(
+                    source,
+                    opt_graph=opt_graph,
+                    steps_callables=steps_callables,
+                    hoisters=hoisters,
+                    table_index=table_index,
+                    groups=groups,
+                    compile_kwargs=compile_kwargs,
+                    fallback=self._fallback,
+                    stats=stats,
+                    warn_on_fallback=self._warn_on_fallback,
+                    regional_loops=self._regional,
+                )
+                stats.regions = tuple(region_infos)
+                stats.unique_regions = len(region_infos)
+                stats.total_blocks = sum(r.instances for r in region_infos)
+                stats.regional_node_coverage = coverage
+                stats.compiled_segments = compiled_segs
+                object.__setattr__(self, "_fx_module", outer_fx)
+                object.__setattr__(self, "_executor", outer_fx)
+                self._trainable_submodules = trainable_subs
+                self._instance_runners = inst_runners
+            else:
+                flat_fx = _lower_opt_graph_to_fx(
+                    source, opt_graph, steps_callables, hoisters, table_index, lower_structured=True
+                )
+                stats.compiled_segments = 1
+                flat_unit = _CompiledUnit(
+                    label="graph",
+                    eager_fn=flat_fx,
+                    compile_kwargs=compile_kwargs,
+                    fallback=self._fallback,
+                    stats=stats,
+                    warn_on_fallback=self._warn_on_fallback,
+                )
+                object.__setattr__(self, "_fx_module", flat_fx)
+                object.__setattr__(self, "_executor", flat_unit)
+                self._trainable_submodules = [flat_fx]
+                self._instance_runners = []
         else:
-            flat_fx = lower_to_fx(source, lower_structured=True)
-            stats.compiled_segments = 1
-            flat_unit = _CompiledUnit(
-                label="graph",
-                eager_fn=flat_fx,
-                compile_kwargs=compile_kwargs,
-                fallback=self._fallback,
-                stats=stats,
-                warn_on_fallback=self._warn_on_fallback,
+            self._opt_report = None
+            self._opt_pool = None
+            self._opt_steps_callables = ()
+            self._opt_eliminated_hook_dicts = ()
+            stats = CompileStats(
+                mode=self._mode,
+                backend=self._backend,
+                regional=self._regional,
+                fullgraph=self._fullgraph,
+                dynamic=self._dynamic,
+                total_nodes=len(source.plan.nodes),
+                regions=(),
+                unique_regions=0,
+                total_blocks=0,
+                regional_node_coverage=0,
+                compiled_segments=0,
+                effective_fullgraph=self._fullgraph,
             )
-            object.__setattr__(self, "_fx_module", flat_fx)
-            object.__setattr__(self, "_executor", flat_unit)
-            self._trainable_submodules = [flat_fx]
-            self._instance_runners = []
+
+            has_higher_order = (
+                self._fallback
+                and not compile_kwargs.get("disable", False)
+                and any(_contains_higher_order_ad(node) for node in source.plan.nodes)
+            )
+            has_node_hooks = any(
+                _has_hooks_recursive(source.nodes[f"n_{node.id}"]) for node in source.plan.nodes
+            )
+
+            groups = _detect_graph_region_groups(source, min_instances=2) if self._regional else []
+            has_regional_loops = self._regional and any(
+                node.op == LOOP_OP
+                and isinstance(source.nodes[f"n_{node.id}"], _runtime.LoopModule)
+                and source.nodes[f"n_{node.id}"].default_steps >= 2
+                and source.nodes[f"n_{node.id}"].kv_mode != "reuse_first"
+                and not _has_hooks_recursive(source.nodes[f"n_{node.id}"])
+                and not _contains_higher_order_ad(node)
+                for node in source.plan.nodes
+            )
+
+            use_segmented = bool(groups or has_regional_loops or has_higher_order or (has_node_hooks and self._fallback))
+            if use_segmented:
+                (
+                    outer_fx,
+                    trainable_subs,
+                    inst_runners,
+                    region_infos,
+                    compiled_segs,
+                    coverage,
+                ) = _build_segmented_plan(
+                    source,
+                    groups=groups,
+                    compile_kwargs=compile_kwargs,
+                    fallback=self._fallback,
+                    stats=stats,
+                    warn_on_fallback=self._warn_on_fallback,
+                    regional_loops=self._regional,
+                )
+                stats.regions = tuple(region_infos)
+                stats.unique_regions = len(region_infos)
+                stats.total_blocks = sum(r.instances for r in region_infos)
+                stats.regional_node_coverage = coverage
+                stats.compiled_segments = compiled_segs
+                object.__setattr__(self, "_fx_module", outer_fx)
+                object.__setattr__(self, "_executor", outer_fx)
+                self._trainable_submodules = trainable_subs
+                self._instance_runners = inst_runners
+            else:
+                flat_fx = lower_to_fx(source, lower_structured=True)
+                stats.compiled_segments = 1
+                flat_unit = _CompiledUnit(
+                    label="graph",
+                    eager_fn=flat_fx,
+                    compile_kwargs=compile_kwargs,
+                    fallback=self._fallback,
+                    stats=stats,
+                    warn_on_fallback=self._warn_on_fallback,
+                )
+                object.__setattr__(self, "_fx_module", flat_fx)
+                object.__setattr__(self, "_executor", flat_unit)
+                self._trainable_submodules = [flat_fx]
+                self._instance_runners = []
 
         object.__setattr__(self, "_stats", stats)
         self._validated.clear()
@@ -2432,6 +3678,16 @@ class CompiledNetwork(nn.Module):
         with self._lock:
             self._validated.clear()
             self._validated_keys = frozenset()
+            if self._opt_pool is not None:
+                self._opt_pool.clear()
+            for st in self._opt_steps_callables:
+                clear_fn = getattr(st, "clear_cache", None)
+                if callable(clear_fn):
+                    clear_fn()
+
+    @property
+    def optimization_report(self):
+        return self._opt_report
 
     def _sync_training_mode(self, mode: bool) -> None:
         self.training = mode
@@ -2502,6 +3758,7 @@ class CompiledNetwork(nn.Module):
         return self
 
     def __deepcopy__(self, memo):
+        opt_arg = dict(self._optimize_options) if (self._optimize_enabled and self._optimize_options) else self._optimize_enabled
         result = type(self)(
             copy.deepcopy(self.source, memo),
             mode=self._mode,
@@ -2513,6 +3770,8 @@ class CompiledNetwork(nn.Module):
             fallback=self._fallback,
             disable=self._disable,
             warn_on_fallback=self._warn_on_fallback,
+            optimize=opt_arg,
+            verify=self._verify,
         )
         memo[id(self)] = result
         for name, value in self.__dict__.items():
@@ -2521,6 +3780,7 @@ class CompiledNetwork(nn.Module):
         return result
 
     def __copy__(self):
+        opt_arg = dict(self._optimize_options) if (self._optimize_enabled and self._optimize_options) else self._optimize_enabled
         return type(self)(
             self.source,
             mode=self._mode,
@@ -2532,6 +3792,8 @@ class CompiledNetwork(nn.Module):
             fallback=self._fallback,
             disable=self._disable,
             warn_on_fallback=self._warn_on_fallback,
+            optimize=opt_arg,
+            verify=self._verify,
         )
 
     def _validate_inputs(self, inputs: tuple[Any, ...]) -> None:
@@ -2579,7 +3841,9 @@ class CompiledNetwork(nn.Module):
         **named: Any,
     ) -> Any:
         source = self.source
-        if _has_module_hooks(source):
+        if _has_module_hooks(source) or (
+            self._opt_eliminated_hook_dicts and any(self._opt_eliminated_hook_dicts)
+        ):
             return source(*args, cache=cache, loop_steps=loop_steps, loop_trace=loop_trace, **named)
 
         if cache is not None and "cache" in source._input_set:
@@ -2599,13 +3863,27 @@ class CompiledNetwork(nn.Module):
         inputs = source._bind(args, named)
 
         # Keep in sync with moves, casts, training toggles, rebinds, config updates, or hooks.
-        if (
-            self._epoch != source._preparation_epoch
-            or self._generation != _runtime._watch_generation
-            or source._stores_changed()
-            or _hook_fingerprint(source) != self._hook_fp
-            or (self._watched_config_entries and _runtime_config_fingerprint(self._watched_config_entries) != self._config_fp)
-        ):
+        if self._verify_epoch_only:
+            needs_refresh = (
+                self._epoch != source._preparation_epoch
+                or self._generation != _runtime._watch_generation
+                or (
+                    bool(self._watched_config_entries)
+                    and _runtime_config_fingerprint(self._watched_config_entries) != self._config_fp
+                )
+            )
+        else:
+            needs_refresh = (
+                self._epoch != source._preparation_epoch
+                or self._generation != _runtime._watch_generation
+                or source._stores_changed()
+                or _hook_fingerprint(source) != self._hook_fp
+                or (
+                    bool(self._watched_config_entries)
+                    and _runtime_config_fingerprint(self._watched_config_entries) != self._config_fp
+                )
+            )
+        if needs_refresh:
             self._refresh()
 
         sig = self._input_signature(inputs)
@@ -2661,90 +3939,3 @@ class CompiledNetwork(nn.Module):
             f"unique_regions={s.unique_regions}, total_blocks={s.total_blocks}, "
             f"segments={s.compiled_segments}"
         )
-
-
-def compile(
-    model: _runtime.GraphModule,
-    *,
-    mode: str = "default",
-    regional: bool = True,
-    fullgraph: bool = True,
-    dynamic: bool | None = None,
-    backend: str = "inductor",
-    options: Mapping[str, Any] | None = None,
-    fallback: bool = True,
-    disable: bool = False,
-    warn_on_fallback: bool = True,
-) -> CompiledNetwork:
-    """Compile a built HNDL ``GraphModule`` via direct FX lowering and optional regional compilation.
-
-    Args:
-        model: Built ``GraphModule``, ``Network``, or ``PreparedNetwork``.
-        mode: Compilation preset tuned for PyTorch 2.15 + Inductor:
-            ``"default"``, ``"reduce-overhead"`` (CUDAGraphTrees),
-            ``"max-autotune-no-cudagraphs"``, or ``"max-autotune"``.
-        regional: When ``True`` (default), automatically detect structurally
-            isomorphic repeated blocks (such as unrolled ``for _ in range(N):``
-            layers and ``loop(...)`` bodies) and compile each unique block
-            template once so cold compile time scales O(1) with depth.
-        fullgraph: Passed to ``torch.compile`` (default ``True``).
-        dynamic: Passed to ``torch.compile`` (``True``, ``False``, or ``None``).
-        backend: ``torch.compile`` backend name (default ``"inductor"``).
-        options: Optional extra Inductor/backend options dict.
-        fallback: When ``True`` (default), gracefully fall back to
-            ``fullgraph=False`` (and then eager if needed) with diagnostics
-            recorded in ``compiled.compile_stats`` when a node forces a graph
-            break. Set ``False`` to raise immediately on graph breaks.
-        disable: Passed to ``torch.compile`` to run the lowered FX graph eagerly.
-        warn_on_fallback: Emit a ``RuntimeWarning`` when fallback triggers.
-
-    Returns:
-        A :class:`CompiledNetwork` sharing ``model``'s live parameters, buffers,
-        hooks, and optimizer state, exposing ``.fx_graph`` and ``.compile_stats``.
-    """
-    return CompiledNetwork(
-        model,
-        mode=mode,
-        regional=regional,
-        fullgraph=fullgraph,
-        dynamic=dynamic,
-        backend=backend,
-        options=options,
-        fallback=fallback,
-        disable=disable,
-        warn_on_fallback=warn_on_fallback,
-    )
-
-
-class _CallableCompileModule(types.ModuleType):
-    """Allow both ``hndl.compile(model, ...)`` and ``from hndl.compile import ...``."""
-
-    def __call__(
-        self,
-        model: _runtime.GraphModule,
-        *,
-        mode: str = "default",
-        regional: bool = True,
-        fullgraph: bool = True,
-        dynamic: bool | None = None,
-        backend: str = "inductor",
-        options: Mapping[str, Any] | None = None,
-        fallback: bool = True,
-        disable: bool = False,
-        warn_on_fallback: bool = True,
-    ) -> CompiledNetwork:
-        return compile(
-            model,
-            mode=mode,
-            regional=regional,
-            fullgraph=fullgraph,
-            dynamic=dynamic,
-            backend=backend,
-            options=options,
-            fallback=fallback,
-            disable=disable,
-            warn_on_fallback=warn_on_fallback,
-        )
-
-
-sys.modules[__name__].__class__ = _CallableCompileModule

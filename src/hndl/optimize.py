@@ -33,12 +33,10 @@ Core passes:
 
 from __future__ import annotations
 
-from collections import Counter, OrderedDict
+from collections import Counter
 from collections.abc import Mapping, Sequence
-import copy
 from dataclasses import dataclass, field
 from functools import lru_cache
-import threading
 from types import MappingProxyType
 from typing import Any
 
@@ -96,16 +94,14 @@ __all__ = [
     "HorizontalLinearFusionPass",
     "OptimizationPass",
     "OptimizationReport",
-    "OptimizedNetwork",
     "PassManager",
     "PassStats",
     "analyze_plan",
     "build_optimized_executor",
-    "optimize",
+    "build_optimized_graph",
 ]
 
 _Tensor = torch.Tensor
-_get_tracing_state = torch._C._get_tracing_state
 _functorch_active = getattr(torch._C, "_are_functorch_transforms_active", lambda: False)
 
 _BUILTIN_TENSOR_MODULES = frozenset({
@@ -190,6 +186,27 @@ def _is_plain_linear_module(layer: nn.Module) -> bool:
         and getattr(layer, "weight_quant", "none") == "none"
         and _module_is_plain_callable(layer)
     )
+
+
+def _has_active_kernel_override(op_name: str, layer: nn.Module | None) -> bool:
+    """Return True if a non-reference kernel provider is actively available/requested for ``op_name``."""
+    import sys
+
+    reg = sys.modules.get("hndl.kernels.registry")
+    if reg is None:
+        return False
+    req, _ = reg._requested_backend(layer, op_name)
+    if req == "reference":
+        return False
+    if req == "auto":
+        return reg._REGISTRY.has_available_for_op(op_name)
+    if req == "triton":
+        return any(
+            int(getattr(p, "tier", 0)) == int(reg.ProviderTier.BUILTIN_TRITON) and p.is_available()
+            for p in reg._REGISTRY._by_op.get(op_name, ())
+        )
+    prov = reg._REGISTRY.get(req)
+    return prov is not None and op_name in prov.supported_ops and prov.is_available()
 
 
 # ---------------------------------------------------------------------------
@@ -1969,6 +1986,7 @@ class HorizontalLinearFusionPass(OptimizationPass):
             if (
                 not isinstance(layer, SwiGLU)
                 or not _module_is_plain_callable(layer)
+                or _has_active_kernel_override("swiglu", layer)
                 or not _is_plain_linear_module(layer.gate)
                 or not _is_plain_linear_module(layer.up)
                 or not _is_plain_linear_module(layer.down)
@@ -1997,6 +2015,8 @@ class HorizontalLinearFusionPass(OptimizationPass):
             if not isinstance(layer, Attention) or not _module_is_plain_callable(layer):
                 return False
             if getattr(layer, "_hndl_flex_attention", False) or getattr(layer, "_hndl_packing", False):
+                return False
+            if _has_active_kernel_override("attention", layer):
                 return False
             projs = [layer.q_proj, layer.k_proj, layer.v_proj]
             if layer.output_gate != "none":
@@ -2465,7 +2485,11 @@ class CrossNodeFusionPass(OptimizationPass):
                             continue
                         if graph.model is not None:
                             nm = graph.layer(cand.node.id)
-                            if nm is None or not _module_is_plain_callable(nm):
+                            if (
+                                nm is None
+                                or not _module_is_plain_callable(nm)
+                                or _has_active_kernel_override(cand.op, nm)
+                            ):
                                 continue
                         norm_step = cand
                         break
@@ -3373,7 +3397,7 @@ def _emit_optimized_forward(
     return "\n".join(lines) + "\n"
 
 
-def build_optimized_executor(
+def build_optimized_graph(
     model: nn.Module,
     *,
     passes: Sequence[str | OptimizationPass] | None = None,
@@ -3386,8 +3410,17 @@ def build_optimized_executor(
     fuse_adaln_residual: bool = True,
     fuse_intra_projections: bool = True,
     fuse_adaln_conditioning: bool = True,
-) -> tuple[OptimizationReport, _OptimizedExecutor]:
-    """Run the IR Pass Manager on ``model`` and build a live straight-line ``_OptimizedExecutor``."""
+) -> tuple[
+    _OptGraph,
+    OptimizationReport,
+    tuple[Any, ...],
+    tuple[Any, ...],
+    dict[str, int],
+    _SharedTablePool,
+    tuple[dict, ...],
+    tuple[dict, ...],
+]:
+    """Run the IR Pass Manager on ``model`` and bind live step callables + hoisted tables."""
     pm = _make_pass_manager(
         passes=passes,
         horizontal_linear=horizontal_linear,
@@ -3443,10 +3476,6 @@ def build_optimized_executor(
         opt_graph, model, pool, share_leaf_caches=hoist_enabled
     )
 
-    checked_src = _emit_optimized_forward(opt_graph, table_index, fn_name="forward", direct=False)
-    fast_src = _emit_optimized_forward(opt_graph, table_index, fn_name="_forward_fast", direct=True)
-    source = checked_src + "\n" + fast_src
-
     all_layers = tuple(model.nodes.values())
     all_hook_dicts = _collect_hook_dicts(all_layers, recurse=True)
     eliminated_mods = tuple(
@@ -3455,6 +3484,59 @@ def build_optimized_executor(
         if f"n_{nid}" in model.nodes
     )
     eliminated_hook_dicts = _collect_hook_dicts(eliminated_mods, recurse=True) if eliminated_mods else ()
+    return (
+        opt_graph,
+        report,
+        steps_callables,
+        hoisters,
+        table_index,
+        pool,
+        all_hook_dicts,
+        eliminated_hook_dicts,
+    )
+
+
+def build_optimized_executor(
+    model: nn.Module,
+    *,
+    passes: Sequence[str | OptimizationPass] | None = None,
+    horizontal_linear: bool = True,
+    vectorize_chunks: bool = True,
+    hoist_tables: bool = True,
+    algebraic_simplification: bool = True,
+    cross_node_fusion: bool = True,
+    fuse_residual_norm: bool = True,
+    fuse_adaln_residual: bool = True,
+    fuse_intra_projections: bool = True,
+    fuse_adaln_conditioning: bool = True,
+) -> tuple[OptimizationReport, _OptimizedExecutor]:
+    """Run the IR Pass Manager on ``model`` and build a live straight-line ``_OptimizedExecutor``."""
+    (
+        opt_graph,
+        report,
+        steps_callables,
+        hoisters,
+        table_index,
+        pool,
+        all_hook_dicts,
+        eliminated_hook_dicts,
+    ) = build_optimized_graph(
+        model,
+        passes=passes,
+        horizontal_linear=horizontal_linear,
+        vectorize_chunks=vectorize_chunks,
+        hoist_tables=hoist_tables,
+        algebraic_simplification=algebraic_simplification,
+        cross_node_fusion=cross_node_fusion,
+        fuse_residual_norm=fuse_residual_norm,
+        fuse_adaln_residual=fuse_adaln_residual,
+        fuse_intra_projections=fuse_intra_projections,
+        fuse_adaln_conditioning=fuse_adaln_conditioning,
+    )
+
+    checked_src = _emit_optimized_forward(opt_graph, table_index, fn_name="forward", direct=False)
+    fast_src = _emit_optimized_forward(opt_graph, table_index, fn_name="_forward_fast", direct=True)
+    source = checked_src + "\n" + fast_src
 
     can_direct = True
     for st in opt_graph.steps:
@@ -3481,462 +3563,4 @@ def build_optimized_executor(
         checked_src,
     )
     return report, executor
-
-
-# ---------------------------------------------------------------------------
-# OptimizedNetwork wrapper
-# ---------------------------------------------------------------------------
-
-
-class OptimizedNetwork(nn.Module):
-    """Training-safe IR-optimized executor sharing a graph's live parameters and ``state_dict``.
-
-    Created by :func:`optimize` or :meth:`GraphModule.optimize`. Preserves every
-    original :class:`torch.nn.Parameter` object, checkpoint key, weight tie,
-    PyTorch hook, autograd graph, and ``torch.compile(fullgraph=True)`` support.
-    """
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        if name in {"source", "nodes"} and hasattr(self, name):
-            raise TypeError("HNDL architecture is fixed; mutate and rebind the source graph")
-        super().__setattr__(name, value)
-
-    def __delattr__(self, name: str) -> None:
-        if name in {"source", "nodes"}:
-            raise TypeError("HNDL architecture is fixed; mutate and rebind the source graph")
-        super().__delattr__(name)
-
-    def __init__(
-        self,
-        model: nn.Module,
-        *,
-        passes: Sequence[str | OptimizationPass] | None = None,
-        horizontal_linear: bool = True,
-        vectorize_chunks: bool = True,
-        hoist_tables: bool = True,
-        algebraic_simplification: bool = True,
-        cross_node_fusion: bool = True,
-        fuse_residual_norm: bool = True,
-        fuse_adaln_residual: bool = True,
-        fuse_intra_projections: bool = True,
-        fuse_adaln_conditioning: bool = True,
-    ) -> None:
-        from . import torch as _runtime
-
-        super().__init__()
-        self._options = {
-            "passes": tuple(passes) if passes is not None else None,
-            "horizontal_linear": bool(horizontal_linear),
-            "vectorize_chunks": bool(vectorize_chunks),
-            "hoist_tables": bool(hoist_tables),
-            "algebraic_simplification": bool(algebraic_simplification),
-            "cross_node_fusion": bool(cross_node_fusion),
-            "fuse_residual_norm": bool(fuse_residual_norm),
-            "fuse_adaln_residual": bool(fuse_adaln_residual),
-            "fuse_intra_projections": bool(fuse_intra_projections),
-            "fuse_adaln_conditioning": bool(fuse_adaln_conditioning),
-        }
-        object.__setattr__(self, "source", model)
-        self.nodes = model.nodes
-        self._parameters = model._parameters
-        self._buffers = model._buffers
-        self.training = model.training
-        self._always_single = isinstance(model, _runtime.Network) and model._single_output
-        self._single_input = len(model._input_names) == 1
-        self._source_single_output = model._single_output
-        self._validated: OrderedDict[Any, bool] = OrderedDict()
-        self._validated_keys: frozenset[Any] = frozenset()
-        self._last_fast: tuple[Any, ...] | None = None
-        self._lock = threading.RLock()
-        self._refresh()
-        model._prepared_dependents.add(self)
-
-    def _refresh(self) -> None:
-        from . import torch as _runtime
-
-        with self._lock:
-            self.clear_cache()
-            self.training = self.source.training
-            self.source._verify_state("build")
-            report, executor = build_optimized_executor(self.source, **self._options)
-            object.__setattr__(self, "_report", report)
-            object.__setattr__(self, "_exec_module", executor)
-            self._epoch = getattr(self.source, "_preparation_epoch", 0)
-            self._generation = _runtime._watch_generation
-
-    def clear_cache(self) -> None:
-        with self._lock:
-            self._validated.clear()
-            self._validated_keys = frozenset()
-            self._last_fast = None
-            exec_mod = self.__dict__.get("_exec_module")
-            if exec_mod is not None:
-                exec_mod.clear_step_caches()
-
-    @property
-    def report(self) -> OptimizationReport:
-        return self._report
-
-    @property
-    def plan_report(self) -> OptimizationReport:
-        return self._report
-
-    @property
-    def passes_applied(self) -> tuple[str, ...]:
-        return self._report.passes_applied
-
-    @property
-    def source_code(self) -> str:
-        return self._exec_module.source_code
-
-    @property
-    def plan(self) -> ResolvedPlan:
-        return self.source.plan
-
-    def rebind_state(self) -> None:
-        self.source.rebind_state()
-
-    def load_state_dict(self, *args: Any, **kwargs: Any):
-        result = super().load_state_dict(*args, **kwargs)
-        self._refresh()
-        return result
-
-    def __getitem__(self, index: Any) -> nn.Module:
-        return self.source[index]
-
-    def param_groups(self, weight_decay: float = 0.01):
-        return self.source.param_groups(weight_decay)
-
-    def named_parameter_roles(self):
-        return self.source.named_parameter_roles()
-
-    def _apply(self, fn, recurse: bool = True):
-        self.clear_cache()
-        self.source._apply(fn, recurse=recurse)
-        return self
-
-    def train(self, mode: bool = True):
-        if not isinstance(mode, bool):
-            raise ValueError("training mode is expected to be boolean")
-        if self.training != mode:
-            self.clear_cache()
-        self.training = mode
-        self.source.train(mode)
-        exec_mod = self.__dict__.get("_exec_module")
-        if exec_mod is not None:
-            exec_mod.training = mode
-        return self
-
-    def __deepcopy__(self, memo: dict[int, Any]) -> OptimizedNetwork:
-        cloned = type(self)(copy.deepcopy(self.source, memo), **self._options)
-        memo[id(self)] = cloned
-        for name, value in self.__dict__.items():
-            if "hook" in name:
-                cloned.__dict__[name] = copy.deepcopy(value, memo)
-        return cloned
-
-    def __copy__(self) -> OptimizedNetwork:
-        return type(self)(self.source, **self._options)
-
-    def _validate_inputs(self, inputs: tuple[torch.Tensor, ...], *, compiling: bool = False) -> None:
-        source = self.source
-        leading = inputs[0]
-        batch = leading.shape[0] if isinstance(leading, torch.Tensor) and leading.ndim else None
-        if compiling:
-            compiled = source._trace_program
-            check = source._check_traced
-        else:
-            compiled = source._compiled
-            if batch != compiled[0] or source._runtime_dtype is not compiled[1]:
-                compiled = source._resolve_shapes(batch, cache=True)
-            check = source._check
-        _, _, input_program, _, _ = compiled
-        for (_, _, expected, dtype, port), value in zip(input_program, inputs):
-            check(value, expected, dtype, port, batch)
-
-    def _make_fast_entry(self, generation: int, single_tensor: torch.Tensor) -> tuple[Any, ...] | None:
-        exec_mod = self._exec_module
-        if not (self._single_input and exec_mod._can_direct_forward):
-            return None
-        source = self.source
-        same, copies, views, store_lens, tensor_ids, _ = source._stores
-        all_hooks = (
-            source._forward_hooks,
-            source._forward_pre_hooks,
-            source._backward_hooks,
-            source._backward_pre_hooks,
-            *exec_mod._hook_dicts,
-        )
-        return (
-            source,
-            self._epoch,
-            generation,
-            source.training,
-            single_tensor.shape,
-            single_tensor.dtype,
-            single_tensor.device,
-            exec_mod._forward_fast,
-            all_hooks,
-            same,
-            copies,
-            views,
-            store_lens,
-            tensor_ids,
-        )
-
-    def _record_validated(self, key: Any, single_tensor: torch.Tensor | None = None) -> None:
-        from . import torch as _runtime
-
-        with self._lock:
-            if (
-                self._epoch == self.source._preparation_epoch
-                and self._generation == _runtime._watch_generation
-            ):
-                self._validated[key] = True
-                if len(self._validated) > 64:
-                    self._validated.popitem(last=False)
-                self._validated_keys = frozenset(self._validated)
-                if single_tensor is not None and not _runtime._autocast_enabled():
-                    self._last_fast = self._make_fast_entry(self._generation, single_tensor)
-
-    def forward(
-        self,
-        *args: torch.Tensor,
-        cache: Any = None,
-        loop_steps: int | Mapping[str, int] | None = None,
-        loop_trace: dict[str, Any] | None = None,
-        **named: torch.Tensor,
-    ) -> torch.Tensor | dict[str, torch.Tensor]:
-        from . import torch as _runtime
-
-        # Ultra-fast path for repeated single-tensor calls (no hooks, unchanged state).
-        last = self._last_fast
-        if (
-            last is not None
-            and cache is None
-            and loop_steps is None
-            and loop_trace is None
-            and not named
-            and len(args) == 1
-        ):
-            x = args[0]
-            (
-                source,
-                epoch,
-                generation,
-                training,
-                shape,
-                dtype,
-                device,
-                fast_fn,
-                all_hooks,
-                same,
-                copies,
-                views,
-                store_lens,
-                tensor_ids,
-            ) = last
-            try:
-                fast_ok = (
-                    type(x) is _Tensor
-                    and x.shape == shape
-                    and x.dtype is dtype
-                    and x.device == device
-                    and epoch == source._preparation_epoch
-                    and generation == _runtime._watch_generation
-                    and training == source.training
-                    and not _runtime._autocast_enabled()
-                    and not _runtime._is_compiling()
-                    and not _get_tracing_state()
-                    and not any(all_hooks)
-                    and same == copies
-                    and tuple(map(len, views)) == store_lens
-                    and tuple(map(id, _runtime._chain(views))) == tensor_ids
-                )
-            except Exception:
-                fast_ok = False
-            if fast_ok:
-                result = fast_fn(x)
-                if _runtime._watch_generation != generation:
-                    new_gen = _runtime._watch_generation
-                    source._verify_state("forward")
-                    source._state_checked(new_gen)
-                    self._refresh()
-                return result if self._always_single else self._format(result, args, named)
-
-        # Root hooks on source or hooks on eliminated algebraic nodes delegate to source so every hook fires.
-        if (
-            self.source._forward_hooks
-            or self.source._forward_pre_hooks
-            or self.source._backward_hooks
-            or self.source._backward_pre_hooks
-            or any(self._exec_module._eliminated_hook_dicts)
-        ):
-            return self.source(*args, cache=cache, loop_steps=loop_steps, loop_trace=loop_trace, **named)
-
-        if cache is not None and "cache" in self.source._input_set:
-            cache = self.source._bind_cache_port(args, named, cache)
-        if loop_steps is not None and isinstance(loop_steps, torch.Tensor) and "loop_steps" in self.source._input_set:
-            named["loop_steps"] = loop_steps
-            loop_steps = None
-        if loop_trace is not None and isinstance(loop_trace, torch.Tensor) and "loop_trace" in self.source._input_set:
-            named["loop_trace"] = loop_trace
-            loop_trace = None
-        if loop_trace is not None and not isinstance(loop_trace, dict):
-            raise HNDLError("E_ARGUMENT", f"loop_trace must be a dict, got {type(loop_trace).__name__}")
-
-        if cache is not None:
-            if _runtime._is_compiling():
-                raise HNDLError("E_UNSUPPORTED", "Compile the optimized executor without a stateful cache")
-            return self.source(*args, cache=cache, loop_steps=loop_steps, loop_trace=loop_trace, **named)
-
-        inputs = self.source._bind(args, named)
-        has_loop_override = loop_steps is not None or loop_trace is not None
-        resolved_steps = (
-            self.source._resolve_loop_steps(loop_steps) if (has_loop_override or self.source._loop_nodes) else {}
-        )
-        loop_tok = (
-            _runtime._push_loop_runtime(self.source._loop_runtime(resolved_steps, loop_trace))
-            if has_loop_override
-            else None
-        )
-        try:
-            if _runtime._is_compiling():
-                if self._epoch != self.source._preparation_epoch:
-                    raise HNDLError(
-                        "E_RUNTIME",
-                        "optimized executor changed; call source.rebind_state() before compiled execution",
-                    )
-                self._validate_inputs(inputs, compiling=True)
-                result = self._exec_module.forward(*inputs)
-                return self._format(result, args, named, compiling=True)
-
-            if (
-                self._epoch != self.source._preparation_epoch
-                or self._generation != _runtime._watch_generation
-                or self.source._stores_changed()
-            ):
-                self._refresh()
-
-            generation = self._generation
-            key = self.source._signature(inputs)
-            if key is None or key not in self._validated_keys:
-                self._validate_inputs(inputs, compiling=False)
-                exec_mod = self._exec_module
-                if exec_mod._can_direct_forward and not any(exec_mod._hook_dicts) and not _get_tracing_state():
-                    result = exec_mod._forward_fast(*inputs)
-                else:
-                    result = exec_mod.forward(*inputs)
-                if _runtime._watch_generation != generation:
-                    new_gen = _runtime._watch_generation
-                    self.source._verify_state("forward")
-                    self.source._state_checked(new_gen)
-                    self._refresh()
-                elif key is not None:
-                    single_tensor = (
-                        inputs[0]
-                        if (not has_loop_override and self._single_input and type(inputs[0]) is _Tensor)
-                        else None
-                    )
-                    self._record_validated(key, single_tensor)
-            else:
-                exec_mod = self._exec_module
-                if exec_mod._can_direct_forward and not any(exec_mod._hook_dicts) and not _get_tracing_state():
-                    result = exec_mod._forward_fast(*inputs)
-                else:
-                    result = exec_mod.forward(*inputs)
-                if _runtime._watch_generation != generation:
-                    new_gen = _runtime._watch_generation
-                    self.source._verify_state("forward")
-                    self.source._state_checked(new_gen)
-                    self._refresh()
-                elif (
-                    not has_loop_override
-                    and self._single_input
-                    and not _runtime._autocast_enabled()
-                    and type(inputs[0]) is _Tensor
-                ):
-                    self._last_fast = self._make_fast_entry(generation, inputs[0])
-
-            return result if self._always_single else self._format(result, args, named)
-        finally:
-            if loop_tok is not None:
-                _runtime._pop_loop_runtime(loop_tok)
-
-    def _format(self, result: Any, args: tuple[Any, ...], named: Mapping[str, Any], compiling: bool = False):
-        from . import torch as _runtime
-
-        if self._source_single_output:
-            if self._always_single or (args and not named):
-                return result
-            result = {next(iter(self.source.plan.outputs)): result}
-        return result if compiling else _runtime.OutputDict(result)
-
-    def extra_repr(self) -> str:
-        r = self._report
-        return (
-            f"nodes={r.original_node_count}->{r.optimized_node_count}, "
-            f"fusions={len(r.fusions)}, hoisted_tables={r.hoisted_tables}"
-        )
-
-
-def optimize(
-    model: nn.Module,
-    *,
-    passes: Sequence[str | OptimizationPass] | None = None,
-    horizontal_linear: bool = True,
-    vectorize_chunks: bool = True,
-    hoist_tables: bool = True,
-    algebraic_simplification: bool = True,
-    cross_node_fusion: bool = True,
-    fuse_residual_norm: bool = True,
-    fuse_adaln_residual: bool = True,
-    fuse_intra_projections: bool = True,
-    fuse_adaln_conditioning: bool = True,
-) -> OptimizedNetwork:
-    """Optimize a built HNDL ``GraphModule`` / ``Network`` using ``ResolvedPlan`` IR passes.
-
-    Returns an :class:`OptimizedNetwork` that shares ``model``'s live parameters,
-    ``state_dict`` keys, weight ties, and optimizer state, and exposes an
-    inspectable :attr:`OptimizedNetwork.report` (:class:`OptimizationReport`).
-    """
-    from .prepared import PreparedNetwork
-    from .torch import GraphModule
-
-    if isinstance(model, (PreparedNetwork, OptimizedNetwork)):
-        source = model.source
-    else:
-        source = model
-    if not isinstance(source, GraphModule):
-        raise HNDLError(
-            "E_ARGUMENT",
-            f"optimize expects a built HNDL GraphModule, Network, or PreparedNetwork, got {type(model).__name__}",
-        )
-    return OptimizedNetwork(
-        source,
-        passes=passes,
-        horizontal_linear=horizontal_linear,
-        vectorize_chunks=vectorize_chunks,
-        hoist_tables=hoist_tables,
-        algebraic_simplification=algebraic_simplification,
-        cross_node_fusion=cross_node_fusion,
-        fuse_residual_norm=fuse_residual_norm,
-        fuse_adaln_residual=fuse_adaln_residual,
-        fuse_intra_projections=fuse_intra_projections,
-        fuse_adaln_conditioning=fuse_adaln_conditioning,
-    )
-
-
-import sys as _sys  # noqa: E402
-import types as _types  # noqa: E402
-
-
-class _CallableOptimizeModule(_types.ModuleType):
-    """Allow both ``import hndl; hndl.optimize(model)`` and ``from hndl.optimize import optimize``."""
-
-    def __call__(self, model: nn.Module, **kwargs: Any) -> OptimizedNetwork:
-        return optimize(model, **kwargs)
-
-
-_sys.modules[__name__].__class__ = _CallableOptimizeModule
 

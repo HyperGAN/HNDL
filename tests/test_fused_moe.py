@@ -10,6 +10,7 @@ import torch.autograd.forward_ad as fwAD
 from torch.nn import functional as F
 
 from hndl import resolve
+from hndl.kernels import configure_kernels
 from hndl.kernels._triton_moe import can_use_triton_moe, fused_moe_routing
 from hndl.operators._packing import prepare_packed
 from hndl.operators.moe import MixtureOfExperts, _reference
@@ -275,7 +276,7 @@ def test_fused_moe_autocast_parity(amp_dtype, weight_position):
         dtype=torch.float32, seed=81,
     )
     ref = copy.deepcopy(mod)
-    ref._hndl_triton_moe = False
+    configure_kernels(ref, "reference")
     x = torch.randn(3, 9, 32, device="cuda:0", dtype=torch.float32, requires_grad=True)
     xr = x.detach().clone().requires_grad_()
 
@@ -654,9 +655,9 @@ def test_fused_moe_higher_order_ad_grad_block_jvp_block_and_fp64_fallback():
             plan_g = resolve(src_g, input_shape=("B", 6, 16), output_shape=("B", 6, 16))
             mg = build(plan_g, device="cuda:0", initialization_seed=5)
             mg_ref = copy.deepcopy(mg)
+            configure_kernels(mg_ref, "reference")
             for m in mg_ref.modules():
                 if isinstance(m, MixtureOfExperts):
-                    m._hndl_triton_moe = False
                     m.configure_dispatch("dense")
             xg = torch.randn(2, 6, 16, device="cuda:0", requires_grad=True)
             xgr = xg.detach().clone().requires_grad_()
@@ -682,9 +683,9 @@ def test_fused_moe_higher_order_ad_grad_block_jvp_block_and_fp64_fallback():
     plan_j = resolve(src_j, input_shape={"x": ("B", 6, 16), "v": ("B", 6, 16)}, output_shape=("B", 6, 16))
     mj = build(plan_j, device="cuda:0", initialization_seed=5)
     mj_ref = copy.deepcopy(mj)
+    configure_kernels(mj_ref, "reference")
     for m in mj_ref.modules():
         if isinstance(m, MixtureOfExperts):
-            m._hndl_triton_moe = False
             m.configure_dispatch("dense")
     xj = torch.randn(2, 6, 16, device="cuda:0", requires_grad=True)
     vj = torch.randn(2, 6, 16, device="cuda:0", requires_grad=True)
@@ -801,13 +802,17 @@ def test_deepseek_moe_tiny_training_parity_and_zero_sync():
     plan = resolve(src, input_shape=("B", 32), output_shape=("B", 32, 256), input_dtype="int64", dtype="bfloat16")
     model = build(plan, device="cuda:0", initialization_seed=181)
     ref = copy.deepcopy(model)
-    for m in ref.modules():
-        if isinstance(m, MixtureOfExperts):
-            m._hndl_triton_moe = False
+    configure_kernels(ref, "reference")
 
     tokens = torch.randint(0, 256, (2, 32), device="cuda:0")
     out = model(x=tokens)["output"]
     out_ref = ref(x=tokens)["output"]
+    for m in model.modules():
+        if isinstance(m, MixtureOfExperts):
+            assert m._hndl_kernel_provider == "triton_moe"
+    for m in ref.modules():
+        if isinstance(m, MixtureOfExperts):
+            assert m._hndl_kernel_provider == "reference"
     torch.testing.assert_close(out, out_ref, atol=5e-2, rtol=5e-2)
 
     out.float().square().mean().backward()

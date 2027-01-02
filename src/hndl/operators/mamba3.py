@@ -7,7 +7,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from ..errors import HNDLError
-from ..kernels import try_mamba3_scan
+from ..kernels._dispatch import dispatch_kernel, has_kernel_dispatch
 from ..operator import Arg, Example, operator
 
 
@@ -383,13 +383,6 @@ class Mamba3(nn.Module):
 
     _supports_inference_cache = True
 
-    def configure_scan_backend(self, backend="auto"):
-        """Select scan execution backend: ``'auto'``, ``'triton'``, or ``'reference'``."""
-        if backend not in ("auto", "triton", "reference"):
-            raise ValueError(f"scan backend must be 'auto', 'triton', or 'reference', got {backend!r}")
-        self._hndl_scan_backend = backend
-        return self
-
     def forward(self, x, *, cache=None, node_id=None):
         state = cache._node(self, node_id, x, "mamba3") if cache is not None else None
         b, t, _ = x.shape
@@ -440,22 +433,23 @@ class Mamba3(nn.Module):
         d_calc = self.D.to(calc_dtype)
         mimo_out_calc = self.mimo_out.to(calc_dtype) if self.mimo_out is not None else None
 
-        y_triton = try_mamba3_scan(
-            self,
-            x_h,
-            b_h,
-            c_h,
-            log_a,
-            gamma,
-            b_prev_scale,
-            dphi_triton,
-            d_calc,
-            mimo_out_calc,
-            has_cache=state is not None,
-        )
-        if y_triton is not None:
-            y = self.norm(y_triton.reshape(b, t, inner_dim)) * F.silu(z)
-            return self.out_proj(y)
+        if has_kernel_dispatch("mamba3", self):
+            dispatched, y_kernel = dispatch_kernel(
+                "mamba3",
+                self,
+                tensors=(x_h, b_h, c_h, log_a, gamma, b_prev_scale, dphi_triton, d_calc, mimo_out_calc),
+                kwargs={
+                    "chunk_size": self.chunk_size,
+                    "rotary_state": self.rotary_state,
+                    "mimo_rank": self.mimo_rank,
+                    "cache": cache,
+                    "calc_dtype": calc_dtype,
+                    "out_dtype": x.dtype,
+                },
+            )
+            if dispatched:
+                y = self.norm(y_kernel) * F.silu(z)
+                return self.out_proj(y)
 
         x_calc = x_h.to(calc_dtype)
         b_calc = b_h.to(calc_dtype)

@@ -18,7 +18,7 @@ from torch.autograd import forward_ad
 from torch.nn import functional as F
 
 from hndl import resolve, resolve_file
-from hndl.kernels import configure_scan_backend, get_scan_backend, prepare_fused_scans
+from hndl.kernels import configure_kernels, kernel_diagnostics
 from hndl.operators.delta_scan import DeltaScan, _reference as delta_scan_ref
 from hndl.operators.gated_delta_attention import (
     GatedDeltaAttention,
@@ -30,15 +30,6 @@ from hndl.torch import InferenceCache, build
 
 CUDA_AVAILABLE = torch.cuda.is_available()
 NEED_CUDA = pytest.mark.skipif(not CUDA_AVAILABLE, reason="Triton fused scans require CUDA")
-
-
-@pytest.fixture(autouse=True)
-def _restore_scan_backend():
-    prev = configure_scan_backend("auto")
-    try:
-        yield
-    finally:
-        configure_scan_backend(prev)
 
 
 def _tols(dtype: torch.dtype, *, grad: bool = False, param: bool = False) -> tuple[float, float]:
@@ -91,32 +82,28 @@ def test_import_hndl_remains_torch_and_triton_free():
 
 
 def test_backend_configuration_api_and_cpu_fallback():
-    assert get_scan_backend() == "auto"
-    prev = configure_scan_backend("reference")
-    assert prev == "auto"
-    assert get_scan_backend() == "reference"
-
-    with pytest.raises(ValueError, match="scan backend"):
-        configure_scan_backend("invalid_backend")
-
     m2 = Mamba2(d_model=16, d_state=8, heads=2, head_dim=16, chunk_size=8)
     m3 = Mamba3(d_model=16, d_state=8, heads=2, mimo_rank=2, rotary_state=True, chunk_size=8)
     ds = DeltaScan(heads=2, head_dim=8, v_head_dim=8, chunk_size=8)
     gda = GatedDeltaAttention(heads=2, head_dim=8, decay_kind="head", chunk_size=8, D=16)
 
+    # No duplicate ad-hoc scan backend methods on operators
+    for mod in (m2, m3, ds, gda):
+        assert not hasattr(mod, "configure_scan_backend")
+
     container = torch.nn.Sequential(m2, m3, gda)
-    prepare_fused_scans(container, backend="auto")
-    assert m2._hndl_scan_backend == "auto"
-    assert m3._hndl_scan_backend == "auto"
-    assert gda._hndl_scan_backend == "auto"
+    configure_kernels(container, backend="auto")
+    assert m2._hndl_kernel_requested == "auto"
+    assert m3._hndl_kernel_requested == "auto"
+    assert gda._hndl_kernel_requested == "auto"
 
     # CPU always transparently falls back under "auto"
     x = torch.randn(2, 9, 16, requires_grad=True)
     for mod in (m2, m3, gda):
         y = mod(x)
         assert y.shape == (2, 9, 16) and y.isfinite().all()
-        assert mod._hndl_scan_backend_used == "reference"
-        assert "non-CUDA" in mod._hndl_scan_fallback_reason
+        assert mod._hndl_kernel_provider == "reference"
+        assert "CUDA" in (mod._hndl_kernel_fallback_reason or "")
 
     q = torch.randn(2, 9, 16)
     k = torch.randn(2, 9, 16)
@@ -124,16 +111,19 @@ def test_backend_configuration_api_and_cpu_fallback():
     beta = torch.sigmoid(torch.randn(2, 9, 2))
     out_ds = ds(q, k, v, beta)
     assert out_ds.shape == (2, 9, 16)
-    assert ds._hndl_scan_backend_used == "reference"
+    assert ds._hndl_kernel_provider == "reference"
 
     # Explicit "triton" raises cleanly on CPU
-    m2.configure_scan_backend("triton")
-    with pytest.raises(RuntimeError, match="Triton fused scan kernel is unavailable"):
+    configure_kernels(m2, backend="triton")
+    with pytest.raises(RuntimeError, match="CUDA"):
         m2(x)
 
-    # Invalid backend rejected on module method
-    with pytest.raises(ValueError, match="scan backend"):
-        ds.configure_scan_backend("bogus")
+    # Invalid backend rejected
+    with pytest.raises(ValueError, match="Unknown kernel backend"):
+        configure_kernels(ds, backend="bogus")
+
+    diag = kernel_diagnostics(container)
+    assert "0" in diag and diag["0"]["provider"] == "reference"
 
 
 # ---------------------------------------------------------------------------
@@ -156,8 +146,8 @@ def test_mamba2_triton_parity_vs_reference(dtype, T):
     y1 = mod_tri(x1)
     y2 = mamba2_ref(mod_ref)(x2)
 
-    expected_backend = "reference" if T == 1 else "triton"
-    assert mod_tri._hndl_scan_backend_used == expected_backend
+    expected_backend = "reference" if T == 1 else "triton_scans"
+    assert mod_tri._hndl_kernel_provider == expected_backend
     assert y1.dtype == dtype and y1.isfinite().all()
 
     atol, rtol = _tols(dtype)
@@ -190,7 +180,7 @@ def test_mamba2_triton_odd_dims_and_extreme_decay(head_dim, d_state, d_conv, bia
     x2 = x1.detach().clone().requires_grad_(True)
     y1 = mod_tri(x1)
     y2 = mamba2_ref(mod_ref)(x2)
-    assert mod_tri._hndl_scan_backend_used == "triton"
+    assert mod_tri._hndl_kernel_provider == "triton_scans"
     torch.testing.assert_close(y1, y2, atol=2e-4, rtol=2e-4)
 
     g = torch.randn_like(y1) / (y1.numel() ** 0.5)
@@ -249,8 +239,8 @@ def test_mamba3_triton_parity_vs_reference(dtype, mimo_rank, rotary_state, T):
     y1 = mod_tri(x1)
     y2 = mamba3_ref(mod_ref)(x2)
 
-    expected_backend = "reference" if T == 1 else "triton"
-    assert mod_tri._hndl_scan_backend_used == expected_backend
+    expected_backend = "reference" if T == 1 else "triton_scans"
+    assert mod_tri._hndl_kernel_provider == expected_backend
     assert y1.dtype == dtype and y1.isfinite().all()
 
     atol, rtol = _tols(dtype)
@@ -280,7 +270,7 @@ def test_mamba3_triton_t256_rank4_odd_dims_and_extreme_decay():
     x2 = x1.detach().clone().requires_grad_(True)
     y1 = m1(x1)
     y2 = mamba3_ref(m2)(x2)
-    assert m1._hndl_scan_backend_used == "triton"
+    assert m1._hndl_kernel_provider == "triton_scans"
     torch.testing.assert_close(y1, y2, atol=4e-2, rtol=4e-2)
     g = torch.randn_like(y1) / (y1.numel() ** 0.5)
     y1.backward(g)
@@ -296,7 +286,7 @@ def test_mamba3_triton_t256_rank4_odd_dims_and_extreme_decay():
     xo2 = xo1.detach().clone().requires_grad_(True)
     yo1 = mo1(xo1)
     yo2 = mamba3_ref(mo2)(xo2)
-    assert mo1._hndl_scan_backend_used == "triton"
+    assert mo1._hndl_kernel_provider == "triton_scans"
     torch.testing.assert_close(yo1, yo2, atol=2e-4, rtol=2e-4)
     go = torch.randn_like(yo1) / (yo1.numel() ** 0.5)
     yo1.backward(go)
@@ -350,8 +340,8 @@ def test_delta_scan_triton_parity_vs_reference_decoupled_dims(dtype, decay_mode,
     y1 = mod(q1, k1, v1, b1, ld1)
     y2 = ref(q2, k2, v2, b2, ld2)
 
-    expected_backend = "reference" if T == 1 else "triton"
-    assert mod._hndl_scan_backend_used == expected_backend
+    expected_backend = "reference" if T == 1 else "triton_scans"
+    assert mod._hndl_kernel_provider == expected_backend
     assert y1.dtype == dtype and y1.isfinite().all()
 
     atol, rtol = _tols(dtype)
@@ -388,7 +378,7 @@ def test_delta_scan_odd_and_large_decoupled_dims_and_extreme_channel_span(d_k, d
 
     y1 = mod(q1, k1, v1, bt1, ld1)
     y2 = ref(q2, k2, v2, bt2, ld2)
-    assert mod._hndl_scan_backend_used == "triton"
+    assert mod._hndl_kernel_provider == "triton_scans"
     torch.testing.assert_close(y1, y2, atol=2e-4, rtol=2e-4)
 
     g = torch.randn_like(y1) / (y1.numel() ** 0.5)
@@ -474,8 +464,8 @@ def test_gated_delta_attention_triton_parity_vs_reference(dtype, decay_kind, T):
     y1 = mod_tri(x1)
     y2 = gda_ref(mod_ref)(x2)
 
-    expected_backend = "reference" if T == 1 else "triton"
-    assert mod_tri._hndl_scan_backend_used == expected_backend
+    expected_backend = "reference" if T == 1 else "triton_scans"
+    assert mod_tri._hndl_kernel_provider == expected_backend
     assert y1.dtype == dtype and y1.isfinite().all()
 
     atol, rtol = _tols(dtype)
@@ -502,7 +492,7 @@ def test_gated_delta_attention_odd_head_dim_and_extreme_decay(decay_kind):
     x2 = x1.detach().clone().requires_grad_(True)
     y1 = mod_tri(x1)
     y2 = gda_ref(mod_ref)(x2)
-    assert mod_tri._hndl_scan_backend_used == "triton"
+    assert mod_tri._hndl_kernel_provider == "triton_scans"
     torch.testing.assert_close(y1, y2, atol=2e-4, rtol=2e-4)
     g = torch.randn_like(y1) / (y1.numel() ** 0.5)
     y1.backward(g)
@@ -596,7 +586,8 @@ def test_torch_compile_fullgraph_training_parity(op_name):
             m_tri = Mamba2(d_model=64, d_state=16, heads=4, head_dim=32, chunk_size=32).to("cuda", dtype=torch.bfloat16)
             m_ref = Mamba2(d_model=64, d_state=16, heads=4, head_dim=32, chunk_size=32).to("cuda", dtype=torch.bfloat16)
             m_ref.load_state_dict(m_tri.state_dict())
-            m_ref.configure_scan_backend("reference")
+            configure_kernels(m_ref, "reference")
+            configure_kernels(m_tri, "triton")
             ins1 = (torch.randn(2, 130, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True),)
         elif op_name == "mamba3_rot_mimo":
             m_tri = Mamba3(d_model=64, d_state=16, expand=2, heads=4, mimo_rank=2, rotary_state=True, chunk_size=32).to(
@@ -606,7 +597,8 @@ def test_torch_compile_fullgraph_training_parity(op_name):
                 "cuda", dtype=torch.bfloat16
             )
             m_ref.load_state_dict(m_tri.state_dict())
-            m_ref.configure_scan_backend("reference")
+            configure_kernels(m_ref, "reference")
+            configure_kernels(m_tri, "triton")
             ins1 = (torch.randn(2, 130, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True),)
         elif op_name == "mamba3_real":
             m_tri = Mamba3(d_model=64, d_state=16, expand=2, heads=4, mimo_rank=1, rotary_state=False, chunk_size=32).to(
@@ -616,11 +608,14 @@ def test_torch_compile_fullgraph_training_parity(op_name):
                 "cuda", dtype=torch.bfloat16
             )
             m_ref.load_state_dict(m_tri.state_dict())
-            m_ref.configure_scan_backend("reference")
+            configure_kernels(m_ref, "reference")
+            configure_kernels(m_tri, "triton")
             ins1 = (torch.randn(2, 130, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True),)
         elif op_name == "delta_scan_channel":
             m_tri = DeltaScan(heads=4, head_dim=16, v_head_dim=24, chunk_size=32).to("cuda")
-            m_ref = DeltaScan(heads=4, head_dim=16, v_head_dim=24, chunk_size=32).to("cuda").configure_scan_backend("reference")
+            configure_kernels(m_tri, "triton")
+            m_ref = DeltaScan(heads=4, head_dim=16, v_head_dim=24, chunk_size=32).to("cuda")
+            configure_kernels(m_ref, "reference")
             q = F.normalize(torch.randn(2, 130, 4, 16, device="cuda", dtype=torch.bfloat16), dim=-1).reshape(2, 130, 64)
             k = F.normalize(torch.randn(2, 130, 4, 16, device="cuda", dtype=torch.bfloat16), dim=-1).reshape(2, 130, 64)
             v = torch.randn(2, 130, 96, device="cuda", dtype=torch.bfloat16)
@@ -636,7 +631,8 @@ def test_torch_compile_fullgraph_training_parity(op_name):
                 "cuda", dtype=torch.bfloat16
             )
             m_ref.load_state_dict(m_tri.state_dict())
-            m_ref.configure_scan_backend("reference")
+            configure_kernels(m_ref, "reference")
+            configure_kernels(m_tri, "triton")
             ins1 = (torch.randn(2, 130, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True),)
 
         ins2 = tuple(t.detach().clone().requires_grad_(True) for t in ins1)
@@ -666,14 +662,13 @@ def test_recipe_full_training_and_compile_parity(recipe):
         model_tri = build(plan, device="cuda", initialization_seed=17)
         model_ref = build(plan, device="cuda", initialization_seed=17)
         model_ref.load_state_dict(model_tri.state_dict())
-        prepare_fused_scans(model_tri, backend="triton")
-        prepare_fused_scans(model_ref, backend="reference")
+        compiled_tri = model_tri.prepare(backend="compile", kernels="triton", fullgraph=True)
+        configure_kernels(model_ref, backend="reference")
 
         tokens = torch.randint(0, 256, (2, 69), device="cuda", dtype=torch.int64)
         opt_tri = torch.optim.AdamW(model_tri.parameters(), lr=1e-3)
         opt_ref = torch.optim.AdamW(model_ref.parameters(), lr=1e-3)
 
-        compiled_tri = torch.compile(model_tri, fullgraph=True)
         for step in range(2):
             opt_tri.zero_grad()
             opt_ref.zero_grad()
@@ -704,18 +699,19 @@ def test_double_backward_create_graph_exact_2nd_order_parity(op_kind):
         m1 = Mamba2(d_model=16, d_state=8, heads=2, head_dim=16, chunk_size=8).to("cuda")
         m2 = Mamba2(d_model=16, d_state=8, heads=2, head_dim=16, chunk_size=8).to("cuda")
         m2.load_state_dict(m1.state_dict())
-        m2.configure_scan_backend("reference")
+        configure_kernels(m2, "reference")
         ins1 = (torch.randn(2, 13, 16, device="cuda", requires_grad=True),)
     elif op_kind == "mamba3":
         m1 = Mamba3(d_model=16, d_state=8, expand=2, heads=2, mimo_rank=2, rotary_state=True, chunk_size=8).to("cuda")
         m2 = Mamba3(d_model=16, d_state=8, expand=2, heads=2, mimo_rank=2, rotary_state=True, chunk_size=8).to("cuda")
         m2.load_state_dict(m1.state_dict())
-        m2.configure_scan_backend("reference")
+        configure_kernels(m2, "reference")
         ins1 = (torch.randn(2, 13, 16, device="cuda", requires_grad=True),)
     elif op_kind.startswith("delta_scan"):
         dk = "head" if op_kind.endswith("head") else "channel"
         m1 = DeltaScan(heads=2, head_dim=8, v_head_dim=12, chunk_size=8).to("cuda")
-        m2 = DeltaScan(heads=2, head_dim=8, v_head_dim=12, chunk_size=8).to("cuda").configure_scan_backend("reference")
+        m2 = DeltaScan(heads=2, head_dim=8, v_head_dim=12, chunk_size=8).to("cuda")
+        configure_kernels(m2, "reference")
         q = F.normalize(torch.randn(2, 13, 2, 8, device="cuda"), dim=-1).reshape(2, 13, 16)
         k = F.normalize(torch.randn(2, 13, 2, 8, device="cuda"), dim=-1).reshape(2, 13, 16)
         v = torch.randn(2, 13, 24, device="cuda")
@@ -727,7 +723,7 @@ def test_double_backward_create_graph_exact_2nd_order_parity(op_kind):
         m1 = GatedDeltaAttention(heads=2, head_dim=8, decay_kind=dk, conv_size=0, chunk_size=8, D=16).to("cuda")
         m2 = GatedDeltaAttention(heads=2, head_dim=8, decay_kind=dk, conv_size=0, chunk_size=8, D=16).to("cuda")
         m2.load_state_dict(m1.state_dict())
-        m2.configure_scan_backend("reference")
+        configure_kernels(m2, "reference")
         ins1 = (torch.randn(2, 13, 16, device="cuda", requires_grad=True),)
 
     ins2 = tuple(t.detach().clone().requires_grad_(True) for t in ins1)
@@ -764,13 +760,13 @@ def test_hndl_grad_block_jvp_block_and_fwad_fallback():
     m_gb = build(plan_gb, device="cuda", initialization_seed=5)
     m_gb_ref = build(plan_gb, device="cuda", initialization_seed=5)
     m_gb_ref.load_state_dict(m_gb.state_dict())
-    prepare_fused_scans(m_gb_ref, backend="reference")
+    configure_kernels(m_gb_ref, backend="reference")
 
     x1 = torch.randn(2, 13, 16, device="cuda", requires_grad=True)
     x2 = x1.detach().clone().requires_grad_(True)
     y1 = m_gb(x1)
     y2 = m_gb_ref(x2)
-    assert m_gb["n0"].fn[0]._hndl_scan_backend_used == "reference"
+    assert m_gb["n0"].fn[0]._hndl_kernel_provider == "reference"
     torch.testing.assert_close(y1, y2, atol=2e-4, rtol=2e-4)
     y1.square().mean().backward()
     y2.square().mean().backward()
@@ -801,7 +797,7 @@ def test_hndl_grad_block_jvp_block_and_fwad_fallback():
     with forward_ad.dual_level():
         dual_out = mod(forward_ad.make_dual(primal, tangent))
         p_out, t_out = forward_ad.unpack_dual(dual_out)
-    assert mod._hndl_scan_backend_used == "reference"
+    assert mod._hndl_kernel_provider == "reference"
     assert p_out.isfinite().all() and t_out.isfinite().all()
 
 
@@ -810,7 +806,8 @@ def test_cuda_graph_capture_and_non_contiguous_inputs():
     torch.manual_seed(900)
     # Non-contiguous inputs & non-contiguous grad_output
     m2 = Mamba2(d_model=32, d_state=16, heads=4, head_dim=16, chunk_size=16).to("cuda")
-    m2_ref = Mamba2(d_model=32, d_state=16, heads=4, head_dim=16, chunk_size=16).to("cuda").configure_scan_backend("reference")
+    m2_ref = Mamba2(d_model=32, d_state=16, heads=4, head_dim=16, chunk_size=16).to("cuda")
+    configure_kernels(m2_ref, "reference")
     m2_ref.load_state_dict(m2.state_dict())
 
     x_base = torch.randn(2, 32, 35, device="cuda")
@@ -864,7 +861,7 @@ def test_fallbacks_fp64_cache_unsupported_dims_and_vram_savings():
     m2 = Mamba2(d_model=16, d_state=8, heads=2, head_dim=16, chunk_size=8).to("cuda", dtype=torch.float64)
     x64 = torch.randn(2, 16, 16, device="cuda", dtype=torch.float64)
     assert m2(x64).dtype == torch.float64
-    assert m2._hndl_scan_backend_used == "reference"
+    assert m2._hndl_kernel_provider == "reference"
 
     # InferenceCache fallback + exact streaming parity vs Triton full pass
     m3_plan = resolve(
@@ -876,10 +873,10 @@ def test_fallbacks_fp64_cache_unsupported_dims_and_vram_savings():
     x_s = torch.randn(2, 35, 32, device="cuda")
     with torch.no_grad():
         full_tri = m3_net(x_s)
-        assert m3_net[0]._hndl_scan_backend_used == "triton"
+        assert m3_net[0]._hndl_kernel_provider == "triton_scans"
         cache = InferenceCache(max_seq_len=64)
         streamed = torch.cat([m3_net(chunk, cache=cache) for chunk in x_s.split((11, 1, 23), dim=1)], dim=1)
-        assert m3_net[0]._hndl_scan_backend_used == "reference"
+        assert m3_net[0]._hndl_kernel_provider == "reference"
         torch.testing.assert_close(streamed, full_tri, atol=2e-4, rtol=2e-4)
 
     # Unsupported head_dim > 256 fallback on DeltaScan
@@ -889,7 +886,7 @@ def test_fallbacks_fp64_cache_unsupported_dims_and_vram_savings():
     vb = torch.randn(1, 17, 16, device="cuda", dtype=torch.bfloat16)
     bb = torch.sigmoid(torch.randn(1, 17, 1, device="cuda", dtype=torch.bfloat16))
     assert ds_big(qb, kb, vb, bb).isfinite().all()
-    assert ds_big._hndl_scan_backend_used == "reference"
+    assert ds_big._hndl_kernel_provider == "reference"
 
     # Activation VRAM reduction verification (Triton saves significantly less VRAM than reference at T=512)
     torch.cuda.empty_cache()
@@ -898,7 +895,7 @@ def test_fallbacks_fp64_cache_unsupported_dims_and_vram_savings():
         "cuda", dtype=torch.bfloat16
     )
 
-    m_v.configure_scan_backend("reference")
+    configure_kernels(m_v, "reference")
     m_v(x_v).float().square().mean().backward()
     m_v.zero_grad()
     x_v.grad = None
@@ -907,7 +904,7 @@ def test_fallbacks_fp64_cache_unsupported_dims_and_vram_savings():
     m_v(x_v).float().square().mean().backward()
     peak_ref = torch.cuda.max_memory_allocated()
 
-    m_v.configure_scan_backend("triton")
+    configure_kernels(m_v, "triton")
     m_v.zero_grad()
     x_v.grad = None
     m_v(x_v).float().square().mean().backward()
@@ -962,7 +959,6 @@ def test_torch_library_opcheck_all_custom_ops():
 @NEED_CUDA
 def test_prepare_for_export_excludes_hndl_triton_ops_and_preserves_live_model():
     from hndl import prepare_for_export, resolve
-    from hndl.kernels import configure_scan_backend
     from hndl.torch import build
 
     torch.manual_seed(301)
@@ -1003,36 +999,32 @@ def test_prepare_for_export_excludes_hndl_triton_ops_and_preserves_live_model():
         ),
     ]
 
-    prev = configure_scan_backend("triton")
-    try:
-        for name, expr, in_shape, out_shape, make_inputs in cases:
-            plan = resolve(expr, input_shape=in_shape, output_shape=out_shape)
-            net = build(plan, device="cuda", initialization_seed=17).eval()
-            inputs = make_inputs()
+    for name, expr, in_shape, out_shape, make_inputs in cases:
+        plan = resolve(expr, input_shape=in_shape, output_shape=out_shape)
+        net = build(plan, device="cuda", initialization_seed=17).eval()
+        configure_kernels(net, backend="triton")
+        inputs = make_inputs()
 
-            with torch.no_grad():
-                y_live = net(*inputs)
-                assert getattr(net["n0"], "_hndl_scan_backend_used", None) == "triton", name
+        with torch.no_grad():
+            y_live = net(*inputs)
+            assert getattr(net["n0"], "_hndl_kernel_provider", None) == "triton_scans", name
 
-            exported_mod = prepare_for_export(net, inputs)
-            ep = torch.export.export(exported_mod, inputs)
-            graph_text = str(ep.graph)
-            assert "hndl_triton" not in graph_text, f"{name} leaked hndl_triton custom op into torch.export"
+        exported_mod = prepare_for_export(net, inputs)
+        ep = torch.export.export(exported_mod, inputs)
+        graph_text = str(ep.graph)
+        assert "hndl_triton" not in graph_text, f"{name} leaked hndl_triton custom op into torch.export"
 
-            with torch.no_grad():
-                y_exp = ep.module()(*inputs)
-                torch.testing.assert_close(y_exp, y_live, atol=2e-4, rtol=2e-4)
-                # Verify live model was not mutated into reference mode.
-                _ = net(*inputs)
-                assert getattr(net["n0"], "_hndl_scan_backend_used", None) == "triton", name
-    finally:
-        configure_scan_backend(prev)
+        with torch.no_grad():
+            y_exp = ep.module()(*inputs)
+            torch.testing.assert_close(y_exp, y_live, atol=2e-4, rtol=2e-4)
+            # Verify live model was not mutated into reference mode.
+            _ = net(*inputs)
+            assert getattr(net["n0"], "_hndl_kernel_provider", None) == "triton_scans", name
 
 
 @NEED_CUDA
 def test_deployment_implementation_digest_invariant_across_scan_execution_and_config():
     from hndl import deployment, resolve
-    from hndl.kernels import prepare_fused_scans
     from hndl.torch import build
 
     torch.manual_seed(302)
@@ -1076,14 +1068,14 @@ def test_deployment_implementation_digest_invariant_across_scan_execution_and_co
         before = deployment._implementation(net)
         with torch.no_grad():
             _ = net(*inputs)
-        assert getattr(net["n0"], "_hndl_scan_backend_used", None) == "triton"
+        assert getattr(net["n0"], "_hndl_kernel_provider", None) == "triton_scans"
         after_triton = deployment._implementation(net)
         assert after_triton == before
 
-        prepare_fused_scans(net, backend="reference")
+        configure_kernels(net, backend="reference")
         with torch.no_grad():
             _ = net(*inputs)
-        assert getattr(net["n0"], "_hndl_scan_backend_used", None) == "reference"
+        assert getattr(net["n0"], "_hndl_kernel_provider", None) == "reference"
         after_ref = deployment._implementation(net)
         assert after_ref == before
 

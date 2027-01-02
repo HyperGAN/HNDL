@@ -1,7 +1,8 @@
-"""Optional SOTA kernel provider adapters for ``hndl.kernels``.
+"""Built-in and optional SOTA kernel provider adapters for ``hndl.kernels``.
 
-All providers are auto-detecting and remain completely inactive when their
-backing third-party library is not installed (zero hard dependencies).
+All providers are auto-detecting and lazy: external SOTA providers remain
+completely dormant when their backing third-party library is not installed,
+and built-in Triton providers never import ``triton`` until first CUDA dispatch.
 """
 
 from __future__ import annotations
@@ -14,6 +15,8 @@ from .flashinfer import FlashInferProvider
 from .helion import HelionProvider, build_helion_kernels, reset_helion_kernel_cache
 from .liger import LigerProvider
 from .quack import QuackProvider
+from .triton_moe import TritonMoEProvider
+from .triton_scans import TritonScansProvider
 
 __all__ = [
     "FLAProvider",
@@ -22,6 +25,8 @@ __all__ = [
     "HelionProvider",
     "FlashAttnProvider",
     "FlashInferProvider",
+    "TritonScansProvider",
+    "TritonMoEProvider",
     "build_helion_kernels",
     "reset_helion_kernel_cache",
     "reset_probe_cache",
@@ -30,7 +35,7 @@ __all__ = [
 
 
 def register_builtin_providers(*, replace: bool = False) -> tuple[str, ...]:
-    """Register all built-in optional SOTA kernel providers."""
+    """Register all built-in Triton and optional external SOTA kernel providers."""
     providers = (
         FLAProvider(),
         QuackProvider(),
@@ -38,6 +43,8 @@ def register_builtin_providers(*, replace: bool = False) -> tuple[str, ...]:
         HelionProvider(),
         FlashAttnProvider(),
         FlashInferProvider(),
+        TritonScansProvider(),
+        TritonMoEProvider(),
     )
     registered: list[str] = []
     for provider in providers:

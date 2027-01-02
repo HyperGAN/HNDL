@@ -30,142 +30,12 @@ except Exception:  # pragma: no cover - Triton absent on CPU-only installs
     tl = None
     _TRITON_AVAILABLE = False
 
-_VALID_BACKENDS = ("auto", "triton", "reference")
-_GLOBAL_SCAN_BACKEND = "auto"
-
-
-def get_scan_backend() -> str:
-    """Return the global default scan backend (``'auto'``, ``'triton'``, or ``'reference'``)."""
-    return _GLOBAL_SCAN_BACKEND
-
-
-def configure_scan_backend(backend: str = "auto") -> str:
-    """Set the global default scan backend and return the previous setting.
-
-    Args:
-        backend: One of ``'auto'`` (use Triton on eligible CUDA workloads,
-            fall back transparently otherwise), ``'triton'`` (require Triton
-            kernels and raise if unavailable/unsupported), or ``'reference'``
-            (always use the pure-PyTorch chunked reference implementation).
-    """
-    global _GLOBAL_SCAN_BACKEND
-    if backend not in _VALID_BACKENDS:
-        raise ValueError(f"scan backend must be one of {_VALID_BACKENDS}, got {backend!r}")
-    prev = _GLOBAL_SCAN_BACKEND
-    _GLOBAL_SCAN_BACKEND = backend
-    return prev
-
-
-def prepare_fused_scans(module: torch.nn.Module, *, backend: str = "auto") -> torch.nn.Module:
-    """Configure the scan backend on all supported sequence scan modules in ``module``."""
-    if backend not in _VALID_BACKENDS:
-        raise ValueError(f"scan backend must be one of {_VALID_BACKENDS}, got {backend!r}")
-    for child in module.modules():
-        if hasattr(child, "configure_scan_backend"):
-            child.configure_scan_backend(backend)
-        elif hasattr(child, "_hndl_scan_backend"):
-            child._hndl_scan_backend = backend
-    return module
-
-
-def _is_forward_ad_active(*tensors: Optional[torch.Tensor]) -> bool:
-    if torch.compiler.is_compiling():
-        return False
-    for tensor in tensors:
-        if tensor is not None and torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None:
-            return True
-    return False
-
-
-def _is_higher_order_or_functorch(*tensors: Optional[torch.Tensor]) -> bool:
-    if torch.compiler.is_compiling():
-        return False
-    if _is_forward_ad_active(*tensors):
-        return True
-    for tensor in tensors:
-        if tensor is not None and torch._C._functorch.is_functorch_wrapped_tensor(tensor):
-            return True
-    # Check HNDL's thread-local grad_block / jvp_block active scopes without hard import cycle.
-    import sys
-
-    hndl_torch = sys.modules.get("hndl.torch")
-    if hndl_torch is not None:
-        is_jvp = getattr(hndl_torch, "_is_jvp_active", None)
-        if is_jvp is not None and is_jvp():
-            return True
-        is_grad_math = getattr(hndl_torch, "_is_grad_math_sdpa", None)
-        if is_grad_math is not None and is_grad_math():
-            return True
-    return False
-
-
-def _effective_backend(owner: Optional[torch.nn.Module]) -> str:
-    if owner is not None:
-        local = getattr(owner, "_hndl_scan_backend", None)
-        if local is not None:
-            return local
-    return _GLOBAL_SCAN_BACKEND
-
-
 def _distinct_view(t: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
     """Return a zero-copy distinct autograd view so aliased or ancestor-related inputs
     receive independent per-slot partials under higher-order ``create_graph=True``."""
     if t is None:
         return None
     return torch.ops.aten.alias(t)
-
-
-def _record_scan_diag(owner: Optional[torch.nn.Module], used: str, reason: Optional[str] = None) -> None:
-    if owner is None or torch.compiler.is_compiling():
-        return
-    owner._hndl_scan_backend_used = used
-    if reason is None:
-        owner.__dict__.pop("_hndl_scan_fallback_reason", None)
-    else:
-        owner._hndl_scan_fallback_reason = reason
-
-
-def should_use_triton_scan(
-    owner: Optional[torch.nn.Module],
-    tensors: tuple[Optional[torch.Tensor], ...],
-    *,
-    seq_len: int,
-    batch_size: int,
-    has_cache: bool,
-    supported_dims: bool = True,
-    unsupported_reason: Optional[str] = None,
-) -> bool:
-    """Decide whether to dispatch to Triton fused scan kernels or fall back to reference PyTorch."""
-    backend = _effective_backend(owner)
-    if backend == "reference":
-        _record_scan_diag(owner, "reference", "configured reference")
-        return False
-
-    ref_tensor = next((t for t in tensors if t is not None), None)
-    reason: Optional[str] = None
-    if not _TRITON_AVAILABLE:
-        reason = "triton is not installed"
-    elif ref_tensor is None or ref_tensor.device.type != "cuda":
-        reason = "non-CUDA device"
-    elif ref_tensor.dtype not in (torch.float32, torch.float16, torch.bfloat16):
-        reason = f"unsupported dtype {ref_tensor.dtype}"
-    elif has_cache:
-        reason = "incremental inference cache active"
-    elif batch_size <= 0 or seq_len <= 1:
-        reason = "batch_size == 0 or seq_len <= 1"
-    elif not supported_dims:
-        reason = unsupported_reason or "unsupported head/state dimensions"
-    elif _is_higher_order_or_functorch(*tensors):
-        reason = "higher-order AD or functorch transform active"
-
-    if reason is not None:
-        _record_scan_diag(owner, "reference", reason)
-        if backend == "triton" and not has_cache and batch_size > 0 and seq_len > 1:
-            raise RuntimeError(f"Triton fused scan kernel is unavailable: {reason}")
-        return False
-
-    _record_scan_diag(owner, "triton", None)
-    return True
 
 
 def _next_pow2_min16(n: int) -> int:
@@ -1222,28 +1092,6 @@ def mamba2_triton_scan(
     """Run the fused Triton Mamba-2 SSD chunkwise scan (training-complete, fullgraph-safe)."""
     y, _g, _g_last, _states = _mamba2_scan_fwd_op(x, b, c, log_a, D)
     return y
-
-
-def try_mamba2_scan(
-    owner: Optional[torch.nn.Module],
-    x_h: torch.Tensor,
-    b_h: torch.Tensor,
-    c_h: torch.Tensor,
-    log_a: torch.Tensor,
-    D_calc: Optional[torch.Tensor],
-    *,
-    has_cache: bool,
-) -> Optional[torch.Tensor]:
-    B, T, _H, _P = x_h.shape
-    if not should_use_triton_scan(
-        owner,
-        (x_h, b_h, c_h, log_a, D_calc),
-        seq_len=T,
-        batch_size=B,
-        has_cache=has_cache,
-    ):
-        return None
-    return mamba2_triton_scan(x_h, b_h, c_h, log_a, D_calc)
 
 
 # =============================================================================
@@ -3696,51 +3544,6 @@ def delta_triton_scan(
     return out
 
 
-def try_delta_scan(
-    owner: Optional[torch.nn.Module],
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    beta: torch.Tensor,
-    log_a: Optional[torch.Tensor],
-    *,
-    decay_kind: str,
-    has_cache: bool,
-    check_fp64: bool,
-    out_fp32: bool,
-) -> Optional[torch.Tensor]:
-    B, _H, T, d_k = q.shape
-    d_v = v.shape[-1]
-    supported = d_k <= 256 and (not check_fp64 or d_v <= 256)
-    if not should_use_triton_scan(
-        owner,
-        (q, k, v, beta, log_a),
-        seq_len=T,
-        batch_size=B,
-        has_cache=has_cache,
-        supported_dims=supported,
-        unsupported_reason=f"head_dim={d_k} or v_head_dim={d_v} exceeds Triton scan register limit",
-    ):
-        return None
-    eff_check_fp64 = (
-        check_fp64
-        and q.dtype == torch.float32
-        and not torch.compiler.is_compiling()
-        and d_k <= 64
-        and d_v <= 64
-    )
-    return delta_triton_scan(
-        q,
-        k,
-        v,
-        beta,
-        log_a,
-        decay_kind=decay_kind,
-        check_fp64=eff_check_fp64,
-        out_fp32=out_fp32,
-    )
-
-
 # =============================================================================
 # 3. Mamba-3 Exponential-Trapezoidal + 2x2 Rotational + Rank-R MIMO Scan
 # =============================================================================
@@ -5519,34 +5322,5 @@ def mamba3_triton_scan(
     """Run the fused Triton Mamba-3 trapezoidal rotational MIMO scan."""
     y, *_ = _mamba3_scan_fwd_op(x, b, c, log_a, gamma, b_prev_scale, dphi, D, mimo_out)
     return y
-
-
-def try_mamba3_scan(
-    owner: Optional[torch.nn.Module],
-    x_h: torch.Tensor,
-    b_h: torch.Tensor,
-    c_h: torch.Tensor,
-    log_a: torch.Tensor,
-    gamma: torch.Tensor,
-    b_prev_scale: torch.Tensor,
-    dphi: Optional[torch.Tensor],
-    D_calc: torch.Tensor,
-    mimo_out: Optional[torch.Tensor],
-    *,
-    has_cache: bool,
-) -> Optional[torch.Tensor]:
-    B, T, _H, _P, R = x_h.shape
-    supported = R <= 16
-    if not should_use_triton_scan(
-        owner,
-        (x_h, b_h, c_h, log_a, gamma, b_prev_scale, dphi, D_calc, mimo_out),
-        seq_len=T,
-        batch_size=B,
-        has_cache=has_cache,
-        supported_dims=supported,
-        unsupported_reason=f"mimo_rank={R} exceeds Triton scan limit",
-    ):
-        return None
-    return mamba3_triton_scan(x_h, b_h, c_h, log_a, gamma, b_prev_scale, dphi, D_calc, mimo_out)
 
 

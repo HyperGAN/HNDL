@@ -16,14 +16,40 @@ import hndl
 from hndl import HNDLError, Registry, resolve
 from hndl.compile import (
     COMPILE_MODES,
-    CompiledNetwork,
     CompileStats,
     RegionInfo,
     detect_regions,
     lower_to_fx,
 )
-from hndl.torch import build, network
+from hndl.prepared import PreparedNetwork
+from hndl.torch import GraphModule, Network, build, network
 from tests._network_examples import DEVICES, load, names, random_inputs
+
+
+def _compile_model(
+    model,
+    *,
+    mode="default",
+    regional=True,
+    fullgraph=True,
+    dynamic=None,
+    backend="inductor",
+    options=None,
+    fallback=True,
+    warn_on_fallback=True,
+):
+    return PreparedNetwork(
+        model,
+        backend="compile",
+        compile_mode=mode,
+        regional=regional,
+        fullgraph=fullgraph,
+        dynamic=dynamic,
+        compile_backend=backend,
+        compile_options=options,
+        fallback=fallback,
+        warn_on_fallback=warn_on_fallback,
+    )
 
 CUDA_AVAILABLE = torch.cuda.is_available()
 CUDA_DTYPES = (
@@ -61,7 +87,7 @@ def _clone_inputs(inputs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
 
 
 def _assert_fwd_bwd_parity(
-    compiled: CompiledNetwork,
+    compiled: PreparedNetwork,
     ref_model: nn.Module,
     plan,
     *,
@@ -140,17 +166,20 @@ def _assert_fwd_bwd_parity(
 # ---------------------------------------------------------------------------
 
 
-def test_import_hndl_stays_torch_free_and_compile_is_callable_module():
+def test_import_hndl_stays_torch_free_and_native_module_compile_unshadowed():
     code = (
         "import sys, hndl\n"
         "assert 'torch' not in sys.modules, 'import hndl imported torch!'\n"
-        "assert callable(hndl.compile)\n"
-        "assert 'torch' in sys.modules\n"
+        "assert 'triton' not in sys.modules, 'import hndl imported triton!'\n"
+        "assert 'compile' not in hndl.__all__\n"
+        "assert not hasattr(hndl, 'compile')\n"
     )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
-    sig = inspect.signature(hndl.compile)
-    for param in ("model", "mode", "regional", "fullgraph", "dynamic"):
+    assert GraphModule.compile is nn.Module.compile
+    assert Network.compile is nn.Module.compile
+    sig = inspect.signature(GraphModule.prepare)
+    for param in ("backend", "compile_mode", "regional", "fullgraph", "dynamic", "compile_backend"):
         assert param in sig.parameters
 
 
@@ -190,15 +219,15 @@ def test_input_contract_enforced_once_per_signature_and_api_validation():
     plan = resolve("linear(6)", input_shape={"features": ("B", 4)}, output_shape=("B", 6))
     graph = build(plan, device="cpu", initialization_seed=1)
 
-    with pytest.raises(HNDLError, match="mode must be one of"):
-        hndl.compile(graph, mode="bogus")
-    with pytest.raises(HNDLError, match="regional must be a boolean"):
-        hndl.compile(graph, regional="yes")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="compile_mode must be one of"):
+        graph.prepare(backend="compile", compile_mode="bogus")
+    with pytest.raises(ValueError, match="regional must be a boolean"):
+        graph.prepare(backend="compile", regional="yes")  # type: ignore[arg-type]
     with pytest.raises(HNDLError, match="built HNDL"):
-        hndl.compile(nn.Linear(4, 6))  # type: ignore[arg-type]
+        PreparedNetwork(nn.Linear(4, 6), backend="compile")  # type: ignore[arg-type]
 
-    compiled = graph.compile(backend="eager", regional=False)
-    assert isinstance(compiled, CompiledNetwork)
+    compiled = graph.prepare(backend="compile", compile_backend="eager", regional=False)
+    assert isinstance(compiled, PreparedNetwork)
     assert compiled.plan is graph.plan
     assert list(compiled.parameters()) == list(graph.parameters())
     assert compiled.state_dict().keys() == graph.state_dict().keys()
@@ -228,7 +257,7 @@ def test_cast_rebind_train_eval_load_state_dict_and_deepcopy():
         device="cpu",
         initialization_seed=4,
     )
-    compiled = hndl.compile(model, backend="eager", regional=True)
+    compiled = _compile_model(model, backend="eager", regional=True)
     x = torch.randn(2, 8)
     torch.testing.assert_close(compiled(x), model(x))
 
@@ -249,7 +278,7 @@ def test_cast_rebind_train_eval_load_state_dict_and_deepcopy():
 
     # Train / eval sync preserves Dropout behavior without stale mode.
     drop_model = network("dropout(0.5); linear(4)", input_shape=("B", 4), output_shape=("B", 4), device="cpu")
-    drop_cmp = hndl.compile(drop_model, backend="eager")
+    drop_cmp = _compile_model(drop_model, backend="eager")
     drop_cmp.eval()
     assert drop_model.training is False
     xd = torch.ones(3, 4)
@@ -355,7 +384,7 @@ def test_representative_recipes_training_and_adamw_parity(device, regional, reci
     # Use eager backend on CPU to keep unit tests fast while exercising full FX & regional lowering,
     # and full Inductor compilation on CUDA.
     backend = "inductor" if device.startswith("cuda") else "eager"
-    compiled = hndl.compile(model, mode="default", regional=regional, fullgraph=True, backend=backend)
+    compiled = _compile_model(model, mode="default", regional=regional, fullgraph=True, backend=backend)
 
     # Disable TF32 during strict fp32 CUDA parity checks so Conv/GEMM rounding matches eager tightly.
     prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
@@ -395,7 +424,7 @@ def test_cuda_dtypes_and_presets_multi_step_adamw_parity(dtype, mode):
     ref = copy.deepcopy(model)
 
     torch.compiler.reset()
-    compiled = hndl.compile(model, mode=mode, regional=True, fullgraph=True)
+    compiled = _compile_model(model, mode=mode, regional=True, fullgraph=True)
 
     prev_tf32 = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -419,7 +448,7 @@ def test_cuda_amp_autocast_training_parity():
     ref_fx = lower_to_fx(ref)
 
     torch.compiler.reset()
-    compiled = hndl.compile(model, mode="default", regional=True, fullgraph=True)
+    compiled = _compile_model(model, mode="default", regional=True, fullgraph=True)
     opt_c = torch.optim.AdamW(compiled.parameters(), lr=1e-3)
     opt_r = torch.optim.AdamW(ref.parameters(), lr=1e-3)
 
@@ -455,7 +484,7 @@ def test_cuda_max_autotune_presets_work_cleanly(mode):
     )
     ref = copy.deepcopy(model)
     torch.compiler.reset()
-    compiled = hndl.compile(model, mode=mode, regional=True, fullgraph=True)
+    compiled = _compile_model(model, mode=mode, regional=True, fullgraph=True)
     _assert_fwd_bwd_parity(compiled, ref, model.plan, device="cuda:0", dtype=torch.bfloat16, steps=2)
     assert compiled.compile_stats.mode == mode
     assert compiled.compile_stats.graph_breaks == 0
@@ -471,7 +500,7 @@ def test_cpu_inductor_compilation_and_bf16_parity():
     )
     ref = copy.deepcopy(model)
     torch.compiler.reset()
-    compiled = hndl.compile(model, mode="default", regional=True, fullgraph=True, backend="inductor")
+    compiled = _compile_model(model, mode="default", regional=True, fullgraph=True, backend="inductor")
     _assert_fwd_bwd_parity(compiled, ref, model.plan, device="cpu", dtype=torch.float32, steps=2)
     assert compiled.compile_stats.unique_regions == 1
     assert compiled.compile_stats.total_blocks == 3
@@ -543,7 +572,7 @@ def test_parity_against_handwritten_pytorch_module(device):
 
     torch.compiler.reset()
     backend = "inductor" if device.startswith("cuda") else "eager"
-    compiled_hndl = hndl.compile(hndl_model, mode="default", regional=True, fullgraph=True, backend=backend)
+    compiled_hndl = _compile_model(hndl_model, mode="default", regional=True, fullgraph=True, backend=backend)
     compiled_pt = torch.compile(pt_model, mode="default", fullgraph=True, backend=backend)
 
     opt_h = torch.optim.AdamW(compiled_hndl.parameters(), lr=1e-3)
@@ -594,7 +623,7 @@ def test_loop_dynamic_steps_and_moe_block_regional_parity(device):
     model = build(plan, device=device, initialization_seed=6)
     ref = copy.deepcopy(model)
     torch.compiler.reset()
-    compiled = hndl.compile(model, mode="default", regional=True, fullgraph=True, backend=backend)
+    compiled = _compile_model(model, mode="default", regional=True, fullgraph=True, backend=backend)
 
     prev_tf32 = torch.backends.cuda.matmul.allow_tf32
     if device.startswith("cuda"):
@@ -617,7 +646,7 @@ def test_loop_dynamic_steps_and_moe_block_regional_parity(device):
         m_moe = build(plan_moe, device=device, initialization_seed=7)
         r_moe = copy.deepcopy(m_moe)
         torch.compiler.reset()
-        c_moe = hndl.compile(m_moe, mode="default", regional=True, fullgraph=True, backend=backend)
+        c_moe = _compile_model(m_moe, mode="default", regional=True, fullgraph=True, backend=backend)
         _assert_fwd_bwd_parity(c_moe, r_moe, plan_moe, device=device, steps=2)
         assert c_moe.compile_stats.unique_regions == 1
         assert c_moe.compile_stats.total_blocks == 3
@@ -641,7 +670,7 @@ def test_activation_checkpointing_and_weight_ties_parity(device, regional):
     m_ckpt = build(plan_ckpt, checkpoint=["fc0", "fc1", "fc2"], device=device, initialization_seed=15)
     r_ckpt = copy.deepcopy(m_ckpt)
     torch.compiler.reset()
-    c_ckpt = hndl.compile(m_ckpt, regional=regional, fullgraph=True, backend=backend)
+    c_ckpt = _compile_model(m_ckpt, regional=regional, fullgraph=True, backend=backend)
     _assert_fwd_bwd_parity(c_ckpt, r_ckpt, plan_ckpt, device=device, steps=2)
 
     # Intra-block + cross-block + input/output embedding weight ties.
@@ -664,7 +693,7 @@ def test_activation_checkpointing_and_weight_ties_parity(device, regional):
         m.rebind_state()
 
     torch.compiler.reset()
-    c_tie = hndl.compile(m_tie, regional=regional, fullgraph=True, backend=backend)
+    c_tie = _compile_model(m_tie, regional=regional, fullgraph=True, backend=backend)
     assert m_tie["lm_head"].weight is m_tie["tok_emb"].weight
     assert m_tie["l0_1"].weight is m_tie["l0_0"].weight
     _assert_fwd_bwd_parity(c_tie, r_tie, plan_tie, device=device, steps=3)
@@ -686,7 +715,7 @@ def test_batchnorm_in_place_running_stats_and_spectral_norm_regional_parity(devi
     m_bn = build(bn_plan, device=device, initialization_seed=7).train()
     r_bn = copy.deepcopy(m_bn)
     torch.compiler.reset()
-    c_bn = hndl.compile(m_bn, regional=True, fullgraph=True, backend=backend)
+    c_bn = _compile_model(m_bn, regional=True, fullgraph=True, backend=backend)
 
     prev_tf32 = torch.backends.cuda.matmul.allow_tf32
     prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
@@ -724,7 +753,7 @@ def test_hooks_preserved_pre_and_post_compile_and_root_hooks(device):
     m_ref = copy.deepcopy(m_cmp)
 
     torch.compiler.reset()
-    compiled = hndl.compile(m_cmp, regional=True, fullgraph=True, backend=backend, warn_on_fallback=False)
+    compiled = _compile_model(m_cmp, regional=True, fullgraph=True, backend=backend, warn_on_fallback=False)
     x0 = torch.randn(2, 16, device=device)
     compiled(x0)  # Compile first before attaching hooks!
 
@@ -775,7 +804,7 @@ def test_graph_break_safe_fallback_diagnostics_and_strict_mode():
 
     torch.compiler.reset()
     with pytest.warns(RuntimeWarning, match="hndl.compile fallback"):
-        compiled_fb = hndl.compile(model, fullgraph=True, fallback=True, backend="eager")
+        compiled_fb = _compile_model(model, fullgraph=True, fallback=True, backend="eager")
         y = compiled_fb(x)
     torch.testing.assert_close(y, model(x), atol=1e-5, rtol=1e-5)
     assert compiled_fb.compile_stats.fallback_count >= 1
@@ -784,7 +813,7 @@ def test_graph_break_safe_fallback_diagnostics_and_strict_mode():
     assert compiled_fb.compile_stats.fallback_reasons
 
     torch.compiler.reset()
-    compiled_strict = hndl.compile(model, fullgraph=True, fallback=False, backend="eager")
+    compiled_strict = _compile_model(model, fullgraph=True, fallback=False, backend="eager")
     with pytest.raises(Exception):
         compiled_strict(x)
 
@@ -797,7 +826,7 @@ def test_cuda_dynamic_batch_zero_sync_and_higher_order_ad_fallback():
     model = build(plan, device="cuda:0", initialization_seed=2)
     ref = copy.deepcopy(model)
     torch.compiler.reset()
-    compiled = hndl.compile(model, mode="default", regional=True, fullgraph=True, dynamic=True)
+    compiled = _compile_model(model, mode="default", regional=True, fullgraph=True, dynamic=True)
     for b in (2, 4, 6):
         _assert_fwd_bwd_parity(compiled, ref, plan, device="cuda:0", batch_size=b, steps=1)
     assert compiled.compile_stats.compile_count == compiled.compile_stats.compiled_segments
@@ -807,7 +836,7 @@ def test_cuda_dynamic_batch_zero_sync_and_higher_order_ad_fallback():
         for mode in ("default", "reduce-overhead"):
             torch.compiler.reset()
             m_sync = build(plan, device="cuda:0", initialization_seed=2)
-            c_sync = hndl.compile(m_sync, mode=mode, regional=regional, fullgraph=True)
+            c_sync = _compile_model(m_sync, mode=mode, regional=regional, fullgraph=True)
             opt = torch.optim.AdamW(c_sync.parameters(), lr=1e-3)
             xi = _make_inputs(plan, device="cuda:0", batch_size=2, requires_grad=False)["x"]
             for _ in range(3):
@@ -830,7 +859,7 @@ def test_cuda_dynamic_batch_zero_sync_and_higher_order_ad_fallback():
         rm = build(rplan, device="cuda:0", initialization_seed=4)
         rref = copy.deepcopy(rm)
         torch.compiler.reset()
-        rc = hndl.compile(rm, mode="default", regional=True, fullgraph=True, warn_on_fallback=False)
+        rc = _compile_model(rm, mode="default", regional=True, fullgraph=True, warn_on_fallback=False)
         _assert_fwd_bwd_parity(rc, rref, rplan, device="cuda:0", steps=1)
         assert rc.compile_stats.fallback_count >= 1
         assert rc.compile_stats.fallback_reasons
@@ -859,7 +888,7 @@ def test_runtime_config_signature_and_post_compile_staleness(device):
     assert len(detect_regions(m_ark)) == 0
 
     torch.compiler.reset()
-    c_ark = hndl.compile(m_ark, regional=True, fullgraph=True, backend=backend)
+    c_ark = _compile_model(m_ark, regional=True, fullgraph=True, backend=backend)
     assert c_ark.compile_stats.unique_regions == 0
     xa = torch.randn(2, 8, 32, device=device)
     with torch.no_grad():
@@ -901,7 +930,7 @@ def test_runtime_config_signature_and_post_compile_staleness(device):
     assert not any("ms0" in ids or "ms1" in ids for reg in ms_regs for ids in reg.node_ids_per_instance)
 
     torch.compiler.reset()
-    c_ms = hndl.compile(m_ms, regional=True, fullgraph=True, backend=backend)
+    c_ms = _compile_model(m_ms, regional=True, fullgraph=True, backend=backend)
     assert not any("ms0" in ids or "ms1" in ids for reg in c_ms.compile_stats.regions for ids in reg.node_ids_per_instance)
     _assert_fwd_bwd_parity(c_ms, r_ms, mesa_plan, device=device, steps=1)
 
@@ -924,7 +953,7 @@ def test_runtime_config_signature_and_post_compile_staleness(device):
     m_mla = build(mla_plan, device=device, initialization_seed=19).eval()
     r_mla = copy.deepcopy(m_mla)
     torch.compiler.reset()
-    c_mla = hndl.compile(m_mla, regional=True, fullgraph=True, backend=backend)
+    c_mla = _compile_model(m_mla, regional=True, fullgraph=True, backend=backend)
     assert c_mla.compile_stats.unique_regions == 1
     xm = torch.randn(2, 8, 32, device=device)
     with torch.no_grad():
@@ -949,7 +978,7 @@ def test_packed_prepared_network_meta_template_retains_zero_live_tensors(device)
 
     torch.compiler.reset()
     backend = "inductor" if device.startswith("cuda") else "eager"
-    compiled = hndl.compile(prep, regional=True, fullgraph=True, backend=backend)
+    compiled = _compile_model(prep, regional=True, fullgraph=True, backend=backend)
     assert compiled.compile_stats.unique_regions == 1
 
     # Walk every object reachable from every regional meta template and assert ZERO live non-meta tensors.
@@ -984,7 +1013,7 @@ def test_packed_prepared_network_meta_template_retains_zero_live_tensors(device)
 
     # Only inspect cloned meta templates (identified by having meta parameters).
     meta_templates = [
-        sub for sub in compiled._trainable_submodules
+        sub for sub in compiled._compiled_executor._trainable_submodules
         if any(p.device.type == "meta" for p in sub.parameters())
     ]
     assert len(meta_templates) == 1
@@ -1004,7 +1033,7 @@ def test_flat_fullgraph_loop_steps_override_zero_graph_breaks(device):
 
     torch.compiler.reset()
     backend = "inductor" if device.startswith("cuda") else "eager"
-    compiled = hndl.compile(model, regional=False, fullgraph=True, fallback=False, backend=backend)
+    compiled = _compile_model(model, regional=False, fullgraph=True, fallback=False, backend=backend)
 
     prev_tf32 = torch.backends.cuda.matmul.allow_tf32
     if device.startswith("cuda"):
@@ -1045,7 +1074,7 @@ def test_recipe_catalog_direct_fx_and_regional_compile_compat(recipe):
 
     # Verify regional compiled execution + backward parity using eager backend (fast catalog sweep).
     torch.compiler.reset()
-    compiled = hndl.compile(model, regional=True, fullgraph=True, backend="eager", warn_on_fallback=False)
+    compiled = _compile_model(model, regional=True, fullgraph=True, backend="eager", warn_on_fallback=False)
     _assert_fwd_bwd_parity(compiled, ref, plan, device="cpu", batch_size=2, steps=1)
     assert compiled.compile_stats.cold_compile_time_s is not None
     assert compiled.compile_stats.mode in COMPILE_MODES

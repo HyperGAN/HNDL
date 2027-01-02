@@ -242,21 +242,90 @@ class PreparedNetwork(nn.Module):
             raise TypeError("HNDL architecture is fixed; mutate and rebind the source graph")
         super().__delattr__(name)
 
-    def __init__(self, model, example_inputs=None, *, backend="generated", max_graphs=4,
-                 max_graph_bytes=256 * 1024 * 1024, clone_outputs=True, pack=False,
-                 attention_backend="reference", verify="strict", optimize=False):
+    def __init__(
+        self,
+        model,
+        example_inputs=None,
+        *,
+        backend="generated",
+        optimize=False,
+        kernels="auto",
+        pack=False,
+        attention_backend="reference",
+        verify="strict",
+        max_graphs=4,
+        max_graph_bytes=256 * 1024 * 1024,
+        clone_outputs=True,
+        compile_mode="default",
+        regional=True,
+        fullgraph=True,
+        dynamic=None,
+        compile_backend="inductor",
+        compile_options=None,
+        fallback=True,
+        warn_on_fallback=True,
+    ):
+        from .compile import COMPILE_MODES
+        from .kernels import configure_kernels
+
         super().__init__()
-        if backend not in {"generated", "cuda_graph", "auto"}:
-            raise ValueError("backend must be 'generated', 'cuda_graph' or 'auto'")
+        if isinstance(model, PreparedNetwork):
+            model = model.source
+        if not isinstance(model, _runtime.GraphModule):
+            raise HNDLError(
+                "E_ARGUMENT",
+                f"prepare expects a built HNDL GraphModule or Network, got {type(model).__name__}",
+            )
+        if backend not in {"generated", "cuda_graph", "compile", "auto"}:
+            raise ValueError("backend must be 'generated', 'cuda_graph', 'compile' or 'auto'")
         if verify not in {"strict", "epoch"}:
             raise ValueError("verify must be 'strict' or 'epoch'")
         if type(max_graphs) is not int or max_graphs <= 0:
             raise ValueError("max_graphs must be a positive integer")
         if type(max_graph_bytes) is not int or max_graph_bytes <= 0:
             raise ValueError("max_graph_bytes must be a positive integer")
+        if compile_mode not in COMPILE_MODES:
+            raise ValueError(f"compile_mode must be one of {COMPILE_MODES}, got {compile_mode!r}")
+        if type(regional) is not bool:
+            raise ValueError("regional must be a boolean")
+        if type(fullgraph) is not bool:
+            raise ValueError("fullgraph must be a boolean")
+        if dynamic is not None and type(dynamic) is not bool:
+            raise ValueError("dynamic must be True, False, or None")
+        if type(fallback) is not bool:
+            raise ValueError("fallback must be a boolean")
+        if type(warn_on_fallback) is not bool:
+            raise ValueError("warn_on_fallback must be a boolean")
+        if compile_options is not None and not isinstance(compile_options, Mapping):
+            raise ValueError("compile_options must be a Mapping or None")
+        if backend != "compile" and (
+            compile_mode != "default"
+            or regional is not True
+            or fullgraph is not True
+            or dynamic is not None
+            or compile_backend != "inductor"
+            or compile_options is not None
+            or fallback is not True
+            or warn_on_fallback is not True
+        ):
+            raise ValueError(
+                "compile_mode, regional, fullgraph, dynamic, compile_backend, compile_options, "
+                "fallback, and warn_on_fallback require backend='compile'"
+            )
+
         self.verify = verify
         self._verify_epoch_only = verify == "epoch"
         self._packing_enabled = bool(pack)
+        self._attention_backend = attention_backend
+        self._kernels = dict(kernels) if isinstance(kernels, Mapping) else kernels
+        self._compile_mode = compile_mode
+        self._regional = regional
+        self._fullgraph = fullgraph
+        self._dynamic = dynamic
+        self._compile_backend = compile_backend
+        self._compile_options = dict(compile_options) if compile_options is not None else None
+        self._fallback = fallback
+        self._warn_on_fallback = warn_on_fallback
         if isinstance(optimize, Mapping):
             self._optimize_enabled = True
             self._optimize_options = dict(optimize)
@@ -264,6 +333,9 @@ class PreparedNetwork(nn.Module):
             self._optimize_enabled = bool(optimize)
             self._optimize_options = {}
         self._opt_report = None
+        object.__setattr__(self, "_compiled_executor", None)
+
+        configure_kernels(model, backend=kernels)
         if pack:
             from .operators._packing import prepare_packed
             model.rebind_state()  # Finish replay before moving parameter storage.
@@ -317,7 +389,36 @@ class PreparedNetwork(nn.Module):
             if self._packing_enabled:
                 from .operators._packing import prepare_packed
                 prepare_packed(self.source, trusted=True)
-            if self._optimize_enabled:
+            if self.backend == "compile":
+                from .compile import CompiledNetwork
+
+                opt_arg = (
+                    dict(self._optimize_options)
+                    if (self._optimize_enabled and self._optimize_options)
+                    else self._optimize_enabled
+                )
+                compiled = self.__dict__.get("_compiled_executor")
+                if compiled is None:
+                    compiled = CompiledNetwork(
+                        self.source,
+                        mode=self._compile_mode,
+                        regional=self._regional,
+                        fullgraph=self._fullgraph,
+                        dynamic=self._dynamic,
+                        backend=self._compile_backend,
+                        options=self._compile_options,
+                        fallback=self._fallback,
+                        warn_on_fallback=self._warn_on_fallback,
+                        optimize=opt_arg,
+                        verify=self.verify,
+                        _register_dependent=False,
+                    )
+                    object.__setattr__(self, "_compiled_executor", compiled)
+                else:
+                    compiled._refresh()
+                self._opt_report = compiled.optimization_report
+                object.__setattr__(self, "_export_module", compiled.fx_graph)
+            elif self._optimize_enabled:
                 from .optimize import build_optimized_executor
                 report, opt_exec = build_optimized_executor(self.source, **self._optimize_options)
                 self._opt_report = report
@@ -339,6 +440,9 @@ class PreparedNetwork(nn.Module):
             self._validated_keys = frozenset()
             self._last_fast = None
             self._choices.clear()
+            compiled = self.__dict__.get("_compiled_executor")
+            if compiled is not None:
+                compiled.clear_cache()
             export_mod = self.__dict__.get("_export_module")
             clear_step = getattr(export_mod, "clear_step_caches", None)
             if clear_step is not None:
@@ -351,6 +455,31 @@ class PreparedNetwork(nn.Module):
     @property
     def plan_report(self):
         return self._opt_report
+
+    @property
+    def compile_stats(self):
+        compiled = self.__dict__.get("_compiled_executor")
+        return None if compiled is None else compiled.compile_stats
+
+    @property
+    def fx_graph(self):
+        compiled = self.__dict__.get("_compiled_executor")
+        return None if compiled is None else compiled.fx_graph
+
+    @property
+    def kernels(self):
+        return self._kernels
+
+    def _validate_inputs(self, inputs):
+        source = self.source
+        leading = inputs[0]
+        batch = leading.shape[0] if isinstance(leading, torch.Tensor) and leading.ndim else None
+        compiled = source._compiled
+        if batch != compiled[0] or source._runtime_dtype is not compiled[1]:
+            compiled = source._resolve_shapes(batch, cache=True)
+        _, _, input_program, _, _ = compiled
+        for (_, _, expected, dtype, port), value in zip(input_program, inputs):
+            source._check(value, expected, dtype, port, batch)
 
     def _make_fast_entry(self, generation, single_tensor):
         export_mod = self._export_module
@@ -392,12 +521,37 @@ class PreparedNetwork(nn.Module):
                 if single_tensor is not None and not _runtime._autocast_enabled():
                     self._last_fast = self._make_fast_entry(self._generation, single_tensor)
 
+    def _clone_kwargs(self):
+        opt_arg = (
+            dict(self._optimize_options)
+            if (self._optimize_enabled and self._optimize_options)
+            else self._optimize_enabled
+        )
+        kw = {
+            "backend": self.backend,
+            "optimize": opt_arg,
+            "kernels": dict(self._kernels) if isinstance(self._kernels, Mapping) else self._kernels,
+            "attention_backend": self._attention_backend,
+            "verify": self.verify,
+            "max_graphs": self.max_graphs,
+            "max_graph_bytes": self.max_graph_bytes,
+            "clone_outputs": self.clone_outputs,
+        }
+        if self.backend == "compile":
+            kw.update({
+                "compile_mode": self._compile_mode,
+                "regional": self._regional,
+                "fullgraph": self._fullgraph,
+                "dynamic": self._dynamic,
+                "compile_backend": self._compile_backend,
+                "compile_options": self._compile_options,
+                "fallback": self._fallback,
+                "warn_on_fallback": self._warn_on_fallback,
+            })
+        return kw
+
     def __deepcopy__(self, memo):
-        opt_arg = dict(self._optimize_options) if (self._optimize_enabled and self._optimize_options) else self._optimize_enabled
-        result = type(self)(copy.deepcopy(self.source, memo), backend=self.backend,
-                            max_graphs=self.max_graphs, max_graph_bytes=self.max_graph_bytes,
-                            clone_outputs=self.clone_outputs, pack=self._packing_enabled,
-                            verify=self.verify, optimize=opt_arg)
+        result = type(self)(copy.deepcopy(self.source, memo), pack=self._packing_enabled, **self._clone_kwargs())
         memo[id(self)] = result
         for name, value in self.__dict__.items():
             if "hook" in name:
@@ -405,11 +559,7 @@ class PreparedNetwork(nn.Module):
         return result
 
     def __copy__(self):
-        opt_arg = dict(self._optimize_options) if (self._optimize_enabled and self._optimize_options) else self._optimize_enabled
-        result = type(self)(self.source, backend=self.backend,
-                            max_graphs=self.max_graphs, max_graph_bytes=self.max_graph_bytes,
-                            clone_outputs=self.clone_outputs, verify=self.verify,
-                            optimize=opt_arg)
+        result = type(self)(self.source, **self._clone_kwargs())
         result._packing_enabled = self._packing_enabled
         return result
 
@@ -451,6 +601,9 @@ class PreparedNetwork(nn.Module):
             raise ValueError("training mode is expected to be boolean")
         self.training = mode
         self.source.train(mode)
+        compiled = self.__dict__.get("_compiled_executor")
+        if compiled is not None:
+            compiled._sync_training_mode(mode)
         if hasattr(self, "_export_module"):
             self._export_module.training = mode
         return self
@@ -641,6 +794,10 @@ class PreparedNetwork(nn.Module):
         return checked if checked is not None else self._export_module(*inputs)
 
     def forward(self, *args, cache=None, loop_steps=None, loop_trace=None, **named):
+        if self.backend == "compile":
+            return self._compiled_executor(
+                *args, cache=cache, loop_steps=loop_steps, loop_trace=loop_trace, **named
+            )
         last = self._last_fast
         if (last is not None and cache is None and loop_steps is None
                 and loop_trace is None and not named and len(args) == 1):
@@ -745,9 +902,27 @@ class PreparedNetwork(nn.Module):
                 generation = self._generation
                 key = self.source._signature(inputs)
                 if key not in self._validated_keys:
-                    result = self.source._execute(inputs, single=self._source_single_output)
-                    single_tensor = inputs[0] if (not has_loop_override and self._single_input and type(inputs[0]) is _Tensor) else None
-                    self._record_validated(key, single_tensor)
+                    if self._optimize_enabled:
+                        self._validate_inputs(inputs)
+                        export_mod = self._export_module
+                        if (export_mod._can_direct_forward
+                                and not any(export_mod._hook_dicts)
+                                and not _get_tracing_state()):
+                            result = export_mod._forward_fast(*inputs)
+                        else:
+                            result = export_mod.forward(*inputs)
+                        if _runtime._watch_generation != generation:
+                            new_gen = _runtime._watch_generation
+                            self.source._verify_state("forward")
+                            self.source._state_checked(new_gen)
+                            self._refresh()
+                        elif key is not None:
+                            single_tensor = inputs[0] if (not has_loop_override and self._single_input and type(inputs[0]) is _Tensor) else None
+                            self._record_validated(key, single_tensor)
+                    else:
+                        result = self.source._execute(inputs, single=self._source_single_output)
+                        single_tensor = inputs[0] if (not has_loop_override and self._single_input and type(inputs[0]) is _Tensor) else None
+                        self._record_validated(key, single_tensor)
                 else:
                     export_mod = self._export_module
                     if (export_mod._can_direct_forward
