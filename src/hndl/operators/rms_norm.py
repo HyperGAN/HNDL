@@ -3,6 +3,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from ..errors import HNDLError
+from ..kernels._dispatch import dispatch_kernel, has_kernel_dispatch
 from ..operator import Arg, Example, operator
 
 
@@ -140,6 +141,19 @@ class RMSNorm(nn.Module):
             self.register_parameter("weight", None)
 
     def forward(self, x):
+        if has_kernel_dispatch("rms_norm", self):
+            dispatched, out = dispatch_kernel(
+                "rms_norm",
+                self,
+                tensors=(x, self.weight),
+                kwargs={
+                    "eps": self.eps,
+                    "zero_centered": self.zero_centered,
+                    "channel_first": self.channel_first,
+                },
+            )
+            if dispatched:
+                return out
         weight = 1.0 + self.weight if self.zero_centered else self.weight
         if not self.channel_first:
             return F.rms_norm(x, self.normalized_shape, weight, self.eps)

@@ -5,6 +5,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from ..inference import _decode_mask, _get_kv_reuse, _kv_append
+from ..kernels._dispatch import dispatch_kernel, has_kernel_dispatch
 from ._attention_backend import clear_attention_cache, specialized_attention
 from ._packing import clear_packed_cache, project
 from ..errors import HNDLError
@@ -912,6 +913,30 @@ class Attention(nn.Module):
         query_offset = key_count - count
         sinks = self.sinks if self.attention_sinks else None
         fwad_active = _is_forward_ad_active(q, k, v, sinks)
+        if has_kernel_dispatch("attention", self):
+            dispatched, fused = dispatch_kernel(
+                "attention",
+                self,
+                tensors=(q, k, v),
+                kwargs={
+                    "causal": (count > 1),
+                    "window_size": (0 if count == 1 else self.window_size),
+                    "window_mode": self.window_mode,
+                    "spatial_shape": self.spatial_shape,
+                    "softcap": self.logit_softcap,
+                    "dropout_p": 0.0,
+                    "mask": None,
+                    "query_offset": (0 if count == 1 else query_offset),
+                    "qk_scale": 0.0,
+                    "attention_sinks": self.attention_sinks,
+                    "chunk_size": self.chunk_size,
+                },
+            )
+            if dispatched:
+                result = self._output_project(x, fused)
+                if state is not None:
+                    state.position = end
+                return result
         if (
             not self.attention_sinks
             and self.chunk_size == 0
@@ -1083,6 +1108,28 @@ class Attention(nn.Module):
 
         sinks = self.sinks if self.attention_sinks else None
         fwad_active = _is_forward_ad_active(q, k, v, mask, sinks)
+
+        if has_kernel_dispatch("attention", self):
+            dispatched, fused = dispatch_kernel(
+                "attention",
+                self,
+                tensors=(q, k, v),
+                kwargs={
+                    "causal": self.causal,
+                    "window_size": self.window_size,
+                    "window_mode": self.window_mode,
+                    "spatial_shape": self.spatial_shape,
+                    "softcap": self.logit_softcap,
+                    "dropout_p": self.dropout if self.training else 0.0,
+                    "mask": mask,
+                    "query_offset": 0,
+                    "qk_scale": 0.0,
+                    "attention_sinks": self.attention_sinks,
+                    "chunk_size": self.chunk_size,
+                },
+            )
+            if dispatched:
+                return self._output_project(x, fused)
 
         if (
             not self.attention_sinks

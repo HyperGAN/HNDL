@@ -33,6 +33,7 @@ __all__ = [
     "invert_flow",
     "kaiming_normal",
     "kaiming_uniform",
+    "kernels",
     "normal",
     "operator",
     "ops",
@@ -63,6 +64,10 @@ def __getattr__(name: str) -> Any:
     if name in ("ArkBudgetController", "ark_router_supervision"):
         from . import ark
         return getattr(ark, name)
+    if name == "kernels":
+        import hndl.kernels as kernels_module
+
+        return kernels_module
     if name == "torch":
         import hndl.torch as torch_module
 

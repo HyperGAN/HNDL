@@ -8,6 +8,7 @@ from torch.nn import functional as F
 
 from ..errors import HNDLError
 from ..inference import _append_window, _decode_mask, _kv_append
+from ..kernels._dispatch import dispatch_kernel, has_kernel_dispatch
 from ..operator import Arg, Example, operator
 from ._attention_backend import clear_attention_cache, specialized_attention
 
@@ -1182,6 +1183,30 @@ class SDPA(nn.Module):
         sinks = self.sinks if self.attention_sinks else None
         fwad_active = _is_forward_ad_active(qh, kh, vh, decay_mask, sinks)
 
+        if has_kernel_dispatch("sdpa", self):
+            dispatched, fused = dispatch_kernel(
+                "sdpa",
+                self,
+                tensors=(qh, kh, vh),
+                kwargs={
+                    "causal": (count > 1),
+                    "window_size": (0 if count == 1 else self.window_size),
+                    "window_mode": "1d",
+                    "softcap": self.logit_softcap,
+                    "dropout_p": 0.0,
+                    "mask": decay_mask,
+                    "query_offset": (0 if count == 1 else query_offset),
+                    "qk_scale": self.qk_scale,
+                    "attention_sinks": self.attention_sinks,
+                    "chunk_size": self.chunk_size,
+                    "has_log_decay": decay_mask is not None,
+                    "has_path": False,
+                },
+            )
+            if dispatched:
+                state.position = end
+                return fused.transpose(1, 2).reshape(batch, count, self.heads * v_head_dim)
+
         if (
             decay_mask is None
             and not self.attention_sinks
@@ -1359,6 +1384,29 @@ class SDPA(nn.Module):
             else:
                 attended = weights @ vh
             return attended.transpose(1, 2).reshape(batch, t_q, self.heads * v_head_dim)
+
+        if has_kernel_dispatch("sdpa", self):
+            dispatched, fused = dispatch_kernel(
+                "sdpa",
+                self,
+                tensors=(qh, kh, vh),
+                kwargs={
+                    "causal": self.causal,
+                    "window_size": self.window_size,
+                    "window_mode": "1d",
+                    "softcap": self.logit_softcap,
+                    "dropout_p": self.dropout if self.training else 0.0,
+                    "mask": attn_bias,
+                    "query_offset": t_kv - t_q,
+                    "qk_scale": self.qk_scale,
+                    "attention_sinks": self.attention_sinks,
+                    "chunk_size": self.chunk_size,
+                    "has_log_decay": log_decay is not None,
+                    "has_path": False,
+                },
+            )
+            if dispatched:
+                return fused.transpose(1, 2).reshape(batch, t_q, self.heads * v_head_dim)
 
         if (
             attn_bias is None

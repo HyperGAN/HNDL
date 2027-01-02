@@ -1,6 +1,7 @@
 from torch import nn
 from torch.nn import functional as F
 
+from ..kernels._dispatch import dispatch_kernel, has_kernel_dispatch
 from ..operator import Arg, Example, operator
 
 
@@ -66,3 +67,15 @@ class LayerNorm(nn.LayerNorm):
 
     def __init__(self, eps, affine, *, D, bias=True):
         super().__init__(D, eps=eps, elementwise_affine=affine, bias=bool(bias) and affine)
+
+    def forward(self, x):
+        if has_kernel_dispatch("layer_norm", self):
+            dispatched, out = dispatch_kernel(
+                "layer_norm",
+                self,
+                tensors=(x, self.weight, self.bias),
+                kwargs={"eps": self.eps, "normalized_shape": self.normalized_shape},
+            )
+            if dispatched:
+                return out
+        return super().forward(x)

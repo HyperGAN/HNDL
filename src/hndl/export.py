@@ -16,6 +16,7 @@ from torch.nn.utils import parametrize
 
 from .errors import HNDLError
 from .inference import _kv_reuse_scope
+from .kernels import configure_kernels
 from .operators._attention_backend import clear_attention_cache, prepare_attention
 from .operators._equalized import EqualLinear
 from .operators._packing import clear_packed
@@ -1431,6 +1432,7 @@ def prepare_for_export(
     # Deep-copy into eval mode without touching the caller's live model.
     cloned = copy.deepcopy(source_model)
     clear_packed(cloned)
+    configure_kernels(cloned, backend="reference")
     prepare_attention(cloned, backend="reference")
     clear_attention_cache(cloned)
     cloned.eval()

@@ -1,6 +1,7 @@
 from torch import nn
 from torch.nn import functional as F
 
+from ..kernels._dispatch import dispatch_kernel, has_kernel_dispatch
 from ..operator import Arg, Example, MAX_DIMENSION_LITERAL, operator
 from ._packing import clear_packed_cache, project
 from ._relations import non_image
@@ -73,9 +74,20 @@ class SwiGLU(nn.Module):
         self.down = nn.Linear(hidden, D, bias=bias)
 
     def forward(self, x):
-        if not getattr(self, "_hndl_packing", False):
-            return self.down(F.silu(self.gate(x)) * self.up(x))
-        gate, up = project(self, x, ("gate", "up"))
+        if getattr(self, "_hndl_packing", False):
+            gate, up = project(self, x, ("gate", "up"))
+        else:
+            gate = self.gate(x)
+            up = self.up(x)
+        if has_kernel_dispatch("swiglu", self):
+            dispatched, activated = dispatch_kernel(
+                "swiglu",
+                self,
+                tensors=(gate, up),
+                extra_modules=(self.gate, self.up, self.down),
+            )
+            if dispatched:
+                return self.down(activated)
         return self.down(F.silu(gate) * up)
 
     def _apply(self, fn, recurse=True):
