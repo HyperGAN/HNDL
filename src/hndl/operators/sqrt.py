@@ -11,7 +11,9 @@ def _reference(module):
 
     def run(x):
         v = x + eps if eps > 0.0 else x
-        return torch.sqrt(torch.clamp(v, min=0.0))
+        pos = v > 0.0
+        safe = torch.where(pos, v, v.new_ones(()))
+        return torch.where(pos, torch.sqrt(safe), v.new_zeros(()))
 
     return run
 
@@ -66,7 +68,9 @@ class Sqrt(nn.Module):
 
     def forward(self, x):
         v = x + self.eps if self.eps > 0.0 else x
-        return torch.sqrt(v.clamp_min(0.0))
+        pos = v > 0.0
+        safe = torch.where(pos, v, v.new_ones(()))
+        return torch.where(pos, torch.sqrt(safe), v.new_zeros(()))
 
     def extra_repr(self):
         return f"eps={self.eps}"
