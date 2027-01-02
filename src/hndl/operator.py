@@ -215,8 +215,10 @@ class Arg(Immutable):
                 return tuple(self._element(item, name) for item in value)
             raise HNDLError("E_ARGUMENT", f"{name} must be an integer or pair of integers")
         if self.type is INTS:
+            if type(value) is int:
+                return (self._element(value, name),)
             if not isinstance(value, (list, tuple)):
-                raise HNDLError("E_ARGUMENT", f"{name} must be a sequence of integers")
+                raise HNDLError("E_ARGUMENT", f"{name} must be an integer or a sequence of integers")
             if len(value) > MAX_PORTS:
                 raise HNDLError("E_RESOURCE", f"{name} has too many entries")
             return tuple(self._element(item, name) for item in value)

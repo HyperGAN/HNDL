@@ -1074,7 +1074,7 @@ class TestTier2BoundaryCases:
         """[Finding H-08] IMPLEMENTATION.md must record 78 operators across 12 categories, not 'Fifty-nine'."""
         impl_text = (REPO_ROOT / "IMPLEMENTATION.md").read_text(encoding="utf-8")
         assert "Fifty-nine" not in impl_text, "Finding H-08: Stale 'Fifty-nine operators' in IMPLEMENTATION.md"
-        assert any(c in impl_text for c in ("78", "84", "88", "92", "95", "98", "100", "103", "104", "106", "109")), "Finding H-08: Operator count missing from IMPLEMENTATION.md"
+        assert any(c in impl_text for c in ("78", "84", "88", "92", "95", "98", "100", "103", "104", "106", "109", "113", "117", "119", "126", "130", "132", "133")), "Finding H-08: Operator count missing from IMPLEMENTATION.md"
 
     def test_tier2_f10_h08_spec_arg_lists_since_parameter(self):
         """[Finding H-08] SPEC.md Arg signature must document the 'since' parameter."""

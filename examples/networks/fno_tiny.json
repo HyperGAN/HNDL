@@ -1,0 +1,8 @@
+{
+  "title": "Tiny 2D Fourier Neural Operator (FNO-2D)",
+  "description": "A 2D Fourier Neural Operator (FNO-2D) for discretization-invariant PDE surrogate modeling: 1×1 lifting convolution (3 → 16), 2 spectral Fourier layers using real-valued rfft with low-frequency truncation (8 vertical modes = 4 positive + 4 negative, 4 horizontal non-negative modes), per-mode complex channel mixing (W_re R - W_im I, W_im R + W_re I) via grouped 1×1 conv1d(groups=32), zero-padded irfft, pointwise 1×1 residual convolution, and GELU, followed by a 2-layer 1×1 projection head (16 → 32 → 1).",
+  "input_shape": ["B", 3, 16, 16],
+  "output_shape": ["B", 1, 16, 16],
+  "parameters": 33953,
+  "reference": "Architecture follows Li et al. 2021, \"Fourier Neural Operator for Parametric Partial Differential Equations\" (arXiv:2010.08895, ICLR 2021); parameter count checked against plain PyTorch: lift 16·3+16 = 64, 2 FNO layers each (w_re 32·16·16 = 8,192, w_im 32·16·16 = 8,192, skip 16·16+16 = 272; layer total 16,656) = 33,312, proj1 32·16+32 = 544, proj2 1·32+1 = 33; total 64 + 33,312 + 544 + 33 = 33,953."
+}

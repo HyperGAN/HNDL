@@ -1,0 +1,16 @@
+{
+  "title": "Tiny F5-TTS Flow-Matching Speech DiT",
+  "description": "A compact F5-TTS flow-matching text-to-speech backbone composed purely from built-in HNDL operators: a 2-layer ConvNeXt V2 1D text encoder (depthwise Conv1d, LayerNorm, GELU, 1D Global Response Normalization), concatenation of noisy mel, masked conditioning mel, and refined text embeddings, grouped Conv1d + Mish positional embedding, sinusoidal timestep MLP, and 4 DiT blocks with 1D RoPE, QK-RMSNorm, AdaLN-Zero, and U-ViT + global long skip connections predicting flow-matching velocity.",
+  "input_shape": {
+    "mel_noisy": ["B", 16, 16],
+    "mel_cond": ["B", 16, 16],
+    "text_ids": ["B", 16],
+    "timestep": ["B", 1]
+  },
+  "output_shape": ["B", 16, 16],
+  "input_dtype": {
+    "text_ids": "int64"
+  },
+  "parameters": 296848,
+  "reference": "Architecture follows Chen et al. 2024, \"F5-TTS: A Fairytaler that Fakes Fluent and Faithful Speech with Flow Matching\" (arXiv:2410.06885, SWivid/F5-TTS); parameter count checked against plain PyTorch: time MLP 2·(64·64+64) = 8,320, text_emb 64·32 = 2,048, 2 ConvNeXt-V2 1D blocks each (dwconv 32·7+32 = 256, LN 64, pwconv1 32·64+64 = 2,112, GRN 128, pwconv2 64·32+32 = 2,080; block 4,640) = 9,280, input_proj 64·64+64 = 4,160, ConvPosEmbed 2·(64·16·7+64) = 14,464, 4 DiT blocks each (2·AdaLN-Zero 24,960 + RoPE QK-RMSNorm attn 16,672 + GELU-tanh FFN 16,576; block 58,208) = 232,832, uvit_skip_1 128·64 = 8,192, long_skip 128·64 = 8,192, final_adaln 64·128+128 = 8,320, proj_out 64·16+16 = 1,040; total 296,848."
+}

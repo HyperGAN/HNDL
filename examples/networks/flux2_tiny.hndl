@@ -1,0 +1,108 @@
+# FLUX.2 (black-forest-labs/FLUX.2-dev / diffusers Flux2Transformer2DModel) at
+# tiny scale: shared global Flux2Modulation (AdaLN-Single) broadcast across
+# 2 double-stream MMDiT blocks and 2 fused parallel single-stream blocks
+# ([Q, K, V, g, u] parallel SDPA + SwiGLU) with non-uniform 4D [T, H, W, L]
+# RoPE via rope(coords=coords, axes_dims=(2, 6, 6, 2)).
+
+def double_block(
+    img, txt, coords,
+    i_sh1, i_sc1, i_g1, i_sh2, i_sc2, i_g2,
+    t_sh1, t_sc1, t_g1, t_sh2, t_sc2, t_g2,
+):
+    img_n = broadcast_add(broadcast_mul(layer_norm(img, affine=False), scale(i_sc1, 1.0, bias=1.0)), i_sh1)
+    txt_n = broadcast_add(broadcast_mul(layer_norm(txt, affine=False), scale(t_sc1, 1.0, bias=1.0)), t_sh1)
+
+    iq = reshape(rms_norm(reshape(linear(img_n, 64, bias=False, name="img_q"), 16, 4, 16), name="img_q_norm"), 16, 64)
+    ik = reshape(rms_norm(reshape(linear(img_n, 64, bias=False, name="img_k"), 16, 4, 16), name="img_k_norm"), 16, 64)
+    iv = linear(img_n, 64, bias=False, name="img_v")
+
+    tq = reshape(rms_norm(reshape(linear(txt_n, 64, bias=False, name="txt_q"), 8, 4, 16), name="txt_q_norm"), 8, 64)
+    tk = reshape(rms_norm(reshape(linear(txt_n, 64, bias=False, name="txt_k"), 8, 4, 16), name="txt_k_norm"), 8, 64)
+    tv = linear(txt_n, 64, bias=False, name="txt_v")
+
+    q_all = rope(concat(tq, iq, axis=1), 4, coords=coords, axes_dims=(2, 6, 6, 2), name="rope_q")
+    k_all = rope(concat(tk, ik, axis=1), 4, coords=coords, axes_dims=(2, 6, 6, 2), name="rope_k")
+    v_all = concat(tv, iv, axis=1)
+
+    attn_all = sdpa(q_all, k_all, v_all, 4, name="sdpa")
+    t_attn = linear(slice(attn_all, 1, 0, 8), 64, bias=False, name="txt_out")
+    i_attn = linear(slice(attn_all, 1, 8, 0), 64, bias=False, name="img_out")
+
+    txt = add(txt, broadcast_mul(t_attn, t_g1), name="txt_attn_res")
+    img = add(img, broadcast_mul(i_attn, i_g1), name="img_attn_res")
+
+    txt_m = broadcast_add(broadcast_mul(layer_norm(txt, affine=False), scale(t_sc2, 1.0, bias=1.0)), t_sh2)
+    img_m = broadcast_add(broadcast_mul(layer_norm(img, affine=False), scale(i_sc2, 1.0, bias=1.0)), i_sh2)
+
+    txt = add(txt, broadcast_mul(swiglu(txt_m, 128, bias=False, name="txt_ffn"), t_g2), name="txt_ffn_res")
+    img = add(img, broadcast_mul(swiglu(img_m, 128, bias=False, name="img_ffn"), i_g2), name="img_ffn_res")
+    return img, txt
+
+
+def single_block(x, coords, s_sh, s_sc, s_g):
+    x_n = broadcast_add(broadcast_mul(layer_norm(x, affine=False), scale(s_sc, 1.0, bias=1.0)), s_sh)
+    proj = linear(x_n, 448, bias=False, name="to_qkv_mlp")
+    q = slice(proj, 2, 0, 64)
+    k = slice(proj, 2, 64, 128)
+    v = slice(proj, 2, 128, 192)
+    g = slice(proj, 2, 192, 320)
+    u = slice(proj, 2, 320, 448)
+
+    q = reshape(rms_norm(reshape(q, 24, 4, 16), name="q_norm"), 24, 64)
+    k = reshape(rms_norm(reshape(k, 24, 4, 16), name="k_norm"), 24, 64)
+    qr = rope(q, 4, coords=coords, axes_dims=(2, 6, 6, 2), name="rope_q")
+    kr = rope(k, 4, coords=coords, axes_dims=(2, 6, 6, 2), name="rope_k")
+    attn_out = sdpa(qr, kr, v, 4, name="sdpa")
+    mlp_out = mul(silu(g), u)
+    fused = linear(concat(attn_out, mlp_out, axis=2), 64, bias=False, name="to_out")
+    return add(x, broadcast_mul(fused, s_g), name="single_res")
+
+
+# Shared global Flux2Modulation (computed once and reused across all blocks)
+c = silu(cond, name="mod_act")
+i_sh1, i_sc1, i_g1, i_sh2, i_sc2, i_g2 = chunk(linear(c, 384, bias=False, name="double_img_mod"), 6, dim=1)
+t_sh1, t_sc1, t_g1, t_sh2, t_sc2, t_g2 = chunk(linear(c, 384, bias=False, name="double_txt_mod"), 6, dim=1)
+s_sh, s_sc, s_g = chunk(linear(c, 192, bias=False, name="single_mod"), 3, dim=1)
+f_sh, f_sc = chunk(linear(c, 128, bias=False, name="final_mod"), 2, dim=1)
+
+i_sh1 = reshape(i_sh1, 1, 64)
+i_sc1 = reshape(i_sc1, 1, 64)
+i_g1 = reshape(i_g1, 1, 64)
+i_sh2 = reshape(i_sh2, 1, 64)
+i_sc2 = reshape(i_sc2, 1, 64)
+i_g2 = reshape(i_g2, 1, 64)
+
+t_sh1 = reshape(t_sh1, 1, 64)
+t_sc1 = reshape(t_sc1, 1, 64)
+t_g1 = reshape(t_g1, 1, 64)
+t_sh2 = reshape(t_sh2, 1, 64)
+t_sc2 = reshape(t_sc2, 1, 64)
+t_g2 = reshape(t_g2, 1, 64)
+
+s_sh = reshape(s_sh, 1, 64)
+s_sc = reshape(s_sc, 1, 64)
+s_g = reshape(s_g, 1, 64)
+
+img, txt = double_block(
+    img, txt, coords,
+    i_sh1, i_sc1, i_g1, i_sh2, i_sc2, i_g2,
+    t_sh1, t_sc1, t_g1, t_sh2, t_sc2, t_g2,
+    name="double_0",
+)
+img, txt = double_block(
+    img, txt, coords,
+    i_sh1, i_sc1, i_g1, i_sh2, i_sc2, i_g2,
+    t_sh1, t_sc1, t_g1, t_sh2, t_sc2, t_g2,
+    name="double_1",
+)
+
+x_all = concat(txt, img, axis=1, name="merge_streams")
+x_all = single_block(x_all, coords, s_sh, s_sc, s_g, name="single_0")
+x_all = single_block(x_all, coords, s_sh, s_sc, s_g, name="single_1")
+
+img_out = slice(x_all, 1, 8, 0, name="extract_img")
+img_out = broadcast_add(
+    broadcast_mul(layer_norm(img_out, affine=False), reshape(scale(f_sc, 1.0, bias=1.0), 1, 64)),
+    reshape(f_sh, 1, 64),
+)
+linear(img_out, 64, bias=False, name="proj_out")

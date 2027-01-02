@@ -359,8 +359,11 @@ class InferenceCache:
         values = tuple(inputs.values()) if isinstance(inputs, dict) else tuple(inputs)
         if len(values) == 1:
             x = values[0]
-            if not isinstance(x, torch.Tensor) or x.ndim not in (2, 3):
-                raise HNDLError("E_RUNTIME", "cached graph inputs must be rank-2 token IDs or rank-3 sequences")
+            if not isinstance(x, torch.Tensor) or x.ndim not in (2, 3, 5):
+                raise HNDLError(
+                    "E_RUNTIME",
+                    "cached graph inputs must be rank-2 token IDs, rank-3 sequences, or rank-5 videos",
+                )
             dev = x.device
             stream = _stream_id(dev)
             if stream is not None:
@@ -371,18 +374,33 @@ class InferenceCache:
                 binding = None
             ac_enabled = torch.is_autocast_enabled(dev.type)
             ac_dtype = torch.get_autocast_dtype(dev.type)
-            shape_key = (x.shape[0],) if x.ndim == 2 else (x.shape[0], x.shape[2])
+            if x.ndim == 2:
+                shape_key = (x.shape[0],)
+            elif x.ndim == 3:
+                shape_key = (x.shape[0], x.shape[2])
+            else:
+                shape_key = (x.shape[0], x.shape[1], x.shape[3], x.shape[4])
             signature = ((shape_key, x.dtype, dev, ac_enabled, ac_dtype, stream),)
             active_device, active_stream, active_autocast = dev, stream, (ac_enabled, ac_dtype)
         else:
-            if not values or any(not isinstance(x, torch.Tensor) or x.ndim not in (2, 3) for x in values):
-                raise HNDLError("E_RUNTIME", "cached graph inputs must be rank-2 token IDs or rank-3 sequences")
+            if not values or any(not isinstance(x, torch.Tensor) or x.ndim not in (2, 3, 5) for x in values):
+                raise HNDLError(
+                    "E_RUNTIME",
+                    "cached graph inputs must be rank-2 token IDs, rank-3 sequences, or rank-5 videos",
+                )
             streams = tuple(_stream_id(x.device) for x in values)
             binding = self._check_cuda_stream({(x.device, stream) for x, stream in zip(values, streams)
                                                if stream is not None})
-            signature = tuple((tuple(x.shape[:1]) + tuple(x.shape[2:]), x.dtype, x.device,
-                               torch.is_autocast_enabled(x.device.type), torch.get_autocast_dtype(x.device.type), stream)
-                              for x, stream in zip(values, streams))
+            signature = tuple((
+                (x.shape[0], x.shape[1], x.shape[3], x.shape[4])
+                if x.ndim == 5
+                else (tuple(x.shape[:1]) + tuple(x.shape[2:])),
+                x.dtype,
+                x.device,
+                torch.is_autocast_enabled(x.device.type),
+                torch.get_autocast_dtype(x.device.type),
+                stream,
+            ) for x, stream in zip(values, streams))
             dev0 = values[0].device
             active_device = dev0
             active_stream = streams[0]
@@ -482,7 +500,7 @@ class InferenceCache:
             raise HNDLError("E_RUNTIME", "cached operator calls require a nonempty node_id")
         if self._scope_stack:
             node_id = "/".join((*self._scope_stack, node_id))
-        if x.ndim not in (2, 3, 4) or sequence_axis < 0 or sequence_axis >= x.ndim or x.shape[0] < 1 or x.shape[sequence_axis] < 1:
+        if x.ndim not in (2, 3, 4, 5) or sequence_axis < 0 or sequence_axis >= x.ndim or x.shape[0] < 1 or x.shape[sequence_axis] < 1:
             raise HNDLError("E_RUNTIME", "incremental decoding expects a nonempty sequence tensor")
         if self._active and x.device == self._active_device:
             stream = self._active_stream

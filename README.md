@@ -4,7 +4,7 @@
 
 Write your network in Python syntax, as a declarative config or a Python function. Give HNDL its input and output shapes, and it works out the connecting dimensions. Inspect what it built, access individual layers, and use the model in your PyTorch training code.
 
-**Status: 0.20.0.** Config strings with bounded `for` loops, named inputs and outputs, native Python functions, bidirectional shape inference, branches, a catalog of 109 documented operators from `linear` to `transformer_block`, a generic `pretrained(...)` loader for Hugging Face and timm checkpoints, and a PyTorch backend with float32/float16/bfloat16 plans. See the [operator catalog](https://hypergan.github.io/HNDL/operators/), the [authored networks](https://hypergan.github.io/HNDL/networks/), and the [implementation notes](https://hypergan.github.io/HNDL/IMPLEMENTATION/). Diagnostics below are illustrative.
+**Status: 0.21.0.** Config strings with bounded `for` loops, named inputs and outputs, native Python functions, bidirectional shape inference, branches, a catalog of 133 documented operators from `linear` to `transformer_block`, a generic `pretrained(...)` loader for Hugging Face and timm checkpoints, and a PyTorch backend with float32/float16/bfloat16 plans. See the [operator catalog](https://hypergan.github.io/HNDL/operators/), the [authored networks](https://hypergan.github.io/HNDL/networks/), and the [implementation notes](https://hypergan.github.io/HNDL/IMPLEMENTATION/). Diagnostics below are illustrative.
 
 Install on Linux with Python 3.11–3.14:
 
@@ -556,6 +556,62 @@ x_rec = invert_flow(flow, out["z"], cond=cond)  # exact KV-cached sequential inv
 ```
 
 `FlowBlockModule.inverse(...)` and `invert_flow(model, z, ...)` automatically accelerate causal streamable conditioners (`transformer_block`, `attention`, `sdpa`, `pos_embed`, `mamba2`, `mamba3`, `gated_delta_attention`) with `InferenceCache` KV/state caching and fall back cleanly to exact prefix evaluation for non-streamable or differentiable paths. Standalone codegen (`plan.to_python_source()`) emits both `forward` and `.inverse()` with zero HNDL dependency. See [examples/networks/tarflow_tiny.hndl](https://github.com/HyperGAN/HNDL/blob/master/examples/networks/tarflow_tiny.hndl) for a 4-block alternating deep-shallow TarFlow/STARFlow recipe.
+
+### Explicit input-gradient / energy-based blocks (`input_grad(...)`)
+
+For Energy-Based Transformers (EBT, `arXiv:2507.02092`), Equilibrium Matching (EqM-E, `arXiv:2510.02300`), and conservative $E(3)$-equivariant force fields ($F = -\nabla_x E_\theta(x)$), `input_grad(fn_macro, x, const=..., create_graph="auto")` (or `ops.input_grad(...)` in Python) wraps an arbitrary HNDL subgraph into a Schema-2 higher-order block returning `(out, grad_x)` where `grad_x = d(out.sum()) / dx`:
+
+```python
+from hndl.torch import network
+
+ebt = network(
+    """
+    def energy_fn(cand, ctx):
+        h = concat(ctx, cand, dim=1)
+        h = transformer_block(h, 4, causal=False, norm="rms_norm", rope=True, name="tf")
+        return linear(mean(h, 1), 1, bias=False, name="e_head")
+
+    def refine_step(cand, ctx):
+        _, g = input_grad(energy_fn, cand, const={"ctx": ctx}, name="ebm")
+        return sub(cand, scale(g, 0.1))
+
+    out = loop(refine_step, z, const={"ctx": x}, steps=3, name="gd")
+    """,
+    input_shape={"x": ("B", 8, 32), "z": ("B", 4, 32)},
+    output_shape=("B", 4, 32),
+    device="cpu",
+)
+```
+
+When `create_graph` resolves to `True`, inner attention runs safely under `SDPBackend.MATH` (including under `build(plan, checkpoint=True)`) so bi-level 2nd-order outer BPTT gradients work identically on CPU and CUDA, and `plan.to_python_source()` emits a self-contained zero-HNDL `_GradBlock`. See [examples/networks/ebt_tiny.hndl](https://github.com/HyperGAN/HNDL/blob/master/examples/networks/ebt_tiny.hndl), [examples/networks/eqm_energy_tiny.hndl](https://github.com/HyperGAN/HNDL/blob/master/examples/networks/eqm_energy_tiny.hndl), and [examples/networks/egnn_force_tiny.hndl](https://github.com/HyperGAN/HNDL/blob/master/examples/networks/egnn_force_tiny.hndl).
+
+### Forward-mode Jacobian-vector product blocks (`jvp(...)`)
+
+For MeanFlow (`arXiv:2505.13447`), Improved MeanFlow (`arXiv:2512.02012`), and continuous-time consistency models (sCM / TrigFlow, `arXiv:2410.11081`), `jvp(fn_macro, primals, tangents, const=..., stop_tangent_grad=False)` (or `ops.jvp(...)` in Python) is the forward-mode dual of `input_grad(...)`: it evaluates an arbitrary rank-2–5 HNDL subgraph on 1–8 paired `(primals, tangents)` plus optional `const` conditioning ports and returns `(out, dout)` where `dout = J_fn(primals) @ tangents`:
+
+```python
+from hndl.torch import network
+
+mf = network(
+    """
+    def meanflow_dit(z, t, r, c):
+        dt = sub(t, r)
+        emb = add(sinusoidal_embed(t, 32), sinusoidal_embed(dt, 32))
+        cond = add(linear(emb, 32, name="t_proj"), c)
+        h, g = adaln_zero(z, cond, name="adaln")
+        h = transformer_block(h, 4, causal=False, norm="rms_norm", rope=True, name="tf")
+        return add(z, mul(h, g))
+
+    u, du_dt = jvp(meanflow_dit, (z, t), (v_z, v_t), const={"r": r, "c": c}, stop_tangent_grad=True, name="mf")
+    u_tgt = sub(v_z, broadcast_mul(sub(t, r), du_dt))
+    """,
+    input_shape={"z": ("B", 16, 32), "t": ("B", 1), "v_z": ("B", 16, 32), "v_t": ("B", 1), "r": ("B", 1), "c": ("B", 32)},
+    output_shape={"u": ("B", 16, 32), "u_tgt": ("B", 16, 32)},
+    device="cpu",
+)
+```
+
+With `stop_tangent_grad=True`, `JVPBlockModule` runs a single fast `torch.autograd.forward_ad.dual_level()` pass (preserving reverse-mode gradients through `out` while stopping gradients on `dout`, exact for MeanFlow/sCM `sg(u_tgt)` objectives); with `stop_tangent_grad=False`, active-grad paths dispatch through `torch.func.jvp` so outer gradients flow cleanly through `dout` as well. Standalone codegen (`plan.to_python_source()`) emits a self-contained zero-HNDL `_JVPBlock`. See [examples/networks/meanflow_tiny.hndl](https://github.com/HyperGAN/HNDL/blob/master/examples/networks/meanflow_tiny.hndl) and [examples/networks/scm_trigflow_tiny.hndl](https://github.com/HyperGAN/HNDL/blob/master/examples/networks/scm_trigflow_tiny.hndl).
 
 ## Load a config file
 

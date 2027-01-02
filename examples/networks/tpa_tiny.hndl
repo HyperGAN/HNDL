@@ -1,0 +1,60 @@
+# Tiny Tensor Product Attention (TPA / T6, arXiv:2501.06425, NeurIPS 2025
+# Spotlight) causal decoder composed purely from existing HNDL primitives.
+# Each layer factorizes Q, K, V per token into contextual low-rank outer
+# products Q_t = (1/R_Q) A_Q(h_t) B_Q(h_t), K_t = (1/R_K) A_K(h_t) B_K(h_t),
+# V_t = (1/R_V) A_V(h_t) B_V(h_t) with RoPE applied directly to the B_Q and
+# B_K rank factors prior to rank-4 contraction, followed by causal SDPA and
+# bias-free SwiGLU FFN.
+
+D = 128
+HEADS = 4
+HEAD_DIM = 32
+R_Q = 4
+R_K = 2
+R_V = 2
+FFN = 384
+
+def tpa_block(x):
+    h = rms_norm(x, name="attn_norm")
+
+    # Query factorization: A_Q [B, T, H, R_Q], RoPE(B_Q) [B, T, R_Q, d_h]
+    aq0, aq1, aq2, aq3 = chunk(linear(h, HEADS * R_Q, bias=False, name="w_aq"), HEADS, dim=2)
+    a_q = stack(aq0, aq1, aq2, aq3, axis=-2)
+    bq_rot = rope(linear(h, R_Q * HEAD_DIM, bias=False, name="w_bq"), heads=R_Q, name="rope_bq")
+    bq0, bq1, bq2, bq3 = chunk(bq_rot, R_Q, dim=2)
+    b_q = stack(bq0, bq1, bq2, bq3, axis=-2)
+    q_4d = scale(matmul(a_q, b_q), 1.0 / R_Q)
+    qh0, qh1, qh2, qh3 = chunk(q_4d, HEADS, dim=2)
+    q = concat(sum(qh0, dim=2), sum(qh1, dim=2), sum(qh2, dim=2), sum(qh3, dim=2), axis=2)
+
+    # Key factorization: A_K [B, T, H, R_K], RoPE(B_K) [B, T, R_K, d_h]
+    ak0, ak1, ak2, ak3 = chunk(linear(h, HEADS * R_K, bias=False, name="w_ak"), HEADS, dim=2)
+    a_k = stack(ak0, ak1, ak2, ak3, axis=-2)
+    bk_rot = rope(linear(h, R_K * HEAD_DIM, bias=False, name="w_bk"), heads=R_K, name="rope_bk")
+    bk0, bk1 = chunk(bk_rot, R_K, dim=2)
+    b_k = stack(bk0, bk1, axis=-2)
+    k_4d = scale(matmul(a_k, b_k), 1.0 / R_K)
+    kh0, kh1, kh2, kh3 = chunk(k_4d, HEADS, dim=2)
+    k = concat(sum(kh0, dim=2), sum(kh1, dim=2), sum(kh2, dim=2), sum(kh3, dim=2), axis=2)
+
+    # Value factorization: A_V [B, T, H, R_V], B_V [B, T, R_V, d_h]
+    av0, av1, av2, av3 = chunk(linear(h, HEADS * R_V, bias=False, name="w_av"), HEADS, dim=2)
+    a_v = stack(av0, av1, av2, av3, axis=-2)
+    bv0, bv1 = chunk(linear(h, R_V * HEAD_DIM, bias=False, name="w_bv"), R_V, dim=2)
+    b_v = stack(bv0, bv1, axis=-2)
+    v_4d = scale(matmul(a_v, b_v), 1.0 / R_V)
+    vh0, vh1, vh2, vh3 = chunk(v_4d, HEADS, dim=2)
+    v = concat(sum(vh0, dim=2), sum(vh1, dim=2), sum(vh2, dim=2), sum(vh3, dim=2), axis=2)
+
+    y = sdpa(q, k, v, HEADS, causal=True, name="attn")
+    x = add(x, linear(y, D, bias=False, name="o_proj"))
+    return add(x, swiglu(rms_norm(x, name="ffn_norm"), FFN, bias=False, name="ffn"))
+
+
+x = embedding(256, D, name="tok_emb")
+
+for _ in range(4):
+    x = tpa_block(x, name="block")
+
+rms_norm(x, name="final_norm")
+linear(bias=False, name="lm_head")

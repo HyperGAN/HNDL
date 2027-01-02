@@ -1,0 +1,9 @@
+{
+  "title": "Tiny Llama 4 iRoPE (3:1 Chunked Local RoPE + Global NoPE) & Pre-Weighted MoE",
+  "description": "A 4-layer causal GQA transformer implementing Llama 4 Scout's 3:1 interleaved iRoPE schedule: 3 local non-overlapping chunked RoPE layers with post-RoPE unweighted RMS QK-Norm (sdpa(chunk_size=4)) followed by 1 global NoPE causal attention layer, each paired with a shared SwiGLU expert and a pre-weighted sigmoid-routed MoE (moe(weight_position='pre')). Supports exact chunk-reset InferenceCache streaming.",
+  "input_shape": ["B", 16],
+  "output_shape": ["B", 16, 128],
+  "input_dtype": "int64",
+  "parameters": 312896,
+  "reference": "Architecture follows Meta AI 2025, \"The Llama 4 Herd\" (meta-llama/Llama-4-Scout-17B-16E-Instruct, transformers modeling_llama4.py); parameter count: tok_emb 8,192 + 4*(attn_norm 64 + q 4,096 + k 2,048 + v 2,048 + o 4,096 + ffn_norm 64 + shared 12,288 + routed router 256 + 4*12,288 = 74,112) + final_norm 64 + lm_head 8,192 = 312,896."
+}

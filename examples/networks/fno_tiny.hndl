@@ -1,0 +1,37 @@
+# Tiny 2D Fourier Neural Operator (FNO-2D, Li et al., arXiv:2010.08895):
+# lifting 1x1 convolution -> 2 spectral Fourier layers with low-frequency mode
+# truncation (K1=8 vertical modes = 4 positive + 4 negative, K2=4 horizontal
+# modes), per-mode complex channel mixing composed via grouped 1x1 conv1d
+# (groups=K1*K2=32) over stacked (real, imag) channels, inverse rfft, pointwise
+# skip conv(1x1), and GELU -> 2-layer 1x1 projection head.
+
+WIDTH = 16
+K1 = 8
+K2 = 4
+MODES = 32
+FLAT = 512
+H = 16
+W = 16
+
+
+def fno_layer(h):
+    re, im = rfft(h, dims=(-2, -1), modes=(K1, K2), norm="ortho", name="rfft")
+    re_f = reshape(permute(re, 2, 3, 1), FLAT, 1)
+    im_f = reshape(permute(im, 2, 3, 1), FLAT, 1)
+    ri = concat(re_f, im_f, axis=2)
+    wr = conv1d(ri, FLAT, kernel_size=1, groups=MODES, bias=False, name="w_re")
+    wi = conv1d(ri, FLAT, kernel_size=1, groups=MODES, bias=False, name="w_im")
+    wr_r, wr_i = split(wr, 1, dim=2)
+    wi_r, wi_i = split(wi, 1, dim=2)
+    y_re = permute(reshape(sub(wr_r, wi_i), K1, K2, WIDTH), 3, 1, 2)
+    y_im = permute(reshape(add(wi_r, wr_i), K1, K2, WIDTH), 3, 1, 2)
+    spec = irfft(y_re, y_im, sizes=(H, W), dims=(-2, -1), norm="ortho", name="irfft")
+    local = conv(h, WIDTH, kernel_size=1, name="skip")
+    return gelu(add(spec, local))
+
+
+h = conv(x, WIDTH, kernel_size=1, name="lift")
+h = fno_layer(h, name="fno0")
+h = fno_layer(h, name="fno1")
+h = gelu(conv(h, 32, kernel_size=1, name="proj1"))
+conv(h, 1, kernel_size=1, name="proj2")

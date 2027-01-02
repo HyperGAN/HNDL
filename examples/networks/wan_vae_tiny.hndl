@@ -1,0 +1,53 @@
+# Wan2.1 / Wan-VAE tiny causal 3D video autoencoder (arXiv:2503.20314).
+# Uses temporally causal 3D convolutions (supporting bounded feat_cache
+# frame-by-frame streaming), volumetric channel-first RMSNorm (avoiding
+# GroupNorm temporal smearing), SiLU activations, and spatial nearest upsampling.
+
+def causal_resblock(h, ch):
+    u = conv3d(
+        silu(rms_norm(h, channel_first=True, name="norm1")),
+        ch,
+        kernel_size=(3, 3, 3),
+        padding=(0, 1, 1),
+        causal_temporal=True,
+        name="conv1",
+    )
+    u = conv3d(
+        silu(rms_norm(u, channel_first=True, name="norm2")),
+        ch,
+        kernel_size=(3, 3, 3),
+        padding=(0, 1, 1),
+        causal_temporal=True,
+        name="conv2",
+    )
+    return add(h, u, name="res")
+
+
+# Encoder: [B, 3, 5, 16, 16] -> [B, 4, 5, 8, 8]
+h = conv3d(x, 8, kernel_size=(3, 3, 3), padding=(0, 1, 1), causal_temporal=True, name="enc_in")
+h = causal_resblock(h, 8, name="enc_b1")
+h = conv3d(h, 16, kernel_size=(3, 3, 3), stride=(1, 2, 2), padding=(0, 1, 1), causal_temporal=True, name="enc_down")
+h = causal_resblock(h, 16, name="enc_b2")
+z = conv3d(
+    silu(rms_norm(h, channel_first=True, name="enc_out_norm")),
+    4,
+    kernel_size=(3, 3, 3),
+    padding=(0, 1, 1),
+    causal_temporal=True,
+    name="to_latent",
+)
+
+# Decoder: [B, 4, 5, 8, 8] -> [B, 3, 5, 16, 16]
+d = conv3d(z, 16, kernel_size=(3, 3, 3), padding=(0, 1, 1), causal_temporal=True, name="dec_in")
+d = causal_resblock(d, 16, name="dec_b1")
+d = upsample(d, scale_factors=(1, 2, 2), mode="nearest", name="dec_up")
+d = conv3d(d, 8, kernel_size=(3, 3, 3), padding=(0, 1, 1), causal_temporal=True, name="dec_up_conv")
+d = causal_resblock(d, 8, name="dec_b2")
+conv3d(
+    silu(rms_norm(d, channel_first=True, name="dec_out_norm")),
+    3,
+    kernel_size=(3, 3, 3),
+    padding=(0, 1, 1),
+    causal_temporal=True,
+    name="dec_out",
+)

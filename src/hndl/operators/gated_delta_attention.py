@@ -23,7 +23,14 @@ def _relation(s):
     s.rank("x", 3)
     s.rank("out", 3)
     heads = s.args["heads"]
+    v_heads = s.args.get("v_heads", 0)
     head_dim = s.args["head_dim"]
+    if v_heads > 0 and v_heads % heads != 0:
+        s.error(
+            "E_CONSTRAINT",
+            f"gated_delta_attention v_heads={v_heads} must be a positive multiple of heads={heads}",
+        )
+    eff_v_heads = v_heads if v_heads > 0 else heads
 
     a, b = s.shape("x"), s.shape("out")
     if a is not None:
@@ -40,20 +47,31 @@ def _relation(s):
     shape = s.shape("x") or s.shape("out")
     if shape is not None and shape[2] is not None:
         d = shape[2]
-        if head_dim == 0 and d % heads != 0:
-            s.error(
-                "E_CONSTRAINT",
-                f"gated_delta_attention heads={heads} must divide width D={d} when head_dim=0",
-            )
+        if head_dim == 0 and d % eff_v_heads != 0:
+            if v_heads > 0:
+                s.error(
+                    "E_CONSTRAINT",
+                    f"gated_delta_attention v_heads={v_heads} must divide width D={d} when head_dim=0",
+                )
+            else:
+                s.error(
+                    "E_CONSTRAINT",
+                    f"gated_delta_attention heads={heads} must divide width D={d} when head_dim=0",
+                )
 
 
 def _reference(module):
     heads = module.heads
+    v_heads = getattr(module, "v_heads", heads)
     head_dim = module.head_dim
-    inner_dim = heads * head_dim
+    qk_inner_dim = heads * head_dim
+    v_inner_dim = v_heads * head_dim
+    repeat_factor = v_heads // heads
     conv_size = module.conv_size
     decay_kind = module.decay_kind
     rule = module.rule
+    output_gate_act = getattr(module, "output_gate_act", "sigmoid")
+    use_dt_bias = getattr(module, "use_dt_bias", False)
     eps = module.eps
 
     def run(x):
@@ -71,19 +89,19 @@ def _reference(module):
                 F.pad(q.transpose(1, 2), pad),
                 module.conv_q.weight,
                 module.conv_q.bias,
-                groups=inner_dim,
+                groups=qk_inner_dim,
             )[..., :t].transpose(1, 2)
             k = F.conv1d(
                 F.pad(k.transpose(1, 2), pad),
                 module.conv_k.weight,
                 module.conv_k.bias,
-                groups=inner_dim,
+                groups=qk_inner_dim,
             )[..., :t].transpose(1, 2)
             v = F.conv1d(
                 F.pad(v.transpose(1, 2), pad),
                 module.conv_v.weight,
                 module.conv_v.bias,
-                groups=inner_dim,
+                groups=v_inner_dim,
             )[..., :t].transpose(1, 2)
             q = F.silu(q)
             k = F.silu(k)
@@ -93,23 +111,28 @@ def _reference(module):
                     F.pad(kappa.transpose(1, 2), pad),
                     module.conv_kappa.weight,
                     module.conv_kappa.bias,
-                    groups=inner_dim,
+                    groups=qk_inner_dim,
                 )[..., :t].transpose(1, 2)
                 kappa = F.silu(kappa)
 
         q = q.view(b, t, heads, head_dim).permute(0, 2, 1, 3)
         k = k.view(b, t, heads, head_dim).permute(0, 2, 1, 3)
-        v = v.view(b, t, heads, head_dim).permute(0, 2, 1, 3)
+        v = v.view(b, t, v_heads, head_dim).permute(0, 2, 1, 3)
 
         q = F.normalize(q, p=2.0, dim=-1, eps=eps)
         k = F.normalize(k, p=2.0, dim=-1, eps=eps)
+        if repeat_factor > 1:
+            q = q.repeat_interleave(repeat_factor, dim=1)
+            k = k.repeat_interleave(repeat_factor, dim=1)
 
         if rule == "dplr":
             kappa = kappa.view(b, t, heads, head_dim).permute(0, 2, 1, 3)
             kappa = F.normalize(kappa, p=2.0, dim=-1, eps=eps)
+            if repeat_factor > 1:
+                kappa = kappa.repeat_interleave(repeat_factor, dim=1)
             a_down = F.linear(x, module.a_down.weight, module.a_down.bias)
             a_up = F.linear(F.silu(a_down), module.a_up.weight, module.a_up.bias)
-            a_vec = torch.sigmoid(a_up).view(b, t, heads, head_dim).permute(0, 2, 1, 3)
+            a_vec = torch.sigmoid(a_up).view(b, t, v_heads, head_dim).permute(0, 2, 1, 3)
         else:
             beta = torch.sigmoid(F.linear(x, module.b_proj.weight, module.b_proj.bias)).permute(0, 2, 1)
 
@@ -117,25 +140,31 @@ def _reference(module):
         if decay_kind == "channel":
             a_down = F.linear(x, module.alpha_down.weight, module.alpha_down.bias)
             a_up = F.linear(F.silu(a_down), module.alpha_up.weight, module.alpha_up.bias)
-            a_logits = a_up.view(b, t, heads, head_dim).permute(0, 2, 1, 3)
-            rate = torch.exp(module.A_log.to(calc_dtype)).view(1, heads, 1, head_dim)
-            log_alpha = -rate * F.softplus(a_logits.to(calc_dtype))
+            a_logits = a_up.view(b, t, v_heads, head_dim).permute(0, 2, 1, 3).to(calc_dtype)
+            if use_dt_bias:
+                a_logits = a_logits + module.dt_bias.to(calc_dtype).view(1, v_heads, 1, head_dim)
+            rate = torch.exp(module.A_log.to(calc_dtype)).view(1, v_heads, 1, head_dim)
+            log_alpha = -rate * F.softplus(a_logits)
         else:
             a_logits = (
                 F.linear(x, module.alpha_proj.weight, module.alpha_proj.bias)
                 .permute(0, 2, 1)
                 .unsqueeze(-1)
+                .to(calc_dtype)
             )
-            rate = torch.exp(module.A_log.to(calc_dtype)).view(1, heads, 1, 1)
-            log_alpha = -rate * F.softplus(a_logits.to(calc_dtype))
+            if use_dt_bias:
+                a_logits = a_logits + module.dt_bias.to(calc_dtype).view(1, v_heads, 1, 1)
+            rate = torch.exp(module.A_log.to(calc_dtype)).view(1, v_heads, 1, 1)
+            log_alpha = -rate * F.softplus(a_logits)
         alpha = torch.exp(log_alpha)
 
         g_down = F.linear(x, module.gate_down.weight, module.gate_down.bias)
         g_up = F.linear(F.silu(g_down), module.gate_up.weight, module.gate_up.bias)
-        g = torch.sigmoid(g_up).view(b, t, heads, head_dim)
+        g_act = F.silu(g_up) if output_gate_act == "silu" else torch.sigmoid(g_up)
+        g = g_act.view(b, t, v_heads, head_dim)
 
         out = []
-        S = torch.zeros(b, heads, head_dim, head_dim, device=x.device, dtype=calc_dtype)
+        S = torch.zeros(b, v_heads, head_dim, head_dim, device=x.device, dtype=calc_dtype)
         q_c = q.to(calc_dtype)
         k_c = k.to(calc_dtype)
         v_c = v.to(calc_dtype)
@@ -170,7 +199,7 @@ def _reference(module):
         out = out.permute(0, 2, 1, 3)
         out = F.rms_norm(out, (head_dim,), eps=eps) * module.rms_norm_weight.to(calc_dtype)
         out = (out * g.to(calc_dtype)).to(x.dtype)
-        out = out.reshape(b, t, inner_dim)
+        out = out.reshape(b, t, v_inner_dim)
         return F.linear(out, module.o_proj.weight, module.o_proj.bias)
 
     return run
@@ -178,16 +207,16 @@ def _reference(module):
 
 @operator(
     "gated_delta_attention",
-    param_roles={"A_log": "operator_state", "rms_norm_weight": "norm_scale"},
+    param_roles={"A_log": "operator_state", "dt_bias": "operator_state", "rms_norm_weight": "norm_scale"},
     summary="Kimi Delta Attention (KDA) and Gated DeltaNet with chunkwise parallel WY evaluation.",
     shape="x[B, T, D] -> out[B, T, D]",
     relation=_relation,
     args={
         "heads": Arg(
-            int, min=1, help="Number of attention heads; must divide width D when head_dim=0."
+            int, min=1, help="Number of query/key attention heads; must divide width D when head_dim=0 and v_heads=0."
         ),
         "head_dim": Arg(
-            int, 0, min=0, positional=False, help="Dimension per head; 0 defaults to D // heads."
+            int, 0, min=0, positional=False, help="Dimension per head; 0 defaults to D // (v_heads or heads)."
         ),
         "decay_kind": Arg(
             str,
@@ -236,6 +265,29 @@ def _reference(module):
             since="0.20.0",
             help='State transition rule: "delta" for Gated DeltaNet / KDA, "dplr" for RWKV-7 generalized diagonal-plus-low-rank (DPLR) evolution.',
         ),
+        "v_heads": Arg(
+            int,
+            0,
+            min=0,
+            positional=False,
+            since="0.21.0",
+            help="Number of value and recurrent-state heads; 0 defaults to heads. When non-zero, must be a positive multiple of heads (Qwen3-Next / Qwen3.5 asymmetric GDN).",
+        ),
+        "output_gate_act": Arg(
+            str,
+            "sigmoid",
+            choices=("sigmoid", "silu"),
+            positional=False,
+            since="0.21.0",
+            help='Output gate activation: "sigmoid" (KDA / Gated DeltaNet default) or "silu" (Qwen3-Next / Qwen3.5).',
+        ),
+        "dt_bias": Arg(
+            bool,
+            False,
+            positional=False,
+            since="0.21.0",
+            help="Add a learnable dt_bias parameter inside the softplus decay transform, matching Qwen3-Next / Qwen3.5.",
+        ),
     },
     examples=[
         Example(
@@ -261,6 +313,12 @@ def _reference(module):
             ("B", 16, 64),
             ("B", 16, 64),
             "RWKV-7 generalized DPLR linear-RNN state evolution with decoupled removal/replacement keys and vector learning rate.",
+        ),
+        Example(
+            'gated_delta_attention(2, v_heads=4, head_dim=16, decay_kind="head", output_gate_act="silu", dt_bias=True, chunk_size=16)',
+            ("B", 16, 64),
+            ("B", 16, 64),
+            "Qwen3-Next / Qwen3.5 asymmetric-head Gated DeltaNet with SiLU output gating and learnable dt_bias.",
         ),
     ],
     reference=_reference,
@@ -296,19 +354,33 @@ class GatedDeltaAttention(nn.Module):
         bias=False,
         eps=1e-6,
         rule="delta",
+        v_heads=0,
+        output_gate_act="sigmoid",
+        dt_bias=False,
         *,
         D,
     ):
         super().__init__()
         self.heads = int(heads)
+        self.v_heads = int(v_heads) if int(v_heads) > 0 else self.heads
+        if self.v_heads % self.heads != 0:
+            raise HNDLError(
+                "E_CONSTRAINT",
+                f"gated_delta_attention v_heads={self.v_heads} must be a positive multiple of heads={self.heads}",
+            )
         self.D = int(D)
         if head_dim == 0:
-            if self.D % self.heads != 0:
+            if self.D % self.v_heads != 0:
+                if int(v_heads) > 0:
+                    raise HNDLError(
+                        "E_CONSTRAINT",
+                        f"gated_delta_attention v_heads={self.v_heads} must divide width D={self.D} when head_dim=0",
+                    )
                 raise HNDLError(
                     "E_CONSTRAINT",
                     f"gated_delta_attention heads={self.heads} must divide width D={self.D} when head_dim=0",
                 )
-            self.head_dim = self.D // self.heads
+            self.head_dim = self.D // self.v_heads
         else:
             self.head_dim = int(head_dim)
         self.decay_kind = str(decay_kind)
@@ -322,27 +394,34 @@ class GatedDeltaAttention(nn.Module):
         self.rule = str(rule)
         if self.rule not in ("delta", "dplr"):
             raise HNDLError("E_ARGUMENT", f"rule must be 'delta' or 'dplr', got {self.rule!r}")
+        self.output_gate_act = str(output_gate_act)
+        if self.output_gate_act not in ("sigmoid", "silu"):
+            raise HNDLError(
+                "E_ARGUMENT", f"output_gate_act must be 'sigmoid' or 'silu', got {self.output_gate_act!r}"
+            )
+        self.use_dt_bias = bool(dt_bias)
 
-        inner_dim = self.heads * self.head_dim
-        self.q_proj = nn.Linear(self.D, inner_dim, bias=self.bias)
-        self.k_proj = nn.Linear(self.D, inner_dim, bias=self.bias)
-        self.v_proj = nn.Linear(self.D, inner_dim, bias=self.bias)
+        qk_inner_dim = self.heads * self.head_dim
+        v_inner_dim = self.v_heads * self.head_dim
+        self.q_proj = nn.Linear(self.D, qk_inner_dim, bias=self.bias)
+        self.k_proj = nn.Linear(self.D, qk_inner_dim, bias=self.bias)
+        self.v_proj = nn.Linear(self.D, v_inner_dim, bias=self.bias)
         if self.rule == "dplr":
-            self.kappa_proj = nn.Linear(self.D, inner_dim, bias=self.bias)
+            self.kappa_proj = nn.Linear(self.D, qk_inner_dim, bias=self.bias)
 
         if self.conv_size > 0:
             self.conv_q = nn.Conv1d(
-                inner_dim, inner_dim, kernel_size=self.conv_size, groups=inner_dim, bias=True
+                qk_inner_dim, qk_inner_dim, kernel_size=self.conv_size, groups=qk_inner_dim, bias=True
             )
             self.conv_k = nn.Conv1d(
-                inner_dim, inner_dim, kernel_size=self.conv_size, groups=inner_dim, bias=True
+                qk_inner_dim, qk_inner_dim, kernel_size=self.conv_size, groups=qk_inner_dim, bias=True
             )
             self.conv_v = nn.Conv1d(
-                inner_dim, inner_dim, kernel_size=self.conv_size, groups=inner_dim, bias=True
+                v_inner_dim, v_inner_dim, kernel_size=self.conv_size, groups=v_inner_dim, bias=True
             )
             if self.rule == "dplr":
                 self.conv_kappa = nn.Conv1d(
-                    inner_dim, inner_dim, kernel_size=self.conv_size, groups=inner_dim, bias=True
+                    qk_inner_dim, qk_inner_dim, kernel_size=self.conv_size, groups=qk_inner_dim, bias=True
                 )
         else:
             self.conv_q = None
@@ -353,23 +432,27 @@ class GatedDeltaAttention(nn.Module):
 
         if self.rule == "dplr":
             self.a_down = nn.Linear(self.D, self.gate_rank, bias=False)
-            self.a_up = nn.Linear(self.gate_rank, inner_dim, bias=True)
+            self.a_up = nn.Linear(self.gate_rank, v_inner_dim, bias=True)
         else:
-            self.b_proj = nn.Linear(self.D, self.heads, bias=self.bias)
+            self.b_proj = nn.Linear(self.D, self.v_heads, bias=self.bias)
 
         if self.decay_kind == "channel":
             self.alpha_down = nn.Linear(self.D, self.gate_rank, bias=False)
-            self.alpha_up = nn.Linear(self.gate_rank, inner_dim, bias=True)
-            self.A_log = nn.Parameter(torch.empty(self.heads, self.head_dim))
+            self.alpha_up = nn.Linear(self.gate_rank, v_inner_dim, bias=True)
+            self.A_log = nn.Parameter(torch.empty(self.v_heads, self.head_dim))
+            if self.use_dt_bias:
+                self.dt_bias = nn.Parameter(torch.ones(self.v_heads, self.head_dim))
         else:
-            self.alpha_proj = nn.Linear(self.D, self.heads, bias=self.bias)
-            self.A_log = nn.Parameter(torch.empty(self.heads))
+            self.alpha_proj = nn.Linear(self.D, self.v_heads, bias=self.bias)
+            self.A_log = nn.Parameter(torch.empty(self.v_heads))
+            if self.use_dt_bias:
+                self.dt_bias = nn.Parameter(torch.ones(self.v_heads))
         nn.init.uniform_(self.A_log, -2.5, -0.5)
 
         self.gate_down = nn.Linear(self.D, self.gate_rank, bias=False)
-        self.gate_up = nn.Linear(self.gate_rank, inner_dim, bias=False)
-        self.rms_norm_weight = nn.Parameter(torch.ones(self.heads, self.head_dim))
-        self.o_proj = nn.Linear(inner_dim, self.D, bias=self.bias)
+        self.gate_up = nn.Linear(self.gate_rank, v_inner_dim, bias=False)
+        self.rms_norm_weight = nn.Parameter(torch.ones(self.v_heads, self.head_dim))
+        self.o_proj = nn.Linear(v_inner_dim, self.D, bias=self.bias)
 
     def _apply(self, fn, recurse=True):
         result = super()._apply(fn, recurse=recurse)
@@ -389,14 +472,14 @@ class GatedDeltaAttention(nn.Module):
 
         if self.conv_size > 0:
             pad = (self.conv_size - 1, 0)
-            inner_dim = self.heads * self.head_dim
             if self.rule == "dplr":
                 convs = (self.conv_q, self.conv_k, self.conv_v, self.conv_kappa)
                 tensors = [q, k, v, kappa]
             else:
                 convs = (self.conv_q, self.conv_k, self.conv_v)
                 tensors = [q, k, v]
-            n_streams = len(convs)
+            split_sizes = [tensor.shape[-1] for tensor in tensors]
+            total_conv_dim = sum(split_sizes)
             biases = tuple(c.bias for c in convs)
             can_fuse = all(_plain_conv1d(c) for c in convs) and (
                 all(b_t is None for b_t in biases) or all(b_t is not None for b_t in biases)
@@ -406,11 +489,11 @@ class GatedDeltaAttention(nn.Module):
                 conv_w = torch.cat([c.weight for c in convs], dim=0)
                 conv_b = torch.cat(biases, dim=0) if biases[0] is not None else None
                 if state is None:
-                    convolved = F.conv1d(F.pad(raw, pad), conv_w, conv_b, groups=n_streams * inner_dim)
+                    convolved = F.conv1d(F.pad(raw, pad), conv_w, conv_b, groups=total_conv_dim)
                 else:
-                    convolved = _causal_conv(state, "conv", raw, conv_w, conv_b, n_streams * inner_dim)
+                    convolved = _causal_conv(state, "conv", raw, conv_w, conv_b, total_conv_dim)
                 conv_out = F.silu(convolved.transpose(1, 2))
-                parts = conv_out.chunk(n_streams, dim=-1)
+                parts = conv_out.split(split_sizes, dim=-1)
                 q, k, v = parts[0], parts[1], parts[2]
                 if self.rule == "dplr":
                     kappa = parts[3]
@@ -434,7 +517,7 @@ class GatedDeltaAttention(nn.Module):
                     history.copy_(window[..., -history_len:])
                 else:
                     window = raw
-                windows = window.chunk(n_streams, dim=1)
+                windows = window.split(split_sizes, dim=1)
                 q = F.silu(self.conv_q(windows[0]).transpose(1, 2))
                 k = F.silu(self.conv_k(windows[1]).transpose(1, 2))
                 v = F.silu(self.conv_v(windows[2]).transpose(1, 2))
@@ -443,17 +526,23 @@ class GatedDeltaAttention(nn.Module):
 
         q = q.view(b, t, self.heads, self.head_dim).permute(0, 2, 1, 3)
         k = k.view(b, t, self.heads, self.head_dim).permute(0, 2, 1, 3)
-        v = v.view(b, t, self.heads, self.head_dim).permute(0, 2, 1, 3)
+        v = v.view(b, t, self.v_heads, self.head_dim).permute(0, 2, 1, 3)
 
         q = F.normalize(q, p=2.0, dim=-1, eps=self.eps)
         k = F.normalize(k, p=2.0, dim=-1, eps=self.eps)
+        repeat_factor = self.v_heads // self.heads
+        if repeat_factor > 1:
+            q = q.repeat_interleave(repeat_factor, dim=1)
+            k = k.repeat_interleave(repeat_factor, dim=1)
 
         if self.rule == "dplr":
             kappa = kappa.view(b, t, self.heads, self.head_dim).permute(0, 2, 1, 3)
             kappa = F.normalize(kappa, p=2.0, dim=-1, eps=self.eps)
+            if repeat_factor > 1:
+                kappa = kappa.repeat_interleave(repeat_factor, dim=1)
             lr_or_beta = (
                 torch.sigmoid(self.a_up(F.silu(self.a_down(x))))
-                .view(b, t, self.heads, self.head_dim)
+                .view(b, t, self.v_heads, self.head_dim)
                 .permute(0, 2, 1, 3)
             )
         else:
@@ -463,19 +552,24 @@ class GatedDeltaAttention(nn.Module):
         if self.decay_kind == "channel":
             a_logits = (
                 self.alpha_up(F.silu(self.alpha_down(x)))
-                .view(b, t, self.heads, self.head_dim)
+                .view(b, t, self.v_heads, self.head_dim)
                 .permute(0, 2, 1, 3)
+                .to(calc_dtype)
             )
-            rate = torch.exp(self.A_log.to(calc_dtype)).view(1, self.heads, 1, self.head_dim)
-            log_alpha = -rate * F.softplus(a_logits.to(calc_dtype))
+            if self.use_dt_bias:
+                a_logits = a_logits + self.dt_bias.to(calc_dtype).view(1, self.v_heads, 1, self.head_dim)
+            rate = torch.exp(self.A_log.to(calc_dtype)).view(1, self.v_heads, 1, self.head_dim)
+            log_alpha = -rate * F.softplus(a_logits)
         else:
-            a_logits = self.alpha_proj(x).permute(0, 2, 1).unsqueeze(-1)
-            rate = torch.exp(self.A_log.to(calc_dtype)).view(1, self.heads, 1, 1)
-            log_alpha = -rate * F.softplus(a_logits.to(calc_dtype))
+            a_logits = self.alpha_proj(x).permute(0, 2, 1).unsqueeze(-1).to(calc_dtype)
+            if self.use_dt_bias:
+                a_logits = a_logits + self.dt_bias.to(calc_dtype).view(1, self.v_heads, 1, 1)
+            rate = torch.exp(self.A_log.to(calc_dtype)).view(1, self.v_heads, 1, 1)
+            log_alpha = -rate * F.softplus(a_logits)
 
-        g = torch.sigmoid(self.gate_up(F.silu(self.gate_down(x)))).view(
-            b, t, self.heads, self.head_dim
-        )
+        g_up = self.gate_up(F.silu(self.gate_down(x)))
+        g_act = F.silu(g_up) if self.output_gate_act == "silu" else torch.sigmoid(g_up)
+        g = g_act.view(b, t, self.v_heads, self.head_dim)
         return q, k, v, kappa, lr_or_beta, log_alpha, g
 
     _supports_inference_cache = True
@@ -683,9 +777,10 @@ class GatedDeltaAttention(nn.Module):
         calc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
         q, k, v, kappa, lr_or_beta, log_alpha, g = self._prepare_inputs(x, state=state)
         q_f, k_f, v_f = q.to(calc_dtype), k.to(calc_dtype), v.to(calc_dtype)
+        v_heads = self.v_heads
         S = state.tensors.get("recurrent") if state is not None else None
         if S is None:
-            S = torch.zeros(b, self.heads, self.head_dim, self.head_dim, device=x.device, dtype=calc_dtype)
+            S = torch.zeros(b, v_heads, self.head_dim, self.head_dim, device=x.device, dtype=calc_dtype)
             if state is not None:
                 state.tensors["recurrent"] = S
 
@@ -707,19 +802,19 @@ class GatedDeltaAttention(nn.Module):
             out = torch.matmul(q0.unsqueeze(-2), S).squeeze(-2).unsqueeze(2)
         else:
             beta_f = lr_or_beta.to(calc_dtype)
-            out = torch.empty(b, self.heads, t, self.head_dim, device=x.device, dtype=calc_dtype)
+            out = torch.empty(b, v_heads, t, self.head_dim, device=x.device, dtype=calc_dtype)
             C = self.chunk_size
             N_full = t // C
             max_safe = 300.0 if calc_dtype == torch.float64 else 35.0
 
             if N_full > 0:
                 full_len = N_full * C
-                q_full = q_f[:, :, :full_len].view(b, self.heads, N_full, C, self.head_dim)
-                k_full = k_f[:, :, :full_len].view(b, self.heads, N_full, C, self.head_dim)
-                v_full = v_f[:, :, :full_len].view(b, self.heads, N_full, C, self.head_dim)
-                beta_full = beta_f[:, :, :full_len].view(b, self.heads, N_full, C)
+                q_full = q_f[:, :, :full_len].view(b, v_heads, N_full, C, self.head_dim)
+                k_full = k_f[:, :, :full_len].view(b, v_heads, N_full, C, self.head_dim)
+                v_full = v_f[:, :, :full_len].view(b, v_heads, N_full, C, self.head_dim)
+                beta_full = beta_f[:, :, :full_len].view(b, v_heads, N_full, C)
                 log_a_full = log_alpha[:, :, :full_len].view(
-                    b, self.heads, N_full, C, log_alpha.shape[-1]
+                    b, v_heads, N_full, C, log_alpha.shape[-1]
                 )
 
                 cum_log_a = torch.cumsum(log_a_full, dim=3)
@@ -784,7 +879,7 @@ class GatedDeltaAttention(nn.Module):
                 E_all = torch.stack(E_list, dim=2)
                 S_all = torch.stack(S_list, dim=2)
                 o_all = torch.matmul(B_mat, E_all) + torch.matmul(Q_decay, S_all)
-                out[:, :, :full_len] = o_all.reshape(b, self.heads, full_len, self.head_dim)
+                out[:, :, :full_len] = o_all.reshape(b, v_heads, full_len, self.head_dim)
 
             rem_start = N_full * C
             if rem_start < t:
@@ -862,7 +957,7 @@ class GatedDeltaAttention(nn.Module):
         out = out.permute(0, 2, 1, 3)
         out = F.rms_norm(out, (self.head_dim,), eps=self.eps) * self.rms_norm_weight.to(calc_dtype)
         out = (out * g.to(calc_dtype)).to(x.dtype)
-        out = out.reshape(b, t, self.heads * self.head_dim)
+        out = out.reshape(b, t, v_heads * self.head_dim)
         result = self.o_proj(out)
         if state is not None:
             state.tensors["recurrent"].copy_(S)
@@ -870,7 +965,17 @@ class GatedDeltaAttention(nn.Module):
         return result
 
     def extra_repr(self):
-        rule_part = f", rule={self.rule!r}" if self.rule != "delta" else ""
-        return (f"heads={self.heads}, head_dim={self.head_dim}, "
-                f"decay_kind={self.decay_kind!r}{rule_part}, chunk_size={self.chunk_size}, "
-                f"conv_size={self.conv_size}")
+        parts = [f"heads={self.heads}"]
+        if self.v_heads != self.heads:
+            parts.append(f"v_heads={self.v_heads}")
+        parts.append(f"head_dim={self.head_dim}")
+        parts.append(f"decay_kind={self.decay_kind!r}")
+        if self.rule != "delta":
+            parts.append(f"rule={self.rule!r}")
+        if self.output_gate_act != "sigmoid":
+            parts.append(f"output_gate_act={self.output_gate_act!r}")
+        if self.use_dt_bias:
+            parts.append("dt_bias=True")
+        parts.append(f"chunk_size={self.chunk_size}")
+        parts.append(f"conv_size={self.conv_size}")
+        return ", ".join(parts)

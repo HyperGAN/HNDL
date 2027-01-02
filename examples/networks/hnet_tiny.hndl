@@ -1,0 +1,63 @@
+# H-Net: Dynamic Chunking for End-to-End Hierarchical Sequence Modeling (arXiv:2507.07955)
+# Byte-level Mamba-2 encoder -> cosine-similarity boundary router -> boundary_pack ->
+# 2-layer causal masked Transformer main backbone -> ema_scan smoother ->
+# gather_axis causal dechunking + STE confidence residual -> Mamba-2 decoder.
+
+h = embedding(x, 256, 32, name="byte_emb")
+
+h_enc = add(
+    h,
+    mamba2(rms_norm(h, name="enc_norm"), d_state=8, d_conv=4, expand=2, heads=4, head_dim=16, name="enc_mamba"),
+    name="enc_res",
+)
+
+# Cosine-similarity boundary router: p_0 = 1, p_t = 0.5 * (1 - cos(q_t, k_{t-1}))
+q_r = l2_norm(linear(h_enc, 32, bias=False, name="router_q"), name="router_q_norm")
+k_r = l2_norm(linear(h_enc, 32, bias=False, name="router_k"), name="router_k_norm")
+k_prev = shift(k_r, 1, name="router_k_shift")
+cos_sim = sum(mul(q_r, k_prev, name="router_dot"), 2, keepdim=True, name="router_cos")
+ones_p = constant(h_enc, 16, 1, value=1.0, name="router_ones")
+p_raw = scale(sub(ones_p, cos_sim, name="router_one_minus_cos"), 0.5, name="router_prob_raw")
+after_first = cast(shift(ones_p, 1, name="router_first_shift"), "bool", name="router_after_first")
+probs = where(after_first, p_raw, ones_p, name="router_probs")
+
+# Dynamic chunk packing under static capacity K = 8
+packed, packed_probs, seg_ids, valid_mask = boundary_pack(
+    h_enc, probs, 8, threshold=0.5, force_first=True, name="chunk_pack"
+)
+
+# Masked causal Transformer main backbone over compressed chunks
+z = packed
+for _ in range(2):
+    z = add(
+        z,
+        masked_attention(
+            rms_norm(z, name="main_attn_norm"), valid_mask, 4, causal=True, bias=False, name="main_attn"
+        ),
+        name="main_attn_res",
+    )
+    z = add(z, swiglu(rms_norm(z, name="main_ffn_norm"), 64, bias=False, name="main_ffn"), name="main_ffn_res")
+z = rms_norm(z, name="main_out_norm")
+
+# Causal EMA smoother: z_bar_0 = z_0, z_bar_j = P_j * z_j + (1 - P_j) * z_bar_{j-1}
+z_smooth = ema_scan(z, packed_probs, init_from_first=True, name="chunk_ema")
+
+# Causal dechunking + STE confidence residual: c_t = max(p_t, 1 - p_t), STE(c_t) = c_t + sg(1 - c_t)
+z_up = gather_axis(z_smooth, seg_ids, dim=1, name="chunk_unpack")
+conf = add(
+    sub(ones_p, probs, name="conf_one_minus_p"),
+    relu(sub(scale(probs, 2.0, name="conf_two_p"), ones_p, name="conf_margin"), name="conf_relu"),
+    name="conf_prob",
+)
+ste_c = add(conf, stop_grad(sub(ones_p, conf, name="ste_diff"), name="ste_sg"), name="ste_conf")
+h_res = linear(h_enc, 32, bias=False, name="res_proj")
+h_merged = add(broadcast_mul(z_up, ste_c, name="ste_scale"), h_res, name="chunk_residual")
+
+# Byte-level Mamba-2 decoder + LM head
+h_dec = add(
+    h_merged,
+    mamba2(rms_norm(h_merged, name="dec_norm"), d_state=8, d_conv=4, expand=2, heads=4, head_dim=16, name="dec_mamba"),
+    name="dec_res",
+)
+rms_norm(h_dec, name="final_norm")
+linear(bias=False, name="lm_head")

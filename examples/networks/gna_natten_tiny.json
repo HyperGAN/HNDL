@@ -1,0 +1,8 @@
+{
+  "title": "Tiny Generalized Neighborhood Attention (GNA / NATTEN) 2D & 3D Transformer",
+  "description": "A dual 2D (8x8 image grid) and 3D (3x4x4 video grid) transformer demonstrating Generalized Neighborhood Attention via block_sparse_attention(pattern='neighborhood') with N-D axial RoPE: covers strided 2D GNA (w=(3,3), s=(2,2)), dilated 2D GNA (w=(3,3), d=(2,2)), strided 3D GNA (w=(2,3,3), s=(1,2,2)), and blocked 3D GNA (w=(3,2,2), s=(3,2,2)).",
+  "input_shape": {"img": ["B", 64, 48], "vid": ["B", 48, 48]},
+  "output_shape": {"img_out": ["B", 64, 48], "vid_out": ["B", 48, 48]},
+  "parameters": 74208,
+  "reference": "Architecture follows Hassani et al. 2025, \"Generalized Neighborhood Attention: Multi-dimensional Sparse Attention at the Speed of Light\" (NVIDIA / Georgia Tech, arXiv:2504.16922); parameter count: 4 blocks * (attn_norm 48 + q/k/v/o 4*2,304 + ffn_norm 48 + SwiGLU 3*48*64 = 18,528) + 2 final norms 96 = 74,208."
+}

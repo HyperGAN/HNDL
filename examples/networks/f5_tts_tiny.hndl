@@ -1,0 +1,66 @@
+# Tiny F5-TTS (Chen et al., arXiv:2410.06885, SWivid/F5-TTS) Flow-Matching
+# Text-to-Speech DiT composed purely from built-in HNDL 0.20.0 operators:
+# ConvNeXt V2 1D text encoder (depthwise Conv1d + LayerNorm + GELU + 1D GRN),
+# mel_noisy / mel_cond / text concatenation, grouped Conv1d + Mish positional
+# embedding, sinusoidal timestep MLP, 4 DiT blocks with RoPE + QK-RMSNorm +
+# AdaLN-Zero, and U-ViT + global long skip connections predicting CFM velocity.
+
+MEL_DIM = 16
+VOCAB = 64
+TEXT_DIM = 32
+TEXT_INTER = 64
+D = 64
+HEADS = 4
+FFN_DIM = 128
+
+def convnext_v2_1d(x):
+    h = conv1d(x, TEXT_DIM, kernel_size=7, padding=3, groups=TEXT_DIM, channels_last=True, name="dwconv")
+    h = layer_norm(h, eps=1e-6, name="norm")
+    h = linear(h, TEXT_INTER, name="pwconv1")
+    h = gelu(h)
+    # 1D Global Response Normalization along the sequence axis via [B, C, T, 1]
+    h = transpose(h, 1, 2)
+    h = reshape(h, TEXT_INTER, -1, 1)
+    h = grn(h, name="grn")
+    h = reshape(h, TEXT_INTER, -1)
+    h = transpose(h, 1, 2)
+    h = linear(h, TEXT_DIM, name="pwconv2")
+    return add(x, h, name="res")
+
+def dit_block(h, t_emb):
+    norm_a, gate_a = adaln_zero(h, t_emb, name="attn_adaln")
+    a = attention(norm_a, HEADS, rope=True, qk_norm="rms_norm", name="attn")
+    h = add(h, mul(a, gate_a), name="attn_res")
+    norm_f, gate_f = adaln_zero(h, t_emb, name="ffn_adaln")
+    f = feed_forward(norm_f, FFN_DIM, activation="gelu_tanh", name="ffn")
+    return add(h, mul(f, gate_f), name="ffn_res")
+
+# Sinusoidal timestep conditioning MLP
+t_sin = sinusoidal_embed(timestep, D, name="time_sin")
+t_emb = linear(silu(linear(t_sin, D, name="time_fc1")), D, name="time_fc2")
+
+# Text embedding + 2-layer ConvNeXt V2 1D text refinement
+txt = embedding(text_ids, VOCAB, TEXT_DIM, name="text_emb")
+for _ in range(2):
+    txt = convnext_v2_1d(txt, name="text_conv")
+
+# Fuse [mel_noisy, mel_cond, text] + ConvPositionEmbedding (grouped Conv1d + Mish)
+x = concat(mel_noisy, mel_cond, txt, axis=2, name="input_concat")
+x = linear(x, D, name="input_proj")
+pos = mish(conv1d(x, D, kernel_size=7, padding=3, groups=4, channels_last=True, name="pos_conv1"))
+pos = mish(conv1d(pos, D, kernel_size=7, padding=3, groups=4, channels_last=True, name="pos_conv2"))
+x = add(x, pos, name="conv_pos_add")
+
+# 4-block DiT backbone with U-ViT long skip and F5-TTS global long skip
+s0 = x
+h = dit_block(x, t_emb, name="dit_0")
+s1 = h
+h = dit_block(h, t_emb, name="dit_1")
+h = linear(concat(h, s1, axis=2, name="uvit_cat_1"), D, bias=False, name="uvit_skip_1")
+h = dit_block(h, t_emb, name="dit_2")
+h = dit_block(h, t_emb, name="dit_3")
+h = linear(concat(h, s0, axis=2, name="long_skip_cat"), D, bias=False, name="long_skip")
+
+# Final AdaLN-Zero and flow-matching velocity projection
+h = adaln_zero(h, t_emb, gate=False, name="final_adaln")
+linear(h, MEL_DIM, name="proj_out")

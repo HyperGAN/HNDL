@@ -1,0 +1,14 @@
+{
+  "title": "Tiny Conservative E(3)-Equivariant Force Field (EGNN + input_grad)",
+  "description": "Conservative molecular/atomic force field over node features h[B, 12, 32] and 3D coordinates coords[B, 12, 3]: wraps a 2-layer strictly E(3)-invariant pairwise EGNN potential energy subgraph inside input_grad() to emit energy[B, 1] and exact conservative forces force[B, 12, 3] = -grad_coords E_theta(h, coords) obeying SO(3)+translation equivariance and Newton's 3rd law.",
+  "input_shape": {
+    "h": ["B", 12, 32],
+    "coords": ["B", 12, 3]
+  },
+  "output_shape": {
+    "energy": ["B", 1],
+    "force": ["B", 12, 3]
+  },
+  "parameters": 13697,
+  "reference": "Combines Satorras, Hoogeboom & Welling 2021 (arXiv:2102.09844) invariant EGNN message passing with exact energy-conserving force differentiation F = -grad_x E_theta(h, x) via input_grad (as in eSEN / MACE / NequIP); parameter count checked against plain PyTorch: 2 invariant EGNN layers each (edge_fc1 65*32+32=2,112 + edge_fc2 32*32+32=1,056 + node_fc1 64*32+32=2,080 + node_fc2 32*32+32=1,056 = 6,304) + readout_fc1 1,056 + readout_fc2 33 = 13,697."
+}

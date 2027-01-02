@@ -1,0 +1,45 @@
+# Continuous-Time Consistency Model / TrigFlow (sCM, Lu & Song, ICLR 2025, arXiv:2410.11081)
+# TrigFlow-preconditioned DiT consistency function f_theta(x_t, t, c) = cos(t)*x_t - sin(t)*F_theta(x_t, t, c)
+# over 4x4 latent tokens x_t[B, 16, 32], angle t[B, 1], tangents (dx_dt, ones_t), and condition c[B, 32],
+# wrapped in jvp(..., stop_tangent_grad=True) to emit (f, sg(df/dt)) in a single forward-mode AD pass.
+
+def trigflow_dit(x_in, t_in, c):
+    t_emb = sinusoidal_embed(t_in, 32, name="t_sin")
+    t_feat = linear(silu(linear(t_emb, 32, name="t_fc1"), name="t_act"), 32, name="t_fc2")
+    c_feat = linear(silu(linear(c, 32, name="c_fc1"), name="c_act"), 32, name="c_fc2")
+    cond = add(t_feat, c_feat, name="cond")
+
+    h = x_in
+    for _ in range(2):
+        normed_attn, gate_attn = adaln_zero(h, cond, name="attn_adaln")
+        a = attention(
+            normed_attn, 4, rope=True, spatial_shape=(4, 4), qk_norm="rms_norm", name="attn"
+        )
+        h = add(h, broadcast_mul(a, gate_attn, name="attn_gate"), name="attn_res")
+
+        normed_ffn, gate_ffn = adaln_zero(h, cond, name="ffn_adaln")
+        f_ffn = swiglu(normed_ffn, 64, bias=False, name="ffn")
+        h = add(h, broadcast_mul(f_ffn, gate_ffn, name="ffn_gate"), name="ffn_res")
+
+    h_out = adaln_zero(h, cond, gate=False, name="final_adaln")
+    f_net = linear(h_out, 32, name="out_proj")
+
+    # sinusoidal_embed(t, 2) emits [sin(t), cos(t)] with exact analytical JVP derivatives.
+    sin_t, cos_t = chunk(sinusoidal_embed(t_in, 2, name="trig_t"), 2, dim=1, name="trig_split")
+    sin_bc = reshape(sin_t, 1, 1, name="sin_bc")
+    cos_bc = reshape(cos_t, 1, 1, name="cos_bc")
+    return sub(
+        broadcast_mul(cos_bc, x_in, name="cos_x"),
+        broadcast_mul(sin_bc, f_net, name="sin_f"),
+        name="trigflow_out",
+    )
+
+
+f, df_dt = jvp(
+    trigflow_dit,
+    (x_t, t),
+    (dx_dt, ones_t),
+    const={"c": c},
+    stop_tangent_grad=True,
+    name="scm_jvp",
+)

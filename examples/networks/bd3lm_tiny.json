@@ -1,0 +1,8 @@
+{
+  "title": "Tiny Block Diffusion LM (BD3-LM) 2T Staircase Transformer",
+  "description": "A 2-layer Block Diffusion Language Model (BD3-LM) operating on concatenated 2T=[x_noisy, x_clean] sequences (T=8, block_size=4) with repeated [0..T-1, 0..T-1] 1D RoPE, AdaLN-Zero noise conditioning, and block_sparse_attention(pattern='staircase') implementing the exact M_BD | M_OBC | M_BC staircase mask with strict zero leakage from clean block >= b to noisy block b.",
+  "input_shape": {"x_noisy": ["B", 8, 32], "x_clean": ["B", 8, 32], "sigma": ["B", 1]},
+  "output_shape": ["B", 16, 32],
+  "parameters": 41408,
+  "reference": "Architecture follows Arriola et al. 2025, \"Block Diffusion: Interpolating Between Autoregressive and Diffusion Language Models\" (Cornell / Cohere / Stanford, arXiv:2503.09573, ICLR 2025 Oral); parameter count: sigma_proj 32*32+32=1,056 + 2*(attn_adaln 3,168 + q/k/v/o 4*1,024 + ffn_adaln 3,168 + SwiGLU 3*32*96 = 19,648) + final_norm 32 + out_proj 1,024 = 41,408."
+}

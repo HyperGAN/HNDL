@@ -1,0 +1,8 @@
+{
+  "title": "Tiny NVIDIA Cosmos Causal Wavelet Video Tokenizer",
+  "description": "A 5D causal discrete video tokenizer combining an orthonormal 3D Haar wavelet front-end (haar_dwt), temporally causal Conv3d encoder, Finite Scalar Quantization (FSQ) latent bottleneck, causal Deconv3d/Conv3d decoder, and inverse 3D Haar wavelet synthesis (haar_idwt).",
+  "input_shape": ["B", 3, 4, 16, 16],
+  "output_shape": ["B", 3, 4, 16, 16],
+  "parameters": 82668,
+  "reference": "Architecture follows Agarwal et al. 2025, \"Cosmos World Foundation Model Platform for Physical AI\" (Cosmos Tokenizer, arXiv:2501.03575); parameter count checked against plain PyTorch: encoder (enc_in 16·24·27+16 = 10,384, enc_b1 2·(16 + 16·16·27+16) = 13,888, enc_down 24·16·27+24 = 10,392, enc_out_norm 24, enc_to_fsq 4·24·27+4 = 2,596) + decoder (dec_in 24·4·27+24 = 2,616, dec_up_norm 24, dec_up 24·16·48+16 = 18,448, dec_b1 13,888, dec_out_norm 16, dec_out 24·16·27+24 = 10,392); total = 82,668."
+}

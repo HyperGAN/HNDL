@@ -1,0 +1,69 @@
+# NVIDIA Cosmos Causal Discrete Video Tokenizer (arXiv:2501.03575).
+# Front-end 3D orthonormal Haar DWT -> causal 3D convolutional encoder ->
+# Finite Scalar Quantization (FSQ) bottleneck -> causal 3D transposed &
+# convolutional decoder -> inverse 3D orthonormal Haar IDWT reconstruction.
+
+def causal_resblock(h, ch):
+    u = conv3d(
+        silu(rms_norm(h, channel_first=True, name="norm1")),
+        ch,
+        kernel_size=(3, 3, 3),
+        padding=(0, 1, 1),
+        causal_temporal=True,
+        name="conv1",
+    )
+    u = conv3d(
+        silu(rms_norm(u, channel_first=True, name="norm2")),
+        ch,
+        kernel_size=(3, 3, 3),
+        padding=(0, 1, 1),
+        causal_temporal=True,
+        name="conv2",
+    )
+    return add(h, u, name="res")
+
+
+# 3D Haar wavelet front-end: [B, 3, 4, 16, 16] -> [B, 24, 2, 8, 8]
+w = haar_dwt(x, dims=3, name="dwt3d")
+
+# Causal 3D encoder: [B, 24, 2, 8, 8] -> [B, 4, 2, 4, 4]
+h = conv3d(w, 16, kernel_size=(3, 3, 3), padding=(0, 1, 1), causal_temporal=True, name="enc_in")
+h = causal_resblock(h, 16, name="enc_b1")
+h = conv3d(h, 24, kernel_size=(3, 3, 3), stride=(1, 2, 2), padding=(0, 1, 1), causal_temporal=True, name="enc_down")
+z = conv3d(
+    silu(rms_norm(h, channel_first=True, name="enc_out_norm")),
+    4,
+    kernel_size=(3, 3, 3),
+    padding=(0, 1, 1),
+    causal_temporal=True,
+    name="enc_to_fsq",
+)
+
+# Finite Scalar Quantization (FSQ) on channel axis: levels=(5, 5, 5, 5)
+z_last = permute(z, 2, 3, 4, 1, name="to_fsq_last")
+zq_last = quantize(z_last, mode="fsq", levels=(5, 5, 5, 5), name="fsq")
+zq = permute(zq_last, 4, 1, 2, 3, name="from_fsq_last")
+
+# Causal 3D decoder: [B, 4, 2, 4, 4] -> [B, 24, 2, 8, 8]
+d = conv3d(zq, 24, kernel_size=(3, 3, 3), padding=(0, 1, 1), causal_temporal=True, name="dec_in")
+d = deconv3d(
+    silu(rms_norm(d, channel_first=True, name="dec_up_norm")),
+    16,
+    kernel_size=(3, 4, 4),
+    stride=(1, 2, 2),
+    padding=(0, 1, 1),
+    causal_temporal=True,
+    name="dec_up",
+)
+d = causal_resblock(d, 16, name="dec_b1")
+w_hat = conv3d(
+    silu(rms_norm(d, channel_first=True, name="dec_out_norm")),
+    24,
+    kernel_size=(3, 3, 3),
+    padding=(0, 1, 1),
+    causal_temporal=True,
+    name="dec_out",
+)
+
+# 3D inverse Haar wavelet synthesis: [B, 24, 2, 8, 8] -> [B, 3, 4, 16, 16]
+haar_idwt(w_hat, dims=3, name="idwt3d")

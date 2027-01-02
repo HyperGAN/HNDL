@@ -1,0 +1,43 @@
+# V-JEPA 2 tiny video encoder + attentive pooler (arXiv:2506.09985).
+# 3D tubelet Conv3d stem (2x4x4) -> flatten to 32 spacetime tokens ->
+# 2-layer Vision Transformer with 3D Axial RoPE over grid_shape=(2, 4, 4) ->
+# learned-query Cross-Attention attentive pooler + classification head.
+
+def rope3d_vit_block(h):
+    n1 = layer_norm(h, name="norm1")
+    q = rope(linear(n1, 48, name="q_proj"), 4, grid_shape=(2, 4, 4), name="rope_q")
+    k = rope(linear(n1, 48, name="k_proj"), 4, grid_shape=(2, 4, 4), name="rope_k")
+    v = linear(n1, 48, name="v_proj")
+    a = linear(sdpa(q, k, v, 4, name="sdpa"), 48, name="o_proj")
+    h = add(h, a, name="res1")
+    f = feed_forward(layer_norm(h, name="norm2"), 192, activation="gelu", name="ffn")
+    return add(h, f, name="res2")
+
+
+# 3D tubelet patchification: [B, 3, 4, 16, 16] -> [B, 48, 2, 4, 4] -> [B, 32, 48]
+tubes = conv3d(x, 48, kernel_size=(2, 4, 4), stride=(2, 4, 4), name="tubelet_embed")
+tokens = transpose(reshape(tubes, 48, 32, name="flatten_grid"), 1, 2, name="to_tokens")
+
+# 3D Axial RoPE ViT encoder
+h = rope3d_vit_block(tokens, name="block0")
+h = rope3d_vit_block(h, name="block1")
+enc = layer_norm(h, name="enc_norm")
+
+# Attentive pooler: learned query token cross-attends to encoded spacetime tokens
+q_tok = reshape(pool_tokens(cls_token(enc, name="probe_query"), "first", name="take_q"), 1, 48, name="q_seq")
+p = add(
+    q_tok,
+    cross_attention(
+        layer_norm(q_tok, name="pool_q_norm"),
+        layer_norm(enc, name="pool_kv_norm"),
+        4,
+        name="pool_xattn",
+    ),
+    name="pool_res1",
+)
+p = add(
+    p,
+    feed_forward(layer_norm(p, name="pool_norm2"), 192, activation="gelu", name="pool_ffn"),
+    name="pool_res2",
+)
+linear(pool_tokens(p, "first", name="pool_squeeze"), 10, name="head")

@@ -1,0 +1,56 @@
+# Tiny Liquid AI LFM2 (arXiv:2511.23404, HF LiquidAI/LFM2-2.6B) hybrid causal
+# decoder composed purely from existing HNDL primitives.
+# Interleaves 3:1 double-gated causal Lfm2ShortConv blocks
+# ([B, C, X_tilde] = chunk(in_proj(rms_norm(x)), 3) ->
+#  out_proj(C * conv1d_dw_causal(B * X_tilde, k=3)))
+# with GQA attention (QK-RMSNorm + RoPE) and bias-free SwiGLU FFN blocks,
+# with full token-by-token InferenceCache streaming across both conv and KV states.
+
+D = 128
+HEADS = 4
+KV_HEADS = 2
+CONV_K = 3
+FFN = 384
+
+def lfm2_conv_block(x):
+    h = rms_norm(x, name="operator_norm")
+    b_gate, c_gate, x_tilde = chunk(linear(h, 3 * D, bias=False, name="in_proj"), 3, dim=2)
+    conv_out = conv1d(
+        mul(b_gate, x_tilde),
+        D,
+        kernel_size=CONV_K,
+        groups=D,
+        causal=True,
+        channels_last=True,
+        bias=False,
+        name="conv",
+    )
+    y = linear(mul(c_gate, conv_out), D, bias=False, name="out_proj")
+    x = add(x, y)
+    return add(x, swiglu(rms_norm(x, name="ffn_norm"), FFN, bias=False, name="ffn"))
+
+
+def lfm2_attn_block(x):
+    h = rms_norm(x, name="operator_norm")
+    y = attention(
+        h,
+        HEADS,
+        kv_heads=KV_HEADS,
+        causal=True,
+        rope=True,
+        qk_norm="rms_norm",
+        bias=False,
+        name="self_attn",
+    )
+    x = add(x, y)
+    return add(x, swiglu(rms_norm(x, name="ffn_norm"), FFN, bias=False, name="ffn"))
+
+
+x = embedding(256, D, name="tok_emb")
+x = lfm2_conv_block(x, name="layer0")
+x = lfm2_conv_block(x, name="layer1")
+x = lfm2_attn_block(x, name="layer2")
+x = lfm2_conv_block(x, name="layer3")
+
+rms_norm(x, name="final_norm")
+linear(bias=False, name="lm_head")

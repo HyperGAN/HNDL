@@ -1,0 +1,51 @@
+# Deep Compression Autoencoder (DC-AE, arXiv:2410.10733 / DC-AE 1.5,
+# arXiv:2508.00413) at 32x32 f8c32 scale: 3 residual space-to-channel
+# pixel_unshuffle + channel-group-mean encoder stages, structured latent prefix
+# slice (coarse_latent), and 3 symmetric residual channel-duplicating
+# pixel_shuffle decoder stages.
+
+h = conv(x, 16, kernel_size=3, padding=1, name="enc_stem")
+
+# Encoder stage 1: [B, 16, 32, 32] -> [B, 32, 16, 16]
+b1 = conv(silu(h), 32, kernel_size=3, stride=2, padding=1, name="enc1_conv1")
+b1 = conv(silu(group_norm(b1, 4, name="enc1_gn")), 32, kernel_size=3, padding=1, name="enc1_conv2")
+sc1 = mean(reshape(pixel_unshuffle(h, 2, name="enc1_unshuffle"), 32, 2, 16, 16), 2, name="enc1_sc")
+h = add(b1, sc1, name="enc1_add")
+
+# Encoder stage 2: [B, 32, 16, 16] -> [B, 64, 8, 8]
+b2 = conv(silu(h), 64, kernel_size=3, stride=2, padding=1, name="enc2_conv1")
+b2 = conv(silu(group_norm(b2, 4, name="enc2_gn")), 64, kernel_size=3, padding=1, name="enc2_conv2")
+sc2 = mean(reshape(pixel_unshuffle(h, 2, name="enc2_unshuffle"), 64, 2, 8, 8), 2, name="enc2_sc")
+h = add(b2, sc2, name="enc2_add")
+
+# Encoder stage 3 (latent): [B, 64, 8, 8] -> [B, 32, 4, 4]
+b3 = conv(silu(h), 32, kernel_size=3, stride=2, padding=1, name="enc3_conv1")
+b3 = conv(silu(group_norm(b3, 4, name="enc3_gn")), 32, kernel_size=3, padding=1, name="enc3_conv2")
+sc3 = mean(reshape(pixel_unshuffle(h, 2, name="enc3_unshuffle"), 32, 8, 4, 4), 2, name="enc3_sc")
+latent = add(b3, sc3, name="latent_add")
+
+# DC-AE 1.5 structured latent prefix slice: first 16 coarse channels
+coarse_latent = slice(latent, 1, 0, 16, name="coarse_slice")
+
+# Decoder stage 1: [B, 32, 4, 4] -> [B, 64, 8, 8]
+db1 = conv(upsample(latent, 2, name="dec1_up"), 64, kernel_size=3, padding=1, name="dec1_conv1")
+db1 = conv(silu(group_norm(db1, 4, name="dec1_gn")), 64, kernel_size=3, padding=1, name="dec1_conv2")
+dup1 = reshape(stack(latent, latent, latent, latent, latent, latent, latent, latent, axis=2), 256, 4, 4)
+sc_d1 = pixel_shuffle(dup1, 2, name="dec1_shuffle")
+d = add(db1, sc_d1, name="dec1_add")
+
+# Decoder stage 2: [B, 64, 8, 8] -> [B, 32, 16, 16]
+db2 = conv(upsample(d, 2, name="dec2_up"), 32, kernel_size=3, padding=1, name="dec2_conv1")
+db2 = conv(silu(group_norm(db2, 4, name="dec2_gn")), 32, kernel_size=3, padding=1, name="dec2_conv2")
+dup2 = reshape(stack(d, d, axis=2), 128, 8, 8)
+sc_d2 = pixel_shuffle(dup2, 2, name="dec2_shuffle")
+d = add(db2, sc_d2, name="dec2_add")
+
+# Decoder stage 3: [B, 32, 16, 16] -> [B, 16, 32, 32]
+db3 = conv(upsample(d, 2, name="dec3_up"), 16, kernel_size=3, padding=1, name="dec3_conv1")
+db3 = conv(silu(group_norm(db3, 4, name="dec3_gn")), 16, kernel_size=3, padding=1, name="dec3_conv2")
+dup3 = reshape(stack(d, d, axis=2), 64, 16, 16)
+sc_d3 = pixel_shuffle(dup3, 2, name="dec3_shuffle")
+d = add(db3, sc_d3, name="dec3_add")
+
+recon = conv(silu(group_norm(d, 4, name="dec_out_gn")), 3, kernel_size=3, padding=1, name="dec_head")

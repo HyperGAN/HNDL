@@ -27,6 +27,7 @@ x[B, ..., D] -> out[B, ..., D]
 | `bias` | bool | `True` | — | Enable learned biases in expert projections. |
 | `scoring` | str | `"softmax"` | one of `softmax`, `sigmoid` | Routing gate affinity normalization: "softmax" or "sigmoid". |
 | `routed_scaling_factor` | float | `1.0` | > 0.0 | Multiplier applied to routed expert outputs. |
+| `weight_position` | str | `"post"` | one of `post`, `pre` | Where router weights multiply activations: 'post' (standard w * expert(x)) or 'pre' (Llama 4 style expert(w * x)). |
 
 ## Description
 
@@ -43,6 +44,11 @@ out     = sum_k w[:, k] * expert[idx[:, k]](x)
 
 Each expert is either ``down(activation(up(x)))`` (for ``expert_kind="mlp"``)
 or ``down(silu(gate(x)) * up(x))`` (for ``expert_kind="swiglu"``).
+With ``weight_position="post"`` (default), router weights scale each
+expert's output (``sum_k w[:, k] * expert[idx[:, k]](x)``). With
+``weight_position="pre"`` (Llama 4 style), router weights scale each
+expert's input before the FFN (``sum_k expert[idx[:, k]](w[:, k] * x)``),
+masking unselected experts cleanly even when ``bias=True``.
 The experts live in an ``nn.ModuleList`` named ``experts``; the router is
 ``router.weight``.
 
@@ -143,3 +149,21 @@ index  name  operation  input shape  output shape
 ```
 
 Parameters: 2,240
+
+### Example 6
+
+Llama 4 style pre-weighted MoE multiplying router weights into expert inputs before SwiGLU.
+
+```python
+moe(4, 32, expert_kind="swiglu", bias=False, scoring="sigmoid", weight_position="pre")
+```
+
+Input `['B', 8]` → output `['B', 8]`.
+
+```text
+Network: [B, 8] -> [B, 8]  dtype=float32
+index  name  operation  input shape  output shape
+0      n0    moe        [B, 8]       [B, 8]
+```
+
+Parameters: 3,104

@@ -1,0 +1,17 @@
+{
+  "title": "Tiny sCM / TrigFlow Continuous-Time Consistency Model",
+  "description": "Continuous-time Consistency Model with TrigFlow preconditioning f_theta(x_t, t, c) = cos(t)*x_t - sin(t)*F_theta(x_t, t, c) over 4x4 latent tokens x_t[B, 16, 32], TrigFlow angle t[B, 1], tangents (dx_dt, ones_t), and conditioning vector c[B, 32]: wraps a 2-block AdaLN-Zero / 2D-RoPE / QK-RMSNorm / SwiGLU DiT inside jvp(..., stop_tangent_grad=True) to emit consistency prediction f and detached total time derivative df_dt.",
+  "input_shape": {
+    "x_t": ["B", 16, 32],
+    "t": ["B", 1],
+    "dx_dt": ["B", 16, 32],
+    "ones_t": ["B", 1],
+    "c": ["B", 32]
+  },
+  "output_shape": {
+    "f": ["B", 16, 32],
+    "df_dt": ["B", 16, 32]
+  },
+  "parameters": 40832,
+  "reference": "Architecture follows Lu & Song 2025, \"Simplifying, Stabilizing and Scaling Continuous-Time Consistency Models\" (sCM / TrigFlow, ICLR 2025, arXiv:2410.11081); parameter count checked against plain PyTorch: 2 conditioning MLPs (t, c) each 2*(32*32+32)=2,112 -> 4,224 + 2 DiT blocks each (attn_adaln 3,168 + attention 4,240 + ffn_adaln 3,168 + SwiGLU 6,144 -> 16,720) + final_adaln 2,112 + out_proj 1,056 = 40,832."
+}

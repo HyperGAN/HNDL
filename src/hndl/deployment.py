@@ -61,6 +61,7 @@ _DERIVED_TABLES = {
     "hndl.operators.block_sparse_attention": {"_mask_cache"},
     "hndl.operators.cross_attention": {"_mask_cache"},
     "hndl.operators.sdpa": {"_mask_cache", "_causal_cache"},
+    "hndl.operators.mesa_scan": {"_strict_tril_cache"},
     "hndl.operators.rope": {"_cache"},
     "hndl.operators.latent_attention": {"_cache"},
     "hndl.operators.sinusoidal_embed": {"_freq_cache"},

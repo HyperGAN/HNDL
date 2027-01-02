@@ -1,0 +1,8 @@
+{
+  "title": "Tiny Wan2.1 / Wan-VAE Causal 3D Video Autoencoder",
+  "description": "A streaming-capable 5D causal video autoencoder combining temporally causal Conv3d layers (with bounded (k_t - 1)-frame feat_cache streaming), channel-first 5D RMSNorm (eliminating GroupNorm temporal smearing), SiLU activations, and spatial nearest upsampling.",
+  "input_shape": ["B", 3, 5, 16, 16],
+  "output_shape": ["B", 3, 5, 16, 16],
+  "parameters": 46495,
+  "reference": "Architecture follows Wang et al. 2025, \"Wan: Open and Advanced Large-Scale Video Generative Models\" (Wan2.1 / Wan-VAE, arXiv:2503.20314); parameter count checked against plain PyTorch: encoder (enc_in 8·3·27+8 = 656, enc_b1 2·(8 + 8·8·27+8) = 3,488, enc_down 16·8·27+16 = 3,472, enc_b2 2·(16 + 16·16·27+16) = 13,888, enc_out_norm 16, to_latent 4·16·27+4 = 1,732) + decoder (dec_in 16·4·27+16 = 1,744, dec_b1 13,888, dec_up_conv 8·16·27+8 = 3,464, dec_b2 3,488, dec_out_norm 8, dec_out 3·8·27+3 = 651); total = 46,495."
+}

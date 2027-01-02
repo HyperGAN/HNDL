@@ -14,6 +14,20 @@ def _rotate_half(tensor):
     return torch.cat((-right, left), dim=-1)
 
 
+def _resolve_rotary_dim(head_dim, partial_rotary_factor):
+    if partial_rotary_factor == 1.0:
+        return head_dim
+    return int(head_dim * float(partial_rotary_factor) + 1e-9)
+
+
+def _apply_rotary_partial(xh, cos, sin, rotary_dim):
+    if rotary_dim == xh.shape[-1]:
+        return xh * cos + _rotate_half(xh) * sin
+    x_rot = xh[..., :rotary_dim]
+    x_pass = xh[..., rotary_dim:]
+    return torch.cat((x_rot * cos + _rotate_half(x_rot) * sin, x_pass), dim=-1)
+
+
 def _apply_rope_scaling(base_freq, d_axis, positions, theta, rope_scaling, rope_scale):
     if rope_scaling == "linear":
         return base_freq / float(rope_scale)
@@ -68,10 +82,38 @@ def compute_rope_tables(
     rope_scale=1.0,
     spatial_shape=(0, 0),
     grid_shape=(),
+    axes_dims=(),
 ):
-    """Compute cos and sin rotary tables with optional scaling and 2D/N-D axial grid."""
+    """Compute cos and sin rotary tables with optional scaling, 2D/N-D axial grid, and per-axis dim splits."""
     calc_dtype = torch.float64 if dtype == torch.float64 else torch.float32
     gs = tuple(int(g) for g in grid_shape) if grid_shape else ()
+    ad = tuple(int(d) for d in axes_dims) if axes_dims else ()
+    if ad:
+        if any(d < 2 or d % 2 != 0 for d in ad):
+            raise HNDLError("E_ARGUMENT", f"rope axes_dims entries must be positive even integers, got {ad}")
+        if sum(ad) != head_dim:
+            raise HNDLError("E_CONSTRAINT", f"rope sum(axes_dims)={sum(ad)} must equal rotary_dim={head_dim}")
+        coords = _static_nd_coords(positions, spatial_shape, gs, device, calc_dtype)[0]
+        if coords.shape[-1] != len(ad):
+            raise HNDLError(
+                "E_CONSTRAINT",
+                f"rope axes_dims={ad} has {len(ad)} axes, but coordinates have {coords.shape[-1]} axes",
+            )
+        angle_parts = []
+        for axis_idx, d_axis in enumerate(ad):
+            exp = torch.arange(0, d_axis, 2, device=device, dtype=calc_dtype) / d_axis
+            base_freq = _apply_rope_scaling(
+                float(theta) ** (-exp), d_axis, positions, theta, rope_scaling, rope_scale
+            )
+            angle_parts.append(coords[:, axis_idx : axis_idx + 1] * base_freq[None, :])
+        angles_nd = torch.cat(angle_parts, dim=-1)
+        cos_half = angles_nd.cos().to(dtype)
+        sin_half = angles_nd.sin().to(dtype)
+        return (
+            torch.cat((cos_half, cos_half), dim=-1)[None, None, :, :],
+            torch.cat((sin_half, sin_half), dim=-1)[None, None, :, :],
+        )
+
     if gs:
         n_axes = len(gs)
         if head_dim % (2 * n_axes) != 0:
@@ -139,10 +181,37 @@ def compute_rope_tables_from_coords(
     theta=10000.0,
     rope_scaling="none",
     rope_scale=1.0,
+    axes_dims=(),
 ):
     """Compute [B, T, head_dim] cos and sin tables for arbitrary N-D coords [B, T, N]."""
     calc_dtype = torch.float64 if dtype == torch.float64 else torch.float32
     b, positions, n_axes = coords.shape
+    ad = tuple(int(d) for d in axes_dims) if axes_dims else ()
+    if ad:
+        if any(d < 2 or d % 2 != 0 for d in ad):
+            raise HNDLError("E_ARGUMENT", f"rope axes_dims entries must be positive even integers, got {ad}")
+        if len(ad) != n_axes:
+            raise HNDLError(
+                "E_CONSTRAINT",
+                f"rope axes_dims={ad} has {len(ad)} axes, but coords have {n_axes} axes",
+            )
+        if sum(ad) != head_dim:
+            raise HNDLError("E_CONSTRAINT", f"rope sum(axes_dims)={sum(ad)} must equal rotary_dim={head_dim}")
+        c = coords.to(calc_dtype)
+        angle_parts = []
+        for axis_idx, d_axis in enumerate(ad):
+            exp = torch.arange(0, d_axis, 2, device=coords.device, dtype=calc_dtype) / d_axis
+            base_freq = _apply_rope_scaling(
+                float(theta) ** (-exp), d_axis, positions, theta, rope_scaling, rope_scale
+            )
+            angle_parts.append(c[..., axis_idx : axis_idx + 1] * base_freq.view(1, 1, -1))
+        angles = torch.cat(angle_parts, dim=-1)
+        cos_half = angles.cos().to(dtype)
+        sin_half = angles.sin().to(dtype)
+        return (
+            torch.cat((cos_half, cos_half), dim=-1),
+            torch.cat((sin_half, sin_half), dim=-1),
+        )
     if head_dim % (2 * n_axes) != 0:
         raise HNDLError(
             "E_CONSTRAINT",
@@ -175,19 +244,21 @@ def _cached_rope_tables(
     spatial_shape,
     *,
     grid_shape=(),
+    axes_dims=(),
     start=0,
     capacity=None,
 ):
     """Return rotary rows [start:end], retaining one table per frequency configuration."""
     if torch.compiler.is_compiling():
         cos, sin = compute_rope_tables(
-            end, head_dim, device, dtype, theta, scaling, scale, spatial_shape, grid_shape=grid_shape
+            end, head_dim, device, dtype, theta, scaling, scale, spatial_shape,
+            grid_shape=grid_shape, axes_dims=axes_dims,
         )
         if start > 0:
             return cos[..., start:end, :], sin[..., start:end, :]
         return cos, sin
 
-    key = (head_dim, device, dtype, theta, scaling, scale, spatial_shape, grid_shape)
+    key = (head_dim, device, dtype, theta, scaling, scale, spatial_shape, grid_shape, axes_dims)
     tables = cache.get(key)
     length = tables[0].shape[-2] if tables is not None else -1
     if length < end or (scaling == "yarn" and length != end) or (grid_shape and length != end):
@@ -197,7 +268,8 @@ def _cached_rope_tables(
         # training forwards must be able to save these constants for backward.
         with torch.inference_mode(False), torch.no_grad():
             tables = compute_rope_tables(
-                length, head_dim, device, dtype, theta, scaling, scale, spatial_shape, grid_shape=grid_shape
+                length, head_dim, device, dtype, theta, scaling, scale, spatial_shape,
+                grid_shape=grid_shape, axes_dims=axes_dims,
             )
         cache[key] = tables
     if start == 0 and length == end:
@@ -233,6 +305,16 @@ def _validate(args):
     if mode != "axial" and (args.get("rope_scaling", "none") != "none" or float(args.get("rope_scale", 1.0)) != 1.0):
         raise HNDLError("E_ARGUMENT", "rope_scaling and rope_scale apply only to mode='axial'")
 
+    axes_dims = tuple(args.get("axes_dims", ()))
+    if axes_dims:
+        if mode != "axial":
+            raise HNDLError("E_ARGUMENT", "rope axes_dims applies only to mode='axial'")
+        if any(d < 2 or d % 2 != 0 for d in axes_dims):
+            raise HNDLError(
+                "E_ARGUMENT",
+                f"rope axes_dims entries must be positive even integers, got {axes_dims}",
+            )
+
 
 def _relation(s):
     shape = s.shape("x") or s.shape("out")
@@ -247,6 +329,9 @@ def _relation(s):
     has_coords = "coords" in s.inputs
     mode = str(s.args.get("mode", "axial"))
     block_size = int(s.args.get("block_size", 2))
+    axes_dims = tuple(s.args.get("axes_dims", ()))
+    partial_rotary_factor = float(s.args.get("partial_rotary_factor", 1.0))
+    skip_prefix = int(s.args.get("skip_prefix", 0))
 
     if has_spatial and (sh <= 0 or sw <= 0):
         s.error("E_ARGUMENT", "spatial_shape must have positive height and width")
@@ -254,6 +339,10 @@ def _relation(s):
         s.error("E_ARGUMENT", "rope cannot combine spatial_shape and grid_shape; use grid_shape for general N-D grids")
     if has_coords and (has_spatial or has_grid):
         s.error("E_ARGUMENT", "rope cannot combine dynamic coords input with static spatial_shape or grid_shape")
+    if axes_dims and mode != "axial":
+        s.error("E_ARGUMENT", "rope axes_dims applies only to mode='axial'")
+    if axes_dims and any(d < 2 or d % 2 != 0 for d in axes_dims):
+        s.error("E_ARGUMENT", f"rope axes_dims entries must be positive even integers, got {axes_dims}")
 
     if shape is not None and len(shape) not in (3, 4):
         s.error(
@@ -310,58 +399,92 @@ def _relation(s):
                     s.error("E_CONSTRAINT", f"rope heads={heads} must divide width D={d}")
                 head_dim = d // heads
 
+    if t is not None and skip_prefix > 0 and t <= skip_prefix:
+        s.error(
+            "E_CONSTRAINT",
+            f"rope skip_prefix={skip_prefix} must be smaller than sequence length {t}",
+        )
+    rot_t = None if t is None else (t - skip_prefix)
+
     n_axes = None
     if has_coords:
         c_shape = s.shape("coords")
         if c_shape is not None:
             if t is None and c_shape[1] is not None:
-                t = c_shape[1]
+                t = c_shape[1] + skip_prefix
+                rot_t = c_shape[1]
                 seq_axis = 2 if (shape is not None and len(shape) == 4) else 1
                 s.axis("x", seq_axis, t)
                 s.axis("out", seq_axis, t)
-            elif t is not None:
-                s.axis("coords", 1, t)
+            elif rot_t is not None:
+                s.axis("coords", 1, rot_t)
             n_axes = c_shape[2]
     elif has_grid:
         n_axes = len(grid_shape)
         grid_tokens = math.prod(grid_shape)
-        if t is not None and t != grid_tokens:
+        expected_t = grid_tokens + skip_prefix
+        if t is not None and t != expected_t:
             s.error(
                 "E_CONSTRAINT",
-                f"rope grid_shape={grid_shape} covers {grid_tokens} tokens, but sequence length is {t}",
+                f"rope grid_shape={grid_shape} (skip_prefix={skip_prefix}) expects {expected_t} tokens, "
+                f"but sequence length is {t}",
             )
         elif t is None and shape is not None:
             seq_axis = 2 if len(shape) == 4 else 1
-            s.axis("x", seq_axis, grid_tokens)
-            s.axis("out", seq_axis, grid_tokens)
+            s.axis("x", seq_axis, expected_t)
+            s.axis("out", seq_axis, expected_t)
     elif has_spatial:
         n_axes = 2
-        if t is not None and t != sh * sw:
-            s.error("E_CONSTRAINT", f"rope spatial_shape={sp} covers {sh * sw} tokens, but sequence length is {t}")
+        expected_t = sh * sw + skip_prefix
+        if t is not None and t != expected_t:
+            s.error(
+                "E_CONSTRAINT",
+                f"rope spatial_shape={sp} (skip_prefix={skip_prefix}) covers {expected_t} tokens, "
+                f"but sequence length is {t}",
+            )
     else:
         n_axes = 1
+
+    if axes_dims and n_axes is not None and len(axes_dims) != n_axes:
+        s.error(
+            "E_CONSTRAINT",
+            f"rope axes_dims={axes_dims} has {len(axes_dims)} entries, expected {n_axes} for {n_axes}D coordinates",
+        )
 
     if head_dim is not None:
         if head_dim % 2 != 0:
             s.error("E_CONSTRAINT", f"rope head_dim={head_dim} must be even")
+        rotary_dim = _resolve_rotary_dim(head_dim, partial_rotary_factor)
+        if rotary_dim < 2 or rotary_dim % 2 != 0:
+            s.error(
+                "E_CONSTRAINT",
+                f"rope rotary_dim={rotary_dim} (from head_dim={head_dim}, "
+                f"partial_rotary_factor={partial_rotary_factor}) must be an even integer >= 2",
+            )
         if mode == "axial":
-            if has_spatial and head_dim % 4 != 0:
-                s.error("E_CONSTRAINT", f"rope 2D axial requires head_dim divisible by 4 (got {head_dim})")
-            elif not has_spatial and n_axes is not None and n_axes > 1 and head_dim % (2 * n_axes) != 0:
+            if axes_dims:
+                if sum(axes_dims) != rotary_dim:
+                    s.error(
+                        "E_CONSTRAINT",
+                        f"rope sum(axes_dims)={sum(axes_dims)} must equal rotary_dim={rotary_dim}",
+                    )
+            elif has_spatial and rotary_dim % 4 != 0:
+                s.error("E_CONSTRAINT", f"rope 2D axial requires rotary_dim divisible by 4 (got {rotary_dim})")
+            elif not has_spatial and n_axes is not None and n_axes > 1 and rotary_dim % (2 * n_axes) != 0:
                 s.error(
                     "E_CONSTRAINT",
-                    f"rope {n_axes}D axial requires head_dim divisible by {2 * n_axes} (got {head_dim})",
+                    f"rope {n_axes}D axial requires rotary_dim divisible by {2 * n_axes} (got {rotary_dim})",
                 )
         elif mode in ("commuting_ap", "commuting_ld"):
-            if head_dim % block_size != 0:
+            if rotary_dim % block_size != 0:
                 s.error(
                     "E_CONSTRAINT",
-                    f"rope {mode} requires head_dim={head_dim} divisible by block_size={block_size}",
+                    f"rope {mode} requires rotary_dim={rotary_dim} divisible by block_size={block_size}",
                 )
-            if mode == "commuting_ap" and n_axes is not None and (head_dim // block_size) < n_axes:
+            if mode == "commuting_ap" and n_axes is not None and (rotary_dim // block_size) < n_axes:
                 s.error(
                     "E_CONSTRAINT",
-                    f"rope commuting_ap requires head_dim // block_size ({head_dim // block_size}) >= coord_dim ({n_axes})",
+                    f"rope commuting_ap requires rotary_dim // block_size ({rotary_dim // block_size}) >= coord_dim ({n_axes})",
                 )
 
 
@@ -369,8 +492,8 @@ def _reference(module):
     """Independent reference implementation for all 4 RoPE modes.
 
     For commuting_ap and commuting_ld, constructs the full block-diagonal
-    head_dim x head_dim skew-symmetric generators A_i explicitly and computes
-    R(x) = matrix_exp(sum_i x_i A_i) over the full head_dim x head_dim matrix.
+    rotary_dim x rotary_dim skew-symmetric generators A_i explicitly and computes
+    R(x) = matrix_exp(sum_i x_i A_i) over the full rotary_dim x rotary_dim matrix.
     """
     heads = module.heads
     theta = module.theta
@@ -379,48 +502,58 @@ def _reference(module):
     spatial_shape = getattr(module, "spatial_shape", (0, 0))
     grid_shape = getattr(module, "grid_shape", ())
     mode = getattr(module, "mode", "axial")
+    axes_dims = getattr(module, "axes_dims", ())
+    partial_rotary_factor = getattr(module, "partial_rotary_factor", 1.0)
+    skip_prefix = getattr(module, "skip_prefix", 0)
 
-    def run(x, coords=None):
+    def _run_body(x, coords):
         calc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
         if mode == "axial":
             if coords is not None:
                 if x.ndim == 4:
                     b, h, t, dh = x.shape
+                    rdim = _resolve_rotary_dim(dh, partial_rotary_factor)
                     cos, sin = compute_rope_tables_from_coords(
-                        coords, dh, x.dtype, theta=theta, rope_scaling=rope_scaling, rope_scale=rope_scale
+                        coords, rdim, x.dtype, theta=theta, rope_scaling=rope_scaling,
+                        rope_scale=rope_scale, axes_dims=axes_dims,
                     )
                     cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
-                    return x * cos + _rotate_half(x) * sin
+                    return _apply_rotary_partial(x, cos, sin, rdim)
                 b, t, d = x.shape
                 dh = d // heads
+                rdim = _resolve_rotary_dim(dh, partial_rotary_factor)
                 cos, sin = compute_rope_tables_from_coords(
-                    coords, dh, x.dtype, theta=theta, rope_scaling=rope_scaling, rope_scale=rope_scale
+                    coords, rdim, x.dtype, theta=theta, rope_scaling=rope_scaling,
+                    rope_scale=rope_scale, axes_dims=axes_dims,
                 )
                 xh = x.view(b, t, heads, dh)
                 cos, sin = cos.unsqueeze(2), sin.unsqueeze(2)
-                return (xh * cos + _rotate_half(xh) * sin).view(b, t, d)
+                return _apply_rotary_partial(xh, cos, sin, rdim).view(b, t, d)
             if x.ndim == 4:
                 b, h, t, dh = x.shape
+                rdim = _resolve_rotary_dim(dh, partial_rotary_factor)
                 cos, sin = compute_rope_tables(
-                    t, dh, x.device, x.dtype,
+                    t, rdim, x.device, x.dtype,
                     theta=theta, rope_scaling=rope_scaling, rope_scale=rope_scale,
-                    spatial_shape=spatial_shape, grid_shape=grid_shape,
+                    spatial_shape=spatial_shape, grid_shape=grid_shape, axes_dims=axes_dims,
                 )
-                return x * cos + _rotate_half(x) * sin
+                return _apply_rotary_partial(x, cos, sin, rdim)
             b, t, d = x.shape
             dh = d // heads
+            rdim = _resolve_rotary_dim(dh, partial_rotary_factor)
             cos, sin = compute_rope_tables(
-                t, dh, x.device, x.dtype,
+                t, rdim, x.device, x.dtype,
                 theta=theta, rope_scaling=rope_scaling, rope_scale=rope_scale,
-                spatial_shape=spatial_shape, grid_shape=grid_shape,
+                spatial_shape=spatial_shape, grid_shape=grid_shape, axes_dims=axes_dims,
             )
             xh = x.view(b, t, heads, dh)
             cos = cos.transpose(1, 2)
             sin = sin.transpose(1, 2)
-            return (xh * cos + _rotate_half(xh) * sin).view(b, t, d)
+            return _apply_rotary_partial(xh, cos, sin, rdim).view(b, t, d)
 
         t = x.shape[2] if x.ndim == 4 else x.shape[1]
         dh = x.shape[3] if x.ndim == 4 else (x.shape[2] // heads)
+        rdim = _resolve_rotary_dim(dh, partial_rotary_factor)
         c = (
             coords.to(calc_dtype)
             if coords is not None
@@ -435,18 +568,17 @@ def _reference(module):
             cos = torch.cat((cos_h, cos_h), dim=-1)
             sin = torch.cat((sin_h, sin_h), dim=-1)
             if x.ndim == 4:
-                return x * cos + _rotate_half(x) * sin
+                return _apply_rotary_partial(x, cos, sin, rdim)
             b, _, d = x.shape
             xh = x.view(b, t, heads, dh)
-            return (xh * cos.transpose(1, 2) + _rotate_half(xh) * sin.transpose(1, 2)).view(b, t, d)
+            return _apply_rotary_partial(xh, cos.transpose(1, 2), sin.transpose(1, 2), rdim).view(b, t, d)
 
-        # Commuting Lie-group reference via full head_dim x head_dim generator sum
+        # Commuting Lie-group reference via full rotary_dim x rotary_dim generator sum
         b_c, _, n_axes = c.shape
         skew_all = module.skew_bases.to(calc_dtype)
         skew_all = skew_all - skew_all.transpose(-1, -2)  # [H_p, m, b, b]
         h_p, m, blk, _ = skew_all.shape
-        # Build explicit full generators A[h, i] of shape [dh, dh]
-        generators = torch.zeros((h_p, n_axes, dh, dh), device=x.device, dtype=calc_dtype)
+        generators = torch.zeros((h_p, n_axes, rdim, rdim), device=x.device, dtype=calc_dtype)
         if mode == "commuting_ap":
             for j in range(m):
                 i = j % n_axes
@@ -460,15 +592,29 @@ def _reference(module):
                     generators[:, i, s_idx : s_idx + blk, s_idx : s_idx + blk] = (
                         scales[:, j, i : i + 1, None] * skew_all[:, j]
                     )
-        # M[b_c, h_p, t, dh, dh] = sum_i c[b_c, t, i] * A[h_p, i]
         mat = torch.einsum("btn,hnij->bhtij", c, generators).contiguous()
         rot = torch.matrix_exp(mat).to(x.dtype)
         if x.ndim == 4:
-            return torch.matmul(rot, x.unsqueeze(-1)).squeeze(-1)
+            if rdim == dh:
+                return torch.matmul(rot, x.unsqueeze(-1)).squeeze(-1)
+            x_rot = torch.matmul(rot, x[..., :rdim].unsqueeze(-1)).squeeze(-1)
+            return torch.cat((x_rot, x[..., rdim:]), dim=-1)
         b, _, d = x.shape
         xh = x.view(b, t, heads, dh).transpose(1, 2)  # [B, H, T, dh]
-        out = torch.matmul(rot, xh.unsqueeze(-1)).squeeze(-1)
+        if rdim == dh:
+            out = torch.matmul(rot, xh.unsqueeze(-1)).squeeze(-1)
+        else:
+            x_rot = torch.matmul(rot, xh[..., :rdim].unsqueeze(-1)).squeeze(-1)
+            out = torch.cat((x_rot, xh[..., rdim:]), dim=-1)
         return out.transpose(1, 2).reshape(b, t, d)
+
+    def run(x, coords=None):
+        if skip_prefix > 0:
+            seq_axis = 2 if x.ndim == 4 else 1
+            x_prefix = x.narrow(seq_axis, 0, skip_prefix)
+            x_body = x.narrow(seq_axis, skip_prefix, x.shape[seq_axis] - skip_prefix)
+            return torch.cat((x_prefix, _run_body(x_body, coords)), dim=seq_axis)
+        return _run_body(x, coords)
 
     return run
 
@@ -543,7 +689,35 @@ def _reference(module):
             min=2,
             positional=False,
             since="0.20.0",
-            help="Even skew-symmetric block dimension b for commuting_ap/commuting_ld Lie-group RoPE (must divide head_dim).",
+            help="Even skew-symmetric block dimension b for commuting_ap/commuting_ld Lie-group RoPE (must divide rotary_dim).",
+        ),
+        "axes_dims": Arg(
+            INTS,
+            (),
+            min=2,
+            positional=False,
+            since="0.21.0",
+            help="Non-uniform per-axis even rotary dimension splits for N-D axial RoPE "
+                 "(e.g. (16, 56, 56) or (32, 32, 32, 32) for FLUX.1/2, Wan2.1, HunyuanVideo); sum must equal rotary_dim.",
+        ),
+        "partial_rotary_factor": Arg(
+            float,
+            1.0,
+            min=0.0,
+            exclusive_min=True,
+            max=1.0,
+            positional=False,
+            since="0.21.0",
+            help="Fraction of head_dim to rotate (e.g. 0.25 for Qwen3-Next/3.5); trailing dims pass through unchanged.",
+        ),
+        "skip_prefix": Arg(
+            int,
+            0,
+            min=0,
+            positional=False,
+            since="0.21.0",
+            help="Number of leading prefix tokens (e.g. [CLS] + register tokens in DINOv3) left unrotated; "
+                 "grid_shape, spatial_shape, or coords cover the remaining T - skip_prefix tokens.",
         ),
     },
     examples=[
@@ -558,6 +732,24 @@ def _reference(module):
             ("B", 8, 24),
             ("B", 8, 24),
             "3D axial N-D RoPE (M-RoPE / video grid) splitting 12-dim heads across (F, H, W).",
+        ),
+        Example(
+            "rope(2, spatial_shape=(2, 4), skip_prefix=3)",
+            ("B", 11, 16),
+            ("B", 11, 16),
+            "DINOv3-style 2D axial RoPE keeping 3 prefix tokens ([CLS] + registers) unrotated.",
+        ),
+        Example(
+            "rope(2, grid_shape=(2, 2, 2), axes_dims=(2, 6, 4))",
+            ("B", 8, 24),
+            ("B", 8, 24),
+            "Non-uniform per-axis rotary split (FLUX/Wan2.1 style) across 3 axes summing to head_dim=12.",
+        ),
+        Example(
+            "rope(2, partial_rotary_factor=0.5)",
+            ("B", 8, 16),
+            ("B", 8, 16),
+            "Partial RoPE rotating the first half of each 8-dim head while passing trailing dims unchanged.",
         ),
         Example(
             'coords = linear(x, 3)\nrope(x, 2, coords=coords, mode="commuting_ap", block_size=4)',
@@ -616,6 +808,9 @@ class RoPE(nn.Module):
         grid_shape=(),
         mode="axial",
         block_size=2,
+        axes_dims=(),
+        partial_rotary_factor=1.0,
+        skip_prefix=0,
         *,
         input_shapes=None,
     ):
@@ -631,6 +826,9 @@ class RoPE(nn.Module):
         self.grid_shape = tuple(int(g) for g in grid_shape) if grid_shape else ()
         self.mode = str(mode)
         self.block_size = int(block_size)
+        self.axes_dims = tuple(int(d) for d in axes_dims) if axes_dims else ()
+        self.partial_rotary_factor = float(partial_rotary_factor)
+        self.skip_prefix = int(skip_prefix)
         self._has_coords = input_shapes is not None and "coords" in input_shapes
         self._cache = {}
 
@@ -642,6 +840,7 @@ class RoPE(nn.Module):
                 )
             x_shape = input_shapes["x"]
             self.head_dim = int(x_shape[3]) if len(x_shape) == 4 else (int(x_shape[2]) // self.heads)
+            self.rotary_dim = _resolve_rotary_dim(self.head_dim, self.partial_rotary_factor)
             if "coords" in input_shapes:
                 self.coord_dim = int(input_shapes["coords"][2])
             elif self.grid_shape:
@@ -653,8 +852,8 @@ class RoPE(nn.Module):
 
             default_dtype = torch.get_default_dtype()
             if self.mode == "mixed":
-                num_pairs = self.head_dim // 2
-                mag = float(self.theta) ** (-torch.arange(0, self.head_dim, 2, dtype=torch.float32) / self.head_dim)
+                num_pairs = self.rotary_dim // 2
+                mag = float(self.theta) ** (-torch.arange(0, self.rotary_dim, 2, dtype=torch.float32) / self.rotary_dim)
                 if self.coord_dim == 1:
                     init_freqs = mag.view(1, num_pairs, 1).repeat(self.heads, 1, 1)
                 else:
@@ -664,18 +863,18 @@ class RoPE(nn.Module):
                 self.freqs = nn.Parameter(init_freqs.to(default_dtype))
             else:
                 blk = self.block_size
-                if blk < 2 or blk % 2 != 0 or self.head_dim % blk != 0:
+                if blk < 2 or blk % 2 != 0 or self.rotary_dim % blk != 0:
                     raise HNDLError(
                         "E_CONSTRAINT",
-                        f"rope {self.mode} requires even block_size={blk} dividing head_dim={self.head_dim}",
+                        f"rope {self.mode} requires even block_size={blk} dividing rotary_dim={self.rotary_dim}",
                     )
-                num_blocks = self.head_dim // blk
+                num_blocks = self.rotary_dim // blk
                 self._num_blocks = num_blocks
                 if self.mode == "commuting_ap":
                     if num_blocks < self.coord_dim:
                         raise HNDLError(
                             "E_CONSTRAINT",
-                            f"rope commuting_ap requires head_dim // block_size ({num_blocks}) >= coord_dim ({self.coord_dim})",
+                            f"rope commuting_ap requires rotary_dim // block_size ({num_blocks}) >= coord_dim ({self.coord_dim})",
                         )
                     base = torch.zeros((num_blocks, blk, blk), dtype=torch.float32)
                     freq_list = []
@@ -749,6 +948,7 @@ class RoPE(nn.Module):
             self.rope_scale,
             self.spatial_shape,
             grid_shape=self.grid_shape,
+            axes_dims=self.axes_dims,
             start=start,
             capacity=capacity,
         )
@@ -789,11 +989,100 @@ class RoPE(nn.Module):
 
     _supports_inference_cache = True
 
+    def _forward_body(self, x, coords=None):
+        if self.mode == "axial":
+            if coords is not None:
+                if x.ndim == 4:
+                    b, h, t, dh = x.shape
+                    if b == 0 or t == 0:
+                        return x.clone()
+                    rdim = _resolve_rotary_dim(dh, self.partial_rotary_factor)
+                    cos, sin = compute_rope_tables_from_coords(
+                        coords, rdim, x.dtype,
+                        theta=self.theta, rope_scaling=self.rope_scaling,
+                        rope_scale=self.rope_scale, axes_dims=self.axes_dims,
+                    )
+                    cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
+                    return _apply_rotary_partial(x, cos, sin, rdim)
+                b, t, d = x.shape
+                if b == 0 or t == 0:
+                    return x.clone()
+                dh = d // self.heads
+                rdim = _resolve_rotary_dim(dh, self.partial_rotary_factor)
+                cos, sin = compute_rope_tables_from_coords(
+                    coords, rdim, x.dtype,
+                    theta=self.theta, rope_scaling=self.rope_scaling,
+                    rope_scale=self.rope_scale, axes_dims=self.axes_dims,
+                )
+                xh = x.view(b, t, self.heads, dh)
+                cos, sin = cos.unsqueeze(2), sin.unsqueeze(2)
+                return _apply_rotary_partial(xh, cos, sin, rdim).view(b, t, d)
+
+            if x.ndim == 4:
+                b, h, t, dh = x.shape
+                rdim = _resolve_rotary_dim(dh, self.partial_rotary_factor)
+                cos, sin = self._tables_4d(t, rdim, x.device, x.dtype)
+                return _apply_rotary_partial(x, cos, sin, rdim)
+            b, t, d = x.shape
+            dh = d // self.heads
+            rdim = _resolve_rotary_dim(dh, self.partial_rotary_factor)
+            cos, sin = self._tables(t, rdim, x.device, x.dtype)
+            xh = x.view(b, t, self.heads, dh)
+            return _apply_rotary_partial(xh, cos, sin, rdim).view(b, t, d)
+
+        # Learnable modes: mixed, commuting_ap, commuting_ld
+        t = x.shape[2] if x.ndim == 4 else x.shape[1]
+        if x.shape[0] == 0 or t == 0:
+            return x.clone()
+        calc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+        coords_calc = (
+            coords.to(calc_dtype)
+            if coords is not None
+            else self._static_coords(t, x.device, calc_dtype)
+        )
+        rdim = self.rotary_dim
+
+        if self.mode == "mixed":
+            freqs_calc = self.freqs.to(calc_dtype)  # [H_p, K, N]
+            angles = torch.matmul(coords_calc.unsqueeze(1), freqs_calc.transpose(-1, -2))  # [B_c, H_p, T, K]
+            cos_h = angles.cos().to(x.dtype)
+            sin_h = angles.sin().to(x.dtype)
+            cos = torch.cat((cos_h, cos_h), dim=-1)
+            sin = torch.cat((sin_h, sin_h), dim=-1)
+            if x.ndim == 4:
+                return _apply_rotary_partial(x, cos, sin, rdim)
+            b, _, d = x.shape
+            dh = d // self.heads
+            xh = x.view(b, t, self.heads, dh)
+            return _apply_rotary_partial(xh, cos.transpose(1, 2), sin.transpose(1, 2), rdim).view(b, t, d)
+
+        # commuting_ap / commuting_ld
+        rot = self._commuting_matrices(coords_calc).to(x.dtype)  # [B_c, H_p, T, m, b, b]
+        if x.ndim == 4:
+            b, h, _, dh = x.shape
+            if rdim == dh:
+                xb = x.reshape(b, h, t, self._num_blocks, self.block_size, 1)
+                return torch.matmul(rot, xb).squeeze(-1).reshape(b, h, t, dh)
+            xb = x[..., :rdim].reshape(b, h, t, self._num_blocks, self.block_size, 1)
+            x_rot = torch.matmul(rot, xb).squeeze(-1).reshape(b, h, t, rdim)
+            return torch.cat((x_rot, x[..., rdim:]), dim=-1)
+        b, _, d = x.shape
+        dh = d // self.heads
+        xh = x.view(b, t, self.heads, dh)
+        if rdim == dh:
+            xb = xh.reshape(b, t, self.heads, self._num_blocks, self.block_size).transpose(1, 2).unsqueeze(-1)
+            return torch.matmul(rot, xb).squeeze(-1).transpose(1, 2).reshape(b, t, d)
+        xb = xh[..., :rdim].reshape(b, t, self.heads, self._num_blocks, self.block_size).transpose(1, 2).unsqueeze(-1)
+        x_rot = torch.matmul(rot, xb).squeeze(-1).transpose(1, 2).reshape(b, t, self.heads, rdim)
+        return torch.cat((x_rot, xh[..., rdim:]), dim=-1).reshape(b, t, d)
+
     def forward(self, x, coords=None, *, cache=None, node_id=None):
         if cache is not None:
             if (
                 self.spatial_shape != (0, 0)
                 or self.grid_shape
+                or self.axes_dims
+                or self.skip_prefix > 0
                 or self.mode != "axial"
                 or self.rope_scaling == "yarn"
                 or coords is not None
@@ -806,86 +1095,28 @@ class RoPE(nn.Module):
             state = cache._node(self, node_id, x, "rope", sequence_axis=axis)
             end = state.position + x.shape[axis]
             dh = x.shape[-1] if x.ndim == 4 else x.shape[-1] // self.heads
+            rdim = _resolve_rotary_dim(dh, self.partial_rotary_factor)
             if x.ndim == 4:
-                cos, sin = self._tables_4d(end, dh, x.device, x.dtype, start=state.position, capacity=cache.max_seq_len)
-                result = x * cos + _rotate_half(x) * sin
+                cos, sin = self._tables_4d(end, rdim, x.device, x.dtype, start=state.position, capacity=cache.max_seq_len)
+                result = _apply_rotary_partial(x, cos, sin, rdim)
             else:
-                cos, sin = self._tables(end, dh, x.device, x.dtype, start=state.position, capacity=cache.max_seq_len)
+                cos, sin = self._tables(end, rdim, x.device, x.dtype, start=state.position, capacity=cache.max_seq_len)
                 shaped = x.reshape(x.shape[0], x.shape[1], self.heads, dh)
-                result = (shaped * cos + _rotate_half(shaped) * sin).reshape(x.shape)
+                result = _apply_rotary_partial(shaped, cos, sin, rdim).reshape(x.shape)
             state.position = end
             return result
 
-        if self.mode == "axial":
-            if coords is not None:
-                if x.ndim == 4:
-                    b, h, t, dh = x.shape
-                    if b == 0 or t == 0:
-                        return x.clone()
-                    cos, sin = compute_rope_tables_from_coords(
-                        coords, dh, x.dtype,
-                        theta=self.theta, rope_scaling=self.rope_scaling, rope_scale=self.rope_scale,
-                    )
-                    cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
-                    return x * cos + _rotate_half(x) * sin
-                b, t, d = x.shape
-                if b == 0 or t == 0:
-                    return x.clone()
-                dh = d // self.heads
-                cos, sin = compute_rope_tables_from_coords(
-                    coords, dh, x.dtype,
-                    theta=self.theta, rope_scaling=self.rope_scaling, rope_scale=self.rope_scale,
+        if self.skip_prefix > 0:
+            seq_axis = 2 if x.ndim == 4 else 1
+            if x.shape[seq_axis] <= self.skip_prefix:
+                raise HNDLError(
+                    "E_RUNTIME",
+                    f"rope skip_prefix={self.skip_prefix} must be smaller than sequence length {x.shape[seq_axis]}",
                 )
-                xh = x.view(b, t, self.heads, dh)
-                cos, sin = cos.unsqueeze(2), sin.unsqueeze(2)
-                return (xh * cos + _rotate_half(xh) * sin).view(b, t, d)
-
-            if x.ndim == 4:
-                b, h, t, dh = x.shape
-                cos, sin = self._tables_4d(t, dh, x.device, x.dtype)
-                return x * cos + _rotate_half(x) * sin
-            b, t, d = x.shape
-            dh = d // self.heads
-            cos, sin = self._tables(t, dh, x.device, x.dtype)
-            xh = x.view(b, t, self.heads, dh)
-            return (xh * cos + _rotate_half(xh) * sin).view(b, t, d)
-
-        # Learnable modes: mixed, commuting_ap, commuting_ld
-        t = x.shape[2] if x.ndim == 4 else x.shape[1]
-        if x.shape[0] == 0 or t == 0:
-            return x.clone()
-        calc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
-        coords_calc = (
-            coords.to(calc_dtype)
-            if coords is not None
-            else self._static_coords(t, x.device, calc_dtype)
-        )
-
-        if self.mode == "mixed":
-            freqs_calc = self.freqs.to(calc_dtype)  # [H_p, K, N]
-            angles = torch.matmul(coords_calc.unsqueeze(1), freqs_calc.transpose(-1, -2))  # [B_c, H_p, T, K]
-            cos_h = angles.cos().to(x.dtype)
-            sin_h = angles.sin().to(x.dtype)
-            cos = torch.cat((cos_h, cos_h), dim=-1)
-            sin = torch.cat((sin_h, sin_h), dim=-1)
-            if x.ndim == 4:
-                return x * cos + _rotate_half(x) * sin
-            b, _, d = x.shape
-            dh = d // self.heads
-            xh = x.view(b, t, self.heads, dh)
-            return (xh * cos.transpose(1, 2) + _rotate_half(xh) * sin.transpose(1, 2)).view(b, t, d)
-
-        # commuting_ap / commuting_ld
-        rot = self._commuting_matrices(coords_calc).to(x.dtype)  # [B_c, H_p, T, m, b, b]
-        if x.ndim == 4:
-            b, h, _, dh = x.shape
-            xb = x.reshape(b, h, t, self._num_blocks, self.block_size, 1)
-            return torch.matmul(rot, xb).squeeze(-1).reshape(b, h, t, dh)
-        b, _, d = x.shape
-        dh = d // self.heads
-        xb = x.reshape(b, t, self.heads, self._num_blocks, self.block_size).transpose(1, 2).unsqueeze(-1)
-        out = torch.matmul(rot, xb).squeeze(-1).transpose(1, 2).reshape(b, t, d)
-        return out
+            x_prefix = x.narrow(seq_axis, 0, self.skip_prefix)
+            x_body = x.narrow(seq_axis, self.skip_prefix, x.shape[seq_axis] - self.skip_prefix)
+            return torch.cat((x_prefix, self._forward_body(x_body, coords)), dim=seq_axis)
+        return self._forward_body(x, coords)
 
     def extra_repr(self):
         extras = [f"heads={self.heads}", f"theta={self.theta}"]
@@ -897,6 +1128,12 @@ class RoPE(nn.Module):
             extras.append(f"spatial_shape={self.spatial_shape}")
         if self.grid_shape:
             extras.append(f"grid_shape={self.grid_shape}")
+        if self.axes_dims:
+            extras.append(f"axes_dims={self.axes_dims}")
+        if self.partial_rotary_factor != 1.0:
+            extras.append(f"partial_rotary_factor={self.partial_rotary_factor}")
+        if self.skip_prefix > 0:
+            extras.append(f"skip_prefix={self.skip_prefix}")
         if self.mode != "axial":
             extras.append(f"mode='{self.mode}'")
         if self.block_size != 2:

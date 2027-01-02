@@ -3,7 +3,7 @@ from torch.nn import functional as F
 from torch.nn.utils import parametrizations
 
 from ..errors import HNDLError
-from ..operator import Arg, Example, MAX_DIMENSION_LITERAL, operator
+from ..operator import Arg, Example, MAX_DIMENSION_LITERAL, SUPPORTED_RANKS, operator
 from ._equalized import EqualLinear, eval_weight
 from ._relations import non_image
 
@@ -14,25 +14,65 @@ def _normalize_l2_weight(weight, dim):
     return F.normalize(weight, p=2.0, dim=dim, eps=1e-12)
 
 
+def _quantize_weight(weight, mode):
+    calc_dtype = torch.float64 if weight.dtype == torch.float64 else torch.float32
+    w_f = weight.to(calc_dtype) if weight.dtype != calc_dtype else weight
+    if mode == "ternary_absmean":
+        scale = w_f.abs().mean().clamp(min=1e-5)
+        w_q = torch.round(w_f / scale).clamp(-1.0, 1.0) * scale
+    elif mode == "int8_absmax":
+        scale = w_f.abs().amax(dim=-1, keepdim=True).clamp(min=1e-5) / 127.0
+        w_q = torch.round(torch.clamp(w_f / scale, -127.0, 127.0)) * scale
+    elif mode == "int4_absmax":
+        scale = w_f.abs().amax(dim=-1, keepdim=True).clamp(min=1e-5) / 7.0
+        w_q = torch.round(torch.clamp(w_f / scale, -7.0, 7.0)) * scale
+    else:
+        return weight
+    if w_q.dtype != weight.dtype:
+        w_q = w_q.to(weight.dtype)
+    return weight + (w_q - weight).detach()
+
+
+def _relation(s):
+    if not s.args.get("allow_nd", False):
+        non_image(s)
+        return
+    shape = s.shape("x") or s.shape("out")
+    if shape is not None and len(shape) not in SUPPORTED_RANKS:
+        ranks = ", ".join(map(str, SUPPORTED_RANKS))
+        s.error("E_CONSTRAINT", f"linear input rank {len(shape)} is unsupported; expected one of ({ranks})")
+
+
 def _validate(args):
     if args['equalized'] and args['spectral_norm']:
         raise HNDLError('E_ARGUMENT', 'linear equalized=True cannot be combined with spectral_norm=True')
     weight_norm = args.get('weight_norm', 'none')
+    weight_quant = args.get('weight_quant', 'none')
     if weight_norm != 'none':
         if args['spectral_norm']:
             raise HNDLError('E_ARGUMENT', 'linear weight_norm cannot be combined with spectral_norm=True')
         if args['equalized']:
             raise HNDLError('E_ARGUMENT', 'linear weight_norm cannot be combined with equalized=True')
+    if weight_quant != 'none':
+        if args['spectral_norm']:
+            raise HNDLError('E_ARGUMENT', 'linear weight_quant cannot be combined with spectral_norm=True')
+        if args['equalized']:
+            raise HNDLError('E_ARGUMENT', 'linear weight_quant cannot be combined with equalized=True')
+        if weight_norm != 'none':
+            raise HNDLError('E_ARGUMENT', 'linear weight_quant cannot be combined with weight_norm')
 
 
 def _reference(module):
     def apply(x):
         weight = eval_weight(module)
         weight_norm = getattr(module, "weight_norm", "none")
+        weight_quant = getattr(module, "weight_quant", "none")
         if weight_norm == "l2_in":
             weight = _normalize_l2_weight(weight, dim=1)
         elif weight_norm == "l2_out":
             weight = _normalize_l2_weight(weight, dim=0)
+        elif weight_quant != "none":
+            weight = _quantize_weight(weight, weight_quant)
         scale = (module.in_features ** -0.5) if getattr(module, "equalized", False) else 1
         return F.linear(x, weight * scale, module.bias)
 
@@ -43,7 +83,7 @@ def _reference(module):
     "linear",
     summary="Fully connected layer: a learned affine map on the last axis.",
     shape="x[B, ..., D_in] -> out[B, ..., D_out]",
-    relation=non_image,
+    relation=_relation,
     reference=_reference,
     validate=_validate,
     args={
@@ -65,6 +105,23 @@ def _reference(module):
             help="Forward-time L2 weight normalization: 'none', 'l2_in' (unit rows along input dim=1), "
                  "or 'l2_out' (unit columns along output dim=0).",
         ),
+        "weight_quant": Arg(
+            str,
+            "none",
+            choices=("none", "ternary_absmean", "int8_absmax", "int4_absmax"),
+            positional=False,
+            since="0.21.0",
+            help="Forward-time Straight-Through Estimator (STE) weight quantization: 'none', "
+                 "'ternary_absmean' (BitNet b1.58 {-1, 0, +1} scaled by mean(|W|)), "
+                 "'int8_absmax' (per-channel symmetric INT8), or 'int4_absmax' (per-channel symmetric INT4).",
+        ),
+        "allow_nd": Arg(
+            bool,
+            False,
+            positional=False,
+            since="0.21.0",
+            help="Allow rank-4 (and rank-5) tensors on the last axis instead of enforcing the NCHW guard.",
+        ),
     },
     examples=[
         Example("linear(64)\nrelu()\nlinear()", ("B", 128), ("B", 10),
@@ -75,6 +132,11 @@ def _reference(module):
         Example("linear(32, bias=False, weight_norm='l2_in')\nlinear(16, bias=False, weight_norm='l2_out')",
                 ("B", 8, 16), ("B", 8, 16),
                 "Hyperspherical unit-norm projections (nGPT / cosine classifiers) with unit rows or columns."),
+        Example('quantize("absmax", bits=8)\nlinear(32, bias=False, weight_quant="ternary_absmean")',
+                ("B", 8, 16), ("B", 8, 32),
+                "BitNet b1.58 BitLinear: per-token INT8 activation STE followed by absmean ternary weight STE."),
+        Example("linear(32, allow_nd=True)", ("B", 4, 4, 16), ("B", 4, 4, 32),
+                "Trailing-axis projection over a rank-4 pairwise or spatial grid with allow_nd=True."),
         Example("linear(64)\nrelu()\nlinear()", ("B", 16, 32), ("B", 16, 8),
                 "On a [B, T, D] sequence the map applies to every position."),
         Example("linear(128, spectral_norm=True)\nleaky_relu(0.2)\nlinear(spectral_norm=True)",
@@ -86,8 +148,32 @@ def _reference(module):
 class Linear(EqualLinear):
     """Computes ``out = x @ weight.T + bias`` with ``weight`` of shape
     ``[out_features, in_features]``, applied to the last axis of ``[B, D]``
-    or ``[B, T, D]`` inputs. No activation is applied; add one explicitly.
-    Parameters are ``weight`` and, when enabled, ``bias``.
+    or ``[B, T, D]`` inputs (or ranks 2--5 when ``allow_nd=True``). No
+    activation is applied; add one explicitly. Parameters are ``weight`` and,
+    when enabled, ``bias``.
+
+    ## Weight quantization (QAT STE)
+
+    ``weight_quant`` enables quantization-aware training with Straight-Through
+    Estimator gradients on the stored full-precision master ``weight``:
+
+    - ``"ternary_absmean"`` (**BitNet b1.58 2B4T**, arXiv:2504.12285): scales by
+      ``gamma = mean(|W|).clamp(min=1e-5)`` and quantizes to
+      ``round(clamp(W / gamma, -1, 1)) * gamma`` in ``{-gamma, 0, +gamma}``.
+    - ``"int8_absmax"`` / ``"int4_absmax"``: per-output-channel symmetric
+      absmax quantization with ``Q_max = 127`` (int8) or ``Q_max = 7`` (int4).
+
+    Cannot combine with ``spectral_norm=True``, ``equalized=True``, or
+    ``weight_norm != "none"``. ``prepare_for_export(fold_weights=True)`` folds
+    the quantized ``effective_weight()`` into a plain ``nn.Linear``.
+
+    ## Higher-rank inputs
+
+    ``allow_nd=True`` relaxes the rank guard from ``{2, 3}`` to ranks ``2--5``
+    ``[B, ..., in_features] -> [B, ..., out_features]`` (useful for trailing
+    projections on 4D/5D tensors such as ``[B, H, W, D]`` or ``[B, T, H, W, D]``).
+    When ``False`` (default), rank-4 NCHW feature maps are rejected so accidental
+    missing flattens fail early.
 
     ## Equalized learning rate
 
@@ -130,26 +216,51 @@ class Linear(EqualLinear):
     function of the stored state.
     """
 
-    def __init__(self, in_features, out_features, bias, spectral_norm, equalized=False, weight_norm="none"):
+    def __init__(
+        self,
+        in_features,
+        out_features,
+        bias,
+        spectral_norm,
+        equalized=False,
+        weight_norm="none",
+        weight_quant="none",
+        allow_nd=False,
+    ):
         if equalized and spectral_norm:
             raise HNDLError('E_ARGUMENT', 'linear equalized=True cannot be combined with spectral_norm=True')
         if weight_norm not in ("none", "l2_in", "l2_out"):
             raise HNDLError('E_ARGUMENT', f"linear weight_norm must be 'none', 'l2_in', or 'l2_out', got {weight_norm!r}")
+        if weight_quant not in ("none", "ternary_absmean", "int8_absmax", "int4_absmax"):
+            raise HNDLError(
+                'E_ARGUMENT',
+                f"linear weight_quant must be 'none', 'ternary_absmean', 'int8_absmax', or 'int4_absmax', got {weight_quant!r}",
+            )
         if weight_norm != "none" and spectral_norm:
             raise HNDLError('E_ARGUMENT', 'linear weight_norm cannot be combined with spectral_norm=True')
         if weight_norm != "none" and equalized:
             raise HNDLError('E_ARGUMENT', 'linear weight_norm cannot be combined with equalized=True')
+        if weight_quant != "none" and spectral_norm:
+            raise HNDLError('E_ARGUMENT', 'linear weight_quant cannot be combined with spectral_norm=True')
+        if weight_quant != "none" and equalized:
+            raise HNDLError('E_ARGUMENT', 'linear weight_quant cannot be combined with equalized=True')
+        if weight_quant != "none" and weight_norm != "none":
+            raise HNDLError('E_ARGUMENT', 'linear weight_quant cannot be combined with weight_norm')
         self.weight_norm = str(weight_norm)
+        self.weight_quant = str(weight_quant)
+        self.allow_nd = bool(allow_nd)
         super().__init__(in_features, out_features, bias, equalized=equalized)
         if spectral_norm:
             parametrizations.spectral_norm(self)
 
     def effective_weight(self):
-        """Return the effective projection weight after any active scaling or normalization."""
+        """Return the effective projection weight after any active scaling, normalization, or quantization."""
         if self.weight_norm == "l2_in":
             return _normalize_l2_weight(self.weight, dim=1)
         if self.weight_norm == "l2_out":
             return _normalize_l2_weight(self.weight, dim=0)
+        if self.weight_quant != "none":
+            return _quantize_weight(self.weight, self.weight_quant)
         if self.equalized:
             return self.weight * self._scale
         return self.weight
@@ -159,10 +270,16 @@ class Linear(EqualLinear):
             return F.linear(x, _normalize_l2_weight(self.weight, dim=1), self.bias)
         if self.weight_norm == "l2_out":
             return F.linear(x, _normalize_l2_weight(self.weight, dim=0), self.bias)
+        if self.weight_quant != "none":
+            return F.linear(x, _quantize_weight(self.weight, self.weight_quant), self.bias)
         return super().forward(x)
 
     def extra_repr(self):
         base = super().extra_repr()
         if self.weight_norm != "none":
-            return f"{base}, weight_norm={self.weight_norm!r}"
+            base = f"{base}, weight_norm={self.weight_norm!r}"
+        if self.weight_quant != "none":
+            base = f"{base}, weight_quant={self.weight_quant!r}"
+        if self.allow_nd:
+            base = f"{base}, allow_nd=True"
         return base

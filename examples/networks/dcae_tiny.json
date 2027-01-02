@@ -1,0 +1,11 @@
+{
+  "title": "Tiny Deep Compression Autoencoder (DC-AE / DC-AE 1.5)",
+  "description": "A 32×32 f8c32 Deep Compression Autoencoder with non-parametric residual space-to-channel pixel_unshuffle + channel-group-mean encoder shortcuts, DC-AE 1.5 structured coarse latent prefix slicing (coarse_latent), and symmetric channel-duplicating pixel_shuffle decoder shortcuts.",
+  "input_shape": ["B", 3, 32, 32],
+  "output_shape": {
+    "recon": ["B", 3, 32, 32],
+    "coarse_latent": ["B", 16, 4, 4]
+  },
+  "parameters": 188499,
+  "reference": "Architecture follows Chen et al. 2024, \"Deep Compression Autoencoder for Efficient High-Resolution Diffusion Models\" (DC-AE, ICLR 2025, arXiv:2410.10733) and Chen et al. 2025, \"DC-AE 1.5\" (ICCV 2025, arXiv:2508.00413); parameter count checked against plain PyTorch: enc_stem 448, enc1 13,952, enc2 55,552, enc3 27,776, dec1 55,552, dec2 27,776, dec3 6,976, dec_out_gn+head 467; total = 188,499."
+}

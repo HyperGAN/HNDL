@@ -1,0 +1,48 @@
+# DeltaProduct: Improving State-Tracking in Linear RNNs via Householder Products (arXiv:2502.10297, NeurIPS 2025)
+# 2-layer causal sequence model with n_h = 2 Householder transitions per token (beta in (0, 2)),
+# composed cleanly via interleaved virtual tokens -> delta_scan -> final-substep extraction + SwiGLU FFN.
+
+h = embedding(x, 256, 32, name="tok_emb")
+
+for _ in range(2):
+    h_in = rms_norm(h, name="dp_norm")
+
+    # Query per token (duplicated across n_h = 2 substeps and L2-normalized per head)
+    q_proj = linear(h_in, 32, bias=False, name="dp_q_proj")
+    q_dup = concat(q_proj, q_proj, axis=2, name="dp_q_dup")
+    q_inter = reshape(l2_norm(reshape(q_dup, (32, 2, -1), name="dp_q_heads"), dim=-1, name="dp_q_l2"), (32, -1), name="dp_q_inter")
+
+    # n_h = 2 unit-norm Householder reflection vectors k_{t,1}, k_{t,2} per token
+    k_proj = linear(h_in, 64, bias=False, name="dp_k_proj")
+    k_inter = reshape(l2_norm(reshape(k_proj, (32, 2, -1), name="dp_k_heads"), dim=-1, name="dp_k_l2"), (32, -1), name="dp_k_inter")
+
+    # n_h = 2 values v_{t,1}, v_{t,2} per token
+    v_proj = linear(h_in, 64, bias=False, name="dp_v_proj")
+    v_inter = reshape(v_proj, (32, -1), name="dp_v_inter")
+
+    # n_h = 2 Householder step sizes beta_{t,j} = 2 * sigmoid(...) in (0, 2) enabling negative eigenvalues
+    beta_raw = scale(sigmoid(linear(h_in, 4, bias=True, name="dp_beta_proj"), name="dp_beta_sig"), 2.0, name="dp_beta_scale")
+    beta_inter = reshape(beta_raw, (32, -1), name="dp_beta_inter")
+
+    # Token-level decay g_{t,1} = exp(-softplus(...)) in (0, 1), g_{t,2} = 1 (log_decay = 0)
+    log_g1 = scale(softplus(linear(h_in, 2, bias=True, name="dp_g_proj"), name="dp_g_sp"), -1.0, name="dp_log_g1")
+    log_g2 = zeros_like(log_g1, name="dp_log_g2")
+    log_decay_inter = reshape(concat(log_g1, log_g2, axis=2, name="dp_log_g_cat"), (32, -1), name="dp_log_g_inter")
+
+    # Composable chunkwise WY delta_scan over T * n_h = 32 virtual steps
+    y_inter = delta_scan(
+        q_inter, k_inter, v_inter, beta_inter, 2, log_decay=log_decay_inter, chunk_size=16, name="dp_scan"
+    )
+
+    # Extract final substep j = n_h = 2 output o_t = S_{t, n_h}^T q_t
+    y_pair = reshape(y_inter, (16, 2, -1), name="dp_y_pair")
+    _, y_last = split(y_pair, 1, dim=2, name="dp_y_split")
+    y_tok = reshape(y_last, (16, -1), name="dp_y_tok")
+
+    dp_out = linear(rms_norm(y_tok, name="dp_out_norm"), 32, bias=False, name="dp_o_proj")
+    h = add(h, dp_out, name="dp_res")
+
+    h = add(h, swiglu(rms_norm(h, name="ffn_norm"), 64, bias=False, name="ffn"), name="ffn_res")
+
+rms_norm(h, name="final_norm")
+linear(bias=False, name="lm_head")
