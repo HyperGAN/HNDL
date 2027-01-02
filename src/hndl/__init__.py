@@ -29,6 +29,7 @@ __all__ = [
     "__version__",
     "align_plans",
     "ark_router_supervision",
+    "compile",
     "icnr",
     "invert_flow",
     "kaiming_normal",
@@ -60,6 +61,10 @@ def __getattr__(name: str) -> Any:
     if name == "prepare_for_export":
         from .export import prepare_for_export
         return prepare_for_export
+    if name == "compile":
+        import hndl.compile as compile_module
+
+        return compile_module
     if name in ("ArkBudgetController", "ark_router_supervision"):
         from . import ark
         return getattr(ark, name)
