@@ -244,7 +244,7 @@ class PreparedNetwork(nn.Module):
 
     def __init__(self, model, example_inputs=None, *, backend="generated", max_graphs=4,
                  max_graph_bytes=256 * 1024 * 1024, clone_outputs=True, pack=False,
-                 attention_backend="reference"):
+                 attention_backend="reference", optimize=False):
         super().__init__()
         if backend not in {"generated", "cuda_graph", "auto"}:
             raise ValueError("backend must be 'generated', 'cuda_graph' or 'auto'")
@@ -253,6 +253,13 @@ class PreparedNetwork(nn.Module):
         if type(max_graph_bytes) is not int or max_graph_bytes <= 0:
             raise ValueError("max_graph_bytes must be a positive integer")
         self._packing_enabled = bool(pack)
+        if isinstance(optimize, Mapping):
+            self._optimize_enabled = True
+            self._optimize_options = dict(optimize)
+        else:
+            self._optimize_enabled = bool(optimize)
+            self._optimize_options = {}
+        self._opt_report = None
         if pack:
             from .operators._packing import prepare_packed
             model.rebind_state()  # Finish replay before moving parameter storage.
@@ -306,7 +313,14 @@ class PreparedNetwork(nn.Module):
             if self._packing_enabled:
                 from .operators._packing import prepare_packed
                 prepare_packed(self.source, trusted=True)
-            object.__setattr__(self, "_export_module", execution_module(self.source))
+            if self._optimize_enabled:
+                from .optimize import build_optimized_executor
+                report, opt_exec = build_optimized_executor(self.source, **self._optimize_options)
+                self._opt_report = report
+                object.__setattr__(self, "_export_module", opt_exec)
+            else:
+                self._opt_report = None
+                object.__setattr__(self, "_export_module", execution_module(self.source))
             self._epoch = getattr(self.source, "_preparation_epoch", 0)
             self._generation = _runtime._watch_generation
 
@@ -321,6 +335,18 @@ class PreparedNetwork(nn.Module):
             self._validated_keys = frozenset()
             self._last_fast = None
             self._choices.clear()
+            export_mod = self.__dict__.get("_export_module")
+            clear_step = getattr(export_mod, "clear_step_caches", None)
+            if clear_step is not None:
+                clear_step()
+
+    @property
+    def optimization_report(self):
+        return self._opt_report
+
+    @property
+    def plan_report(self):
+        return self._opt_report
 
     def _make_fast_entry(self, generation, single_tensor):
         export_mod = self._export_module
@@ -363,9 +389,11 @@ class PreparedNetwork(nn.Module):
                     self._last_fast = self._make_fast_entry(self._generation, single_tensor)
 
     def __deepcopy__(self, memo):
+        opt_arg = dict(self._optimize_options) if (self._optimize_enabled and self._optimize_options) else self._optimize_enabled
         result = type(self)(copy.deepcopy(self.source, memo), backend=self.backend,
                             max_graphs=self.max_graphs, max_graph_bytes=self.max_graph_bytes,
-                            clone_outputs=self.clone_outputs, pack=self._packing_enabled)
+                            clone_outputs=self.clone_outputs, pack=self._packing_enabled,
+                            optimize=opt_arg)
         memo[id(self)] = result
         for name, value in self.__dict__.items():
             if "hook" in name:
@@ -373,9 +401,10 @@ class PreparedNetwork(nn.Module):
         return result
 
     def __copy__(self):
+        opt_arg = dict(self._optimize_options) if (self._optimize_enabled and self._optimize_options) else self._optimize_enabled
         result = type(self)(self.source, backend=self.backend,
                             max_graphs=self.max_graphs, max_graph_bytes=self.max_graph_bytes,
-                            clone_outputs=self.clone_outputs)
+                            clone_outputs=self.clone_outputs, optimize=opt_arg)
         result._packing_enabled = self._packing_enabled
         return result
 
@@ -639,7 +668,8 @@ class PreparedNetwork(nn.Module):
                     self._refresh()
                 return result if self._always_single else self._format(result, args, named)
         if self.backend != "cuda_graph" and (self.source._forward_hooks
-                or self.source._forward_pre_hooks or self.source._backward_hooks):
+                or self.source._forward_pre_hooks or self.source._backward_hooks
+                or (self._optimize_enabled and any(getattr(self._export_module, "_eliminated_hook_dicts", ())))):
             # Root hooks belong to the original module; let PyTorch invoke
             # them with that module and its normal input/output conventions.
             return self.source(*args, cache=cache, loop_steps=loop_steps, loop_trace=loop_trace, **named)
@@ -665,6 +695,14 @@ class PreparedNetwork(nn.Module):
                     raise HNDLError("E_UNSUPPORTED", "Compile the generated executor without a stateful cache or CUDA graph wrapper")
                 if self._epoch != self.source._preparation_epoch:
                     raise HNDLError("E_RUNTIME", "prepared executor changed; call source.rebind_state() before compiled execution")
+                if self._optimize_enabled:
+                    leading = inputs[0]
+                    batch = leading.shape[0] if isinstance(leading, torch.Tensor) and leading.ndim else None
+                    _, _, input_program, _, _ = self.source._trace_program
+                    for (_, _, expected, dtype, port), value in zip(input_program, inputs):
+                        self.source._check_traced(value, expected, dtype, port, batch)
+                    result = self._export_module.forward(*inputs)
+                    return self._format(result, args, named, compiling=True)
                 # Dynamo specializes these port checks as guards during tracing.
                 # The raw export module remains available for unchecked tensor programs.
                 outputs = self.source._run_checked(inputs, compiling=True)

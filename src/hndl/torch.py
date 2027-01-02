@@ -2309,19 +2309,26 @@ class GraphModule(nn.Module):
 
     def prepare(self, example_inputs=None, *, backend="generated", max_graphs=4,
                 max_graph_bytes=256 * 1024 * 1024, clone_outputs=True, pack=False,
-                attention_backend="reference"):
+                attention_backend="reference", optimize=False):
         """Prepare a generated or CUDA graph executor sharing these parameters.
 
         Example inputs are an ordered tuple or a mapping of input names. CUDA
         graph execution requires eval mode inside no_grad or inference_mode.
         Direct structural edits require rebind_state() before using a prepared
         executor; ordinary optimizer updates preserve its parameter references.
+        Pass ``optimize=True`` (or a mapping of optimizer options) to apply
+        training-safe ``ResolvedPlan`` IR passes.
         """
         from .prepared import PreparedNetwork
         return PreparedNetwork(
             self, example_inputs, backend=backend, max_graphs=max_graphs,
             max_graph_bytes=max_graph_bytes, clone_outputs=clone_outputs,
-            pack=pack, attention_backend=attention_backend)
+            pack=pack, attention_backend=attention_backend, optimize=optimize)
+
+    def optimize(self, **options):
+        """Return a training-safe IR-optimized executor sharing these parameters."""
+        from .optimize import optimize as _optimize
+        return _optimize(self, **options)
 
     def prepare_for_export(self, example_inputs=None, **options):
         """Return a non-mutating static-export copy lowered for ``torch.export`` / ONNX."""

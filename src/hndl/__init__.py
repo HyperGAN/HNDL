@@ -16,9 +16,15 @@ __all__ = [
     "Arg",
     "ArkBudgetController",
     "Example",
+    "FusionRecord",
     "HNDLError",
     "NodeMatch",
     "NodeView",
+    "OptimizationPass",
+    "OptimizationReport",
+    "OptimizedNetwork",
+    "PassManager",
+    "PassStats",
     "PlanAlignment",
     "PlanDiff",
     "PlanProfile",
@@ -28,6 +34,7 @@ __all__ = [
     "Symbol",
     "__version__",
     "align_plans",
+    "analyze_plan",
     "ark_router_supervision",
     "icnr",
     "invert_flow",
@@ -36,6 +43,7 @@ __all__ = [
     "normal",
     "operator",
     "ops",
+    "optimize",
     "orthogonal",
     "parameter_roles",
     "prepare_for_export",
@@ -60,6 +68,20 @@ def __getattr__(name: str) -> Any:
     if name == "prepare_for_export":
         from .export import prepare_for_export
         return prepare_for_export
+    if name in (
+        "FusionRecord",
+        "OptimizationPass",
+        "OptimizationReport",
+        "OptimizedNetwork",
+        "PassManager",
+        "PassStats",
+        "analyze_plan",
+        "optimize",
+    ):
+        import importlib
+
+        _opt = importlib.import_module(".optimize", __name__)
+        return _opt.optimize if name == "optimize" else getattr(_opt, name)
     if name in ("ArkBudgetController", "ark_router_supervision"):
         from . import ark
         return getattr(ark, name)
