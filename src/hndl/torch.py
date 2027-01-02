@@ -712,41 +712,82 @@ class MoEBlockModule(nn.Module):
                     )
                 else:
                     flat_consts = const_vals
-                out = None
-                for e, expert in enumerate(self.experts):
-                    item_idx, k_pos = torch.where(top_idx == e)
-                    if item_idx.numel() == 0:
-                        continue
-                    x_e = flat_x[item_idx]
-                    if flat_consts:
-                        if self.granularity == "token" and T is not None:
-                            sample_idx = None
-                            c_list = []
-                            for c, per_tok in zip(flat_consts, self._const_per_token):
-                                if per_tok:
-                                    c_list.append(c[item_idx])
-                                else:
-                                    if sample_idx is None:
-                                        sample_idx = torch.div(item_idx, T, rounding_mode="floor")
-                                    c_list.append(c[sample_idx])
-                            expert_inputs = (x_e, *c_list)
-                        else:
-                            expert_inputs = (x_e, *(c[item_idx] for c in flat_consts))
-                    else:
-                        expert_inputs = (x_e,)
+                use_fused_permute = False
+                if (
+                    flat_x.device.type == "cuda"
+                    and flat_x.ndim == 2
+                    and not flat_consts
+                    and len(self._expert_output_shape) == 1
+                    and getattr(self, "_hndl_triton_moe", True)
+                ):
+                    from .kernels._triton_moe import can_use_triton_moe, fused_moe_routing
+
+                    use_fused_permute = can_use_triton_moe(flat_x.device, flat_x.dtype)
+                if use_fused_permute:
+                    offsets, inv_order, sort_order = fused_moe_routing(top_idx, self.num_experts)
+                    routed_x = torch.ops.hndl.moe_permute(flat_x, sort_order, inv_order, None, int(self.top_k))
+                    offs_cpu = offsets.tolist()
+                    y_parts = []
+                    prev_end = 0
                     with _suspend_kv_reuse():
-                        y_e = (
-                            expert._execute(expert_inputs, single=True)
-                            if hasattr(expert, "_execute")
-                            else expert(*expert_inputs)
+                        for e, expert in enumerate(self.experts):
+                            end_m = offs_cpu[e]
+                            if end_m > prev_end:
+                                x_e = routed_x[prev_end:end_m]
+                                y_e = (
+                                    expert._execute((x_e,), single=True)
+                                    if hasattr(expert, "_execute")
+                                    else expert(x_e)
+                                )
+                                y_parts.append(y_e)
+                            prev_end = end_m
+                    y_sorted = y_parts[0] if len(y_parts) == 1 else torch.cat(y_parts, dim=0)
+                    if y_sorted.ndim == 2 and can_use_triton_moe(y_sorted.device, y_sorted.dtype):
+                        out = torch.ops.hndl.moe_unpermute(
+                            y_sorted, sort_order, inv_order, weights.reshape(-1), int(self.top_k), 1.0
                         )
-                    w_e = weights[item_idx, k_pos].reshape((item_idx.shape[0],) + (1,) * (y_e.ndim - 1)).to(y_e.dtype)
-                    contrib = y_e * w_e
-                    if out is None:
-                        out = contrib.new_zeros((N, *y_e.shape[1:]))
-                    elif contrib.dtype != out.dtype:
-                        contrib = contrib.to(out.dtype)
-                    out = out.index_add(0, item_idx, contrib)
+                    else:
+                        order_l = sort_order.to(torch.int64)
+                        tok_ids = torch.div(order_l, self.top_k, rounding_mode="floor")
+                        w_sorted = weights.reshape(-1)[order_l].reshape((y_sorted.shape[0],) + (1,) * (y_sorted.ndim - 1))
+                        contrib = y_sorted * w_sorted.to(y_sorted.dtype)
+                        out = contrib.new_zeros((N, *y_sorted.shape[1:])).index_add(0, tok_ids, contrib)
+                else:
+                    out = None
+                    for e, expert in enumerate(self.experts):
+                        item_idx, k_pos = torch.where(top_idx == e)
+                        if item_idx.numel() == 0:
+                            continue
+                        x_e = flat_x[item_idx]
+                        if flat_consts:
+                            if self.granularity == "token" and T is not None:
+                                sample_idx = None
+                                c_list = []
+                                for c, per_tok in zip(flat_consts, self._const_per_token):
+                                    if per_tok:
+                                        c_list.append(c[item_idx])
+                                    else:
+                                        if sample_idx is None:
+                                            sample_idx = torch.div(item_idx, T, rounding_mode="floor")
+                                        c_list.append(c[sample_idx])
+                                expert_inputs = (x_e, *c_list)
+                            else:
+                                expert_inputs = (x_e, *(c[item_idx] for c in flat_consts))
+                        else:
+                            expert_inputs = (x_e,)
+                        with _suspend_kv_reuse():
+                            y_e = (
+                                expert._execute(expert_inputs, single=True)
+                                if hasattr(expert, "_execute")
+                                else expert(*expert_inputs)
+                            )
+                        w_e = weights[item_idx, k_pos].reshape((item_idx.shape[0],) + (1,) * (y_e.ndim - 1)).to(y_e.dtype)
+                        contrib = y_e * w_e
+                        if out is None:
+                            out = contrib.new_zeros((N, *y_e.shape[1:]))
+                        elif contrib.dtype != out.dtype:
+                            contrib = contrib.to(out.dtype)
+                        out = out.index_add(0, item_idx, contrib)
 
         if T is not None:
             out = out.reshape(B, T, *out.shape[1:])
