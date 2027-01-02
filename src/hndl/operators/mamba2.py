@@ -5,6 +5,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from ..inference import _causal_conv
+from ..kernels._triton_scans import mamba2_triton_scan, should_use_triton_scan
 from ._packing import _global_call_hooks, _has_call_hooks
 from ..operator import Arg, Example, operator
 
@@ -213,6 +214,13 @@ class Mamba2(nn.Module):
 
     _supports_inference_cache = True
 
+    def configure_scan_backend(self, backend="auto"):
+        """Select scan execution backend: ``'auto'``, ``'triton'``, or ``'reference'``."""
+        if backend not in ("auto", "triton", "reference"):
+            raise ValueError(f"scan backend must be 'auto', 'triton', or 'reference', got {backend!r}")
+        self._hndl_scan_backend = backend
+        return self
+
     def forward(self, x, *, cache=None, node_id=None):
         state = cache._node(self, node_id, x, "mamba2") if cache is not None else None
         b, t, d = x.shape
@@ -275,7 +283,15 @@ class Mamba2(nn.Module):
                 state.tensors["recurrent"] = H_prev
         D_calc = self.D.to(calc_dtype) if self.D is not None else None
 
-        if t == 1:
+        if should_use_triton_scan(
+            self,
+            (x_h, b_h, c_h, log_a, D_calc),
+            seq_len=t,
+            batch_size=b,
+            has_cache=state is not None,
+        ):
+            y = mamba2_triton_scan(x_h, b_h, c_h, log_a, D_calc).reshape(b, t, inner_dim)
+        elif t == 1:
             x0 = x_h[:, 0].to(calc_dtype)
             b0 = b_h[:, 0].to(calc_dtype)
             c0 = c_h[:, 0].to(calc_dtype)
