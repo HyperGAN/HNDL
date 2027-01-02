@@ -103,7 +103,9 @@ def _assert_fwd_bwd_parity(
     atol_f, rtol_f = _tolerances(dtype, is_grad=False)
     atol_g, rtol_g = _tolerances(dtype, is_grad=True)
 
-    adam_eps = 1e-4 if dtype == torch.float16 else 1e-8
+    # Avoid amplifying benign ~1e-5..1e-7 Inductor reduction/ReLU-kink rounding
+    # differences into full +/-lr jumps on near-zero gradients.
+    adam_eps = 1e-4
     opt_c = torch.optim.AdamW(compiled.parameters(), lr=lr, eps=adam_eps) if steps > 1 else None
     opt_r = torch.optim.AdamW(ref_model.parameters(), lr=lr, eps=adam_eps) if steps > 1 else None
 
