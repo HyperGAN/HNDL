@@ -36,6 +36,7 @@ __all__ = [
     "align_plans",
     "analyze_plan",
     "ark_router_supervision",
+    "compile",
     "icnr",
     "invert_flow",
     "kaiming_normal",
@@ -83,6 +84,10 @@ def __getattr__(name: str) -> Any:
 
         _opt = importlib.import_module(".optimize", __name__)
         return _opt.optimize if name == "optimize" else getattr(_opt, name)
+    if name == "compile":
+        import hndl.compile as compile_module
+
+        return compile_module
     if name in ("ArkBudgetController", "ark_router_supervision"):
         from . import ark
         return getattr(ark, name)

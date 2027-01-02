@@ -2379,6 +2379,24 @@ class GraphModule(nn.Module):
         from .export import prepare_for_export
         return prepare_for_export(self, example_inputs, **options)
 
+    def compile(self, *, mode="default", regional=True, fullgraph=True, dynamic=None,
+                backend="inductor", options=None, fallback=True, disable=False,
+                warn_on_fallback=True):
+        """Compile this graph via direct FX lowering and optional regional block compilation."""
+        from .compile import compile as _compile_graph
+        return _compile_graph(
+            self,
+            mode=mode,
+            regional=regional,
+            fullgraph=fullgraph,
+            dynamic=dynamic,
+            backend=backend,
+            options=options,
+            fallback=fallback,
+            disable=disable,
+            warn_on_fallback=warn_on_fallback,
+        )
+
     def export(self, directory, example_inputs, **options):
         """Compile and cache an inference deployment package (AOTInductor)."""
         from .deployment import export
