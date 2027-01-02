@@ -21,6 +21,7 @@ implementations for:
 
 from __future__ import annotations
 
+import sys
 from typing import Optional
 
 import torch
@@ -79,8 +80,13 @@ def can_use_triton_moe(device: torch.device, compute_dtype: torch.dtype) -> bool
         return False
     if _functorch_active():
         return False
-    if not torch.compiler.is_compiling() and getattr(fwAD, "_current_level", -1) >= 0:
-        return False
+    if not torch.compiler.is_compiling():
+        if getattr(fwAD, "_current_level", -1) >= 0:
+            return False
+        hndl_torch = sys.modules.get("hndl.torch")
+        if hndl_torch is not None and getattr(hndl_torch, "_GRAD_MATH_SDPA_DEPTH", 0):
+            if hndl_torch._is_grad_math_sdpa():
+                return False
     return True
 
 
@@ -2244,16 +2250,183 @@ def _moe_stage1_up_backward_fake(
     )
 
 
+def _pytorch_stage1_bwd_differentiable(
+    d_hidden: torch.Tensor,
+    x: torch.Tensor,
+    weights: Optional[torch.Tensor],
+    up_w: torch.Tensor,
+    up_b: Optional[torch.Tensor],
+    gate_w: Optional[torch.Tensor],
+    gate_b: Optional[torch.Tensor],
+    offsets: torch.Tensor,
+    sort_order: torch.Tensor,
+    top_k: int,
+    act_code: int,
+    needs_dx: bool,
+    needs_dw_router: bool,
+    needs_dupw: bool,
+    needs_dupb: bool,
+    needs_dgatew: bool,
+    needs_dgateb: bool,
+):
+    """Exact local differentiable Stage 1 VJP preserving all 2nd-order curvature."""
+    order_l = sort_order.to(torch.int64)
+    token_ids = torch.div(order_l, top_k, rounding_mode="floor")
+    routed_x = x.index_select(0, token_ids)
+    if weights is not None:
+        flat_w = weights.reshape(-1)
+        w_sorted = flat_w.index_select(0, order_l)
+        routed = routed_x * w_sorted.to(routed_x.dtype).unsqueeze(-1)
+    else:
+        flat_w = w_sorted = None
+        routed = routed_x
+
+    num_experts = up_w.shape[0]
+    offs_cpu = offsets.detach().cpu().tolist()
+    need_dr = needs_dx or needs_dw_router
+    d_routed_parts = [] if need_dr else None
+    dupw_parts = [] if needs_dupw else None
+    dupb_parts = [] if needs_dupb else None
+    dgatew_parts = [] if needs_dgatew else None
+    dgateb_parts = [] if needs_dgateb else None
+
+    prev = 0
+    for e in range(num_experts):
+        end = offs_cpu[e]
+        if end == prev:
+            if needs_dupw:
+                dupw_parts.append(up_w.new_zeros((up_w.shape[1], up_w.shape[2])))
+            if needs_dupb:
+                dupb_parts.append(up_b.new_zeros((up_b.shape[1],)))
+            if needs_dgatew:
+                dgatew_parts.append(gate_w.new_zeros((gate_w.shape[1], gate_w.shape[2])))
+            if needs_dgateb:
+                dgateb_parts.append(gate_b.new_zeros((gate_b.shape[1],)))
+            continue
+        x_e = routed[prev:end]
+        dh_e = d_hidden[prev:end]
+        u_e = F.linear(x_e, up_w[e], None if up_b is None else up_b[e])
+        if act_code == 0:
+            g_e = F.linear(x_e, gate_w[e], None if gate_b is None else gate_b[e])
+            sig = torch.sigmoid(g_e.float())
+            silu_g = g_e.float() * sig
+            du_e = (dh_e.float() * silu_g).to(x_e.dtype)
+            dg_e = (dh_e.float() * u_e.float() * (sig * (1.0 + g_e.float() * (1.0 - sig)))).to(x_e.dtype)
+            if need_dr:
+                d_routed_parts.append(dg_e @ gate_w[e] + du_e @ up_w[e])
+            if needs_dgatew:
+                dgatew_parts.append(dg_e.transpose(0, 1) @ x_e)
+            if needs_dgateb:
+                dgateb_parts.append(dg_e.sum(dim=0))
+            if needs_dupw:
+                dupw_parts.append(du_e.transpose(0, 1) @ x_e)
+            if needs_dupb:
+                dupb_parts.append(du_e.sum(dim=0))
+        else:
+            if act_code == 4:
+                sig = torch.sigmoid(u_e.float())
+                du_e = (dh_e.float() * (sig * (1.0 + u_e.float() * (1.0 - sig)))).to(x_e.dtype)
+            else:
+                du_e = _apply_mlp_activation_bwd(dh_e, u_e, act_code)
+            if need_dr:
+                d_routed_parts.append(du_e @ up_w[e])
+            if needs_dupw:
+                dupw_parts.append(du_e.transpose(0, 1) @ x_e)
+            if needs_dupb:
+                dupb_parts.append(du_e.sum(dim=0))
+        prev = end
+
+    dupw = torch.stack(dupw_parts, dim=0) if needs_dupw else None
+    dupb = torch.stack(dupb_parts, dim=0) if needs_dupb else None
+    dgatew = torch.stack(dgatew_parts, dim=0) if needs_dgatew else None
+    dgateb = torch.stack(dgateb_parts, dim=0) if needs_dgateb else None
+
+    grad_x = grad_w = None
+    if need_dr:
+        d_routed = (
+            d_routed_parts[0]
+            if len(d_routed_parts) == 1
+            else (torch.cat(d_routed_parts, dim=0) if d_routed_parts else routed.new_zeros(routed.shape))
+        )
+        if weights is not None:
+            if needs_dx:
+                contrib = d_routed * w_sorted.to(d_routed.dtype).unsqueeze(-1)
+                grad_x = d_routed.new_zeros(x.shape).index_add(0, token_ids, contrib.to(x.dtype))
+            if needs_dw_router:
+                dw_s = (d_routed.float() * routed_x.float()).sum(dim=-1).to(weights.dtype)
+                grad_w = flat_w.new_zeros(flat_w.shape).index_copy(0, order_l, dw_s).reshape(weights.shape)
+        elif needs_dx:
+            grad_x = d_routed.new_zeros(x.shape).index_add(0, token_ids, d_routed.to(x.dtype))
+
+    return grad_x, grad_w, dupw, dupb, dgatew, dgateb
+
+
+def _pytorch_stage2_bwd_differentiable(
+    dout: torch.Tensor,
+    hidden: torch.Tensor,
+    down_w: torch.Tensor,
+    down_b: Optional[torch.Tensor],
+    weights: Optional[torch.Tensor],
+    offsets: torch.Tensor,
+    sort_order: torch.Tensor,
+    top_k: int,
+    routed_scaling_factor: float,
+    needs_dhidden: bool,
+    needs_ddownw: bool,
+    needs_ddownb: bool,
+    needs_dw_router: bool,
+):
+    """Exact local differentiable Stage 2 VJP preserving all 2nd-order curvature."""
+    order_l = sort_order.to(torch.int64)
+    token_ids = torch.div(order_l, top_k, rounding_mode="floor")
+    dout_sel = dout.index_select(0, token_ids)
+    if routed_scaling_factor != 1.0:
+        dout_sel = dout_sel * routed_scaling_factor
+
+    num_experts = down_w.shape[0]
+    offs_cpu = offsets.detach().cpu().tolist()
+    grad_w_router = None
+    if weights is not None:
+        flat_w = weights.reshape(-1)
+        w_sorted = flat_w.index_select(0, order_l)
+        d_expert_out = (dout_sel * w_sorted.to(dout_sel.dtype).unsqueeze(-1)).to(hidden.dtype)
+        if needs_dw_router:
+            # Recompute expert_out differentiably from (hidden, down_w, down_b)
+            eo_parts = []
+            prev = 0
+            for e in range(num_experts):
+                end = offs_cpu[e]
+                if end > prev:
+                    eo_parts.append(F.linear(hidden[prev:end], down_w[e], None if down_b is None else down_b[e]))
+                prev = end
+            expert_out_diff = (
+                eo_parts[0]
+                if len(eo_parts) == 1
+                else (torch.cat(eo_parts, dim=0) if eo_parts else dout_sel.new_zeros(dout_sel.shape))
+            )
+            dw_s = (dout_sel.float() * expert_out_diff.float()).sum(dim=-1).to(weights.dtype)
+            grad_w_router = flat_w.new_zeros(flat_w.shape).index_copy(0, order_l, dw_s).reshape(weights.shape)
+    else:
+        d_expert_out = dout_sel.to(hidden.dtype)
+
+    d_hidden, ddownw, ddownb = _pytorch_grouped_mm_bwd_differentiable(
+        d_expert_out, hidden, down_w, offsets, needs_dhidden, needs_ddownw, needs_ddownb
+    )
+    return d_hidden, ddownw, ddownb, grad_w_router
+
+
 def _moe_stage1_setup_context(ctx, inputs, output):
     x, indices, weights, up_w, up_b, gate_w, gate_b, num_experts, top_k, act_code = inputs
     _, offsets, inv_order, sort_order, routed_inputs, pre_act = output
     ctx.set_materialize_grads(False)
     ctx.mark_non_differentiable(offsets, inv_order, sort_order, routed_inputs, pre_act)
     ctx.save_for_backward(
-        x if weights is not None else None,
+        x,
         weights,
         up_w,
+        up_b,
         gate_w,
+        gate_b,
         offsets,
         inv_order,
         sort_order,
@@ -2272,7 +2445,7 @@ def _moe_stage1_setup_context(ctx, inputs, output):
 
 
 def _moe_stage1_autograd_bwd(ctx, d_hidden, *_unused):
-    x, weights, up_w, gate_w, offsets, inv_order, sort_order, routed_inputs, pre_act = ctx.saved_tensors
+    x, weights, up_w, up_b, gate_w, gate_b, offsets, inv_order, sort_order, routed_inputs, pre_act = ctx.saved_tensors
     needs_dx = ctx.needs_input_grad[0]
     needs_dw_router = (weights is not None) and ctx.needs_input_grad[2]
     needs_dupw = ctx.needs_input_grad[3]
@@ -2284,51 +2457,15 @@ def _moe_stage1_autograd_bwd(ctx, d_hidden, *_unused):
         return (None,) * 10
 
     if torch.is_grad_enabled():
-        order_l = sort_order.to(torch.int64)
-        token_ids = torch.div(order_l, ctx.top_k, rounding_mode="floor")
-        need_dr = needs_dx or needs_dw_router
-        dupw = dupb = dgatew = dgateb = d_routed = None
-        if ctx.act_code == 0:
-            g_t, u_t = pre_act.chunk(2, dim=-1)
-            sig = torch.sigmoid(g_t.float())
-            silu_g = g_t.float() * sig
-            d_u = (d_hidden.float() * silu_g).to(pre_act.dtype)
-            d_g = (d_hidden.float() * u_t.float() * (sig * (1.0 + g_t.float() * (1.0 - sig)))).to(pre_act.dtype)
-            dxg, dgatew, dgateb = _pytorch_grouped_mm_bwd_differentiable(
-                d_g, routed_inputs, gate_w, offsets, need_dr, needs_dgatew, needs_dgateb
-            )
-            dxu, dupw, dupb = _pytorch_grouped_mm_bwd_differentiable(
-                d_u, routed_inputs, up_w, offsets, need_dr, needs_dupw, needs_dupb
-            )
-            d_routed = (dxg + dxu) if need_dr else None
-        else:
-            d_up = _apply_mlp_activation_bwd(d_hidden, pre_act, ctx.act_code)
-            d_routed, dupw, dupb = _pytorch_grouped_mm_bwd_differentiable(
-                d_up, routed_inputs, up_w, offsets, need_dr, needs_dupw, needs_dupb
-            )
-        grad_x = grad_w = None
-        if d_routed is not None:
-            if weights is not None:
-                flat_w = weights.reshape(-1)
-                w_sorted = flat_w.index_select(0, order_l)
-                if needs_dx:
-                    contrib = d_routed * w_sorted.to(d_routed.dtype).unsqueeze(-1)
-                    grad_x = d_routed.new_zeros((ctx.n_tokens, ctx.d_model), dtype=ctx.x_dtype).index_add(
-                        0, token_ids, contrib.to(ctx.x_dtype)
-                    )
-                if needs_dw_router:
-                    x_sel = x.index_select(0, token_ids)
-                    dw_s = (d_routed.float() * x_sel.float()).sum(dim=-1).to(weights.dtype)
-                    grad_w = flat_w.new_zeros(flat_w.shape).index_copy(0, order_l, dw_s).reshape(ctx.weights_shape)
-            elif needs_dx:
-                grad_x = d_routed.new_zeros((ctx.n_tokens, ctx.d_model), dtype=ctx.x_dtype).index_add(
-                    0, token_ids, d_routed.to(ctx.x_dtype)
-                )
+        grad_x, grad_w, dupw, dupb, dgatew, dgateb = _pytorch_stage1_bwd_differentiable(
+            d_hidden, x, weights, up_w, up_b, gate_w, gate_b,
+            offsets, sort_order, ctx.top_k, ctx.act_code,
+            needs_dx, needs_dw_router, needs_dupw, needs_dupb, needs_dgatew, needs_dgateb,
+        )
         return grad_x, None, grad_w, dupw, dupb, dgatew, dgateb, None, None, None
 
-    x_ref = x if x is not None else d_hidden.new_empty((ctx.n_tokens, ctx.d_model), dtype=ctx.x_dtype)
     dx, dw_r, dupw, dupb, dgatew, dgateb = torch.ops.hndl.moe_stage1_up_backward(
-        d_hidden, x_ref, weights, up_w, gate_w,
+        d_hidden, x, weights, up_w, gate_w,
         offsets, inv_order, sort_order, routed_inputs, pre_act,
         ctx.num_experts, ctx.top_k, ctx.act_code,
         needs_dx, needs_dw_router, needs_dupw, needs_dupb, needs_dgatew, needs_dgateb,
@@ -2534,6 +2671,7 @@ def _moe_stage2_setup_context(ctx, inputs, output):
     ctx.save_for_backward(
         hidden,
         down_w,
+        down_b,
         offsets,
         sort_order,
         weights,
@@ -2546,7 +2684,7 @@ def _moe_stage2_setup_context(ctx, inputs, output):
 
 
 def _moe_stage2_autograd_bwd(ctx, dout, *_unused):
-    hidden, down_w, offsets, sort_order, weights, expert_out = ctx.saved_tensors
+    hidden, down_w, down_b, offsets, sort_order, weights, expert_out = ctx.saved_tensors
     needs_dhidden = ctx.needs_input_grad[0]
     needs_ddownw = ctx.needs_input_grad[1]
     needs_ddownb = ctx.has_down_b and ctx.needs_input_grad[2]
@@ -2556,23 +2694,10 @@ def _moe_stage2_autograd_bwd(ctx, dout, *_unused):
         return (None,) * 9
 
     if torch.is_grad_enabled():
-        order_l = sort_order.to(torch.int64)
-        token_ids = torch.div(order_l, ctx.top_k, rounding_mode="floor")
-        dout_sel = dout.index_select(0, token_ids)
-        if ctx.routed_scaling_factor != 1.0:
-            dout_sel = dout_sel * ctx.routed_scaling_factor
-        grad_w_router = None
-        if weights is not None:
-            flat_w = weights.reshape(-1)
-            w_sorted = flat_w.index_select(0, order_l)
-            d_expert_out = (dout_sel * w_sorted.to(dout_sel.dtype).unsqueeze(-1)).to(hidden.dtype)
-            if needs_dw_router:
-                dw_s = (dout_sel.float() * expert_out.float()).sum(dim=-1).to(weights.dtype)
-                grad_w_router = flat_w.new_zeros(flat_w.shape).index_copy(0, order_l, dw_s).reshape(ctx.weights_shape)
-        else:
-            d_expert_out = dout_sel.to(hidden.dtype)
-        d_hidden, ddownw, ddownb = _pytorch_grouped_mm_bwd_differentiable(
-            d_expert_out, hidden, down_w, offsets, needs_dhidden, needs_ddownw, needs_ddownb
+        d_hidden, ddownw, ddownb, grad_w_router = _pytorch_stage2_bwd_differentiable(
+            dout, hidden, down_w, down_b, weights, offsets, sort_order,
+            ctx.top_k, ctx.routed_scaling_factor,
+            needs_dhidden, needs_ddownw, needs_ddownb, needs_dw_router,
         )
         return d_hidden, ddownw, ddownb, None, None, None, grad_w_router, None, None
 

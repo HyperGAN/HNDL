@@ -587,31 +587,89 @@ def test_fused_moe_all_dispatch_modes_and_hooks(dispatch):
 
 
 @pytestmark_cuda
-def test_fused_moe_higher_order_ad_grad_block_jvp_block_and_fp64_fallback():
-    # 1. Double backward via input_grad (grad_block)
-    src_g = """
-    def energy(h):
-        h = moe(h, 4, 32, top_k=2, expert_kind="swiglu", bias=True)
-        return mean(mul(h, h), dim=2, keepdim=True)
+@pytest.mark.parametrize("expert_kind,activation", [
+    ("swiglu", "silu"),
+    ("mlp", "gelu"),
+    ("mlp", "gelu_tanh"),
+    ("mlp", "relu"),
+    ("mlp", "silu"),
+])
+@pytest.mark.parametrize("weight_position", ["post", "pre"])
+@pytest.mark.parametrize("bias", [True, False])
+def test_fused_moe_double_backward_raw_create_graph_exact_parity(expert_kind, activation, weight_position, bias):
+    """Verify exact 2nd-order gradients on x, router, and all expert weights & biases."""
+    mod = _init_random_moe(
+        experts=4,
+        hidden=24,
+        top_k=2,
+        activation=activation,
+        d_model=16,
+        expert_kind=expert_kind,
+        bias=bias,
+        routed_scaling_factor=1.5,
+        weight_position=weight_position,
+        dtype=torch.float32,
+        seed=155,
+    )
+    ref = copy.deepcopy(mod)
+    x = torch.randn(2, 5, 16, device="cuda:0", requires_grad=True)
+    xr = x.detach().clone().requires_grad_()
+    w_loss = torch.randn_like(x)
 
-    e, gx = input_grad(energy, x)
-    out = gx
-    """
-    plan_g = resolve(src_g, input_shape=("B", 6, 16), output_shape=("B", 6, 16))
-    mg = build(plan_g, device="cuda:0", initialization_seed=5)
-    mg_ref = copy.deepcopy(mg)
-    for m in mg_ref.modules():
-        if isinstance(m, MixtureOfExperts):
-            m._hndl_triton_moe = False
-            m.configure_dispatch("dense")
-    xg = torch.randn(2, 6, 16, device="cuda:0", requires_grad=True)
-    xgr = xg.detach().clone().requires_grad_()
-    yg = mg(x=xg)["output"]
-    ygr = mg_ref(x=xgr)["output"]
-    torch.testing.assert_close(yg, ygr, atol=2e-4, rtol=2e-4)
-    yg.square().mean().backward()
-    ygr.square().mean().backward()
-    torch.testing.assert_close(xg.grad, xgr.grad, atol=5e-4, rtol=5e-4)
+    y = mod(x)
+    yr = _reference(ref)(xr)
+    gx = torch.autograd.grad((y * w_loss).sum(), x, create_graph=True)[0]
+    gxr = torch.autograd.grad((yr * w_loss).sum(), xr, create_graph=True)[0]
+    torch.testing.assert_close(gx, gxr, atol=1e-4, rtol=1e-4)
+
+    grads = torch.autograd.grad(gx.square().mean(), [x, *mod.parameters()], allow_unused=True)
+    grads_ref = torch.autograd.grad(gxr.square().mean(), [xr, *ref.parameters()], allow_unused=True)
+    names = ["x"] + [n for n, _ in mod.named_parameters()]
+    for name, g, gr in zip(names, grads, grads_ref, strict=True):
+        g_val = torch.zeros_like(gr) if (g is None and gr is not None) else g
+        gr_val = torch.zeros_like(g) if (gr is None and g is not None) else gr
+        if g_val is not None:
+            torch.testing.assert_close(
+                g_val,
+                gr_val,
+                atol=1e-4,
+                rtol=2e-4,
+                msg=f"2nd-order grad mismatch for {name} ({expert_kind}/{activation}/{weight_position}/bias={bias})",
+            )
+
+
+@pytestmark_cuda
+def test_fused_moe_higher_order_ad_grad_block_jvp_block_and_fp64_fallback():
+    # 1. Double backward via input_grad (grad_block) — verify x AND all parameters (router + expert weights & biases)
+    for kind in ("swiglu", "mlp"):
+        for wp in ("post", "pre"):
+            src_g = f"""
+            def energy(h):
+                h = moe(h, 4, 24, top_k=2, expert_kind="{kind}", bias=True, weight_position="{wp}")
+                return mean(mul(h, h), dim=2, keepdim=True)
+
+            e, gx = input_grad(energy, x)
+            out = gx
+            """
+            plan_g = resolve(src_g, input_shape=("B", 6, 16), output_shape=("B", 6, 16))
+            mg = build(plan_g, device="cuda:0", initialization_seed=5)
+            mg_ref = copy.deepcopy(mg)
+            for m in mg_ref.modules():
+                if isinstance(m, MixtureOfExperts):
+                    m._hndl_triton_moe = False
+                    m.configure_dispatch("dense")
+            xg = torch.randn(2, 6, 16, device="cuda:0", requires_grad=True)
+            xgr = xg.detach().clone().requires_grad_()
+            yg = mg(x=xg)["output"]
+            ygr = mg_ref(x=xgr)["output"]
+            torch.testing.assert_close(yg, ygr, atol=1e-4, rtol=1e-4)
+            yg.square().mean().backward()
+            ygr.square().mean().backward()
+            torch.testing.assert_close(xg.grad, xgr.grad, atol=1e-4, rtol=2e-4, msg=f"grad_block x {kind}/{wp}")
+            for (name, p), (_, q) in zip(mg.named_parameters(), mg_ref.named_parameters(), strict=True):
+                assert (p.grad is None) == (q.grad is None), f"grad_block {kind}/{wp} {name}"
+                if p.grad is not None:
+                    torch.testing.assert_close(p.grad, q.grad, atol=1e-4, rtol=2e-4, msg=f"grad_block {kind}/{wp} {name}")
 
     # 2. Forward-mode AD via jvp_block
     src_j = """
